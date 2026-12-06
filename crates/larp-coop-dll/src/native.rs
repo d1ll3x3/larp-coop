@@ -197,6 +197,8 @@ natives! {
     GetCurrWeatherState = 0xcbd0_eb0d_f539_864d @ 0x3e8_89d0;
     SetCurrWeatherState = 0x5e21_92a2_05c1_c357 @ 0x3e9_2010;
     GetScreenCoordFromWorldCoord = 0x3374_f139_34af_2850 @ 0x3c0_c570;
+    IsVehicleSeatFree = 0x355b_131b_1fad_3e4e @ 0x4a8_a720;
+    IsPositionOccupied = 0xbc7c_efea_7da3_5c12 @ 0x3e8_c290;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -341,7 +343,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 71);
+        assert_eq!(NATIVES.len(), 73);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

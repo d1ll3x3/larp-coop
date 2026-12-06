@@ -317,9 +317,9 @@ pub const SWITCH_YIELD_MS: f64 = 30_000.0;
 pub trait SwitchWorld {
     fn can_switch(&self) -> bool;
     fn model_number(&mut self, model: u64) -> Option<u32>;
-    fn request_model(&mut self, number: u32) -> u32;
-    fn model_loaded(&mut self, token: u32) -> bool;
-    fn release_model(&mut self, token: u32);
+    fn request_model(&mut self, model: u64) -> bool;
+    fn model_loaded(&mut self, model: u64) -> bool;
+    fn release_model(&mut self, model: u64, asked: bool);
     fn spawn_ped(&mut self, number: u32, pos: Vec3, heading: f32, outfit: u32) -> Option<(usize, Entity)>;
     fn change_player_ped(&mut self, new_ped: Entity) -> bool;
     fn player_ped(&mut self) -> Option<Entity>;
@@ -339,7 +339,7 @@ pub enum SwitchState {
         target_role: u8,
         target_model: u64,
         number: u32,
-        token: u32,
+        asked: bool,
         since: f64,
     },
     Active {
@@ -349,7 +349,7 @@ pub enum SwitchState {
         orig_saved: Vec3,
         borrowed_ped: usize,
         borrowed_id: Entity,
-        token: u32,
+        asked: bool,
     },
     Cooldown {
         until: f64,
@@ -399,12 +399,12 @@ impl LocalRoleSwitch {
     /// left playable world, or borrowed ped died).
     pub fn restore(&mut self, w: &mut impl SwitchWorld, current_pos: Option<Vec3>, reason: &'static str) -> SwitchEvent {
         match self.state {
-            SwitchState::Loading { token, .. } => {
-                w.release_model(token);
+            SwitchState::Loading { target_model, asked, .. } => {
+                w.release_model(target_model, asked);
                 self.state = SwitchState::Idle;
                 SwitchEvent::Nothing
             }
-            SwitchState::Active { orig_id, orig_saved, borrowed_ped, borrowed_id, token, .. } => {
+            SwitchState::Active { target_model, orig_id, orig_saved, borrowed_ped, borrowed_id, asked, .. } => {
                 let restore_pos = current_pos
                     .or_else(|| w.coords(borrowed_id))
                     .filter(|c| c.iter().all(|v| v.is_finite()) && (PLAY_MIN_Z..=PLAY_MAX_Z).contains(&c[2]))
@@ -416,7 +416,7 @@ impl LocalRoleSwitch {
                     }
                 }
                 w.destroy_ped(borrowed_ped, borrowed_id);
-                w.release_model(token);
+                w.release_model(target_model, asked);
                 self.state = SwitchState::Idle;
                 SwitchEvent::Restored { reason, orig_id }
             }
@@ -443,7 +443,7 @@ impl LocalRoleSwitch {
         now: f64,
     ) -> SwitchEvent {
         match self.state {
-            SwitchState::Active { target_role, orig_id, orig_saved, borrowed_ped, borrowed_id, token, .. } => {
+            SwitchState::Active { target_role, target_model, orig_id, orig_saved, borrowed_ped, borrowed_id, asked } => {
                 if !enabled {
                     return self.restore(w, Some(pos), "session paused or ended");
                 }
@@ -458,7 +458,7 @@ impl LocalRoleSwitch {
                         w.unpark_original(orig_id, at);
                     }
                     w.destroy_ped(borrowed_ped, borrowed_id);
-                    w.release_model(token);
+                    w.release_model(target_model, asked);
                     self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
                     return SwitchEvent::Restored { reason: "game took player control", orig_id };
                 }
@@ -474,22 +474,22 @@ impl LocalRoleSwitch {
                 }
                 SwitchEvent::Nothing
             }
-            SwitchState::Loading { target_role, target_model, number, token, since } => {
+            SwitchState::Loading { target_role, target_model, number, asked, since } => {
                 if !enabled || local_role != target_role || !role_mismatch(local_role, local_model) {
-                    w.release_model(token);
+                    w.release_model(target_model, asked);
                     self.state = SwitchState::Idle;
                     return SwitchEvent::Nothing;
                 }
                 if now - since > SWITCH_MODEL_WAIT_MS {
-                    w.release_model(token);
+                    w.release_model(target_model, asked);
                     self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
                     return SwitchEvent::Failed { reason: "model did not load in time" };
                 }
-                if busy || !w.model_loaded(token) {
+                if busy || !w.model_loaded(target_model) {
                     return SwitchEvent::Nothing;
                 }
                 let Some((ped, new_id)) = w.spawn_ped(number, pos, heading, fallback_outfit) else {
-                    w.release_model(token);
+                    w.release_model(target_model, asked);
                     self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
                     return SwitchEvent::Failed { reason: "could not spawn role ped" };
                 };
@@ -502,12 +502,12 @@ impl LocalRoleSwitch {
                         orig_saved: pos,
                         borrowed_ped: ped,
                         borrowed_id: new_id,
-                        token,
+                        asked,
                     };
                     SwitchEvent::Switched { role: target_role, model: target_model, orig_id: me, borrowed_id: new_id }
                 } else {
                     w.destroy_ped(ped, new_id);
-                    w.release_model(token);
+                    w.release_model(target_model, asked);
                     self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
                     SwitchEvent::Failed { reason: "CHANGE_PLAYER_PED refused" }
                 }
@@ -530,8 +530,8 @@ impl LocalRoleSwitch {
                     self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
                     return SwitchEvent::Failed { reason: "role model not in this build" };
                 };
-                let token = w.request_model(number);
-                self.state = SwitchState::Loading { target_role: local_role, target_model, number, token, since: now };
+                let asked = w.request_model(target_model);
+                self.state = SwitchState::Loading { target_role: local_role, target_model, number, asked, since: now };
                 SwitchEvent::Loading { role: local_role, model: target_model }
             }
         }
@@ -926,7 +926,7 @@ mod tests {
         parked: Vec<(Entity, Vec3)>,
         unparked: Vec<(Entity, Vec3)>,
         destroyed: Vec<(usize, Entity)>,
-        released: Vec<u32>,
+        released: Vec<u64>,
     }
 
     impl SwitchWorld for MockSwitch {
@@ -936,14 +936,16 @@ mod tests {
         fn model_number(&mut self, model: u64) -> Option<u32> {
             (model == MODEL_SECONDARY).then_some(42)
         }
-        fn request_model(&mut self, number: u32) -> u32 {
-            number + 100
+        fn request_model(&mut self, _model: u64) -> bool {
+            true
         }
-        fn model_loaded(&mut self, _token: u32) -> bool {
+        fn model_loaded(&mut self, _model: u64) -> bool {
             self.loaded
         }
-        fn release_model(&mut self, token: u32) {
-            self.released.push(token);
+        fn release_model(&mut self, model: u64, asked: bool) {
+            if asked {
+                self.released.push(model);
+            }
         }
         fn spawn_ped(&mut self, _number: u32, _pos: Vec3, _heading: f32, _outfit: u32) -> Option<(usize, Entity)> {
             let id = [99, 0];
@@ -1014,7 +1016,7 @@ mod tests {
         assert_eq!(w.current, orig);
         assert_eq!(w.unparked, vec![(orig, [10.0, 20.0, 5.0])]);
         assert_eq!(w.destroyed, vec![(0xdead_beef, [99, 0])]);
-        assert_eq!(w.released, vec![142]);
+        assert_eq!(w.released, vec![MODEL_SECONDARY]);
         assert!(!sw.is_active());
 
         // After cooldown, switches again and restores cleanly on session disconnect.
@@ -1092,7 +1094,7 @@ mod tests {
             orig_saved: [5.0, 5.0, 6.0],
             borrowed_ped: 0x1000,
             borrowed_id: ME,
-            token: 1,
+            asked: true,
         };
         assert_eq!(sw.parked_orig(), Some(orig));
         let mut w = World::with_other_at([5.0, 5.0, 6.0]);

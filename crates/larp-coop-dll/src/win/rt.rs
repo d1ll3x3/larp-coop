@@ -278,11 +278,14 @@ unsafe fn at<T>(s: Site) -> T {
     unsafe { std::mem::transmute_copy(&addr) }
 }
 
-/// Runs `work` holding the title's script lock.
+/// Runs `work` holding the title's script lock (if both lock sites were found).
 ///
 /// # Safety
-/// On the script thread; the lock's sites were found.
-unsafe fn locked<R>(work: impl FnOnce() -> R) -> R {
+/// On the script thread.
+pub unsafe fn locked<R>(work: impl FnOnce() -> R) -> R {
+    if !site(Site::LockEnter) || !site(Site::LockLeave) {
+        return work();
+    }
     type Lock = unsafe extern "system" fn(usize);
     let lock = BASE.load(Ordering::Relaxed) + SCRIPT_LOCK;
     // SAFETY: taken and given back as the title's own commands do.
@@ -548,43 +551,53 @@ pub unsafe fn model_number(key: u64) -> Option<u32> {
     (number & NO_MODEL != NO_MODEL).then_some(number)
 }
 
-/// A model held in memory for a stand-in.
+/// A character model held in memory for a stand-in or role switch.
+/// Requested through the title's script commands (`RequestModel`,
+/// `HasModelLoaded`, `SetModelAsNoLongerNeeded`), avoiding the internal
+/// `Site::RequestModel` trap when loading the other protagonist.
 #[derive(Debug, Default)]
-pub struct ModelHold(u32);
+pub struct ModelHold {
+    model: u64,
+    asked: bool,
+}
 
 impl ModelHold {
-    pub fn from_raw(token: u32) -> ModelHold {
-        ModelHold(token)
+    pub fn from_parts(model: u64, asked: bool) -> ModelHold {
+        ModelHold { model, asked }
     }
 
-    pub fn raw(&self) -> u32 {
-        self.0
+    pub fn asked(&self) -> bool {
+        self.asked
     }
 
     /// # Safety
-    /// On the script thread; people can be made.
-    pub unsafe fn ask(number: u32) -> ModelHold {
-        let mut token = 0u32;
-        // SAFETY: the title's own request, which writes its token.
-        unsafe { at::<unsafe extern "system" fn(*mut u32, u32) -> *mut u32>(Site::RequestModel)(&mut token, number) };
-        ModelHold(token)
+    /// On the script thread.
+    pub unsafe fn ask(model: u64) -> ModelHold {
+        // SAFETY: script commands on the script thread.
+        unsafe {
+            let loaded = call(Native::HasModelLoaded, Args::new().cell(model)).is_some_and(|r| r[0] as u8 != 0);
+            let asked = !loaded && model != 0;
+            if asked {
+                call(Native::RequestModel, Args::new().cell(model).flag(false));
+            }
+            ModelHold { model, asked }
+        }
     }
 
     /// # Safety
     /// As [`ModelHold::ask`].
     pub unsafe fn loaded(&self) -> bool {
-        // SAFETY: the title's own check of a token it gave.
-        unsafe { at::<unsafe extern "system" fn(*const u32) -> u8>(Site::ModelLoaded)(&self.0) != 0 }
+        self.model != 0 && unsafe { call(Native::HasModelLoaded, Args::new().cell(self.model)).is_some_and(|r| r[0] as u8 != 0) }
     }
 
     /// # Safety
     /// As [`ModelHold::ask`].
     pub unsafe fn release(&mut self) {
-        if self.0 & 0x3fff != 0 {
-            // SAFETY: the title's own release of a token it gave.
-            unsafe { at::<unsafe extern "system" fn(*mut u32)>(Site::ReleaseModel)(&mut self.0) };
+        if self.asked && self.model != 0 {
+            // SAFETY: script command on the script thread.
+            unsafe { call(Native::SetModelAsNoLongerNeeded, Args::new().cell(self.model)) };
         }
-        self.0 = 0;
+        *self = ModelHold::default();
     }
 }
 

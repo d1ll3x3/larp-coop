@@ -75,6 +75,8 @@ pub const METAPED_LAYER_TYPES: usize = 0x300;
 pub const VEHICLES: &[Site] = &[Site::VehicleRequest, Site::Destroy, Site::LockEnter, Site::LockLeave];
 
 /// The sites a person needs (making, dressing is optional but wanted).
+/// Character models are requested through the script commands (`RequestModel`,
+/// `HasModelLoaded`, `SetModelAsNoLongerNeeded`), not the inner function sites.
 pub const PEOPLE: &[Site] = &[
     Site::PedParams,
     Site::CreatePed,
@@ -82,9 +84,6 @@ pub const PEOPLE: &[Site] = &[
     Site::ResetAlpha,
     Site::Destroy,
     Site::ModelId,
-    Site::RequestModel,
-    Site::ModelLoaded,
-    Site::ReleaseModel,
     Site::LockEnter,
     Site::LockLeave,
 ];

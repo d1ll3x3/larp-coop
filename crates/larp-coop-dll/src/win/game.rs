@@ -288,14 +288,14 @@ impl SwitchWorld for Live {
         // SAFETY (each method): commands of the title on its script thread.
         unsafe { rt::model_number(model) }
     }
-    fn request_model(&mut self, number: u32) -> u32 {
-        unsafe { ModelHold::ask(number) }.raw()
+    fn request_model(&mut self, model: u64) -> bool {
+        unsafe { ModelHold::ask(model) }.asked()
     }
-    fn model_loaded(&mut self, token: u32) -> bool {
-        unsafe { ModelHold::from_raw(token).loaded() }
+    fn model_loaded(&mut self, model: u64) -> bool {
+        unsafe { ModelHold::from_parts(model, false).loaded() }
     }
-    fn release_model(&mut self, token: u32) {
-        let mut h = ModelHold::from_raw(token);
+    fn release_model(&mut self, model: u64, asked: bool) {
+        let mut h = ModelHold::from_parts(model, asked);
         unsafe { h.release() };
     }
     fn spawn_ped(&mut self, number: u32, pos: Vec3, heading: f32, outfit: u32) -> Option<(usize, Entity)> {
@@ -526,7 +526,7 @@ impl Avatar {
                         return;
                     };
                     log!("{}: loading model {:#x} ({:?})", self.name, self.model, wanted.2);
-                    self.hold = ModelHold::ask(number);
+                    self.hold = ModelHold::ask(self.model);
                     self.stage = Stage::Loading { number, since: now };
                 }
                 Stage::Loading { number, since } => {
@@ -1407,11 +1407,17 @@ fn log_switch(e: SwitchEvent) {
     }
 }
 
-/// One step on the title's script thread.
+/// One step on the title's script thread, held under the title's script lock
+/// as the title's own script commands do.
 ///
 /// # Safety
 /// On a thread of the title's scripts, between two of their commands.
 pub unsafe fn tick() {
+    // SAFETY: as this function's; the lock is re-entrant for commands called within.
+    unsafe { rt::locked(|| tick_inner()) };
+}
+
+unsafe fn tick_inner() {
     let Ok(mut guard) = GAME.try_lock() else { return };
     let g = guard.get_or_insert_with(Game::new);
     let now = clock_ms();
@@ -1610,23 +1616,53 @@ pub unsafe fn tick() {
             let host = slots.iter().find(|s| s.player_id == 0).map(|s| (blip_at(&s.state), s.state.heading));
             let enabled = world_settled && !g.role_switch.is_loading() && b.is_some_and(|b| b.is_host == 0 && b.flags & ipc_flags::BESIDE_HOST != 0);
             let mine = g.local.map(|l| Me { at: l.position, busy: l.flags & (flag::IN_VEHICLE | flag::DEAD) != 0 });
-            match g.beside.step(now, enabled, mine, host, |to| {
-                let loaded = call(Native::HasCollisionLoadedAroundEntity, Args::new().entity(me)).is_some_and(|r| r[0] & 1 != 0);
-                if !loaded {
-                    return None;
-                }
-                let (mut height, mut normal) = (0f32, [0f32; 4]);
-                let found = call(
-                    Native::GetGroundZAndNormalFor3dCoord,
-                    Args::new().vector([to[0], to[1], to[2] + 2.0]).cell(&raw mut height as u64).cell(&raw mut normal as u64),
-                )?;
-                (found[0] & 1 != 0 && height.is_finite()).then_some(height)
-            }) {
+            match g.beside.step(
+                now,
+                enabled,
+                mine,
+                host,
+                |to| {
+                    let loaded = call(Native::HasCollisionLoadedAroundEntity, Args::new().entity(me)).is_some_and(|r| r[0] & 1 != 0);
+                    if !loaded {
+                        return false;
+                    }
+                    call(
+                        Native::IsPositionOccupied,
+                        Args::new()
+                            .vector(to)
+                            .float(crate::beside::BESIDE_CLEAR_M)
+                            .flag(false)
+                            .flag(true)
+                            .flag(false)
+                            .flag(false)
+                            .flag(false)
+                            .entity(me)
+                            .flag(false),
+                    )
+                    .is_some_and(|r| r[0] & 1 != 0)
+                },
+                |to| {
+                    let loaded = call(Native::HasCollisionLoadedAroundEntity, Args::new().entity(me)).is_some_and(|r| r[0] & 1 != 0);
+                    if !loaded {
+                        return None;
+                    }
+                    let (mut height, mut normal) = (0f32, [0f32; 4]);
+                    let found = call(
+                        Native::GetGroundZAndNormalFor3dCoord,
+                        Args::new().vector([to[0], to[1], to[2] + 2.0]).cell(&raw mut height as u64).cell(&raw mut normal as u64),
+                    )?;
+                    (found[0] & 1 != 0 && height.is_finite()).then_some(height)
+                },
+            ) {
                 BesideAction::Nothing => {}
                 BesideAction::FreezeAndPlace { to, heading, apart_m } => {
                     freeze(me, true);
                     place(me, to, heading);
                     log!("put beside the host ({apart_m:.0} m away); held until the ground is loaded");
+                }
+                BesideAction::Relocate { to, heading, tried } => {
+                    place(me, to, heading);
+                    log!("beside the host: spot occupied; trying spot {tried}");
                 }
                 BesideAction::Release { to, ground } => {
                     if let Some(z) = ground {
