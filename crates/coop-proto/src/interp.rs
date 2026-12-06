@@ -12,8 +12,16 @@
 //!   rotation turn the short way ([`mix_angle`]).
 //! - Past the newest state: dead-reckoning along the last velocity, at most
 //!   [`COAST_MS`]; then the player stands where the reckoning ended.
+//! - What a player does (weapon, shot counter, health percentage, pose bits)
+//!   is never blended: the nearer state says, so a shot counter only ever
+//!   moves forward as time does. The aim point turns smoothly between two
+//!   states that both aim.
 //! - Two states more than [`SNAP_M`] apart (a teleport, a respawn): no
 //!   sliding across the gap, the newer one is shown as soon as it is due.
+//! - Two states either side of getting into or out of a vehicle, or of a
+//!   change of character model: nothing is blended, the nearer of the two
+//!   is shown whole ([`Shown::Boundary`]), so a player getting out of a car
+//!   never slides diagonally through the air from the seat to the kerb.
 //! - Silent for [`STALE_MS`]: not shown any more.
 //!
 //! ## Adaptive playback delay (default)
@@ -39,7 +47,7 @@
 
 use std::collections::VecDeque;
 
-use crate::{PlayerState, VehicleState, flag};
+use crate::{PlayerState, VehicleState, flag, pose};
 
 /// Samples kept per remote player.
 pub const SAMPLES: usize = 32;
@@ -127,6 +135,15 @@ pub enum Shown {
     Coasting(u32),
     /// A teleport between the two states around the moment: snapped.
     Snapped,
+    /// Into or out of a vehicle, or another character model, between the
+    /// two states around the moment: the nearer one, unblended.
+    Boundary,
+}
+
+/// Whether two consecutive states cannot be blended: the player got into or
+/// out of a vehicle, or became another character, between them.
+pub fn is_boundary(a: &PlayerState, b: &PlayerState) -> bool {
+    a.has(flag::IN_VEHICLE) != b.has(flag::IN_VEHICLE) || a.model != b.model
 }
 
 /// One remote player's received states.
@@ -318,6 +335,9 @@ impl Track {
         }
         let span = f64::from(b.time_ms - a.time_ms).max(1.0);
         let t = ((when - f64::from(a.time_ms)) / span).clamp(0.0, 1.0) as f32;
+        if is_boundary(&a, &b) {
+            return Some((if t < 0.5 { a } else { b }, Shown::Boundary));
+        }
         // What a player is doing does not blend: the nearer state says.
         let mut s = if t < 0.5 { a } else { b };
         s.position = mix3(a.position, b.position, t);
@@ -330,6 +350,9 @@ impl Track {
                 velocity: mix3(a.vehicle.velocity, b.vehicle.velocity, t),
                 ..s.vehicle
             };
+        }
+        if a.posed(pose::AIMING) && b.posed(pose::AIMING) {
+            s.aim_at = mix3(a.aim_at, b.aim_at, t);
         }
         Some((s, Shown::Between))
     }
@@ -482,6 +505,35 @@ mod tests {
     }
 
     #[test]
+    fn combat_fields_follow_the_nearer_state_and_the_aim_turns_smoothly() {
+        let aim = |time: u32, x: f32, shots: u8, aim_x: f32, posed: u16| PlayerState {
+            weapon: 0xabcd,
+            shots,
+            health_pct: if time < 1050 { 90 } else { 40 },
+            pose: posed,
+            aim_at: [aim_x, 50.0, 1.0],
+            ..at(time, x, 0.0)
+        };
+        let mut r = Track::new(0.0);
+        r.push(aim(1000, 0.0, 254, 10.0, pose::AIMING), 1000.0);
+        r.push(aim(1100, 1.0, 1, 20.0, pose::AIMING | pose::DUCKING), 1100.0);
+        let (s, how) = r.sample(1025.0).expect("shown");
+        assert_eq!(how, Shown::Between);
+        assert_eq!((s.shots, s.health_pct, s.pose), (254, 90, pose::AIMING), "the earlier state, whole");
+        assert!((s.aim_at[0] - 12.5).abs() < 1e-3, "aim blended: {:?}", s.aim_at);
+        let s = r.at(1075.0).expect("shown");
+        assert_eq!((s.shots, s.health_pct, s.pose), (1, 40, pose::AIMING | pose::DUCKING), "never a blend of 254 and 1");
+        assert!((s.aim_at[0] - 17.5).abs() < 1e-3);
+        // Starting to aim: the aim point is the aiming state's, not a blend from zero.
+        let mut r = Track::new(0.0);
+        r.push(aim(1000, 0.0, 0, 0.0, 0), 1000.0);
+        r.push(aim(1100, 1.0, 0, 20.0, pose::AIMING), 1100.0);
+        let s = r.at(1075.0).expect("shown");
+        assert_eq!(s.aim_at, [20.0, 50.0, 1.0]);
+        assert!(s.posed(pose::AIMING));
+    }
+
+    #[test]
     fn vehicles_blend_only_within_the_same_vehicle() {
         let car = |time: u32, x: f32, yaw: f32, model: u64| PlayerState {
             time_ms: time,
@@ -502,6 +554,57 @@ mod tests {
         let s = r.at(1020.0).expect("shown");
         assert_eq!(s.vehicle.model, 5);
         assert_eq!(s.vehicle.position[0], 0.0);
+    }
+
+    #[test]
+    fn getting_into_or_out_of_a_vehicle_or_changing_model_is_never_blended() {
+        let on_foot = |time: u32, x: f32| PlayerState {
+            time_ms: time,
+            position: [x, 0.0, 0.0],
+            velocity: [1.0, 0.0, 0.0],
+            model: 7,
+            ..PlayerState::default()
+        };
+        let in_car = |time: u32, x: f32| PlayerState {
+            flags: flag::IN_VEHICLE,
+            position: [x, 0.0, 3.0],
+            velocity: [12.0, 0.0, 0.0],
+            vehicle: VehicleState { model: 5, position: [x, 0.0, 3.0], ..VehicleState::default() },
+            ..on_foot(time, x)
+        };
+        // Getting out: the seat (x 10, z 3) and the kerb (x 12, z 0).
+        let mut r = Track::new(0.0);
+        r.push(in_car(1000, 10.0), 1000.0);
+        r.push(on_foot(1100, 12.0), 1100.0);
+        let (s, how) = r.sample(1040.0).expect("shown");
+        assert_eq!(how, Shown::Boundary);
+        assert_eq!((s.position, s.velocity), ([10.0, 0.0, 3.0], [12.0, 0.0, 0.0]), "the seat, whole");
+        assert!(s.has(flag::IN_VEHICLE));
+        let (s, how) = r.sample(1060.0).expect("shown");
+        assert_eq!(how, Shown::Boundary);
+        assert_eq!((s.position, s.velocity), ([12.0, 0.0, 0.0], [1.0, 0.0, 0.0]), "the kerb, whole");
+        assert!(!s.has(flag::IN_VEHICLE));
+        // Getting in.
+        let mut r = Track::new(0.0);
+        r.push(on_foot(1000, 0.0), 1000.0);
+        r.push(in_car(1100, 1.0), 1100.0);
+        assert_eq!(r.sample(1049.0).map(|(s, how)| (s.position, how)), Some(([0.0; 3], Shown::Boundary)));
+        assert_eq!(r.sample(1051.0).map(|(s, how)| (s.position, how)), Some(([1.0, 0.0, 3.0], Shown::Boundary)));
+        // Another character model.
+        let mut r = Track::new(0.0);
+        r.push(on_foot(1000, 0.0), 1000.0);
+        r.push(PlayerState { model: 8, ..on_foot(1100, 1.0) }, 1100.0);
+        let (s, how) = r.sample(1030.0).expect("shown");
+        assert_eq!((s.position[0], s.model, how), (0.0, 7, Shown::Boundary));
+        // The same vehicle state on both sides still blends.
+        let mut r = Track::new(0.0);
+        r.push(in_car(1000, 0.0), 1000.0);
+        r.push(in_car(1100, 2.0), 1100.0);
+        let (s, how) = r.sample(1050.0).expect("shown");
+        assert_eq!(how, Shown::Between);
+        assert!((s.position[0] - 1.0).abs() < 1e-4 && (s.vehicle.position[0] - 1.0).abs() < 1e-4);
+        assert!(!is_boundary(&in_car(0, 0.0), &in_car(1, 5.0)));
+        assert!(is_boundary(&in_car(0, 0.0), &on_foot(1, 0.0)));
     }
 
     /// Feeds 20 Hz states for `seconds`: one-way delay `base +- jitter`

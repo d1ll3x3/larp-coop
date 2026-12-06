@@ -34,9 +34,23 @@ fn game_payload(k: u64) -> GameToBridge {
             model: k ^ 0xffff,
             ..PlayerSnapshot::default()
         },
+        // The version-4 waypoint and the version-5 tail: a torn read of the last bytes shows here.
+        local_waypoint: WaypointSnapshot::at([f, -f, 1.0]),
+        revive_target_seq: k as u32,
+        revive_target_player: (k % 9) as u8,
         ..GameToBridge::default()
     };
+    g.local.weapon = !(k as u32);
+    g.local.aim_at = [f, f, -f];
+    g.nametags[MAX_REMOTES - 1] = NameTagSnapshot { player_id: k as u8, visible: 1, downed: 0, health_pct: (k % 101) as u8, screen_x: f, screen_y: -f, distance_m: f };
     put_str(&mut g.last_error, &format!("error {k}"));
+    // The version-6 tail: the last bytes of the payload.
+    g.mirror_npcs_seq = k as u32;
+    g.mirror_npcs[MAX_MIRROR_NPCS - 1] = MirrorNpcSnapshot { model: k, position: [f; 3], heading: -f, weapon: k as u32, id: k as u16, health_pct: (k % 101) as u8, flags: (k % 16) as u8 };
+    g.npc_hits[MAX_NPC_HITS - 1] = NpcHitSnapshot { npc_id: k as u16, damage: (k >> 3) as u16, weapon: !(k as u32) };
+    g.party_reward_amount = (k as u32).wrapping_mul(3);
+    g.local_cash = k as i64;
+    g.cutscene_hold = (k % 2) as u8;
     g
 }
 
@@ -45,15 +59,25 @@ fn consistent_game(g: &GameToBridge) -> bool {
 }
 
 fn bridge_payload(k: u64) -> BridgeToGame {
-    let mut b = BridgeToGame { bridge_heartbeat: k, rtt_ms: k as u32, remote_count: (k % 9) as u8, ..BridgeToGame::default() };
+    let mut b = BridgeToGame { bridge_heartbeat: k, rtt_ms: k as u32, revive_received_seq: !(k as u32), remote_count: (k % 9) as u8, ..BridgeToGame::default() };
     for (i, slot) in b.remotes.iter_mut().enumerate() {
         slot.active = 1;
         slot.player_id = i as u8;
         slot.model = k + i as u64;
         slot.outfit = (k as u32).wrapping_add(i as u32);
         slot.state.position = [k as f32, i as f32, -(k as f32)];
+        slot.state.shots = (k as u8).wrapping_add(i as u8);
+        slot.state.aim_at = [i as f32, k as f32, 1.0];
+        slot.waypoint = WaypointSnapshot { active: (k % 2) as u8, _pad: [0; 3], position: [k as f32, i as f32, 2.0] };
         put_str(&mut slot.name, &format!("p{k}"));
     }
+    // The version-6 tail.
+    b.mirror_npcs_seq = !(k as u32);
+    b.mirror_npcs[0].model = k;
+    b.mirror_npcs[MAX_MIRROR_NPCS - 1].position = [k as f32, 0.0, 1.0];
+    b.npc_hit_from[MAX_NPC_HITS - 1] = (k % 9) as u8;
+    b.party_reward_seq = k as u32;
+    b.mirror_npcs_count = (k % 13) as u8;
     b
 }
 
@@ -139,7 +163,7 @@ fn concurrent_readers_never_see_a_torn_payload() {
                     k += 1;
                     // A short pause between writes: still tens of thousands of
                     // writes a second (the real sides write at 30-50 Hz), but a
-                    // reader of the 5.5 KB version-3 payload is not starved by a
+                    // reader of the 5.7 KB version-5 payload is not starved by a
                     // writer that never stops (back to back, almost every read
                     // overlaps a write and is skipped, as a seqlock should).
                     for _ in 0..2000 {

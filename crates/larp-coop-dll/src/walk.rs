@@ -7,7 +7,16 @@
 //! point" task towards a point well ahead of the player on their way, at the
 //! pace of their speed (faster while behind), and to where they stand,
 //! facing as they face, once they stop. Farther than [`Tune::warp_m`] it is
-//! put where it should be. Adapted from an earlier GPL-3.0-or-later co-op implementation.
+//! put where it should be.
+//!
+//! Once there ([`foot_plan`]): one "stand still" order, then it is left alone
+//! so the title plays its own idle animations (no walk orders that reset
+//! them); it is turned (walking round, never snapped) only when the player
+//! has turned more than [`STAND_TURN`]. A stand-in told to walk that stays
+//! put short of where it should be ([`StuckWatch`]: a door closed only in
+//! this game, a railing, a parked car) is put there.
+//!
+//! Adapted from earlier GPL-3.0-or-later co-op implementations.
 
 use coop_ipc::PlayerSnapshot;
 
@@ -46,11 +55,15 @@ pub struct Tune {
 }
 
 impl Tune {
+    /// Sized for ~130 ms RTT: a walk is told again at most every 200 ms (fast
+    /// enough for curves, slow enough never to restart a walk animation),
+    /// towards a point 0.7 s of their speed ahead (at least 1.5 m), when it
+    /// moved 0.6 m: turns follow at once and nothing overshoots.
     pub const DEFAULT: Tune = Tune {
-        lead_s: 2.0,
-        lead_min_m: 4.0,
-        every_ms: 500.0,
-        retell_m: 1.5,
+        lead_s: 0.7,
+        lead_min_m: 1.5,
+        every_ms: 200.0,
+        retell_m: 0.6,
         walk_ms: 1.75,
         run_ms: 4.2,
         sprint_ms: 7.0,
@@ -135,6 +148,99 @@ pub fn walk_for(state: &PlayerSnapshot, here: Vec3, facing: f32, tune: &Tune) ->
         pace: if off > 3.0 { 2.0 } else { 1.0 },
         heading: state.heading,
     })
+}
+
+/// A still player's stand-in this near them (m) stands, if they are slower
+/// than [`STAND_SPEED`] (m/s); it is turned when facing more than
+/// [`STAND_TURN`] (radians, ~20 degrees) off their heading.
+pub const STAND_WITHIN_M: f32 = 0.6;
+pub const STAND_SPEED: f32 = 0.35;
+pub const STAND_TURN: f32 = 0.35;
+
+/// What a stand-in on foot is told.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Foot {
+    /// Walk (or run) as [`Walk`] says.
+    Walk(Walk),
+    /// Turn where it stands towards `heading` of the walk: walked round to
+    /// the player's place facing as they face, never snapped.
+    Turn(Walk),
+    /// Stand still, once, and be left to the title's idle animations.
+    StandStill,
+    /// Nothing new: it stands, as it should.
+    Nothing,
+}
+
+/// The order for a remote player in `state` whose stand-in is at `here`
+/// facing `facing`; `standing`: it already has its stand-still order.
+pub fn foot_plan(state: &PlayerSnapshot, here: Vec3, facing: f32, standing: bool, tune: &Tune) -> Foot {
+    let speed = state.velocity[0].hypot(state.velocity[1]);
+    let still = state.gait == GAIT_STILL && speed < STAND_SPEED;
+    if !still || far(here, state.position) > STAND_WITHIN_M {
+        return match walk_for(state, here, facing, tune) {
+            Some(w) => Foot::Walk(w),
+            None if standing => Foot::Nothing,
+            None => Foot::StandStill,
+        };
+    }
+    if turn(facing, state.heading) > STAND_TURN {
+        return Foot::Turn(Walk { to: state.position, pace: 1.0, heading: state.heading });
+    }
+    if standing { Foot::Nothing } else { Foot::StandStill }
+}
+
+/// A stand-in this far (m) from where it should be while told to walk
+/// there, that moved less than [`STUCK_MOVED_M`] for [`STUCK_MS`], is stuck.
+pub const STUCK_GAP_M: f32 = 1.5;
+pub const STUCK_MOVED_M: f32 = 0.3;
+pub const STUCK_MS: f64 = 1500.0;
+/// Stuck stand-ins are logged at most this often (ms).
+pub const STUCK_LOG_MS: f64 = 5000.0;
+
+/// Tells a stand-in walking into something only this game has (a door
+/// closed here, a railing, a parked car) from one still on its way.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StuckWatch {
+    /// Where it was when it last moved, and when.
+    anchor: Option<(Vec3, f64)>,
+    logged_ms: Option<f64>,
+    /// Stuck stand-ins put right since the last log line.
+    pub unlogged: u32,
+}
+
+impl StuckWatch {
+    /// `here`: the stand-in; `target`: where the player is; `walking`: it is
+    /// under a walk order. True (once) when it is stuck: put it there.
+    pub fn step(&mut self, here: Vec3, target: Vec3, walking: bool, now: f64) -> bool {
+        let anchor = match self.anchor {
+            Some((at, since)) if walking && far(here, target) >= STUCK_GAP_M && far(here, at) <= STUCK_MOVED_M => (at, since),
+            _ => {
+                self.anchor = Some((here, now));
+                return false;
+            }
+        };
+        if now - anchor.1 < STUCK_MS {
+            return false;
+        }
+        self.anchor = None;
+        self.unlogged += 1;
+        true
+    }
+
+    /// Forgets where it was (it was put somewhere, or stopped walking).
+    pub fn reset(&mut self) {
+        self.anchor = None;
+    }
+
+    /// How many were put right since the last line, when one is due (at most
+    /// every [`STUCK_LOG_MS`]).
+    pub fn log_due(&mut self, now: f64) -> Option<u32> {
+        if self.unlogged == 0 || self.logged_ms.is_some_and(|t| now - t < STUCK_LOG_MS) {
+            return None;
+        }
+        self.logged_ms = Some(now);
+        Some(std::mem::take(&mut self.unlogged))
+    }
 }
 
 /// Whether `next` differs enough from the walk last told to tell it again.
@@ -281,11 +387,11 @@ mod tests {
     #[test]
     fn a_moving_player_is_led_ahead_at_their_pace() {
         let t = Tune::DEFAULT;
-        // Running north at 4.2 m/s, stand-in right on them.
+        // Running north at 4.2 m/s, stand-in right on them: 0.7 s ahead.
         let s = state([0.0, 0.0, 10.0], [0.0, 4.2, 0.0], 0.0, 2);
         let w = walk_for(&s, [0.0, 0.0, 10.0], 0.0, &t).expect("a walk");
         assert_eq!(w.heading, ANY_HEADING);
-        assert!((w.to[1] - 8.4).abs() < 1e-4 && w.to[0].abs() < 1e-4, "{:?}", w.to);
+        assert!((w.to[1] - 2.94).abs() < 1e-4 && w.to[0].abs() < 1e-4, "{:?}", w.to);
         assert_eq!(w.pace, 2.0);
         // 3 m behind: faster.
         let w = walk_for(&s, [0.0, -3.0, 10.0], 0.0, &t).unwrap();
@@ -293,10 +399,10 @@ mod tests {
         // Ahead: slower (but never below 0.5).
         let w = walk_for(&s, [0.0, 3.0, 10.0], 0.0, &t).unwrap();
         assert!(w.pace < 2.0 && w.pace >= 0.5, "{}", w.pace);
-        // Starting to walk while still slow: along their heading (west = pi/2).
+        // Starting to walk while still slow: along their heading (west = pi/2), at least 1.5 m.
         let s = state([0.0; 3], [0.0; 3], std::f32::consts::FRAC_PI_2, 1);
         let w = walk_for(&s, [0.0; 3], 0.0, &t).unwrap();
-        assert!(w.to[0] < -3.9 && w.to[1].abs() < 1e-3, "{:?}", w.to);
+        assert!((w.to[0] + 1.5).abs() < 1e-4 && w.to[1].abs() < 1e-3, "{:?}", w.to);
     }
 
     #[test]
@@ -315,14 +421,98 @@ mod tests {
         let t = Tune::DEFAULT;
         let a = Walk { to: [0.0, 10.0, 0.0], pace: 2.0, heading: ANY_HEADING };
         assert!(worth_telling(None, &a, &t));
-        assert!(!worth_telling(Some(&a), &Walk { to: [0.0, 11.0, 0.0], ..a }, &t));
-        assert!(worth_telling(Some(&a), &Walk { to: [0.0, 12.0, 0.0], ..a }, &t));
+        assert!(!worth_telling(Some(&a), &Walk { to: [0.0, 10.5, 0.0], ..a }, &t));
+        assert!(worth_telling(Some(&a), &Walk { to: [0.0, 10.7, 0.0], ..a }, &t), "0.6 m: retold");
         assert!(worth_telling(Some(&a), &Walk { pace: 2.25, ..a }, &t));
         let stop = Walk { to: [0.0, 10.0, 0.0], pace: 1.0, heading: 0.5 };
         assert!(changes_kind(Some(&a), &stop));
         assert!(!changes_kind(Some(&a), &a));
         assert!(worth_telling(Some(&stop), &Walk { heading: 0.8, ..stop }, &t));
         assert!(!worth_telling(Some(&stop), &Walk { heading: 0.6, ..stop }, &t));
+    }
+
+    #[test]
+    fn the_defaults_suit_a_130_ms_link() {
+        let t = Tune::DEFAULT;
+        assert_eq!((t.every_ms, t.lead_s, t.lead_min_m, t.retell_m), (200.0, 0.7, 1.5, 0.6));
+        assert_eq!((t.warp_m, t.car_warp_m, t.car_pull), (15.0, 15.0, 4.0));
+        // A tuning file written for the old defaults still reads the same way.
+        let old = t.with("every_ms=500\nlead_s=2\nlead_min_m=4\nretell_m=1.5");
+        assert_eq!((old.every_ms, old.lead_s, old.lead_min_m, old.retell_m), (500.0, 2.0, 4.0, 1.5));
+        // Walking at 1.75 m/s, the point moves 0.35 m per 200 ms: retold every other look at most.
+        let s = state([0.0; 3], [0.0, 1.75, 0.0], 0.0, 1);
+        let a = walk_for(&s, [0.0; 3], 0.0, &t).unwrap();
+        let s2 = state([0.0, 0.35, 0.0], [0.0, 1.75, 0.0], 0.0, 1);
+        let b = walk_for(&s2, [0.0, 0.35, 0.0], 0.0, &t).unwrap();
+        assert!(!worth_telling(Some(&a), &b, &t));
+        let s3 = state([0.0, 0.7, 0.0], [0.0, 1.75, 0.0], 0.0, 1);
+        assert!(worth_telling(Some(&a), &walk_for(&s3, [0.0, 0.7, 0.0], 0.0, &t).unwrap(), &t));
+    }
+
+    #[test]
+    fn a_still_player_s_stand_in_stands_once_and_turns_only_when_they_turn() {
+        let t = Tune::DEFAULT;
+        let s = state([5.0, 5.0, 0.0], [0.0; 3], 1.0, GAIT_STILL);
+        // Right there, facing right: one stand-still order, then nothing.
+        assert_eq!(foot_plan(&s, [5.0, 5.4, 0.0], 1.1, false, &t), Foot::StandStill);
+        assert_eq!(foot_plan(&s, [5.0, 5.4, 0.0], 1.1, true, &t), Foot::Nothing);
+        // Small turns are left to the idle animations; more than 0.35 rad: turned, not snapped.
+        assert_eq!(foot_plan(&s, [5.0, 5.4, 0.0], 1.3, true, &t), Foot::Nothing);
+        assert_eq!(
+            foot_plan(&s, [5.0, 5.4, 0.0], 1.4, true, &t),
+            Foot::Turn(Walk { to: [5.0, 5.0, 0.0], pace: 1.0, heading: 1.0 })
+        );
+        // Across the 0/2pi seam the short way counts.
+        let north = state([0.0; 3], [0.0; 3], 0.1, GAIT_STILL);
+        assert_eq!(foot_plan(&north, [0.0; 3], std::f32::consts::TAU - 0.1, true, &t), Foot::Nothing);
+        // Farther than 0.6 m: walked there, facing as they face.
+        assert_eq!(foot_plan(&s, [5.0, 6.0, 0.0], 1.0, true, &t), Foot::Walk(Walk { to: [5.0, 5.0, 0.0], pace: 1.0, heading: 1.0 }));
+        // Drifting slowly (0.4 m/s) is not standing.
+        let drift = state([5.0, 5.0, 0.0], [0.0, 0.4, 0.0], 1.0, GAIT_STILL);
+        assert!(!matches!(foot_plan(&drift, [5.0, 5.4, 0.0], 1.0, false, &t), Foot::StandStill));
+        // Moving: a walk, whatever it was doing.
+        let run = state([0.0; 3], [0.0, 4.2, 0.0], 0.0, 2);
+        assert!(matches!(foot_plan(&run, [0.0; 3], 0.0, true, &t), Foot::Walk(w) if w.heading == ANY_HEADING));
+    }
+
+    #[test]
+    fn a_stand_in_walking_into_something_only_here_is_put_where_it_should_be() {
+        let mut w = StuckWatch::default();
+        let target = [10.0, 0.0, 0.0];
+        // Blocked 3 m short: it creeps 0.1 m in 1.5 s.
+        assert!(!w.step([7.0, 0.0, 0.0], target, true, 0.0));
+        assert!(!w.step([7.05, 0.0, 0.0], target, true, 800.0));
+        assert!(!w.step([7.1, 0.0, 0.0], target, true, 1499.0));
+        assert!(w.step([7.1, 0.0, 0.0], target, true, 1500.0), "stuck");
+        assert!(!w.step([7.1, 0.0, 0.0], target, true, 1510.0), "once, then watched afresh");
+        assert_eq!(w.log_due(1510.0), Some(1));
+        assert_eq!(w.log_due(1520.0), None, "nothing new to say");
+        // Moving on its way is never stuck.
+        let mut w = StuckWatch::default();
+        for k in 0..40 {
+            let x = k as f32 * 0.2;
+            assert!(!w.step([x, 0.0, 0.0], [x + 3.0, 0.0, 0.0], true, f64::from(k) * 100.0));
+        }
+        // Close enough, or not walking (standing, a jump held): never stuck.
+        let mut w = StuckWatch::default();
+        for k in 0..40 {
+            assert!(!w.step([9.0, 0.0, 0.0], target, true, f64::from(k) * 100.0), "1 m short");
+            assert!(!w.step([0.0, 0.0, 0.0], target, false, f64::from(k) * 100.0 + 50.0), "not walking");
+        }
+        // Logged at most every 5 s, counting those in between.
+        let mut w = StuckWatch::default();
+        let mut stuck = 0;
+        for k in 0..100 {
+            let now = f64::from(k) * 100.0;
+            if w.step([0.0; 3], target, true, now) {
+                stuck += 1;
+            }
+            if let Some(n) = w.log_due(now) {
+                assert!(n >= 1);
+            }
+        }
+        assert!(stuck >= 6, "{stuck}");
+        assert!(w.unlogged > 0, "the ones after the last line wait for the next");
     }
 
     #[test]

@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use coop_ipc::{AttachState, BridgeToGame, GameToBridge, Ipc, PlayerSnapshot, SessionPhase, get_str};
+use coop_ipc::{
+    AttachState, BridgeToGame, GameToBridge, Ipc, MirrorNpcSnapshot, NameTagSnapshot, PlayerSnapshot, SessionPhase, WaypointSnapshot, get_str,
+    npc_flag,
+};
 use coop_proto::Protagonist;
 use coop_proto::bot::Bot;
 use coop_proto::interp::distance;
@@ -28,7 +31,81 @@ fn player_json(s: &PlayerSnapshot) -> String {
         .int("health", s.health)
         .str("model", &format!("{:#x}", s.model))
         .str("outfit", &format!("{:#x}", s.outfit))
+        .str("weapon", &format!("{:#x}", s.weapon))
+        .int("shots", s.shots)
+        .int("health_pct", s.health_pct)
+        .int("pose_flags", s.pose_flags)
+        .raw("aim_at", if s.pose_flags & coop_proto::pose::AIMING != 0 { json::vec3(s.aim_at) } else { "null".into() })
         .finish()
+}
+
+/// The pose bits as words.
+pub fn pose_text(bits: u16) -> String {
+    use coop_proto::pose;
+    let names = [
+        (pose::DUCKING, "ducking"),
+        (pose::CLIMBING, "climbing"),
+        (pose::VAULTING, "vaulting"),
+        (pose::DIVING, "diving"),
+        (pose::AIMING, "aiming"),
+        (pose::DOWNED, "down"),
+        (pose::IN_MISSION, "mission"),
+        (pose::IN_CUTSCENE, "cutscene"),
+    ];
+    let words: Vec<&str> = names.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n).collect();
+    if words.is_empty() { "-".into() } else { words.join("+") }
+}
+
+/// The name tags the DLL projected (visible ones and down players).
+pub fn nametags_json(tags: &[NameTagSnapshot]) -> String {
+    json::array(tags.iter().filter(|t| t.visible != 0 || t.downed != 0).map(|t| {
+        Obj::new()
+            .int("id", t.player_id)
+            .bool("visible", t.visible != 0)
+            .bool("downed", t.downed != 0)
+            .int("health_pct", t.health_pct)
+            .float("x", f64::from(t.screen_x))
+            .float("y", f64::from(t.screen_y))
+            .float("distance_m", f64::from(t.distance_m))
+            .finish()
+    }))
+}
+
+/// A mirrored person's flags as words.
+pub fn npc_text(flags: u8) -> String {
+    let names = [(npc_flag::HOSTILE, "hostile"), (npc_flag::DEAD, "dead"), (npc_flag::SHOOTING, "shooting"), (npc_flag::AIMING, "aiming")];
+    let words: Vec<&str> = names.iter().filter(|(b, _)| flags & b != 0).map(|(_, n)| *n).collect();
+    if words.is_empty() { "-".into() } else { words.join("+") }
+}
+
+/// The people of a list as JSON.
+pub fn npcs_json(npcs: &[MirrorNpcSnapshot], count: u8) -> String {
+    json::array(npcs.iter().take(usize::from(count).min(npcs.len())).map(|n| {
+        Obj::new()
+            .int("id", n.id)
+            .str("model", &format!("{:#x}", n.model))
+            .raw("pos", json::vec3(n.position))
+            .float("heading", f64::from(n.heading))
+            .str("weapon", &format!("{:#x}", n.weapon))
+            .int("health_pct", n.health_pct)
+            .str("flags", &npc_text(n.flags))
+            .finish()
+    }))
+}
+
+/// The local player's cash as read (`null` while unknown).
+fn cash_json(cash: i64) -> String {
+    if cash < 0 { "null".into() } else { cash.to_string() }
+}
+
+/// A waypoint as JSON: `[x, y, z]`, or `null` while there is none.
+pub fn waypoint_json(w: &WaypointSnapshot) -> String {
+    w.get().map_or("null".into(), json::vec3)
+}
+
+/// A waypoint as text.
+pub fn waypoint_text(w: &WaypointSnapshot) -> String {
+    w.get().map_or("none".into(), |p| format!("{p:.1?}"))
 }
 
 fn game_json(g: &GameToBridge) -> String {
@@ -54,6 +131,20 @@ fn game_json(g: &GameToBridge) -> String {
         .str("secondary_outfit", &format!("{:#x}", g.secondary_outfit))
         .int("appearance_items", g.local_appearance.count)
         .str("appearance_hash", &format!("{:#x}", g.local_appearance.hash))
+        .raw("local_waypoint", waypoint_json(&g.local_waypoint))
+        .raw("nametags", nametags_json(&g.nametags))
+        .int("revive_target_seq", g.revive_target_seq)
+        .int("revive_target_player", g.revive_target_player)
+        .bool("in_mission", g.local.pose_flags & coop_proto::pose::IN_MISSION != 0)
+        .bool("in_cutscene", g.local.pose_flags & coop_proto::pose::IN_CUTSCENE != 0)
+        .bool("cutscene_hold", g.cutscene_hold != 0)
+        .int("mirror_npcs_seq", g.mirror_npcs_seq)
+        .int("mirror_npcs_count", g.mirror_npcs_count)
+        .raw("mirror_npcs", npcs_json(&g.mirror_npcs, g.mirror_npcs_count))
+        .int("npc_hit_seq", g.npc_hit_seq)
+        .int("party_reward_seq", g.party_reward_seq)
+        .int("party_reward_amount", g.party_reward_amount)
+        .raw("local_cash", cash_json(g.local_cash))
         .str("last_error", &get_str(&g.last_error))
         .finish()
 }
@@ -74,10 +165,15 @@ fn bridge_json(b: &BridgeToGame) -> String {
                 .float("heading", f64::from(r.state.heading))
                 .int("gait", r.state.gait)
                 .int("flags", r.state.flags)
+                .str("weapon", &format!("{:#x}", r.state.weapon))
+                .int("shots", r.state.shots)
+                .int("health_pct", r.state.health_pct)
+                .int("pose_flags", r.state.pose_flags)
                 .bool("in_vehicle", r.state.flags & coop_proto::flag::IN_VEHICLE != 0)
                 .str("vehicle_model", &format!("{:#x}", r.state.vehicle.model))
                 .int("appearance_items", r.appearance.count)
                 .str("appearance_hash", &format!("{:#x}", r.appearance.hash))
+                .raw("waypoint", waypoint_json(&r.waypoint))
                 .finish()
         })
         .collect();
@@ -91,7 +187,14 @@ fn bridge_json(b: &BridgeToGame) -> String {
         .int("flags", b.flags)
         .int("rtt_ms", b.rtt_ms)
         .int("interp_delay_ms", b.interp_delay_ms)
+        .int("revive_received_seq", b.revive_received_seq)
         .bool("world_target_valid", b.world_target.valid != 0)
+        .int("mirror_npcs_seq", b.mirror_npcs_seq)
+        .int("mirror_npcs_count", b.mirror_npcs_count)
+        .raw("mirror_npcs", npcs_json(&b.mirror_npcs, b.mirror_npcs_count))
+        .int("npc_hit_seq", b.npc_hit_seq)
+        .int("party_reward_seq", b.party_reward_seq)
+        .int("party_reward_amount", b.party_reward_amount)
         .int("remote_count", b.remote_count)
         .raw("remotes", json::array(remotes))
         .finish()
@@ -144,6 +247,32 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                             role_name(l.role)
                         );
                     }
+                    if g.local_valid != 0 {
+                        let l = &g.local;
+                        println!(
+                            "  combat: weapon {:#x} shots {} health {}% pose {}{}; revives given {} (last to #{})",
+                            l.weapon,
+                            l.shots,
+                            l.health_pct,
+                            pose_text(l.pose_flags),
+                            if l.pose_flags & coop_proto::pose::AIMING != 0 { format!(" aim {:.1?}", l.aim_at) } else { String::new() },
+                            g.revive_target_seq,
+                            g.revive_target_player
+                        );
+                    }
+                    println!("  local waypoint: {}", waypoint_text(&g.local_waypoint));
+                    for t in g.nametags.iter().filter(|t| t.visible != 0 || t.downed != 0) {
+                        println!(
+                            "  name tag #{}: {} at ({:.3}, {:.3}) {:.0} m, health {}%{}",
+                            t.player_id,
+                            if t.visible != 0 { "on screen" } else { "off screen" },
+                            t.screen_x,
+                            t.screen_y,
+                            t.distance_m,
+                            t.health_pct,
+                            if t.downed != 0 { ", DOWN" } else { "" }
+                        );
+                    }
                     if g.world_valid != 0 {
                         println!("  world: {:02}:{:02}:{:02} weather {:#x}->{:#x} mix {:.2}", g.world.hour, g.world.minute, g.world.second, g.world.weather, g.world.weather_next, g.world.weather_mix);
                     }
@@ -157,6 +286,21 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                         g.blips_active,
                         g.role_warning
                     );
+                    println!(
+                        "  missions: in mission {} in cutscene {} held for the host's cutscene {}; cash {}; people shared {} (list #{}); hits sent {}; cash shared {} reward(s), {} in all",
+                        u8::from(g.local.pose_flags & coop_proto::pose::IN_MISSION != 0),
+                        u8::from(g.local.pose_flags & coop_proto::pose::IN_CUTSCENE != 0),
+                        g.cutscene_hold,
+                        cash_json(g.local_cash),
+                        g.mirror_npcs_count,
+                        g.mirror_npcs_seq,
+                        g.npc_hit_seq,
+                        g.party_reward_seq,
+                        g.party_reward_amount
+                    );
+                    for n in g.mirror_npcs.iter().take(usize::from(g.mirror_npcs_count)) {
+                        println!("  person #{:#06x} model {:#x} at {:.1?} health {}% {}", n.id, n.model, n.position, n.health_pct, npc_text(n.flags));
+                    }
                     let e = get_str(&g.last_error);
                     if !e.is_empty() {
                         println!("  last error: {e}");
@@ -167,7 +311,7 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
             match bridge {
                 Some(b) => {
                     println!(
-                        "bridge : pid {} hb {} {} id {} role {} host {} flags {:#04x} rtt {} ms delay {} ms remotes {}",
+                        "bridge : pid {} hb {} {} id {} role {} host {} flags {:#04x} rtt {} ms delay {} ms remotes {} revives received {}",
                         b.bridge_pid,
                         b.bridge_heartbeat,
                         SessionPhase::from_u32(b.session_phase).name(),
@@ -177,11 +321,20 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                         b.flags,
                         b.rtt_ms,
                         b.interp_delay_ms,
-                        b.remote_count
+                        b.remote_count,
+                        b.revive_received_seq
+                    );
+                    println!(
+                        "  host's people mirrored {} (list #{}); hits received {}; cash received {} reward(s), {} in all",
+                        b.mirror_npcs_count,
+                        b.mirror_npcs_seq,
+                        b.npc_hit_seq,
+                        b.party_reward_seq,
+                        b.party_reward_amount
                     );
                     for r in b.remotes.iter().filter(|r| r.active != 0) {
                         println!(
-                            "  #{} {:<24} {:<6} age {:>5} ms pos {:.2?} heading {:.2} model {:#x}{}",
+                            "  #{} {:<24} {:<6} age {:>5} ms pos {:.2?} heading {:.2} model {:#x} weapon {:#x} shots {} health {}% pose {} waypoint {}{}",
                             r.player_id,
                             get_str(&r.name),
                             role_name(r.role),
@@ -189,6 +342,11 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                             r.state.position,
                             r.state.heading,
                             r.model,
+                            r.state.weapon,
+                            r.state.shots,
+                            r.state.health_pct,
+                            pose_text(r.state.pose_flags),
+                            waypoint_text(&r.waypoint),
                             if r.state.flags & coop_proto::flag::IN_VEHICLE != 0 {
                                 format!(" in vehicle {:#x} seat {}", r.state.vehicle.model, r.state.vehicle.seat)
                             } else {
@@ -376,5 +534,45 @@ mod tests {
         // The wrong orbit fails.
         assert!(qa_track(&QaTrackArgs { orbit_radius: 9.0, ..args }).is_err());
         let _ = std::fs::remove_file(log);
+    }
+
+    #[test]
+    fn inspect_shows_waypoints_or_none() {
+        assert_eq!(waypoint_json(&WaypointSnapshot::default()), "null");
+        assert_eq!(waypoint_text(&WaypointSnapshot::default()), "none");
+        let w = WaypointSnapshot::at([100.0, -200.5, 30.0]);
+        assert_eq!(waypoint_json(&w), "[100,-200.5,30]");
+        assert_eq!(waypoint_text(&w), "[100.0, -200.5, 30.0]");
+        let mut b = BridgeToGame { remote_count: 1, ..BridgeToGame::default() };
+        b.remotes[0].active = 1;
+        b.remotes[0].waypoint = w;
+        assert!(bridge_json(&b).contains("\"waypoint\":[100,-200.5,30]"), "{}", bridge_json(&b));
+        let g = GameToBridge { local_waypoint: w, ..GameToBridge::default() };
+        assert!(game_json(&g).contains("\"local_waypoint\":[100,-200.5,30]"));
+    }
+
+    #[test]
+    fn inspect_shows_combat_stance_tags_and_revives() {
+        use coop_proto::pose;
+        assert_eq!(pose_text(0), "-");
+        assert_eq!(pose_text(pose::AIMING | pose::DUCKING), "ducking+aiming");
+        let mut g = GameToBridge { revive_target_seq: 3, revive_target_player: 1, ..GameToBridge::default() };
+        g.local.weapon = 0x1b06_d571;
+        g.local.shots = 9;
+        g.local.health_pct = 42;
+        g.local.pose_flags = pose::AIMING;
+        g.local.aim_at = [1.0, 2.0, 3.0];
+        g.nametags[0] = NameTagSnapshot { player_id: 1, visible: 1, downed: 1, health_pct: 10, screen_x: 0.5, screen_y: 0.25, distance_m: 7.0 };
+        let j = game_json(&g);
+        for want in ["\"weapon\":\"0x1b06d571\"", "\"shots\":9", "\"health_pct\":42", "\"aim_at\":[1,2,3]", "\"revive_target_seq\":3", "\"downed\":true", "\"x\":0.5"] {
+            assert!(j.contains(want), "{want} in {j}");
+        }
+        assert_eq!(nametags_json(&[NameTagSnapshot::default(); 2]), "[]", "hidden tags are left out");
+        let mut b = BridgeToGame { remote_count: 1, revive_received_seq: 2, ..BridgeToGame::default() };
+        b.remotes[0].active = 1;
+        b.remotes[0].state.pose_flags = pose::DOWNED;
+        b.remotes[0].state.health_pct = 12;
+        let j = bridge_json(&b);
+        assert!(j.contains("\"revive_received_seq\":2") && j.contains("\"pose_flags\":32") && j.contains("\"health_pct\":12"), "{j}");
     }
 }

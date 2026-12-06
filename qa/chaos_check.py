@@ -23,6 +23,8 @@ CENTER = (0.0, 0.0)
 CAR_R = 10.0
 CAR_CENTER = (50.0, 0.0)
 CAR_MODEL = "0x1234"
+HOST_WAYPOINT = [10, 20, 0]
+JOIN_WAYPOINT = [-30, 40, 0]
 
 
 class Check:
@@ -121,8 +123,16 @@ def common(c, d, kind, track_limits, rtt_range, delay_range, car_limits):
         c(agree >= 0.9, f"{who}: shown in a vehicle exactly when CarBot drives ({agree:.0%} of samples)")
         c(t["max_radial_err_m"] is not None and t["max_radial_err_m"] < 2.0,
           f"{who}: CarBot stays on its 10 m orbit (max radial error {t['max_radial_err_m']} m)")
+    # Shared map waypoints: Host's and Joiner's reach everyone (Joiner's relayed by the host); the bots have none.
+    for who, s, name, want in (("join", join, "Host", HOST_WAYPOINT), ("bot", bot, "Host", HOST_WAYPOINT),
+                               ("host", host, "Joiner", JOIN_WAYPOINT), ("bot", bot, "Joiner", JOIN_WAYPOINT),
+                               ("host", host, "BotTest", None)):
+        r = remote(s, name)
+        c(r is not None and r.get("waypoint") == want, f"{who} sees {name}'s map waypoint: {r and r.get('waypoint')} (want {want})")
     # The host's shared file (what the DLL would read).
     i1, i2 = load(d, "ipc1.json"), load(d, "ipc2.json")
+    wj = ipc_remote(i2, "Joiner")
+    c(wj is not None and wj.get("waypoint") == JOIN_WAYPOINT, f"host file: Joiner's waypoint {wj and wj.get('waypoint')}")
     r1, r2 = ipc_remote(i1, "BotTest"), ipc_remote(i2, "BotTest")
     if c(r1 and r2, "host shared file lists BotTest in both reads"):
         c(i2["bridge"]["heartbeat"] > i1["bridge"]["heartbeat"], f"bridge heartbeat advances ({i1['bridge']['heartbeat']} -> {i2['bridge']['heartbeat']})")

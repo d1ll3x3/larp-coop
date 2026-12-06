@@ -7,7 +7,13 @@
 //!   title is reached through [`CarWorld`], so the machine is tested here
 //!   with a pretend world and run in the game by `win/game.rs`.
 //! - [`steer`]: the velocity that takes a remote driver's vehicle to where
-//!   it should be while it moves as it should (their velocity plus a pull).
+//!   it should be while it moves as it should (their velocity plus a pull,
+//!   capped so a burst of packets never slingshots it; on the ground its
+//!   vertical speed is left to the wheels), and [`blend_rotation`]: its
+//!   rotation eased towards theirs, the short way, instead of snapped every
+//!   tick against its suspension (snapped only with a warp).
+//! - [`warp_limit`]: a vehicle the local player rides in is warped only far
+//!   later ([`PASSENGER_WARP_M`]): glided, not jerked under them.
 //! - [`Seatable`] / [`find_seat`]: a passenger is seated in a vehicle here
 //!   of the right model within [`SEAT_WITHIN_M`] of where theirs is.
 //! - [`plan_ride`]: driver, passenger, or (no vehicle can be had) standing
@@ -20,10 +26,13 @@
 //!   (kept for a short grace, then removed; handed over to the local player
 //!   if they sit in it).
 //! - [`SeatCheck`] / [`seat_fix`]: the stand-in's seat is checked against the
-//!   game every [`SEAT_CHECK_MS`] and put right when it is not in it.
+//!   game every [`SEAT_CHECK_MS`] and put right when it is not in it; a seat
+//!   the title says is not free with nobody in it (someone getting in) is
+//!   waited for a moment ([`SEAT_WAIT_CHECKS`]) before it is taken.
 //!
-//! Adapted from an earlier GPL-3.0-or-later co-op implementation
-//! (`Car`, `car_step`, `drop_car`, `steer`, `Seatable`, `ride`).
+//! Adapted from earlier GPL-3.0-or-later co-op implementations
+//! (`Car`, `car_step`, `drop_car`, `steer`, `Seatable`, `ride`; the capped
+//! glide, gravity on the ground and eased heading of their vehicle steering).
 
 use coop_ipc::PlayerSnapshot;
 
@@ -62,6 +71,20 @@ pub const CAR_VZ_MAX: f32 = 12.0;
 pub const CAR_PULL_Z: f32 = 0.5;
 /// Two different vehicles nearer than this overlap (m).
 pub const OVERLAP_M: f32 = 3.0;
+/// A steered vehicle never goes faster than the remote one by more than this
+/// (m/s, on the map): a burst of packets never slingshots it.
+pub const CAR_CATCH_UP_MS: f32 = 15.0;
+/// On the ground and this near the remote one's height (m), a steered
+/// vehicle's vertical speed is its own (the wheels hold it on the road).
+pub const CAR_GROUND_DZ_M: f32 = 0.8;
+/// Each tick a steered vehicle turns this share of the way to the remote
+/// one's rotation (pitch, roll and yaw, the short way).
+pub const CAR_EASE: f32 = 0.25;
+/// A vehicle the local player rides in is warped only this far off (m).
+pub const PASSENGER_WARP_M: f32 = 40.0;
+/// A seat the title says is not free while nobody sits in it (someone getting
+/// in) is waited for this many seat checks before it is taken anyway.
+pub const SEAT_WAIT_CHECKS: u32 = 10;
 
 /// What [`Car`] needs of the title.
 pub trait CarWorld {
@@ -245,17 +268,57 @@ fn new_vehicle(w: &mut impl CarWorld, model: u64, at: Vec3, before: &[usize]) ->
     None
 }
 
-/// The velocity that takes a vehicle at `here` to `want.position` while it
-/// moves as `want.velocity` says. The vertical pull is softer
-/// ([`CAR_PULL_Z`]) and the vertical speed bounded ([`CAR_VZ_MAX`]): the
-/// game's suspension keeps the wheels on the road, a hard pull made the
-/// vehicle bounce off it or sink through it.
-pub fn steer(want_position: Vec3, want_velocity: Vec3, here: Vec3, tune: &Tune) -> Vec3 {
-    [
-        want_velocity[0] + (want_position[0] - here[0]) * tune.car_pull,
-        want_velocity[1] + (want_position[1] - here[1]) * tune.car_pull,
-        (want_velocity[2] + (want_position[2] - here[2]) * tune.car_pull * CAR_PULL_Z).clamp(-CAR_VZ_MAX, CAR_VZ_MAX),
-    ]
+/// The velocity that takes a vehicle at `here` (moving at `current`) to
+/// `want_position` while it moves as `want_velocity` says.
+///
+/// - On the map: their velocity plus a pull of `car_pull` per metre off,
+///   never faster than their speed plus [`CAR_CATCH_UP_MS`].
+/// - Vertically: on the ground and within [`CAR_GROUND_DZ_M`] of their
+///   height, its own vertical speed (the suspension and gravity keep it on
+///   the road; a pull made it bounce off it or sink through it); otherwise
+///   their vertical speed plus a softer pull ([`CAR_PULL_Z`]), bounded by
+///   [`CAR_VZ_MAX`].
+pub fn steer(want_position: Vec3, want_velocity: Vec3, here: Vec3, current: Vec3, on_ground: bool, tune: &Tune) -> Vec3 {
+    let mut x = want_velocity[0] + (want_position[0] - here[0]) * tune.car_pull;
+    let mut y = want_velocity[1] + (want_position[1] - here[1]) * tune.car_pull;
+    let cap = want_velocity[0].hypot(want_velocity[1]) + CAR_CATCH_UP_MS;
+    let speed = x.hypot(y);
+    if speed > cap {
+        x *= cap / speed;
+        y *= cap / speed;
+    }
+    let dz = want_position[2] - here[2];
+    let z = if on_ground && dz.abs() < CAR_GROUND_DZ_M && current[2].is_finite() {
+        current[2]
+    } else {
+        (want_velocity[2] + dz * tune.car_pull * CAR_PULL_Z).clamp(-CAR_VZ_MAX, CAR_VZ_MAX)
+    };
+    [x, y, z]
+}
+
+/// From angle `a` towards `b` (radians), `t` of the way, the short way
+/// round; the result in `-pi..=pi`.
+pub fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let turn = (b - a + PI).rem_euclid(TAU) - PI;
+    let r = (a + turn * t + PI).rem_euclid(TAU) - PI;
+    if r <= -PI { r + TAU } else { r }
+}
+
+/// A steered vehicle's rotation (pitch, roll, yaw; radians) eased from
+/// `current` towards `want` by [`CAR_EASE`].
+pub fn blend_rotation(current: Vec3, want: Vec3) -> Vec3 {
+    if !current.iter().all(|c| c.is_finite()) {
+        return want;
+    }
+    [lerp_angle(current[0], want[0], CAR_EASE), lerp_angle(current[1], want[1], CAR_EASE), lerp_angle(current[2], want[2], CAR_EASE)]
+}
+
+/// How far off a steered vehicle may be before it is warped: farther while
+/// the local player rides in it ([`PASSENGER_WARP_M`]), never nearer than
+/// `car_warp_m`.
+pub fn warp_limit(tune: &Tune, local_inside: bool) -> f32 {
+    if local_inside { tune.car_warp_m.max(PASSENGER_WARP_M) } else { tune.car_warp_m }
 }
 
 /// The vehicle the local player sits in, and where.
@@ -391,17 +454,23 @@ pub enum SeatFix {
     Reseat { evict: bool, teleport: bool },
     /// The local player or another stand-in sits there: another seat is needed.
     Blocked,
+    /// Nobody sits there, yet the title says it is not free: someone is
+    /// getting in. Left alone for now.
+    Wait,
 }
 
 /// `occupant`: who the game says sits in the seat; `me`: the stand-in;
 /// `protected`: the local player and the other stand-ins; `apart`: the
-/// stand-in's distance to the vehicle.
-pub fn seat_fix(occupant: Option<Entity>, me: Entity, protected: &[Entity], apart: Option<f32>) -> SeatFix {
+/// stand-in's distance to the vehicle; `free`: whether the title says the
+/// seat is free (`None`: not asked).
+pub fn seat_fix(occupant: Option<Entity>, me: Entity, protected: &[Entity], apart: Option<f32>, free: Option<bool>) -> SeatFix {
+    let teleport = apart.is_none_or(|d| d > SEAT_TELEPORT_M);
     match occupant {
         Some(o) if o == me => SeatFix::Fine,
         Some(o) if protected.contains(&o) => SeatFix::Blocked,
-        Some(_) => SeatFix::Reseat { evict: true, teleport: apart.is_none_or(|d| d > SEAT_TELEPORT_M) },
-        None => SeatFix::Reseat { evict: false, teleport: apart.is_none_or(|d| d > SEAT_TELEPORT_M) },
+        Some(_) => SeatFix::Reseat { evict: true, teleport },
+        None if free == Some(false) => SeatFix::Wait,
+        None => SeatFix::Reseat { evict: false, teleport },
     }
 }
 
@@ -421,6 +490,8 @@ pub struct SeatCheck {
     pub ok: Option<bool>,
     /// Times the stand-in had to be seated again.
     pub fixes: u32,
+    /// Checks in a row that found its seat being got into.
+    waits: u32,
 }
 
 impl SeatCheck {
@@ -437,11 +508,25 @@ impl SeatCheck {
     pub fn clear(&mut self) {
         *self = SeatCheck { fixes: self.fixes, ..SeatCheck::default() };
     }
+
+    /// The seat is being got into ([`SeatFix::Wait`]): whether to keep
+    /// waiting (up to [`SEAT_WAIT_CHECKS`] checks in a row) rather than seat
+    /// the stand-in anyway.
+    pub fn wait_more(&mut self) -> bool {
+        self.waits += 1;
+        self.waits <= SEAT_WAIT_CHECKS
+    }
+
+    /// The seat was not being got into this check.
+    pub fn settled(&mut self) {
+        self.waits = 0;
+    }
 }
 
-/// Whether a remote driver's vehicle is too far off to be steered there (warped instead).
-pub fn needs_warp(want_position: Vec3, here: Vec3, tune: &Tune) -> bool {
-    far(want_position, here) > tune.car_warp_m
+/// Whether a remote driver's vehicle is too far off to be steered there
+/// (warped instead); see [`warp_limit`].
+pub fn needs_warp(want_position: Vec3, here: Vec3, tune: &Tune, local_inside: bool) -> bool {
+    far(want_position, here) > warp_limit(tune, local_inside)
 }
 
 /// A vehicle here that a player drives: where a passenger can be seated.
@@ -690,17 +775,83 @@ mod tests {
     #[test]
     fn a_vehicle_is_pulled_to_where_it_should_be() {
         let t = Tune::DEFAULT;
-        let v = steer([10.0, 0.0, 0.0], [5.0, 0.0, 0.0], [9.0, 0.5, 0.0], &t);
+        let v = steer([10.0, 0.0, 0.0], [5.0, 0.0, 0.0], [9.0, 0.5, 0.0], [0.0; 3], false, &t);
         assert_eq!(v, [5.0 + t.car_pull, -0.5 * t.car_pull, 0.0]);
-        assert_eq!(steer([1.0; 3], [2.0, 3.0, 4.0], [1.0; 3], &t), [2.0, 3.0, 4.0], "on the spot: their speed");
-        // Vertically: half the pull, and never faster than CAR_VZ_MAX (live: dz +0.7..+1.2 m bounces).
-        let v = steer([0.0, 0.0, 2.4], [0.0; 3], [0.0, 0.0, 3.4], &t);
+        assert_eq!(steer([1.0; 3], [2.0, 3.0, 4.0], [1.0; 3], [0.0; 3], false, &t), [2.0, 3.0, 4.0], "on the spot: their speed");
+        // In the air: half the pull, and never faster than CAR_VZ_MAX (live: dz +0.7..+1.2 m bounces).
+        let v = steer([0.0, 0.0, 2.4], [0.0; 3], [0.0, 0.0, 3.4], [0.0; 3], false, &t);
         assert!((v[2] + t.car_pull * CAR_PULL_Z).abs() < 1e-6, "{v:?}");
-        assert_eq!(steer([0.0, 0.0, 100.0], [0.0; 3], [0.0; 3], &t)[2], CAR_VZ_MAX);
-        assert_eq!(steer([0.0, 0.0, -100.0], [0.0, 0.0, -30.0], [0.0; 3], &t)[2], -CAR_VZ_MAX);
-        assert!(!needs_warp([0.0; 3], [t.car_warp_m - 0.1, 0.0, 0.0], &t));
-        assert!(needs_warp([0.0; 3], [t.car_warp_m + 0.1, 0.0, 0.0], &t));
+        assert_eq!(steer([0.0, 0.0, 100.0], [0.0; 3], [0.0; 3], [0.0; 3], false, &t)[2], CAR_VZ_MAX);
+        assert_eq!(steer([0.0, 0.0, -100.0], [0.0, 0.0, -30.0], [0.0; 3], [0.0; 3], false, &t)[2], -CAR_VZ_MAX);
+        assert!(!needs_warp([0.0; 3], [t.car_warp_m - 0.1, 0.0, 0.0], &t, false));
+        assert!(needs_warp([0.0; 3], [t.car_warp_m + 0.1, 0.0, 0.0], &t, false));
         assert!((12.0..=20.0).contains(&t.car_warp_m));
+    }
+
+    #[test]
+    fn a_burst_of_packets_never_slingshots_the_vehicle() {
+        let t = Tune::DEFAULT;
+        // 30 m behind a car doing 10 m/s: the pull alone would ask 130 m/s.
+        let v = steer([30.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0; 3], [0.0; 3], true, &t);
+        assert!((v[0].hypot(v[1]) - (10.0 + CAR_CATCH_UP_MS)).abs() < 1e-4, "{v:?}");
+        assert!(v[0] > 0.0 && v[1].abs() < 1e-6, "still towards it: {v:?}");
+        // Diagonal: the cap is on the map speed, the direction kept.
+        let v = steer([20.0, 20.0, 0.0], [0.0; 3], [0.0; 3], [0.0; 3], true, &t);
+        assert!((v[0].hypot(v[1]) - CAR_CATCH_UP_MS).abs() < 1e-4 && (v[0] - v[1]).abs() < 1e-4, "{v:?}");
+        // Within the cap nothing changes.
+        let v = steer([1.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0; 3], [0.0; 3], true, &t);
+        assert_eq!(v[0], 10.0 + t.car_pull);
+    }
+
+    #[test]
+    fn on_the_ground_the_wheels_keep_their_own_vertical_speed() {
+        let t = Tune::DEFAULT;
+        // On the road, 0.5 m off their height: gravity and the suspension decide.
+        let v = steer([0.0, 0.0, 10.5], [5.0, 0.0, 1.0], [0.0, 0.0, 10.0], [5.0, 0.0, -0.3], true, &t);
+        assert_eq!(v[2], -0.3);
+        // A metre off (a ramp, a drop): pulled gently.
+        let v = steer([0.0, 0.0, 11.0], [0.0; 3], [0.0, 0.0, 10.0], [0.0, 0.0, -0.3], true, &t);
+        assert!((v[2] - t.car_pull * CAR_PULL_Z).abs() < 1e-6, "{v:?}");
+        // In the air: pulled, whatever its own speed.
+        let v = steer([0.0, 0.0, 10.5], [0.0, 0.0, 2.0], [0.0, 0.0, 10.0], [0.0, 0.0, -9.0], false, &t);
+        assert!((v[2] - (2.0 + 0.5 * t.car_pull * CAR_PULL_Z)).abs() < 1e-6, "{v:?}");
+        // A non-finite own speed is never passed on.
+        let v = steer([0.0, 0.0, 10.0], [0.0; 3], [0.0, 0.0, 10.0], [0.0, 0.0, f32::NAN], true, &t);
+        assert_eq!(v[2], 0.0);
+    }
+
+    #[test]
+    fn rotation_is_eased_the_short_way_not_snapped() {
+        use std::f32::consts::PI;
+        let r = blend_rotation([0.0, 0.0, 0.0], [0.4, -0.4, 1.0]);
+        assert!((r[0] - 0.1).abs() < 1e-6 && (r[1] + 0.1).abs() < 1e-6 && (r[2] - 0.25).abs() < 1e-6, "{r:?}");
+        // Across the seam: from 3.1 to -3.1 is 0.083 rad the short way, not 6.2 the long way.
+        let yaw = blend_rotation([0.0, 0.0, 3.1], [0.0, 0.0, -3.1])[2];
+        assert!(yaw.abs() > 3.1 && yaw.abs() <= PI, "{yaw}");
+        // Repeated, it converges on theirs.
+        let mut cur = [0.2, -0.1, -2.9];
+        for _ in 0..60 {
+            cur = blend_rotation(cur, [0.0, 0.0, 2.9]);
+        }
+        assert!(cur[0].abs() < 1e-4 && cur[1].abs() < 1e-4 && (cur[2] - 2.9).abs() < 1e-4, "{cur:?}");
+        // Unknown current rotation: theirs.
+        assert_eq!(blend_rotation([f32::NAN, 0.0, 0.0], [0.1, 0.2, 0.3]), [0.1, 0.2, 0.3]);
+        assert!((lerp_angle(-PI + 0.05, PI - 0.05, 0.5).abs() - PI).abs() < 1e-5);
+        assert!((lerp_angle(1.0, 2.0, 1.0) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_vehicle_the_local_player_rides_in_glides_instead_of_warping() {
+        let t = Tune::DEFAULT;
+        assert_eq!(warp_limit(&t, false), t.car_warp_m);
+        assert_eq!(warp_limit(&t, true), PASSENGER_WARP_M);
+        let at = [30.0, 0.0, 0.0];
+        assert!(needs_warp(at, [0.0; 3], &t, false), "30 m off: warped when nobody rides in it");
+        assert!(!needs_warp(at, [0.0; 3], &t, true), "glided while the local player rides in it");
+        assert!(needs_warp([41.0, 0.0, 0.0], [0.0; 3], &t, true), "beyond 40 m: warped even then");
+        // A tuning above 40 m is kept.
+        let wide = Tune { car_warp_m: 60.0, ..t };
+        assert_eq!(warp_limit(&wide, true), 60.0);
     }
 
     #[test]
@@ -871,16 +1022,27 @@ mod tests {
         let local = [1, 0];
         let other_stand_in = [2, 0];
         let protected = [local, other_stand_in];
-        assert_eq!(seat_fix(Some(me), me, &protected, Some(0.5)), SeatFix::Fine);
+        assert_eq!(seat_fix(Some(me), me, &protected, Some(0.5), None), SeatFix::Fine);
         // Live: in_veh=true but beside the vehicle (dz +0.7..+1.2 m): seat again.
-        assert_eq!(seat_fix(None, me, &protected, Some(1.2)), SeatFix::Reseat { evict: false, teleport: false });
-        assert_eq!(seat_fix(None, me, &protected, Some(40.0)), SeatFix::Reseat { evict: false, teleport: true });
-        assert_eq!(seat_fix(None, me, &protected, None), SeatFix::Reseat { evict: false, teleport: true });
-        // An NPC took the seat: out with it.
-        assert_eq!(seat_fix(Some([9, 9]), me, &protected, Some(1.0)), SeatFix::Reseat { evict: true, teleport: false });
+        assert_eq!(seat_fix(None, me, &protected, Some(1.2), Some(true)), SeatFix::Reseat { evict: false, teleport: false });
+        assert_eq!(seat_fix(None, me, &protected, Some(40.0), Some(true)), SeatFix::Reseat { evict: false, teleport: true });
+        assert_eq!(seat_fix(None, me, &protected, None, None), SeatFix::Reseat { evict: false, teleport: true });
+        // An NPC took the seat: out with it (whatever the title says of the seat).
+        assert_eq!(seat_fix(Some([9, 9]), me, &protected, Some(1.0), Some(false)), SeatFix::Reseat { evict: true, teleport: false });
         // The local player (or another stand-in) is never pulled out.
-        assert_eq!(seat_fix(Some(local), me, &protected, Some(1.0)), SeatFix::Blocked);
-        assert_eq!(seat_fix(Some(other_stand_in), me, &protected, Some(1.0)), SeatFix::Blocked);
+        assert_eq!(seat_fix(Some(local), me, &protected, Some(1.0), Some(false)), SeatFix::Blocked);
+        assert_eq!(seat_fix(Some(other_stand_in), me, &protected, Some(1.0), Some(false)), SeatFix::Blocked);
+        // Nobody in it but not free: someone is getting in; waited for, up to SEAT_WAIT_CHECKS checks.
+        assert_eq!(seat_fix(None, me, &protected, Some(1.0), Some(false)), SeatFix::Wait);
+        let mut c = SeatCheck::default();
+        for _ in 0..SEAT_WAIT_CHECKS {
+            assert!(c.wait_more());
+        }
+        assert!(!c.wait_more(), "then taken anyway");
+        c.settled();
+        assert!(c.wait_more(), "a new wait starts over");
+        c.clear();
+        assert!(c.wait_more());
         assert_eq!((next_seat(0), next_seat(1), next_seat(2), next_seat(-1)), (Some(1), Some(2), None, None));
         // Checked at once for a new vehicle or seat, then every SEAT_CHECK_MS.
         let mut c = SeatCheck::default();

@@ -12,6 +12,24 @@
 //!   welcomes it back; the host forgets a client silent for as long.
 //! - Remote players are interpolated ([`coop_proto::interp`]) and written to
 //!   the shared file 50 times a second.
+//! - Map waypoints: the local player's (from the shared file) is sent when it
+//!   is set, moved more than [`WAYPOINT_MOVED_M`] or cleared, to a newcomer at
+//!   once, and again every [`WAYPOINT_RESEND_MS`] (lost packets); the host
+//!   relays each client's to the others, and every remote player's goes into
+//!   their slot of the shared file for the DLL to mark on the map.
+//! - Revives ([`crate::revive`]): when the local game says its player revived
+//!   a downed partner, a `Revive` goes out (three times, 250 ms apart); the
+//!   host relays it to the downed player, whose bridge bumps the counter its
+//!   game follows.
+//! - The people around the host (`COMBAT_MIRROR`): each new list the host's
+//!   game writes (up to 12 combat and mission people) goes to every guest as
+//!   `WorldNpcs`, at most every [`WORLD_NPCS_MS`]; a guest keeps the newest
+//!   list for its game and drops it when the host has sent none for
+//!   [`NPCS_STALE_MS`]. A guest's hits on them go to the host once each as
+//!   `NpcHit`, and into the ring its game applies them from.
+//! - Mission cash (`SHARE_CASH`, [`crate::reward`]): what the host's game
+//!   shares goes to every guest as `PartyReward` (three times, 250 ms apart);
+//!   a guest's bridge counts each once for its game to grant.
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -21,15 +39,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use coop_ipc::{AppearanceSnapshot, BridgeToGame, Ipc, Liveness, OutfitItemSnapshot, PlayerSnapshot, SessionPhase, WorldSnapshot};
+use coop_ipc::{
+    AppearanceSnapshot, BridgeToGame, Ipc, Liveness, MirrorNpcSnapshot, NpcHitSnapshot, OutfitItemSnapshot, PlayerSnapshot, SessionPhase,
+    WaypointSnapshot, WorldSnapshot,
+};
 use coop_proto::interp::{DelayMode, Shown, Track};
 use coop_proto::seal::{self, Header, Key, OpenError, ReplayGuard};
 use coop_proto::{
-    Appearance, HOST_ID, MAX_OUTFIT_ITEMS, MAX_REMOTES, Member, Message, NEWCOMER, OutfitItem, PlayerState, Protagonist, Refusal, VERSION,
-    WorldState, bot::Bot, flag,
+    Appearance, HOST_ID, MAX_COORD, MAX_MIRROR_NPCS, MAX_OUTFIT_ITEMS, MAX_REMOTES, Member, Message, MirrorNpc, NEWCOMER, OutfitItem,
+    PlayerState, Protagonist, Refusal, VERSION, WaypointState, WorldState, bot::Bot, flag, npc_flag, pose,
 };
 
 use crate::json::{self, Obj};
+use crate::revive::ReviveRelay;
+use crate::reward::RewardRelay;
 
 pub const SEND_STATE_MS: f64 = 50.0;
 pub const APPEARANCE_MS: f64 = 2000.0;
@@ -43,6 +66,14 @@ pub const STATUS_MS: f64 = 500.0;
 pub const TRACK_LOG_MS: f64 = 100.0;
 /// The DLL counts as alive while its heartbeat moved within this long.
 pub const GAME_FRESH_MS: u64 = 1500;
+/// A waypoint moved farther than this (m, on the map) is sent again at once.
+pub const WAYPOINT_MOVED_M: f32 = 2.0;
+/// The current waypoint (or its absence) is sent again this often (ms).
+pub const WAYPOINT_RESEND_MS: f64 = 5000.0;
+/// The host sends its people's newest list at most this often (ms, ~7 Hz).
+pub const WORLD_NPCS_MS: f64 = 140.0;
+/// A guest drops the host's list when none came for this long (ms).
+pub const NPCS_STALE_MS: f64 = 2000.0;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -80,8 +111,8 @@ pub enum ModeConfig {
 pub enum Source {
     /// The local player read from the game through the shared file.
     Game,
-    /// Standing at a fixed point (headless tests).
-    Fake([f32; 3]),
+    /// Standing at a fixed point (headless tests), with this map waypoint (if any).
+    Fake { position: [f32; 3], waypoint: Option<[f32; 3]> },
     /// The orbiting test bot.
     Bot { bot: Bot, follow_player: bool },
 }
@@ -100,6 +131,10 @@ pub struct Config {
     pub beside: bool,
     pub map_blips: bool,
     pub dedup_secondary: bool,
+    /// Share (host) or mirror (guest) the combat and mission people.
+    pub combat_mirror: bool,
+    /// Share (host) or take (guest) positive mission cash.
+    pub share_cash: bool,
     pub status_json: Option<PathBuf>,
     pub track_log: Option<PathBuf>,
     pub delay: DelayMode,
@@ -123,6 +158,11 @@ struct Stats {
     reconnects: u64,
     lost_events: u64,
     welcomes: u64,
+    world_npcs_sent: u64,
+    world_npcs_recv: u64,
+    npc_hits_sent: u64,
+    npc_hits_recv: u64,
+    party_rewards_recv: u64,
 }
 
 /// Smoothed round trip.
@@ -164,6 +204,14 @@ struct Remote {
     track: Track,
     shown: Option<(PlayerState, Shown)>,
     appearance: Option<Appearance>,
+    /// Their map waypoint, as last heard.
+    waypoint: WaypointState,
+}
+
+impl Remote {
+    fn new(name: String, role: Protagonist, delay: DelayMode) -> Remote {
+        Remote { name, role, track: Track::with_mode(delay), shown: None, appearance: None, waypoint: WaypointState::CLEARED }
+    }
 }
 
 pub struct Session {
@@ -195,7 +243,29 @@ pub struct Session {
     last_attach: u32,
     last_error: String,
     last_sent_appearance_hash: u32,
+    /// The local waypoint as last sent (`None`: never, or to be sent at once).
+    last_sent_waypoint: Option<WaypointState>,
     bridge_heartbeat: u64,
+    /// Revives sent for the local game and received for it.
+    revive: ReviveRelay,
+    /// Mission cash shared by the host's game, or taken for a guest's.
+    reward: RewardRelay,
+    /// Host: the number of the next `WorldNpcs`, the game's list last sent, and when.
+    npc_seq: u16,
+    npcs_sent_seq: Option<u32>,
+    npcs_sent_ms: f64,
+    /// Guest: the host's newest list, its number, when it came, and the
+    /// counter the local game follows.
+    npcs: Vec<MirrorNpc>,
+    npcs_last_seq: Option<u16>,
+    npcs_heard: f64,
+    npcs_counter: u32,
+    /// Guest: the local game's hit counter as last seen, and the hits to send.
+    hits_seen: Option<u32>,
+    hits_out: Vec<NpcHitSnapshot>,
+    /// Host: the guests' hits for the local game (a ring), and their counter.
+    hits_in: [(u8, NpcHitSnapshot); coop_ipc::MAX_NPC_HITS],
+    hits_in_seq: u32,
     bot: Option<Bot>,
     /// A following bot's orbit centre (re-centred near a wandering player).
     follow: coop_proto::bot::Follow,
@@ -208,6 +278,7 @@ pub struct Session {
 struct Timers {
     state: f64,
     appearance: f64,
+    waypoint: f64,
     ping: f64,
     world: f64,
     hello: f64,
@@ -300,12 +371,34 @@ impl Session {
             last_attach: u32::MAX,
             last_error: String::new(),
             last_sent_appearance_hash: 0,
+            last_sent_waypoint: None,
             bridge_heartbeat: 0,
+            revive: ReviveRelay::default(),
+            reward: RewardRelay::starting_at(seal::new_run()),
+            npc_seq: 1,
+            npcs_sent_seq: None,
+            npcs_sent_ms: f64::MIN,
+            npcs: Vec::new(),
+            npcs_last_seq: None,
+            npcs_heard: f64::MIN,
+            npcs_counter: 0,
+            hits_seen: None,
+            hits_out: Vec::new(),
+            hits_in: [(0, NpcHitSnapshot::default()); coop_ipc::MAX_NPC_HITS],
+            hits_in_seq: 0,
             bot,
             follow: coop_proto::bot::Follow::default(),
             follow_ms: f64::MIN,
             track_log,
-            timers: Timers { state: f64::MIN, appearance: f64::MIN, ping: f64::MIN, world: f64::MIN, hello: f64::MIN, ..Timers::default() },
+            timers: Timers {
+                state: f64::MIN,
+                appearance: f64::MIN,
+                waypoint: f64::MIN,
+                ping: f64::MIN,
+                world: f64::MIN,
+                hello: f64::MIN,
+                ..Timers::default()
+            },
             config,
         })
     }
@@ -475,6 +568,41 @@ impl Session {
                     self.send(to, &Message::Appearance { player: id, appearance: appearance.clone() });
                 }
             }
+            Message::Waypoint { player, waypoint } => {
+                if player != id {
+                    self.stats.decode_errors += 1;
+                    return;
+                }
+                if let Some(r) = self.remotes.get_mut(&id) {
+                    log_waypoint(&r.name, &r.waypoint, &waypoint);
+                    r.waypoint = waypoint;
+                }
+                let others: Vec<SocketAddr> = self.peers.iter().filter(|p| p.id != id).map(|p| p.addr).collect();
+                for to in others {
+                    self.send(to, &Message::Waypoint { player: id, waypoint });
+                }
+            }
+            Message::Revive { from: by, target, seq } => {
+                if by != id {
+                    self.stats.decode_errors += 1;
+                    return;
+                }
+                if target == HOST_ID {
+                    if self.revive.accept(by, seq) {
+                        tracing::info!(by = %self.peers[index].name, "revived by a partner");
+                    }
+                } else if let Some(to) = self.peers.iter().find(|p| p.id == target && p.id != id).map(|p| p.addr) {
+                    self.send(to, &Message::Revive { from: by, target, seq });
+                }
+            }
+            Message::NpcHit { npc_id, damage, weapon } => {
+                if !self.config.combat_mirror {
+                    return;
+                }
+                self.stats.npc_hits_recv += 1;
+                self.hits_in_seq = self.hits_in_seq.wrapping_add(1);
+                self.hits_in[coop_ipc::hit_slot(self.hits_in_seq)] = (id, NpcHitSnapshot { npc_id, damage, weapon });
+            }
             Message::Ping(t) => self.send(from, &Message::Pong(t)),
             Message::Pong(t) => {
                 let rtt = now - f64::from(t);
@@ -525,10 +653,7 @@ impl Session {
                 }
                 tracing::info!(id, name = %name, %from, requested = %requested, assigned = %role, "joined the session");
                 self.peers.push(Peer { id, addr: from, run, name: name.clone(), role, heard: now, rtt: Rtt::default() });
-                self.remotes.insert(
-                    id,
-                    Remote { name: name.clone(), role, track: Track::with_mode(self.config.delay), shown: None, appearance: None },
-                );
+                self.remotes.insert(id, Remote::new(name.clone(), role, self.config.delay));
                 self.peers.len() - 1
             }
         };
@@ -546,6 +671,16 @@ impl Session {
             .collect();
         for (rid, appearance) in existing {
             self.send(from, &Message::Appearance { player: rid, appearance });
+        }
+        // Waypoints at once, not up to WAYPOINT_RESEND_MS later: the host's
+        // (set or cleared), and every other player's that is set.
+        if let Some(waypoint) = self.local_waypoint() {
+            self.send(from, &Message::Waypoint { player: HOST_ID, waypoint });
+        }
+        let marked: Vec<(u8, WaypointState)> =
+            self.remotes.iter().filter(|(rid, r)| **rid != id && r.waypoint.active).map(|(rid, r)| (*rid, r.waypoint)).collect();
+        for (rid, waypoint) in marked {
+            self.send(from, &Message::Waypoint { player: rid, waypoint });
         }
     }
 
@@ -583,6 +718,7 @@ impl Session {
                 }
                 self.phase = SessionPhase::Joined;
                 self.last_sent_appearance_hash = 0;
+                self.last_sent_waypoint = None;
                 self.ensure_remote(HOST_ID, &host_name, host_role);
             }
             Message::Refuse(why) => {
@@ -596,13 +732,7 @@ impl Session {
                     return;
                 }
                 let delay = self.config.delay;
-                let r = self.remotes.entry(player).or_insert_with(|| Remote {
-                    name: format!("player {player}"),
-                    role: state.role,
-                    track: Track::with_mode(delay),
-                    shown: None,
-                    appearance: None,
-                });
+                let r = self.remotes.entry(player).or_insert_with(|| Remote::new(format!("player {player}"), state.role, delay));
                 r.track.push(state, now);
             }
             Message::Appearance { player, appearance } => {
@@ -610,14 +740,41 @@ impl Session {
                     return;
                 }
                 let delay = self.config.delay;
-                let r = self.remotes.entry(player).or_insert_with(|| Remote {
-                    name: format!("player {player}"),
-                    role: Protagonist::Any,
-                    track: Track::with_mode(delay),
-                    shown: None,
-                    appearance: None,
-                });
+                let r = self.remotes.entry(player).or_insert_with(|| Remote::new(format!("player {player}"), Protagonist::Any, delay));
                 r.appearance = Some(appearance);
+            }
+            Message::Waypoint { player, waypoint } => {
+                if Some(player) == self.my_id {
+                    return;
+                }
+                let delay = self.config.delay;
+                let r = self.remotes.entry(player).or_insert_with(|| Remote::new(format!("player {player}"), Protagonist::Any, delay));
+                log_waypoint(&r.name, &r.waypoint, &waypoint);
+                r.waypoint = waypoint;
+            }
+            Message::Revive { from, target, seq } => {
+                if Some(target) == self.my_id && Some(from) != self.my_id && self.revive.accept(from, seq) {
+                    let by = self.remotes.get(&from).map_or_else(|| format!("player {from}"), |r| r.name.clone());
+                    tracing::info!(%by, "revived by a partner");
+                }
+            }
+            Message::WorldNpcs { seq, npcs } => {
+                if !self.config.combat_mirror {
+                    return;
+                }
+                self.stats.world_npcs_recv += 1;
+                if newer_list(self.npcs_last_seq, seq) {
+                    self.npcs_last_seq = Some(seq);
+                    self.npcs = npcs;
+                    self.npcs_heard = now;
+                    self.npcs_counter = self.npcs_counter.wrapping_add(1);
+                }
+            }
+            Message::PartyReward { seq, amount } => {
+                if self.config.share_cash && self.reward.accept(seq, amount) {
+                    self.stats.party_rewards_recv += 1;
+                    tracing::info!(amount, "mission cash shared by the host");
+                }
             }
             Message::World(w) => self.world_target = Some(w),
             Message::Roster(members) => {
@@ -636,19 +793,13 @@ impl Session {
                 self.stats.lost_events += 1;
                 self.remotes.clear();
             }
-            Message::Hello { .. } => self.stats.decode_errors += 1,
+            Message::Hello { .. } | Message::NpcHit { .. } => self.stats.decode_errors += 1,
         }
     }
 
     fn ensure_remote(&mut self, id: u8, name: &str, role: Protagonist) {
         let delay = self.config.delay;
-        let r = self.remotes.entry(id).or_insert_with(|| Remote {
-            name: name.to_string(),
-            role,
-            track: Track::with_mode(delay),
-            shown: None,
-            appearance: None,
-        });
+        let r = self.remotes.entry(id).or_insert_with(|| Remote::new(name.to_string(), role, delay));
         r.name = name.to_string();
         r.role = role;
     }
@@ -659,6 +810,37 @@ impl Session {
         }
         let g = self.game.filter(|g| self.game_fresh && g.local_valid != 0)?;
         snapshot_to_appearance(&g.local_appearance)
+    }
+
+    /// The local player's map waypoint, when known: from the game (while it
+    /// is live and in the world), or the headless `--fake-waypoint`; a bot has none.
+    fn local_waypoint(&self) -> Option<WaypointState> {
+        match &self.config.source {
+            Source::Game => {
+                let g = self.game.filter(|g| self.game_fresh && g.local_valid != 0)?;
+                Some(snapshot_to_waypoint(&g.local_waypoint))
+            }
+            Source::Fake { waypoint, .. } => Some(waypoint.map_or(WaypointState::CLEARED, WaypointState::at)),
+            Source::Bot { .. } => None,
+        }
+    }
+
+    /// The local waypoint, when it is to be sent now (see [`waypoint_due`]).
+    fn waypoint_to_send(&mut self, now: f64) -> Option<WaypointState> {
+        let current = self.local_waypoint()?;
+        if !waypoint_due(&current, self.last_sent_waypoint.as_ref(), self.timers.waypoint, now) {
+            return None;
+        }
+        if self.last_sent_waypoint.is_none_or(|last| current.differs(&last, WAYPOINT_MOVED_M)) {
+            if current.active {
+                tracing::info!(at = ?current.position, "local map waypoint shared");
+            } else if self.last_sent_waypoint.is_some_and(|l| l.active) {
+                tracing::info!("local map waypoint cleared");
+            }
+        }
+        self.last_sent_waypoint = Some(current);
+        self.timers.waypoint = now;
+        Some(current)
     }
 
     // ---- local state ----
@@ -672,12 +854,13 @@ impl Session {
                 s.role = self.my_role;
                 Some(s)
             }
-            Source::Fake(p) => Some(PlayerState {
+            Source::Fake { position, .. } => Some(PlayerState {
                 time_ms,
                 role: self.my_role,
                 flags: flag::SYNTHETIC,
-                position: p,
+                position,
                 health: 200,
+                health_pct: 100,
                 ..PlayerState::default()
             }),
             Source::Bot { follow_player, .. } => {
@@ -725,7 +908,7 @@ impl Session {
         }
         // Headless: a clock from the wall time, so the World message is
         // exercised end to end in tests.
-        matches!(self.config.source, Source::Fake(_)).then(|| {
+        matches!(self.config.source, Source::Fake { .. }).then(|| {
             let s = unix_ms() / 1000;
             WorldState { hour: ((s / 3600) % 24) as u8, minute: ((s / 60) % 60) as u8, second: (s % 60) as u8, ..WorldState::default() }
         })
@@ -752,6 +935,8 @@ impl Session {
         } else {
             self.client_timers(now);
         }
+        self.send_revives(now);
+        self.send_rewards(now);
         for r in self.remotes.values_mut() {
             r.shown = r.track.sample(now);
         }
@@ -812,6 +997,35 @@ impl Session {
                 self.send(*addr, &msg);
             }
         }
+        if let Some(waypoint) = self.waypoint_to_send(now) {
+            let msg = Message::Waypoint { player: HOST_ID, waypoint };
+            for addr in &to {
+                self.send(*addr, &msg);
+            }
+        }
+        if let Some(npcs) = self.npcs_to_send(now) {
+            let msg = Message::WorldNpcs { seq: self.npc_seq, npcs };
+            self.npc_seq = self.npc_seq.wrapping_add(1);
+            for addr in &to {
+                self.send(*addr, &msg);
+                self.stats.world_npcs_sent += 1;
+            }
+        }
+    }
+
+    /// Host: the game's newest list of people, when it is to be sent now (a
+    /// new list, at most every [`WORLD_NPCS_MS`]).
+    fn npcs_to_send(&mut self, now: f64) -> Option<Vec<MirrorNpc>> {
+        if !self.config.combat_mirror || !matches!(self.config.source, Source::Game) {
+            return None;
+        }
+        let g = self.game.filter(|g| self.game_fresh && g.local_valid != 0)?;
+        if Some(g.mirror_npcs_seq) == self.npcs_sent_seq || now - self.npcs_sent_ms < WORLD_NPCS_MS {
+            return None;
+        }
+        self.npcs_sent_seq = Some(g.mirror_npcs_seq);
+        self.npcs_sent_ms = now;
+        Some(snapshots_to_npcs(&g.mirror_npcs[..usize::from(g.mirror_npcs_count).min(MAX_MIRROR_NPCS)]))
     }
 
     fn client_timers(&mut self, now: f64) {
@@ -841,9 +1055,59 @@ impl Session {
             self.timers.appearance = now;
             self.send(server, &Message::Appearance { player: id, appearance: app });
         }
+        if let Some(id) = self.my_id
+            && let Some(waypoint) = self.waypoint_to_send(now)
+        {
+            self.send(server, &Message::Waypoint { player: id, waypoint });
+        }
         if Self::due(&mut self.timers.ping, now, PING_MS) {
             let t = self.clock();
             self.send(server, &Message::Ping(t));
+        }
+        for hit in std::mem::take(&mut self.hits_out) {
+            self.send(server, &Message::NpcHit { npc_id: hit.npc_id, damage: hit.damage, weapon: hit.weapon });
+            self.stats.npc_hits_sent += 1;
+        }
+        if !self.npcs.is_empty() && now - self.npcs_heard > NPCS_STALE_MS {
+            tracing::info!("the host's people are no longer shared: mirrors dropped");
+            self.npcs.clear();
+            self.npcs_counter = self.npcs_counter.wrapping_add(1);
+        }
+    }
+
+    /// Host: the shared mission cash due now, to every guest.
+    fn send_rewards(&mut self, now: f64) {
+        if !self.host || self.reward.pending() == 0 {
+            return;
+        }
+        let due = self.reward.due(now);
+        let to: Vec<SocketAddr> = self.peers.iter().map(|p| p.addr).collect();
+        for o in due {
+            for addr in &to {
+                self.send(*addr, &Message::PartyReward { seq: o.seq, amount: o.amount });
+            }
+        }
+    }
+
+    /// The revives due now, to the downed player (host) or to the host (client).
+    fn send_revives(&mut self, now: f64) {
+        if self.revive.pending() == 0 {
+            return;
+        }
+        let due = self.revive.due(now);
+        let Some(from) = self.my_id.filter(|_| self.host || self.phase == SessionPhase::Joined) else {
+            if !due.is_empty() {
+                tracing::warn!("a revive could not be sent: not in a session");
+            }
+            return;
+        };
+        for o in due {
+            let msg = Message::Revive { from, target: o.target, seq: o.seq };
+            let to = if self.host { self.peers.iter().find(|p| p.id == o.target).map(|p| p.addr) } else { self.server };
+            match to {
+                Some(addr) => self.send(addr, &msg),
+                None => tracing::debug!(target = o.target, "a revive for a player not in the session"),
+            }
         }
     }
 
@@ -877,6 +1141,29 @@ impl Session {
             }
             self.last_error = error;
         }
+        if self.game_fresh {
+            if let Some(out) = self.revive.observe_local(g.revive_target_seq, g.revive_target_player, now) {
+                let name = self.remotes.get(&out.target).map_or_else(|| format!("player {}", out.target), |r| r.name.clone());
+                tracing::info!(target = %name, "the local player revived a partner");
+            }
+            if self.host && self.config.share_cash {
+                for o in self.reward.observe_local(g.party_reward_seq, g.party_reward_amount, now) {
+                    tracing::info!(amount = o.amount, guests = self.peers.len(), "mission cash shared with the guests");
+                }
+            }
+            if !self.host && self.config.combat_mirror {
+                for (_, slot) in coop_ipc::new_hits(self.hits_seen, g.npc_hit_seq) {
+                    if self.phase == SessionPhase::Joined && g.npc_hits[slot].npc_id != 0 {
+                        self.hits_out.push(g.npc_hits[slot]);
+                    }
+                }
+                self.hits_seen = Some(g.npc_hit_seq);
+            }
+        } else {
+            self.revive.forget_local();
+            self.reward.forget_local();
+            self.hits_seen = None;
+        }
         self.game = Some(g);
     }
 
@@ -901,6 +1188,23 @@ impl Session {
         if self.config.dedup_secondary {
             b.flags |= coop_ipc::flags::DEDUP_SECONDARY;
         }
+        if self.config.combat_mirror {
+            b.flags |= coop_ipc::flags::COMBAT_MIRROR;
+        }
+        if self.config.share_cash {
+            b.flags |= coop_ipc::flags::SHARE_CASH;
+        }
+        b.mirror_npcs_seq = self.npcs_counter;
+        b.mirror_npcs_count = self.npcs.len().min(MAX_MIRROR_NPCS) as u8;
+        for (dst, src) in b.mirror_npcs.iter_mut().zip(&self.npcs) {
+            *dst = npc_to_snapshot(src);
+        }
+        b.npc_hit_seq = self.hits_in_seq;
+        for (k, (from, hit)) in self.hits_in.iter().enumerate() {
+            b.npc_hits[k] = *hit;
+            b.npc_hit_from[k] = *from;
+        }
+        (b.party_reward_seq, b.party_reward_amount) = self.reward.received();
         if self.config.beside && !self.host {
             b.flags |= coop_ipc::flags::BESIDE_HOST;
         }
@@ -920,6 +1224,7 @@ impl Session {
             }
         }
         b.rtt_ms = self.rtt_ms().map_or(0, |r| r.round() as u32);
+        b.revive_received_seq = self.revive.received();
         let mut n = 0;
         for (id, r) in &self.remotes {
             let Some((state, _)) = r.shown else { continue };
@@ -938,6 +1243,7 @@ impl Session {
             if let Some(app) = &r.appearance {
                 slot.appearance = appearance_to_snapshot(app);
             }
+            slot.waypoint = waypoint_to_snapshot(&r.waypoint);
             n += 1;
         }
         b.remote_count = n as u8;
@@ -1000,14 +1306,19 @@ impl Session {
                     .str("role", r.role.name())
                     .int("samples", r.track.len() as u64)
                     .float("interp_delay_ms", r.track.delay_ms())
-                    .raw("lateness_p90_ms", r.track.lateness_p90().map_or("null".into(), json::num));
+                    .raw("lateness_p90_ms", r.track.lateness_p90().map_or("null".into(), json::num))
+                    .raw("waypoint", if r.waypoint.active { json::vec3(r.waypoint.position) } else { "null".into() });
                 o = match r.shown {
                     Some((st, how)) => o
                         .raw("shown_pos", json::vec3(st.position))
                         .str("how", shown_name(how))
                         .int("model", st.model)
                         .bool("in_vehicle", st.has(flag::IN_VEHICLE))
-                        .int("vehicle_model", st.vehicle.model),
+                        .int("vehicle_model", st.vehicle.model)
+                        .int("weapon", st.weapon)
+                        .int("shots", st.shots)
+                        .int("health_pct", st.health_pct)
+                        .int("pose", st.pose),
                     None => o.raw("shown_pos", "null").str("how", "none"),
                 };
                 o = match r.track.newest() {
@@ -1065,10 +1376,24 @@ impl Session {
             .int("reconnects", s.reconnects)
             .int("lost_events", s.lost_events)
             .int("welcomes", s.welcomes)
+            .int("revives_received", u64::from(self.revive.received()))
+            .int("world_npcs_sent", s.world_npcs_sent)
+            .int("world_npcs_recv", s.world_npcs_recv)
+            .int("mirror_npcs", self.npcs.len() as u64)
+            .int("npc_hits_sent", s.npc_hits_sent)
+            .int("npc_hits_recv", s.npc_hits_recv)
+            .int("party_rewards_shared", self.reward.shared().0)
+            .int("party_reward_shared_total", self.reward.shared().1)
+            .int("party_rewards_recv", s.party_rewards_recv)
+            .int("party_reward_recv_total", u64::from(self.reward.received().1))
             .raw("last_remote_pos", last_remote.map_or("null".into(), json::vec3))
             .raw("remotes", json::array(remotes))
             .raw("peers", json::array(peers))
             .bool("game_fresh", self.game_fresh)
+            .raw(
+                "local_waypoint",
+                self.local_waypoint().filter(|w| w.active).map_or("null".into(), |w| json::vec3(w.position)),
+            )
             .raw(
                 "world_target",
                 self.world_target.map_or("null".into(), |w| {
@@ -1090,6 +1415,8 @@ impl Session {
                         ("beside", self.config.beside && !self.host),
                         ("map_blips", self.config.map_blips),
                         ("dedup_secondary", self.config.dedup_secondary),
+                        ("combat_mirror", self.config.combat_mirror),
+                        ("share_cash", self.config.share_cash),
                     ]
                     .iter()
                     .filter(|(_, on)| *on)
@@ -1113,11 +1440,84 @@ fn shown_name(how: Shown) -> &'static str {
         Shown::Oldest => "oldest",
         Shown::Coasting(_) => "coasting",
         Shown::Snapped => "snapped",
+        Shown::Boundary => "boundary",
     }
+}
+
+fn log_waypoint(name: &str, was: &WaypointState, now: &WaypointState) {
+    if now.differs(was, WAYPOINT_MOVED_M) {
+        if now.active {
+            tracing::info!(%name, at = ?now.position, "map waypoint");
+        } else {
+            tracing::info!(%name, "map waypoint cleared");
+        }
+    }
+}
+
+/// Whether the local waypoint `current` is sent now: never sent yet, set or
+/// cleared since, moved more than [`WAYPOINT_MOVED_M`], or the last send was
+/// [`WAYPOINT_RESEND_MS`] ago (`sent_ms`).
+pub fn waypoint_due(current: &WaypointState, last: Option<&WaypointState>, sent_ms: f64, now: f64) -> bool {
+    last.is_none_or(|l| current.differs(l, WAYPOINT_MOVED_M)) || now - sent_ms >= WAYPOINT_RESEND_MS
+}
+
+/// Whether a list numbered `seq` is newer than the last taken (`None`: any
+/// is); the numbers wrap, so "newer" is within half the range ahead.
+pub fn newer_list(last: Option<u16>, seq: u16) -> bool {
+    last.is_none_or(|l| {
+        let ahead = seq.wrapping_sub(l);
+        ahead != 0 && ahead < 0x8000
+    })
+}
+
+/// The people the DLL wrote, as the wire takes them: a person with id 0, a
+/// position off the map or non-finite numbers is dropped; unknown flags too.
+pub fn snapshots_to_npcs(snaps: &[MirrorNpcSnapshot]) -> Vec<MirrorNpc> {
+    snaps
+        .iter()
+        .filter(|n| n.id != 0 && n.heading.is_finite() && n.position.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD))
+        .take(MAX_MIRROR_NPCS)
+        .map(|n| MirrorNpc {
+            id: n.id,
+            model: n.model,
+            position: n.position,
+            heading: n.heading,
+            weapon: n.weapon,
+            health_pct: n.health_pct.min(100),
+            flags: n.flags & npc_flag::KNOWN,
+        })
+        .collect()
+}
+
+pub fn npc_to_snapshot(n: &MirrorNpc) -> MirrorNpcSnapshot {
+    MirrorNpcSnapshot {
+        model: n.model,
+        position: n.position,
+        heading: n.heading,
+        weapon: n.weapon,
+        id: n.id,
+        health_pct: n.health_pct,
+        flags: n.flags,
+    }
+}
+
+/// The waypoint the DLL wrote: kept only while active, finite and on the map.
+pub fn snapshot_to_waypoint(w: &WaypointSnapshot) -> WaypointState {
+    w.get().filter(|p| p.iter().all(|c| c.abs() <= MAX_COORD)).map_or(WaypointState::CLEARED, WaypointState::at)
+}
+
+pub fn waypoint_to_snapshot(w: &WaypointState) -> WaypointSnapshot {
+    if w.active { WaypointSnapshot::at(w.position) } else { WaypointSnapshot::default() }
 }
 
 pub fn snapshot_to_state(s: &PlayerSnapshot) -> PlayerState {
     let finite = |v: [f32; 3]| if v.iter().all(|c| c.is_finite()) { v } else { [0.0; 3] };
+    // An aim point the wire would refuse is no aim at all.
+    let aim_ok = s.aim_at.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD);
+    let mut bits = s.pose_flags & pose::KNOWN;
+    if !aim_ok {
+        bits &= !pose::AIMING;
+    }
     PlayerState {
         time_ms: s.time_ms,
         role: Protagonist::from_u8(s.role).unwrap_or_default(),
@@ -1136,6 +1536,11 @@ pub fn snapshot_to_state(s: &PlayerSnapshot) -> PlayerState {
             velocity: finite(s.vehicle.velocity),
             seat: s.vehicle.seat,
         },
+        weapon: s.weapon,
+        shots: s.shots,
+        health_pct: s.health_pct.min(100),
+        pose: bits,
+        aim_at: if bits & pose::AIMING != 0 { s.aim_at } else { [0.0; 3] },
     }
 }
 
@@ -1159,6 +1564,11 @@ pub fn state_to_snapshot(s: &PlayerState) -> PlayerSnapshot {
             seat: s.vehicle.seat,
             _pad: [0; 3],
         },
+        pose_flags: s.pose,
+        weapon: s.weapon,
+        shots: s.shots,
+        health_pct: s.health_pct,
+        aim_at: s.aim_at,
         ..PlayerSnapshot::default()
     }
 }
@@ -1236,8 +1646,98 @@ mod tests {
             model: 0xabc,
             outfit: 0xdef,
             vehicle: coop_proto::VehicleState { model: 9, position: [7.0; 3], rotation: [0.1; 3], velocity: [2.0; 3], seat: -1 },
+            weapon: 0x1b06_d571,
+            shots: 17,
+            health_pct: 64,
+            pose: pose::AIMING | pose::DUCKING,
+            aim_at: [10.0, -20.0, 3.5],
         };
         assert_eq!(snapshot_to_state(&state_to_snapshot(&s)), s);
+        // Whatever the game side wrote, only what the wire takes goes out.
+        let mut snap = state_to_snapshot(&s);
+        snap.aim_at = [f32::NAN, 0.0, 0.0];
+        snap.health_pct = 180;
+        snap.pose_flags |= 0x8000;
+        let out = snapshot_to_state(&snap);
+        assert_eq!((out.pose, out.aim_at, out.health_pct), (pose::DUCKING, [0.0; 3], 100));
+        let mut snap = state_to_snapshot(&s);
+        snap.aim_at = [MAX_COORD * 3.0, 0.0, 0.0];
+        assert_eq!(snapshot_to_state(&snap).pose, pose::DUCKING, "an off-map aim point is dropped with the aim");
+        let mut snap = state_to_snapshot(&s);
+        snap.pose_flags = pose::DOWNED;
+        snap.aim_at = [1.0; 3];
+        assert_eq!(snapshot_to_state(&snap).aim_at, [0.0; 3], "no aim point without aiming");
+        // What reaches the wire decodes again.
+        let (kind, body) = Message::State { player: 1, state: out }.encode();
+        assert_eq!(Message::decode(kind, &body), Some(Message::State { player: 1, state: out }));
+    }
+
+    #[test]
+    fn waypoints_cross_the_shared_file_and_bad_ones_are_cleared() {
+        let set = WaypointState::at([-1200.5, 3301.0, 31.0]);
+        let snap = waypoint_to_snapshot(&set);
+        assert_eq!((snap.active, snap.position), (1, [-1200.5, 3301.0, 31.0]));
+        assert_eq!(snapshot_to_waypoint(&snap), set);
+        assert_eq!(waypoint_to_snapshot(&WaypointState { active: false, position: [5.0; 3] }), WaypointSnapshot::default());
+        assert_eq!(snapshot_to_waypoint(&WaypointSnapshot::default()), WaypointState::CLEARED);
+        // Whatever the game side wrote, nothing unsendable goes out.
+        for bad in [[f32::NAN, 0.0, 0.0], [0.0, f32::INFINITY, 0.0], [MAX_COORD + 5.0, 0.0, 0.0]] {
+            assert_eq!(snapshot_to_waypoint(&WaypointSnapshot::at(bad)), WaypointState::CLEARED, "{bad:?}");
+        }
+        assert_eq!(snapshot_to_waypoint(&WaypointSnapshot { active: 7, _pad: [0; 3], position: [1.0, 2.0, 3.0] }), WaypointState::at([1.0, 2.0, 3.0]));
+    }
+
+    #[test]
+    fn waypoints_are_sent_on_change_and_kept_alive() {
+        let a = WaypointState::at([100.0, 100.0, 0.0]);
+        assert!(waypoint_due(&a, None, f64::MIN, 0.0), "never sent: at once");
+        assert!(waypoint_due(&WaypointState::CLEARED, None, f64::MIN, 0.0), "a clear state is sent too");
+        assert!(!waypoint_due(&a, Some(&a), 1000.0, 1000.0 + WAYPOINT_RESEND_MS - 1.0), "unchanged: quiet");
+        assert!(waypoint_due(&a, Some(&a), 1000.0, 1000.0 + WAYPOINT_RESEND_MS), "keepalive");
+        let near = WaypointState::at([101.0, 101.0, 0.0]);
+        assert!(!waypoint_due(&near, Some(&a), 1000.0, 1100.0), "moved 1.4 m: not yet");
+        assert!(waypoint_due(&WaypointState::at([103.0, 100.0, 0.0]), Some(&a), 1000.0, 1100.0), "moved 3 m");
+        assert!(waypoint_due(&WaypointState::CLEARED, Some(&a), 1000.0, 1100.0), "cleared");
+        assert!(waypoint_due(&a, Some(&WaypointState::CLEARED), 1000.0, 1100.0), "set");
+    }
+
+    #[test]
+    fn people_cross_the_shared_file_and_unsendable_ones_are_dropped() {
+        let good = MirrorNpcSnapshot {
+            model: 0xabc,
+            position: [10.0, -20.0, 3.0],
+            heading: 1.0,
+            weapon: 7,
+            id: 0x4005,
+            health_pct: 80,
+            flags: npc_flag::HOSTILE | npc_flag::AIMING,
+        };
+        let npcs = snapshots_to_npcs(&[good]);
+        assert_eq!(npcs.len(), 1);
+        assert_eq!(npc_to_snapshot(&npcs[0]), good);
+        let bad = [
+            MirrorNpcSnapshot { id: 0, ..good },
+            MirrorNpcSnapshot { position: [f32::NAN, 0.0, 0.0], ..good },
+            MirrorNpcSnapshot { position: [MAX_COORD + 1.0, 0.0, 0.0], ..good },
+            MirrorNpcSnapshot { heading: f32::INFINITY, ..good },
+        ];
+        assert!(snapshots_to_npcs(&bad).is_empty());
+        let odd = snapshots_to_npcs(&[MirrorNpcSnapshot { health_pct: 200, flags: 0xf0 | npc_flag::DEAD, ..good }]);
+        assert_eq!((odd[0].health_pct, odd[0].flags), (100, npc_flag::DEAD));
+        // What reaches the wire decodes again.
+        let msg = Message::WorldNpcs { seq: 3, npcs: snapshots_to_npcs(&[good; 20]) };
+        let (kind, body) = msg.encode();
+        assert_eq!(Message::decode(kind, &body), Some(msg));
+    }
+
+    #[test]
+    fn a_late_list_is_not_taken_for_a_new_one() {
+        assert!(newer_list(None, 0));
+        assert!(newer_list(Some(4), 5));
+        assert!(!newer_list(Some(5), 5), "the same list");
+        assert!(!newer_list(Some(5), 4), "an older one, late");
+        assert!(newer_list(Some(u16::MAX), 0), "the number wraps");
+        assert!(!newer_list(Some(0), u16::MAX));
     }
 
     #[test]

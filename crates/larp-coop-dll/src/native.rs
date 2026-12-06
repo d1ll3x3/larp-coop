@@ -199,6 +199,113 @@ natives! {
     GetScreenCoordFromWorldCoord = 0x3374_f139_34af_2850 @ 0x3c0_c570;
     IsVehicleSeatFree = 0x355b_131b_1fad_3e4e @ 0x4a8_a720;
     IsPositionOccupied = 0xbc7c_efea_7da3_5c12 @ 0x3e8_c290;
+    // Weapons, aiming and gunfire (build 1.0.2.1; cells as the handlers read them).
+    // (ped) -> weapon hash.
+    GetPedCurrentHeldWeapon = 0xa8fe_d254_7bda_3a0f @ 0x4a8_5c40;
+    // (ped, *mut u32, attach point, bool) -> bool.
+    GetCurrentPedWeapon = 0x465f_e2ab_c578_1bb4 @ 0x4a8_2950;
+    // (ped, weapon, force in hand, attach point, bool, bool, int).
+    SetCurrentPedWeapon = 0xab68_83f3_5209_6d4d @ 0x4a8_eca0;
+    // (ped, weapon, int, bool) -> bool.
+    HasPedGotWeapon = 0x770b_d743_7213_4fd0 @ 0x4a8_81d0;
+    // (weapon) -> bool.
+    IsWeaponValid = 0xa30c_cb4c_6c83_8ee9 @ 0x4a8_ba90;
+    // (weapon) -> bool.
+    IsWeaponAGun = 0x1142_46a2_8fa4_1d68 @ 0x4a8_ae30;
+    // (ped, bool).
+    SetPedInfiniteAmmoClip = 0x4943_58be_0455_e1f9 @ 0x4a9_0c30;
+    // (ped, collection, loadout).
+    GiveWeaponCollectionToPed = 0x338d_a2fb_7665_fb50 @ 0x4a8_7ea0;
+    // (ped, attach point) -> entity.
+    GetCurrentPedWeaponEntityIndex = 0x650f_4a03_c4c6_f56c @ 0x4a8_2850;
+    // (ped) -> bool.
+    IsPedShooting = 0x32f8_0e5e_cb9e_97d7 @ 0x4bd_1930;
+    // () -> player index.
+    GetPlayerIndex = 0x26a8_372b_b81c_7a4f @ 0x450_1320;
+    // (player) -> bool.
+    IsPlayerFreeAiming = 0xb41e_3162_6c90_6982 @ 0x450_3140;
+    // (player) -> bool.
+    IsPlayerTargettingAnything = 0xf06c_a07c_b9fa_3991 @ 0x450_3370;
+    // (player, *mut entity) -> bool.
+    GetEntityPlayerIsFreeAimingAt = 0xf47c_f152_597e_83ee @ 0x44f_f1e0;
+    // (player, *mut entity) -> bool.
+    GetPlayerTargetEntity = 0x6637_598f_5199_c222 @ 0x450_14d0;
+    // () -> vector.
+    GetGameplayCamCoord = 0xf467_a691_a6ac_dfdf @ 0x3cd_1e40;
+    // (rotation order) -> vector, radians in this build.
+    GetGameplayCamRot = 0xa7d6_a859_fdad_2d4a @ 0x3cd_1fc0;
+    // (ped, go to, aim at, move blend, float, int, int, firing pattern, target entity): 13 cells.
+    TaskGoToCoordWhileAimingAtCoord = 0xc7a4_753f_eece_a54c @ 0x44c_5f80;
+    // (from, to, damage, bool, weapon, owner, audible, speed, invisible): 12 cells.
+    ShootSingleBulletBetweenCoords = 0x389f_90d3_7989_ab34 @ 0x3e8_44a0;
+    // Health, going down and getting up, the screen.
+    // (ped) -> int.
+    GetPedMaxHealth = 0x17cd_b10c_b8ff_5be9 @ 0x4bc_d2c0;
+    // (entity) -> int: two cells, as the handler reads them.
+    GetEntityMaxHealth = 0x92e8_f3c3_ea28_a89f @ 0x3c0_a3e0;
+    // (ped) -> bool: two cells, as the handler reads them.
+    IsPedDeadOrDying = 0x7736_afc7_cce8_2124 @ 0x4bd_0030;
+    // (ped) -> bool.
+    IsPedFatallyInjured = 0xa912_a57f_27c6_baf8 @ 0x4bd_0580;
+    // (ped).
+    ResurrectPed = 0x7463_9fca_8e43_717c @ 0x4bd_5550;
+    // (ped).
+    ReviveInjuredPed = 0x7732_6631_7275_327c @ 0x4bd_5680;
+    // (pad group, action hash, bool).
+    DisableControlAction = 0xf863_0943_0166_4992 @ 0x4bc_94f0;
+    // (entity) -> bool.
+    IsEntityOnScreen = 0x2724_87e0_9ec3_ea2a @ 0x3c0_e320;
+    // ().
+    AnimpostfxStopAll = 0xb39b_02de_99a9_f5f2 @ 0x3c1_7330;
+    // Stance (the two tasks first: the names follow each other in the binary's text).
+    // (ped, duration ms).
+    TaskDuck = 0x6794_53dc_5eb4_a040 @ 0x44c_4c30;
+    // (ped): two cells, as the handler reads them.
+    TaskClimb = 0xbcae_ed0e_7626_033d @ 0x44c_4720;
+    // (ped) -> bool.
+    IsPedDucking = 0x4a3a_1814_99f7_9ef6 @ 0x4bd_0260;
+    // (ped) -> bool.
+    IsPedClimbing = 0xb740_19dc_ac17_34b0 @ 0x4bc_ff40;
+    // (ped) -> bool.
+    IsPedVaulting = 0x0a8c_f4a1_ee83_8f2e @ 0x4bd_1cd0;
+    // (ped) -> bool.
+    IsPedDiving = 0x9010_64ee_aad8_47db @ 0x4bd_0090;
+    // Missions, cutscenes and the people around (build 1.0.2.1; every one
+    // checked against its handler's bytes, cells as the handlers read them).
+    // () -> bool: the byte SET_MISSION_FLAG writes.
+    GetMissionFlag = 0xdddb_538e_4c47_4272 @ 0x3e8_6cf0;
+    // () -> bool.
+    IsScreenFadedOut = 0x20d0_07b8_0ab8_d37f @ 0x3cd_4910;
+    // () -> bool.
+    IsScreenFadingOut = 0x1847_72ff_fd0c_6410 @ 0x3cd_49b0;
+    // () -> bool.
+    IsScreenFadedIn = 0x0430_b50d_c806_5bd9 @ 0x3cd_48c0;
+    // () -> bool.
+    IsGameplayCamRendering = 0xb7cb_1bed_799f_158e @ 0x3cd_4260;
+    // () -> bool.
+    IsCinematicCamRendering = 0xce55_2407_4083_87f8 @ 0x3cd_3d20;
+    // () -> bool.
+    GetIsLoadingScreenActive = 0x6f9a_64f3_8e2b_40a7 @ 0x3cc_e040;
+    // (entity) -> bool.
+    IsEntityAMissionEntity = 0xb24b_442e_ec7e_6f09 @ 0x3c0_d820;
+    // (entity) -> bool.
+    IsEntityAPed = 0xd225_b15a_307e_896e @ 0x3c0_d880;
+    // (ped) -> bool.
+    IsPedHuman = 0x566d_8862_467f_f9e2 @ 0x4bd_0a10;
+    // (ped) -> bool.
+    IsPedAPlayer = 0x7393_4974_edac_b3cb @ 0x4bc_fb50;
+    // (ped, target or none) -> bool: four cells.
+    IsPedInCombat = 0x9959_d871_b7a6_0e03 @ 0x3cd_46a0;
+    // (ped) -> bool.
+    IsPedFleeing = 0xc7e0_7b7d_4433_1ff4 @ 0x4bd_05e0;
+    // (ped, ped) -> relationship (4 dislike, 5 hate): four cells.
+    GetRelationshipBetweenPeds = 0xf150_8ede_145a_52c5 @ 0x4bc_e450;
+    // (ped, group hash).
+    SetPedRelationshipGroupHash = 0x7d62_226d_37f5_8b53 @ 0x4bd_a5d0;
+    // (relationship, group, group).
+    SetRelationshipBetweenGroups = 0xc8a5_c852_40da_1476 @ 0x4bd_b410;
+    // (vector).
+    RequestCollisionAtCoord = 0x9d5f_cc36_f5c8_df0e @ 0x446_9e80;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -343,7 +450,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 73);
+        assert_eq!(NATIVES.len(), 124);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

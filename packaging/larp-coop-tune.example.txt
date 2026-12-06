@@ -9,14 +9,14 @@
 
 # --- On foot ------------------------------------------------------------------
 # Seconds of "lead" used to steer the other player's stand-in while they move
-# (higher = fewer stops, lower = follows their path more tightly).
-# lead_s=2.0
+# (higher = fewer stops, lower = follows their path and turns more tightly).
+# lead_s=0.7
 # Minimum lead in metres.
-# lead_min_m=4.0
+# lead_min_m=1.5
 # How often (ms) at most a new walk order is given.
-# every_ms=500
+# every_ms=200
 # How far (m) the destination must move before a new walk order is given.
-# retell_m=1.5
+# retell_m=0.6
 # The game's walk, run and sprint speeds (m/s).
 # walk_ms=1.75
 # run_ms=4.2
@@ -27,7 +27,8 @@
 # warp_m=15
 
 # --- In a vehicle -------------------------------------------------------------
-# Beyond this distance (m) the other player's vehicle is put back in place at once.
+# Beyond this distance (m) the other player's vehicle is put back in place at once
+# (while you ride in that vehicle yourself: 40 m, or this value if it is larger).
 # car_warp_m=15
 # How hard the vehicle is pulled towards where it should be (per second).
 # Higher = tighter but rougher; lower = smoother but further behind.

@@ -21,16 +21,23 @@
 //! under Proton on AMD and on Windows with NVIDIA. Everything it learns goes
 //! to the `coop-ipc` shared file; `coop-bridge` does the networking.
 //!
-//! The pure parts ([`native`], [`layout`], [`title`], [`walk`], [`vehicle`], [`outfit`],
-//! [`protagonist`], [`map`], [`beside`], [`tune`]) build and are tested on
+//! The pure parts ([`native`], [`layout`], [`title`], [`walk`], [`stance`], [`combat`], [`down`],
+//! [`vehicle`], [`outfit`], [`protagonist`], [`map`], [`beside`], [`mission`], [`mirror`], [`economy`],
+//! [`tune`]) build and are tested on
 //! Linux; the Win32 parts live in `win` (`cfg(windows)`).
 
 pub mod beside;
+pub mod combat;
+pub mod down;
+pub mod economy;
 pub mod layout;
 pub mod map;
+pub mod mirror;
+pub mod mission;
 pub mod native;
 pub mod outfit;
 pub mod protagonist;
+pub mod stance;
 pub mod title;
 pub mod tune;
 pub mod vehicle;
@@ -59,6 +66,14 @@ pub mod env {
     /// `0`: disable automatic local character switch when assigned role differs
     /// from the loaded save's protagonist (default: enabled).
     pub const AUTO_ROLE_SWITCH: &str = "LARP_COOP_AUTO_ROLE_SWITCH";
+    /// `0`: never mirror remote weapons, aiming or gunfire on stand-ins (default: on).
+    pub const COMBAT: &str = "LARP_COOP_COMBAT";
+    /// `0`: never go down instead of dying, never revive (default: on).
+    pub const DOWN_STATE: &str = "LARP_COOP_DOWN_STATE";
+    /// `0`: never share or mirror the people around the host, whatever the bridge asks (default: on).
+    pub const COMBAT_MIRROR: &str = "LARP_COOP_COMBAT_MIRROR";
+    /// `0`: never share mission cash nor grant any, whatever the bridge asks (default: on).
+    pub const SHARE_CASH: &str = "LARP_COOP_SHARE_CASH";
     /// Tuning file (default: `larp-coop-tune.txt` beside the DLL).
     pub const TUNE: &str = "LARP_COOP_TUNE";
     /// Defaults.

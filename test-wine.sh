@@ -6,7 +6,12 @@
 #  2. the shared file across the Linux/Wine boundary: a Linux coop-bridge host
 #     writes its IPC file, coop-bridge.exe under Wine reads it via Z:\ and
 #     sees the same remote; then a Wine coop-bridge.exe joins the Linux host
-#     over UDP and its IPC file (written by Wine) is read by Linux inspect.
+#     over UDP and its IPC file (written by Wine) is read by Linux inspect;
+#     shared map waypoints (version 4) cross UDP and the file both ways; the
+#     version-5 combat/stance fields (protocol v2) cross UDP into the Wine-
+#     written file, and the name tags and revive counters are read across;
+#     version 6 adds combat mirror NPCs, hit ring, shared mission cash and
+#     cutscene hold.
 # Wine is not Proton and not `unshare -rnm`: this does NOT verify larp.exe.
 # The Wine prefix lives inside this project (target/wineprefix).
 set -euo pipefail
@@ -32,7 +37,7 @@ cargo build --offline --locked --release --target x86_64-pc-windows-msvc -p coop
 LIN=target/x86_64-unknown-linux-gnu/release/coop-bridge
 WIN=target/x86_64-pc-windows-msvc/release/coop-bridge.exe
 PORT=27199
-$LIN host --bind 127.0.0.1 --port $PORT --secret wine-check --name LinuxHost --fake-pos 1,2,3 \
+$LIN host --bind 127.0.0.1 --port $PORT --secret wine-check --name LinuxHost --fake-pos 1,2,3 --fake-waypoint 100,-200,30 \
   --ipc "$RUN/host.bin" --status-json "$RUN/host.json" --duration 25 2>"$RUN/host.log" & pids+=($!)
 sleep 0.5
 $LIN bot --target 127.0.0.1:$PORT --secret wine-check --name BotTest --center 0,0,0 --ipc "$RUN/none.bin" --duration 24 2>"$RUN/bot.log" & pids+=($!)
@@ -44,7 +49,7 @@ cat "$RUN/wine-reads-linux.json"
 # Wine joins over UDP and writes its own IPC file; Linux reads it.
 WJ="Z:$(readlink -f "$RUN" | tr '/' '\\')\\wine-join.bin"
 WS="Z:$(readlink -f "$RUN" | tr '/' '\\')\\wine-join.json"
-wine "$WIN" join 127.0.0.1:$PORT --secret wine-check --name WineJoin --ipc "$WJ" --fake-pos 4,5,6 \
+wine "$WIN" join 127.0.0.1:$PORT --secret wine-check --name WineJoin --ipc "$WJ" --fake-pos 4,5,6 --fake-waypoint -40.5,50,6 \
   --status-json "$WS" --duration 12 2>"$RUN/wine-join.log" & pids+=($!)
 for _ in $(seq 1 40); do
   sleep 0.5
@@ -61,7 +66,7 @@ def check(cond, what):
     print(("  ok   " if cond else "  FAIL ") + what)
     ok &= bool(cond)
 a = json.loads((run / "wine-reads-linux.json").read_text() or "null")
-check(a and a["magic"] == "LARPCOOP" and a["version"] == 3 and a["struct_size"] == 6528, "Wine (MapViewOfFile) reads the Linux-written v3 header (6528 bytes, 64-item appearances)")
+check(a and a["magic"] == "LARPCOOP" and a["version"] == 6 and a["struct_size"] == 7936, "Wine (MapViewOfFile) reads the Linux-written v6 header (7936 bytes: appearances, waypoints, combat, mirrors, cash)")
 rem = (a or {}).get("bridge", {}).get("remotes", [])
 check(any(r["name"] == "BotTest" for r in rem), "Wine sees the bot the Linux host wrote")
 b = json.loads((run / "linux-reads-wine.json").read_text() or "null")
@@ -71,13 +76,32 @@ check({"LinuxHost", "BotTest"} <= names, f"Wine's file lists the host and the bo
 host = [r for r in (b or {}).get("bridge", {}).get("remotes", []) if r["name"] == "LinuxHost"]
 check(host and host[0]["pos"] == [1, 2, 3], "the host's position crossed UDP and the Wine-written file intact")
 fl = (a or {}).get("bridge", {}).get("flags", 0)
-check(fl == 0b11001, f"Wine reads the host's default flags SPAWN|MAP_BLIPS|DEDUP_SECONDARY ({fl:#07b})")
+check(fl == 0b1111001, f"Wine reads the host's default flags SPAWN|MAP_BLIPS|DEDUP_SECONDARY|COMBAT_MIRROR|SHARE_CASH ({fl:#09b})")
 fj = (b or {}).get("bridge", {}).get("flags", 0)
-check(fj & 0b11111 == 0b11111, f"Wine's join writes SPAWN|CLOCK_SYNC|BESIDE_HOST|MAP_BLIPS|DEDUP_SECONDARY ({fj:#07b})")
+check(fj & 0b1111111 == 0b1111111, f"Wine's join writes SPAWN|CLOCK_SYNC|BESIDE_HOST|MAP_BLIPS|DEDUP_SECONDARY|COMBAT_MIRROR|SHARE_CASH ({fj:#09b})")
 dl = (b or {}).get("bridge", {}).get("interp_delay_ms", 0)
 check(100 <= dl <= 260, f"Wine's join writes its adaptive playback delay ({dl} ms)")
 g = (b or {}).get("game") or {}
-check(all(k in g for k in ("secondary_parked", "active_vehicles", "blips_active", "role_warning")), "the new game-side fields are read across the boundary")
+check(all(k in g for k in ("secondary_parked", "active_vehicles", "blips_active", "role_warning", "local_waypoint")), "the new game-side fields are read across the boundary")
+wp = host[0].get("waypoint") if host else None
+check(wp == [100, -200, 30], f"the host's map waypoint crossed UDP into the Wine-written file (slot waypoint {wp})")
+bot = [r for r in (b or {}).get("bridge", {}).get("remotes", []) if r["name"] == "BotTest"]
+check(bot and bot[0].get("waypoint") is None, "a player without a waypoint has none in the file")
+check(bot and bot[0].get("health_pct") == 100 and bot[0].get("pose_flags") == 0 and bot[0].get("weapon") == "0x0",
+      f"the bot's v2 combat fields crossed UDP and the relay into the Wine-written file: {[(r.get('health_pct'), r.get('pose_flags'), r.get('weapon')) for r in bot]}")
+check(host and host[0].get("health_pct") == 100, "the host's health percentage crossed UDP into the Wine-written file")
+check("revive_received_seq" in (b or {}).get("bridge", {}) and (b or {}).get("bridge", {}).get("revive_received_seq") == 0, "the revive counter is in the Wine-written file (no revive yet)")
+check(all(k in g for k in ("nametags", "revive_target_seq", "revive_target_player")), "the v5 game-side fields (name tags, revives) are read across the boundary")
+check(all(k in g for k in ("in_mission", "in_cutscene", "cutscene_hold", "mirror_npcs_count", "npc_hit_seq", "party_reward_seq", "local_cash")),
+      "the v6 game-side fields (mission/cutscene, combat mirror, mission cash) are read across the boundary")
+br_b = (b or {}).get("bridge", {})
+check(all(k in br_b for k in ("mirror_npcs_count", "npc_hit_seq", "party_reward_seq", "party_reward_amount")),
+      "the v6 bridge-side fields (combat mirror, hit ring, mission cash) are read across the boundary")
+rem_a = (a or {}).get("bridge", {}).get("remotes", [])
+check(any(r["name"] == "BotTest" and r.get("health_pct") == 100 for r in rem_a), "Wine reads the v6 remote slot the Linux host wrote (health percentage)")
+hs = json.loads((run / "host.json").read_text() or "null")
+wj = [r for r in (hs or {}).get("remotes", []) if r["name"] == "WineJoin"]
+check(wj and wj[0].get("waypoint") == [-40.5, 50, 6], f"Wine's waypoint reached the Linux host: {wj[0].get('waypoint') if wj else None}")
 sys.exit(0 if ok else 1)
 PY
 

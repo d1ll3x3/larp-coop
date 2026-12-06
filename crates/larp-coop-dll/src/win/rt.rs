@@ -2,15 +2,16 @@
 //! before use) and the engine functions of [`crate::layout`] (each checked
 //! by its first bytes before use). Only on the title's script thread.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use coop_ipc::{AppearanceSnapshot, MAX_OUTFIT_ITEMS, OutfitItemSnapshot};
 
 use super::mem::{read, readable};
 use crate::layout::{
-    self, ENTITY_ID, ENTITY_KIND, ENTITY_MODEL, ENTITY_NUMBER, KIND_VEHICLE, METAPED_ITEMS_CHUNKS, METAPED_ITEMS_COUNT,
-    METAPED_LAYER_TYPES, METAPED_LAYERS, MODEL_KEY, MODEL_NUMBER, Matrix, NO_MODEL, OutfitHandle, PedRecord, Pool,
-    SCRIPT_LOCK, SITES, Site, VEHICLE_POOL, VehicleAsk, Zeroes,
+    self, CASH_CURRENCY, CASH_GRANT_MODE, CASH_GRANT_VTABLE, CASH_ITEM, CashGrantEntry, CashGrantRequest, ENTITY_ID, ENTITY_KIND,
+    ENTITY_MODEL, ENTITY_NUMBER, INVALID_TX_SENTINEL, INVENTORY_QUEUE, KIND_PED, KIND_VEHICLE, METAPED_ITEMS_CHUNKS, METAPED_ITEMS_COUNT,
+    METAPED_LAYER_TYPES, METAPED_LAYERS, MODEL_KEY, MODEL_NUMBER, Matrix, NO_MODEL, OutfitHandle, PED_POOL, PedRecord, Pool, SCRIPT_LOCK,
+    SITES, Site, VEHICLE_POOL, VehicleAsk, WeaponAcqCallbacks, WeaponAcqRequest, Zeroes,
 };
 use crate::native::{self, Args, CELLS, Context, Entity, Handler, NATIVES, Native};
 use crate::outfit;
@@ -18,15 +19,15 @@ use crate::protagonist::{self, OutfitProbe, classify_outfit};
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
-static HANDLERS: [AtomicUsize; 96] = [const { AtomicUsize::new(0) }; 96];
-const _: () = assert!(NATIVES.len() <= 96);
+static HANDLERS: [AtomicUsize; 160] = [const { AtomicUsize::new(0) }; 160];
+const _: () = assert!(NATIVES.len() <= 160);
 static SECONDARY: AtomicUsize = AtomicUsize::new(0);
 static SET_VISIBLE: AtomicUsize = AtomicUsize::new(0);
 static IS_VISIBLE: AtomicUsize = AtomicUsize::new(0);
 static WAYPOINT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static WAYPOINT_COORDS: AtomicUsize = AtomicUsize::new(0);
 static CHANGE_PLAYER_PED: AtomicUsize = AtomicUsize::new(0);
-static SITES_FOUND: AtomicU32 = AtomicU32::new(0);
+static SITES_FOUND: AtomicU64 = AtomicU64::new(0);
 static CAN_ID: AtomicBool = AtomicBool::new(false);
 
 /// Extra script command offsets resolved via the PE exception directory.
@@ -229,10 +230,10 @@ pub unsafe fn change_player_ped(new_ped: Entity) -> bool {
 /// # Safety
 /// The image is mapped.
 pub unsafe fn resolve_sites(base: usize, size: usize) -> Vec<String> {
-    let mut found = 0u32;
+    let mut found = 0u64;
     for (i, (_, at, head)) in SITES.iter().enumerate() {
         if super::mem::image_bytes(base, size, *at, head.len()).is_some_and(|code| code == *head) {
-            found |= 1 << i;
+            found |= 1u64 << i;
         }
     }
     SITES_FOUND.store(found, Ordering::Relaxed);
@@ -246,7 +247,7 @@ pub unsafe fn resolve_sites(base: usize, size: usize) -> Vec<String> {
 }
 
 fn site(s: Site) -> bool {
-    SITES_FOUND.load(Ordering::Relaxed) & (1 << s as u8) != 0
+    SITES_FOUND.load(Ordering::Relaxed) & (1u64 << s as u8) != 0
 }
 
 pub fn can_people() -> bool {
@@ -702,6 +703,63 @@ pub unsafe fn destroy(entity: usize) {
     unsafe { locked(|| at::<unsafe extern "system" fn(usize, u8)>(Site::Destroy)(entity, 0)) };
 }
 
+// ---- weapons ----
+
+/// Whether stand-ins can be given a weapon through the title's own
+/// inventory transaction in this build.
+pub fn can_weapon_transactions() -> bool {
+    layout::WEAPONS.iter().all(|s| site(*s)) && INVALID_TX_SENTINEL + 4 <= SIZE.load(Ordering::Relaxed)
+}
+
+/// How asking the title for a weapon went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaponTx {
+    /// The title took the transaction (the weapon arrives within a few ticks).
+    Submitted,
+    /// The person has no inventory component (fall back to the collection).
+    NoInventory,
+    /// The title refused it.
+    Refused,
+    /// The sites are missing or the person is unreadable.
+    Unavailable,
+}
+
+/// Asks the title to add `weapon` to the inventory of the person `id`, as
+/// its own weapon-pickup path does (no script command gives one weapon in
+/// build 1.0.2.1). Whether it arrived is told by `HAS_PED_GOT_WEAPON` later.
+///
+/// # Safety
+/// On the script thread; `id` is an existing person.
+pub unsafe fn submit_weapon(id: Entity, weapon: u32) -> WeaponTx {
+    if !can_weapon_transactions() || weapon == 0 {
+        return WeaponTx::Unavailable;
+    }
+    let Some(invalid) = read::<u32>(BASE.load(Ordering::Relaxed) + INVALID_TX_SENTINEL) else {
+        return WeaponTx::Unavailable;
+    };
+    // SAFETY: the title's own lookups and transaction, each begun as known,
+    // called as its weapon-pickup path calls them; the request and the empty
+    // callback storage outlive the call (the title copies what it keeps).
+    unsafe {
+        let Some(ped) = ped_of(id) else { return WeaponTx::Unavailable };
+        let Some(number) = read::<u32>(ped + ENTITY_NUMBER) else { return WeaponTx::Unavailable };
+        let inventory = at::<unsafe extern "system" fn(u32) -> usize>(Site::GetPedInventoryComp)(number);
+        if inventory < 0x1_0000 {
+            return WeaponTx::NoInventory;
+        }
+        let mut request = WeaponAcqRequest::new(weapon);
+        let mut callbacks = WeaponAcqCallbacks::default();
+        let mut tx = invalid;
+        at::<unsafe extern "system" fn(usize, *mut u32, *mut WeaponAcqRequest, *mut WeaponAcqCallbacks)>(Site::SubmitWeaponAcq)(
+            inventory + INVENTORY_QUEUE,
+            &mut tx,
+            &mut request,
+            &mut callbacks,
+        );
+        if tx != invalid { WeaponTx::Submitted } else { WeaponTx::Refused }
+    }
+}
+
 // ---- vehicles and scripts ----
 
 /// Whether vehicles can be asked for in this build.
@@ -772,6 +830,109 @@ pub unsafe fn each_vehicle_at(mut each: impl FnMut(u16, usize)) {
         if read::<u8>(record + ENTITY_KIND) == Some(KIND_VEHICLE) {
             each(i as u16, record);
         }
+    }
+}
+
+/// Every person of the world: (its place in the pool, the slot's generation,
+/// its record). The pool header is checked first ([`Pool::sane_for_peds`]),
+/// with the record size the title itself reads from it, and the slot states
+/// are checked readable once, as a whole, before the walk (the records too,
+/// when they are one committed block; otherwise each one).
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn each_ped_at(mut each: impl FnMut(u16, u16, usize)) {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if PED_POOL + 8 > size {
+        return;
+    }
+    let Some(pool) = read::<usize>(base + PED_POOL) else { return };
+    let Some(pool) = read::<Pool>(pool) else { return };
+    let capacity = pool.capacity as usize;
+    let span = capacity.saturating_mul(pool.stride as usize);
+    if !pool.sane_for_peds() || !readable(pool.slots, 4 * capacity) {
+        return;
+    }
+    // Records committed as one block are read directly; otherwise each is checked.
+    let whole = readable(pool.storage, span);
+    for i in 0..capacity {
+        // SAFETY: inside the slot states checked readable above.
+        let state = unsafe { std::ptr::read_unaligned((pool.slots + 4 * i) as *const u32) };
+        if !pool.in_use(state) {
+            continue;
+        }
+        let record = pool.storage + i * pool.stride as usize;
+        let kind = if whole {
+            // SAFETY: inside the records checked readable above.
+            Some(unsafe { std::ptr::read_unaligned((record + ENTITY_KIND) as *const u8) })
+        } else {
+            read::<u8>(record + ENTITY_KIND)
+        };
+        if kind == Some(KIND_PED) {
+            each(i as u16, Pool::generation(state), record);
+        }
+    }
+}
+
+// ---- cash ----
+
+/// Whether the local player's cash can be read and granted through the
+/// title's own transaction in this build.
+pub fn can_cash() -> bool {
+    let size = SIZE.load(Ordering::Relaxed);
+    layout::CASH.iter().all(|s| site(*s)) && INVALID_TX_SENTINEL + 4 <= size && CASH_GRANT_VTABLE + 8 <= size
+}
+
+/// The local player's inventory (the title's own lookup; `None`: none now).
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn local_inventory() -> Option<usize> {
+    if !can_cash() {
+        return None;
+    }
+    // SAFETY: the title's own lookup, begun as known.
+    let inventory = unsafe { at::<unsafe extern "system" fn() -> usize>(Site::GetLocalPlayerInventory)() };
+    (inventory >= 0x1_0000 && readable(inventory, 8)).then_some(inventory)
+}
+
+/// The local player's cash as the title counts it (`None`: unknown now).
+/// Read only: the title's own balance function.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn read_cash_balance() -> Option<i64> {
+    // SAFETY: the title's own lookup and balance, begun as known.
+    unsafe {
+        let inventory = local_inventory()?;
+        let balance = at::<unsafe extern "system" fn(usize, u32, u32) -> i64>(Site::CashBalance)(inventory, CASH_CURRENCY, CASH_ITEM);
+        (balance >= 0).then_some(balance)
+    }
+}
+
+/// Asks the title to grant the local player `amount` of cash through its
+/// own reward transaction (never a write to the inventory's memory):
+/// whether it took the transaction. Whether the cash arrived is told by
+/// [`read_cash_balance`] later.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn submit_cash_grant(amount: u32) -> bool {
+    if amount == 0 {
+        return false;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    let Some(invalid) = read::<u32>(base + INVALID_TX_SENTINEL) else { return false };
+    // SAFETY: the title's own lookup and transaction, each begun as known,
+    // called as its own reward path calls them; the request and its entry
+    // outlive the call (the title copies both before it returns).
+    unsafe {
+        let Some(inventory) = local_inventory() else { return false };
+        let entry: CashGrantEntry = layout::cash_entry(amount);
+        let request = CashGrantRequest::new(base + CASH_GRANT_VTABLE, &entry);
+        let mut tx = invalid;
+        at::<unsafe extern "system" fn(usize, *mut u32, *const CashGrantRequest, u8)>(Site::GrantCash)(inventory, &mut tx, &request, CASH_GRANT_MODE);
+        tx != invalid
     }
 }
 

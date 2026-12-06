@@ -8,8 +8,14 @@
 //! blips) and another is chosen. Blip styles are named by [`name_hash`];
 //! which ones the build has is found by trying [`BLIP_STYLES`] in order.
 //!
-//! Adapted from an earlier GPL-3.0-or-later co-op implementation
-//! (`name_hash`, `BLIP_STYLES`, `OnMap`, `show_on_map`).
+//! Shared map waypoints: each remote player's waypoint is a blip of its own
+//! at that place, in a style of [`WAYPOINT_BLIP_STYLES`] other than the one
+//! the players' blips use, made, moved and removed on the keeper as
+//! [`plan_waypoint_blips`] says. The local player's own waypoint is never
+//! touched: only blips this DLL made are.
+//!
+//! Adapted from earlier GPL-3.0-or-later co-op implementations
+//! (`name_hash`, `BLIP_STYLES`, `OnMap`, `show_on_map`; shared waypoints).
 
 use coop_ipc::PlayerSnapshot;
 
@@ -65,6 +71,70 @@ pub const BLIP_STYLES: [(&str, u32); 14] = {
     }
     out
 };
+/// Blip styles tried for the remote players' waypoints, the waypoint-like
+/// ones first; one the players' blips already use is skipped, so a partner's
+/// waypoint never looks like the partner.
+pub const WAYPOINT_BLIP_STYLES: [(&str, u32); 5] = {
+    const NAMES: [&str; 5] = [
+        "BLIP_STYLE_WAYPOINT",
+        "BLIP_STYLE_GANG_WAYPOINT",
+        "BLIP_STYLE_OBJECTIVE",
+        "BLIP_STYLE_DEBUG_YELLOW",
+        "BLIP_STYLE_DEBUG_PINK",
+    ];
+    let mut out = [("", 0u32); 5];
+    let mut i = 0;
+    while i < NAMES.len() {
+        out[i] = (NAMES[i], name_hash(NAMES[i]));
+        i += 1;
+    }
+    out
+};
+
+/// The waypoint styles worth trying, in order, given the players' style.
+pub fn waypoint_styles(player_style: Option<u32>) -> impl Iterator<Item = (&'static str, u32)> {
+    WAYPOINT_BLIP_STYLES.into_iter().filter(move |(_, hash)| Some(*hash) != player_style)
+}
+
+/// A waypoint blip moved less than this (m, on the map) stays where it is.
+pub const WAYPOINT_MOVE_M: f32 = 1.0;
+
+/// One change to the remote players' waypoint blips.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WaypointBlip {
+    /// A blip for `player`'s waypoint at `at`.
+    Add { player: u8, at: Vec3 },
+    /// The blip at `index` of the current ones goes to `at`.
+    Move { index: usize, at: Vec3 },
+    /// The blip at `index` goes (its player cleared it, or left).
+    Remove { index: usize },
+}
+
+/// From the blips there are (`have`: player and place, in order) to one per
+/// remote player with a waypoint (`want`). Removals come last, highest index
+/// first, so the indices of the others stay right while they are applied.
+pub fn plan_waypoint_blips(have: &[(u8, Vec3)], want: &[(u8, Vec3)]) -> Vec<WaypointBlip> {
+    let mut out = Vec::new();
+    for (index, (player, at)) in have.iter().enumerate() {
+        if let Some((_, to)) = want.iter().find(|(p, _)| p == player)
+            && (to[0] - at[0]).hypot(to[1] - at[1]) > WAYPOINT_MOVE_M
+        {
+            out.push(WaypointBlip::Move { index, at: *to });
+        }
+    }
+    for (player, at) in want {
+        if !have.iter().any(|(p, _)| p == player) && !out.iter().any(|s| matches!(s, WaypointBlip::Add { player: p, .. } if p == player)) {
+            out.push(WaypointBlip::Add { player: *player, at: *at });
+        }
+    }
+    for (index, (player, _)) in have.iter().enumerate().rev() {
+        if !want.iter().any(|(p, _)| p == player) {
+            out.push(WaypointBlip::Remove { index });
+        }
+    }
+    out
+}
+
 // Two styles the title's own code names, as the reference recorded them.
 const _: () = assert!(name_hash("BLIP_STYLE_DEBUG_PINK") == 0x9a7f_b0bf && name_hash("BLIP_STYLE_NORTH") == 0xa41c_8e01);
 
@@ -167,6 +237,45 @@ mod tests {
         k.ride(9, start);
         assert_eq!(k.ride(9, start + KEEPER_CHOICE_MS), OnKeeper::Yes { fresh: true });
         assert_eq!(k.keeper(), Some(9));
+    }
+
+    #[test]
+    fn waypoint_styles_differ_from_the_players_style() {
+        assert_eq!(WAYPOINT_BLIP_STYLES[0].0, "BLIP_STYLE_WAYPOINT");
+        assert_eq!(WAYPOINT_BLIP_STYLES[4], ("BLIP_STYLE_DEBUG_PINK", 0x9a7f_b0bf));
+        assert!(WAYPOINT_BLIP_STYLES.iter().all(|(n, h)| name_hash(n) == *h));
+        let mut seen: Vec<u32> = WAYPOINT_BLIP_STYLES.iter().map(|s| s.1).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), WAYPOINT_BLIP_STYLES.len());
+        // Players shown as objectives: their waypoints never are.
+        let objective = name_hash("BLIP_STYLE_OBJECTIVE");
+        let tried: Vec<&str> = waypoint_styles(Some(objective)).map(|s| s.0).collect();
+        assert_eq!(tried, ["BLIP_STYLE_WAYPOINT", "BLIP_STYLE_GANG_WAYPOINT", "BLIP_STYLE_DEBUG_YELLOW", "BLIP_STYLE_DEBUG_PINK"]);
+        assert_eq!(waypoint_styles(None).count(), 5);
+        assert_eq!(waypoint_styles(Some(BLIP_STYLES[0].1)).count(), 5, "the liked player style is no waypoint style");
+    }
+
+    #[test]
+    fn waypoint_blips_are_added_moved_and_removed_as_players_set_and_clear_them() {
+        use WaypointBlip::*;
+        // Nothing there, two waypoints: two blips.
+        assert_eq!(
+            plan_waypoint_blips(&[], &[(1, [10.0, 0.0, 0.0]), (3, [0.0, 5.0, 0.0])]),
+            [Add { player: 1, at: [10.0, 0.0, 0.0] }, Add { player: 3, at: [0.0, 5.0, 0.0] }]
+        );
+        // Unchanged (or moved under a metre, or only in height): nothing to do.
+        let have = [(1, [10.0, 0.0, 0.0]), (3, [0.0, 5.0, 0.0])];
+        assert!(plan_waypoint_blips(&have, &[(1, [10.5, 0.5, 40.0]), (3, [0.0, 5.0, 0.0])]).is_empty());
+        // Player 1 moved theirs, player 3 cleared theirs, player 4 set one.
+        assert_eq!(
+            plan_waypoint_blips(&have, &[(1, [50.0, 0.0, 0.0]), (4, [1.0, 1.0, 0.0])]),
+            [Move { index: 0, at: [50.0, 0.0, 0.0] }, Add { player: 4, at: [1.0, 1.0, 0.0] }, Remove { index: 1 }]
+        );
+        // Everyone gone (left, bridge disconnected, blips turned off): all removed, highest index first.
+        assert_eq!(plan_waypoint_blips(&have, &[]), [Remove { index: 1 }, Remove { index: 0 }]);
+        // A player listed twice gets one blip.
+        assert_eq!(plan_waypoint_blips(&[], &[(2, [0.0; 3]), (2, [9.0; 3])]), [Add { player: 2, at: [0.0; 3] }]);
     }
 
     #[test]

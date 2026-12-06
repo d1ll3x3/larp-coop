@@ -14,8 +14,14 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
 > host + client tests** verified crash-free startup, visible dual protagonists standing beside each other on the same
 > floor, automatic `CHANGE_PLAYER_PED` secondary-protagonist switching on the joining client, clock/weather sync and
 > map blips. The third 2-window run showed three gaps that are now fixed **in tests only** (pending the next live run):
-> outfits that did not match, duplicated vehicles, and stand-ins left beside the vehicle they should sit in. Windows
-> and a real long-distance session are still untested. See the table below, `NOTES.md`, and [`ROADMAP.md`](ROADMAP.md).
+> outfits that did not match, duplicated vehicles, and stand-ins left beside the vehicle they should sit in. Block 1
+> (smoother on-foot movement with copied jumps, vehicle steering polish, shared map waypoints over shared-file
+> version 4) is likewise **verified by tests only** so far, as are Block 2 (weapons, aiming and zero-damage gunfire,
+> crouch/climb/vault, going down with proximity revive, name-tag screen positions; protocol v2, shared-file
+> version 5) and Block 3 (mission/cutscene detection and story-script guards, guest cutscene hold & regroup,
+> lightweight host-to-guest combat mirror of up to 12 nearby combat/mission people with hit forwarding, and shared
+> mission cash via official grant transactions; shared-file version 6, 7936 B). Windows and a real long-distance
+> session are still untested. See the table below, `NOTES.md`, and [`ROADMAP.md`](ROADMAP.md).
 
 ## Architecture
 
@@ -25,7 +31,7 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
  │ target title, build 1.0.2.1                        │
  │   └─ mods/larp_coop.dll ── script thread ─────┐    │
  └───────────────────────────────────────────────┼────┘
-                      shared file coop-ipc (mmap / MapViewOfFile, seqlock, 6528 B)
+                      shared file coop-ipc (mmap / MapViewOfFile, seqlock, v6, 7936 B)
                                                   │
                                           coop-bridge ◀── UDP 27060, BLAKE3-sealed ──▶ coop-bridge ── ... ── larp_coop.dll
 ```
@@ -35,14 +41,23 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
   commands to do its work on the title's script thread. **It never opens a socket and never touches the GPU** (no
   DX12/Vulkan/NVAPI/overlays): the very same DLL, byte for byte, for Proton and for Windows. Its imports are only
   `kernel32`, `ntdll` and `api-ms-win-core-synch`. It reads the local player and shows the remote players as
-  stand-ins (on foot, driving, as passengers), with map blips, appearing beside the host, shared clock/weather, and
-  it hides the companion protagonist while a remote player plays them so no protagonist appears twice.
+  stand-ins (on foot, copying their jumps, climbs, vaults and crouches, driving, as passengers, holding their
+  weapon, aiming with them and showing their shots as zero-damage bullets), with map blips and a marker for each
+  remote player's map waypoint, appearing beside the host, shared clock/weather; it puts the local player down
+  instead of dying while a partner can revive them (by standing beside them), publishes each stand-in's name-tag
+  screen position for an external overlay, yields role switches and companion hiding to active story missions and
+  cutscenes (holding nearby guests through the host's cutscene and regrouping them behind the host afterwards),
+  mirrors up to 12 nearby host combat/mission people to nearby guests with hit forwarding back to the host, shares
+  positive mission cash payouts via the title's own grant transaction, and hides the companion protagonist while a
+  remote player plays them so no protagonist appears twice.
 - **`coop-ipc`**: a memory-mapped file with two lock-free seqlock regions; layout pinned by `const` asserts,
-  identical in ELF and PE. Path: `LARP_COOP_IPC`, else `/tmp/larp-coop-ipc.bin` ≡ `Z:\tmp\larp-coop-ipc.bin` under
+  identical in ELF and PE (version 6, 7936 bytes: the DLL and every `coop-bridge` must be of the same release; restart
+  the bridges after updating the DLL). Path: `LARP_COOP_IPC`, else `/tmp/larp-coop-ipc.bin` ≡ `Z:\tmp\larp-coop-ipc.bin` under
   Proton, else `%TEMP%\larp-coop-ipc.bin`.
 - **`coop-bridge`** (`crates/coop-bridge`): `host`, `join`, `bot`, `inspect`. UDP with BLAKE3 encryption and MAC, a
   replay window, interpolation with an adaptive playback delay (100–260 ms), automatic reconnection after outages > 8 s.
-- **`coop-proto`**: messages, sealing, interpolation and the test bot (deterministic by wall clock).
+- **`coop-proto`**: messages (protocol version 2: combat, stance and mission/cutscene bits in every state, `Revive`,
+  `WorldNpcs`, `NpcHit`, `PartyReward`), sealing, interpolation and the test bot (deterministic by wall clock).
 
 ## Build, test, package
 
@@ -79,14 +94,21 @@ session's `larp-coop.log` (summary in `NOTES.md`, "Live run 1").
 |---|---|---|---|
 | DLL start-up | `LoadLibraryW` under Wine, deferred thread, ride on a synthetic handler | Image 1.0.2.1 found in **507 ms**, TLS offset `0x1478`, **32 script threads** after ~25 s, ride on the script thread, **71/71** script commands, secondary-ped command at **+0x4500980**, ~1560–1790 ticks/min for 8 min | Windows |
 | Shared file | Linux mmap ↔ Wine MapViewOfFile, multi-process, restarts | Live IPC through `unshare -rnm` (with a common `LARP_COOP_IPC`) | The default `/tmp` ≡ `Z:\tmp` path |
-| Stand-ins | Pure logic (walking, model choice) | **The secondary protagonist visible** as the bot's stand-in (MetaPed dressed with `outfit 0x0` → `PickOutfit`) | Walking quality in detail |
+| Stand-ins | Pure logic (walking, standing still once then idle, turning on the spot, stuck watch, copied jumps and level checks, model choice) | **The secondary protagonist visible** as the bot's stand-in (MetaPed dressed with `outfit 0x0` → `PickOutfit`) | Walking quality in detail; Block 1 movement (`TASK_STAND_STILL`, `TASK_JUMP`, `SET_PED_DESIRED_HEADING`, layouts read in the binary) live |
 | Protagonists | Model choice, parking/restoring the companion against a pretend world | Real model keys: **primary `0xfbf1dae41545b75d`**, **secondary `0x6b13b6b43f959856`** | The parking-loop fix (below) live; parking a **nearby** companion without breaking missions |
-| Map blips | Style hashes, keeper-script choice | `BLIP_STYLE_FRIENDLY` made a valid blip | Seen on the map, removed on close |
+| Map blips | Style hashes, keeper-script choice; waypoint blips added/moved/removed (pure plan), waypoints end to end through UDP, chaos and Linux↔Wine | `BLIP_STYLE_FRIENDLY` made a valid blip | Seen on the map, removed on close; which waypoint style the build accepts |
 | Protocol and network | Encryption/MAC, anti-replay, roles, reconnection; real UDP with chaos and 3 clients | Host + bot on one machine | A real long-distance session over Tailscale/IP (≥ 30 min) |
-| Interpolation | Adaptive delay 140–260 ms depending on the link | — | How it feels at ~130 ms RTT |
-| Vehicles | Vehicle state end to end; `Car`, `steer`, passenger seats, exit grace, no-duplicate sharing/adoption, streaming range, seat re-checks against a pretend world | Spawned and driven in the 2-window run, which also showed duplicates and unseated stand-ins (fixed since, not yet re-run) | The fixes live |
+| Interpolation | Adaptive delay 140–260 ms depending on the link; never blended across getting in/out of a vehicle or a model change | — | How it feels at ~130 ms RTT |
+| Vehicles | Vehicle state end to end; `Car`, `steer` (capped glide, gravity on the ground), eased rotation, 40 m warp while the local player rides along, passenger seats (`IS_VEHICLE_SEAT_FREE` wait), exit grace, no-duplicate sharing/adoption, streaming range, seat re-checks against a pretend world | Spawned and driven in the 2-window run, which also showed duplicates and unseated stand-ins (fixed since, not yet re-run) | The fixes live |
 | Outfits | 64-item snapshots end to end; only-what-is-lacking layering within the 24-layer cap, batches, read-back | Items read and handed over in the 2-window run (clothes did not match: cause found in the binary, fixed since, not yet re-run) | The `verified M/N` line in the next live log |
 | Beside the host, clock/weather | Pure logic | — | Live (needs a real `join`) |
+| Weapons, aim, gunfire (Block 2) | 34 new script commands and 2 engine sites byte-checked against the binary; `WeaponSync` (transaction → collection fallback → equip, back-off), aim point from the camera in radians, shot counting and 90 ms pacing, aim orders, 12/13-cell layouts; combat fields end to end through UDP, chaos and Linux↔Wine | — | Whether a stand-in has an inventory for the transaction; the aim task and zero-damage bullets as seen and heard |
+| Stance (Block 2) | Climb/vault copied once with the walk held 1.2 s, still crouch re-ordered every second, dive and level checks | — | `TASK_DUCK`/`TASK_CLIMB` as seen |
+| Down and revive (Block 2) | `DownState` (15 %, 180 s bleed-out, team wipe, 5 s death undo) and `ReviveWatch` (2.5 m for 2 s); a revive crossing a real host/join session both ways, counted once | — | Everything live: the hold, the revive, the one-shot-death undo, which control hashes the build knows |
+| Name tags (Block 2) | Shared-file layout (v5/v6), `inspect` output | — | Screen positions live (no overlay ships yet) |
+| Missions & cutscenes (Block 3) | 7 story/cutscene commands byte-checked; `StoryWatch` debouncing, `role_switch_gate`, `dedup_allowed`, `CutsceneHold` (freeze/warp/collision/release) | — | Live mission entry, cutscene hold and post-cutscene regroup |
+| Combat mirror (Block 3) | 10 pool/combat/damage commands byte-checked; `HostMirror` (<= 12 NPCs, stable IDs, 3 s dead window), `GuestMirror` (`plan_mirrors`, 1 spawn/tick, `HitTrap`, `HitQueue`); `WorldNpcs` & `NpcHit` end-to-end across two bridges and Linux↔Wine | — | Live pool walk, mirrored enemies, ambient thinning, hit forwarding |
+| Shared mission cash (Block 3) | 3 cash engine sites byte-checked; `CashGrantRequest` (0x40 B) layout; `PayoutWatch` (mission-only positive deltas <= 500 000, no self-grant loop) & `GrantQueue` (<= 100 000 batches, balance readback); `PartyReward` 3× retry counted once across two bridges | — | Live `CashBalance` read and `GrantCash` transaction confirmation |
 | Packages | Exact contents, the same DLL by SHA-256, `.bat`/`.sh` run (Wine/bash) | — | Double-click on real Windows (Defender/Firewall) |
 
 A clean exit with code 0 on close was reported by the tester (it is not in `larp-coop.log`).
@@ -130,8 +152,11 @@ A clean exit with code 0 on close was reported by the tester (it is not in `larp
 
 | Limitation | Detail |
 |---|---|
-| Independent worlds | Missions, cutscenes, traffic, pedestrians and police belong to each game; only the two players, the clock and the weather are shared. |
-| No combat between players | No damage or weapons are replicated. |
+| Independent worlds | Each game still runs its own story scripts, traffic and police; story globals are never modified. While near the host during a fight, up to 12 combat/mission people are mirrored to guests (ambient pedestrians thinned) with guest hits forwarded back to the host, and host mission cash payouts are shared via official grant transactions. Turn off with `--no-combat-mirror` / `LARP_COOP_COMBAT_MIRROR=0` and `--no-share-cash` / `LARP_COOP_SHARE_CASH=0`. |
+| Combat & damage | Partner stand-in bullets do zero damage (no friendly fire). On mirrored combat people, guest hits are trapped and forwarded to the host, whose world applies the real health loss and death. Turn off player combat mirroring with `LARP_COOP_COMBAT=0`. |
+| Going down | While a partner is up, low health puts a player down (invincible, held in place, crouched, controls disabled) instead of dying; a partner standing within 2.5 m for 2 s revives them. Build 1.0.2.1 has no verified command to take control away or ragdoll, so being down is approximated. Turn off with `LARP_COOP_DOWN_STATE=0`. |
+| Moves | Jumps, climbs, vaults and still crouches are copied; crouch-walking, ragdolls, cover and swimming animations are not (no verified command, or an empty one in this build). |
+| Name tags | The DLL writes each stand-in's screen position, distance, health and down state into the shared file (`coop-bridge inspect` shows them); the title has no verified text-drawing command, and no overlay ships yet. |
 | One build only | Only 1.0.2.1 under `larp`; with another one the DLL changes nothing and says so in `larp-coop.log`. |
 | Hiding the companion | May clash with missions that need it (the game wins: if it moves it back, it is let go). Can be turned off: `--no-dedup-secondary` or `LARP_COOP_DEDUP_SECONDARY=0`. |
 | Character switching | Automatic local role switch via `CHANGE_PLAYER_PED` (`0x0AB768C90340657C`, preserving and restoring the original story ped on death/disconnect/takeover; opt-out `LARP_COOP_AUTO_ROLE_SWITCH=0`), or manual via the game's character wheel. |

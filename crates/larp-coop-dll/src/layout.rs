@@ -45,7 +45,141 @@ sites! {
     ScriptNow = 0x4f6_1e80, [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x7c, 0x24, 0x2c];
     LockEnter = 0x4b40, [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x69, 0x1c];
     LockLeave = 0x4d9_dab0, [0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a];
+    // `(entity number) -> inventory component` (0: none).
+    GetPedInventoryComp = 0x4d_d470, [0x48, 0x83, 0xec, 0x28, 0xe8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc0];
+    // `(inventory + 0x190, *mut transaction, *mut WeaponAcqRequest, *mut [u64; 13] callbacks)`.
+    SubmitWeaponAcq = 0x2ee_4c60, [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+    // `() -> local player's inventory` (0: none): the player's person, then its inventory component.
+    GetLocalPlayerInventory = 0x2ed_e700, [0x48, 0x8b, 0x05, 0x31, 0x87, 0xc7, 0x07, 0x48, 0x85, 0xc0, 0x74, 0x0b];
+    // `(inventory, currency, item) -> i64`: how much of `item` the inventory holds.
+    CashBalance = 0xb1_ef00, [0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x89];
+    // `(inventory, *mut transaction, *const CashGrantRequest, mode 2)`: the title's own grant
+    // transaction (it deep-copies the request and its entries before queueing).
+    GrantCash = 0x1bd_fab0, [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48];
 }
+
+/// The `u32` a weapon transaction id keeps when the title refused it.
+pub const INVALID_TX_SENTINEL: usize = 0x0ab3_cd80;
+/// Where an inventory component's transaction queue begins.
+pub const INVENTORY_QUEUE: usize = 0x190;
+
+/// The grant request's virtual table (`.rdata`).
+pub const CASH_GRANT_VTABLE: usize = 0x670_ed20;
+/// The currency and the item the wallet is counted in.
+pub const CASH_CURRENCY: u32 = 0x7c40_7083;
+pub const CASH_ITEM: u32 = 0x96f2_de61;
+/// The entry a cash grant carries.
+pub const CASH_REWARD_ITEM: u32 = 0x64c3_5a35;
+/// The grant request's kind and reason, as the title's own reward path fills them.
+pub const CASH_GRANT_KIND: u32 = 0xbc94_03c8;
+pub const CASH_GRANT_REASON: u32 = 0xe945_8527;
+/// The mode `GrantCash` is called with.
+pub const CASH_GRANT_MODE: u8 = 2;
+
+/// The sites reading and granting the local player's cash need.
+pub const CASH: &[Site] = &[Site::GetLocalPlayerInventory, Site::CashBalance, Site::GrantCash];
+
+/// One entry of a cash grant: the item and the amount (a float, as the title keeps it).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CashGrantEntry {
+    pub item: u32,
+    pub amount: f32,
+    pub flags: u32,
+}
+
+/// The title's grant request, as its own reward path fills it (`GrantCash`
+/// reads it and copies both arrays before it returns).
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy)]
+pub struct CashGrantRequest {
+    pub vtable: usize,
+    pub context: u64,
+    pub kind: u32,
+    pub flags: u32,
+    pub reason: u32,
+    pub reserved: u32,
+    pub capacity: u32,
+    pub count: u32,
+    pub entries: *const CashGrantEntry,
+    pub extra_capacity: u32,
+    pub extra_count: u32,
+    pub extra: usize,
+}
+
+impl CashGrantRequest {
+    /// The request granting the one `entry`, with the virtual table at `vtable`
+    /// (the image base plus [`CASH_GRANT_VTABLE`]). `entry` must outlive the call.
+    pub fn new(vtable: usize, entry: &CashGrantEntry) -> CashGrantRequest {
+        CashGrantRequest {
+            vtable,
+            context: 0,
+            kind: CASH_GRANT_KIND,
+            flags: 0,
+            reason: CASH_GRANT_REASON,
+            reserved: 0,
+            capacity: 1,
+            count: 1,
+            entries: entry,
+            extra_capacity: 0,
+            extra_count: 0,
+            extra: 0,
+        }
+    }
+}
+
+/// The entry granting `amount` of cash.
+pub fn cash_entry(amount: u32) -> CashGrantEntry {
+    CashGrantEntry { item: CASH_REWARD_ITEM, amount: amount as f32, flags: 0 }
+}
+
+/// The sites giving a stand-in a weapon needs.
+pub const WEAPONS: &[Site] = &[Site::ResolvePed, Site::GetPedInventoryComp, Site::SubmitWeaponAcq];
+
+/// The title's request to add one weapon to an inventory, as its own
+/// weapon-pickup path fills it (`SubmitWeaponAcq` reads it).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy)]
+pub struct WeaponAcqRequest {
+    pub reserved: [u8; 0x28],
+    pub inventory_slot_override: u64,
+    pub context: [u8; 0x34],
+    pub weapon: u32,
+    pub source_context: u32,
+    pub source_inventory: u32,
+    pub reason: u32,
+    pub ammo_quantity: u32,
+    pub slot_key: u32,
+    pub reserved_after_slot: u32,
+    pub flags: [u8; 8],
+    /// The tail up to 0x90, explicit so every byte handed to the title is zero (never padding).
+    pub tail: [u8; 8],
+}
+
+impl WeaponAcqRequest {
+    /// The request for `weapon`, everything else as the title's own path sets it.
+    pub fn new(weapon: u32) -> WeaponAcqRequest {
+        WeaponAcqRequest {
+            reserved: [0; 0x28],
+            inventory_slot_override: 0x1_0000_0001,
+            context: [0; 0x34],
+            weapon,
+            source_context: 0,
+            source_inventory: 0,
+            reason: 0xe519_1663,
+            ammo_quantity: 0,
+            slot_key: 0xa121_2100,
+            reserved_after_slot: 0,
+            flags: [0; 8],
+            tail: [0; 8],
+        }
+    }
+}
+
+/// The callback storage `SubmitWeaponAcq` takes (left empty: the title owns the transaction).
+#[repr(C, align(16))]
+#[derive(Debug, Default)]
+pub struct WeaponAcqCallbacks(pub [u64; 13]);
 
 /// `(entity_ptr, *mut Entity, 2)`: the 16-byte script id of an entity.
 pub const ENTITY_ID: (usize, &[u8]) = (0x2a_6520, &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38]);
@@ -53,6 +187,9 @@ pub const ENTITY_ID: (usize, &[u8]) = (0x2a_6520, &[0x41, 0x56, 0x56, 0x57, 0x53
 pub const SCRIPT_LOCK: usize = 0xaad_44e0;
 pub const VEHICLE_POOL: usize = 0xabb_e8c8;
 pub const PED_POOL: usize = 0xabb_6918;
+/// The bounds a person record's size must fall in (read from the pool header).
+pub const PED_STRIDE_MIN: u32 = 0x100;
+pub const PED_STRIDE_MAX: u32 = 0x2000;
 /// In an entity: its model's record, its kind, its number among entities.
 pub const ENTITY_MODEL: usize = 0x20;
 pub const ENTITY_KIND: usize = 0x30;
@@ -182,7 +319,25 @@ const _: () = {
     assert!(size_of::<Matrix>() == 64);
     assert!(size_of::<OutfitHandle>() == 12);
     assert!(offset_of!(Pool, slots) == 0x28);
-    assert!(SITES.len() <= 32);
+    assert!(SITES.len() <= 64);
+    assert!(size_of::<CashGrantEntry>() == 12);
+    assert!(size_of::<CashGrantRequest>() == 0x40);
+    assert!(std::mem::align_of::<CashGrantRequest>() == 8);
+    assert!(offset_of!(CashGrantRequest, kind) == 0x10);
+    assert!(offset_of!(CashGrantRequest, reason) == 0x18);
+    assert!(offset_of!(CashGrantRequest, capacity) == 0x20);
+    assert!(offset_of!(CashGrantRequest, entries) == 0x28);
+    assert!(offset_of!(CashGrantRequest, extra_capacity) == 0x30);
+    assert!(offset_of!(CashGrantRequest, extra) == 0x38);
+    assert!(size_of::<WeaponAcqRequest>() == 0x90);
+    assert!(std::mem::align_of::<WeaponAcqRequest>() == 16);
+    assert!(offset_of!(WeaponAcqRequest, inventory_slot_override) == 0x28);
+    assert!(offset_of!(WeaponAcqRequest, weapon) == 0x64);
+    assert!(offset_of!(WeaponAcqRequest, reason) == 0x70);
+    assert!(offset_of!(WeaponAcqRequest, slot_key) == 0x78);
+    assert!(offset_of!(WeaponAcqRequest, flags) == 0x80);
+    assert!(offset_of!(WeaponAcqRequest, tail) == 0x88);
+    assert!(size_of::<WeaponAcqCallbacks>() == 104 + 8);
 };
 
 impl Pool {
@@ -190,6 +345,24 @@ impl Pool {
     /// reads it: records of 0x100 bytes, 1..=16384 of them, mask 0x1ffff.
     pub fn sane_for_vehicles(&self) -> bool {
         self.storage != 0 && self.slots != 0 && self.stride == 0x100 && (1..=16_384).contains(&self.capacity) && self.mask == 0x1_ffff
+    }
+
+    /// Whether this looks like the title's person pool, as its own code reads
+    /// it. The record size is read from the header by the title itself
+    /// (`mov r11d, [pool+8]` before each index), never a constant in its code,
+    /// so it is only bounded here: 0x100..=0x2000 bytes.
+    pub fn sane_for_peds(&self) -> bool {
+        self.storage != 0
+            && self.slots != 0
+            && (PED_STRIDE_MIN..=PED_STRIDE_MAX).contains(&self.stride)
+            && (1..=16_384).contains(&self.capacity)
+            && self.mask == 0x1_ffff
+    }
+
+    /// The generation the title keeps in a slot's upper bits (its handles are
+    /// `(state & 0xfffe0000) | index`).
+    pub fn generation(state: u32) -> u16 {
+        (state >> 17) as u16
     }
 
     /// Whether slot state `state` is a record in use.
@@ -241,8 +414,8 @@ pub fn upright(at: [f32; 3], heading: f32) -> [f32; 16] {
 }
 
 /// Which sites of `found` (bit per [`Site`]) are missing from `needed`.
-pub fn missing(found: u32, needed: &[Site]) -> Vec<Site> {
-    needed.iter().copied().filter(|s| found & (1 << *s as u8) == 0).collect()
+pub fn missing(found: u64, needed: &[Site]) -> Vec<Site> {
+    needed.iter().copied().filter(|s| found & (1u64 << *s as u8) == 0).collect()
 }
 
 #[cfg(test)]
@@ -268,7 +441,7 @@ mod tests {
 
     #[test]
     fn every_site_is_listed_once_and_in_order() {
-        assert_eq!(SITES.len(), 25);
+        assert_eq!(SITES.len(), 30);
         for (i, (site, at, head)) in SITES.iter().enumerate() {
             assert_eq!(*site as usize, i);
             assert!(head.len() >= 5, "{site:?}");
@@ -312,8 +485,69 @@ mod tests {
     }
 
     #[test]
+    fn a_weapon_request_is_filled_as_the_title_fills_it() {
+        let r = WeaponAcqRequest::new(0x1234_5678);
+        // SAFETY: reading a plain repr(C) value's bytes.
+        let bytes = unsafe { std::slice::from_raw_parts((&raw const r).cast::<u8>(), std::mem::size_of::<WeaponAcqRequest>()) };
+        assert_eq!(bytes.len(), 0x90);
+        assert!(bytes[..0x28].iter().all(|b| *b == 0));
+        assert_eq!(&bytes[0x28..0x30], &0x1_0000_0001u64.to_le_bytes());
+        assert_eq!(&bytes[0x64..0x68], &0x1234_5678u32.to_le_bytes());
+        assert_eq!(&bytes[0x70..0x74], &0xe519_1663u32.to_le_bytes());
+        assert_eq!(&bytes[0x78..0x7c], &0xa121_2100u32.to_le_bytes());
+        assert!(bytes[0x80..0x90].iter().all(|b| *b == 0));
+        assert_eq!((INVALID_TX_SENTINEL, INVENTORY_QUEUE), (0x0ab3_cd80, 0x190));
+        assert_eq!(WEAPONS, &[Site::ResolvePed, Site::GetPedInventoryComp, Site::SubmitWeaponAcq]);
+        assert_eq!(SITES[Site::SubmitWeaponAcq as usize].1, 0x2ee_4c60);
+        assert_eq!(SITES[Site::GetPedInventoryComp as usize].1, 0x4d_d470);
+    }
+
+    #[test]
+    fn a_cash_grant_is_laid_out_as_the_title_reads_it() {
+        let entry = cash_entry(100_000);
+        assert_eq!((entry.item, entry.amount, entry.flags), (0x64c3_5a35, 100_000.0, 0));
+        let r = CashGrantRequest::new(0x1_4670_ed20, &entry);
+        // SAFETY: reading a plain repr(C) value's bytes.
+        let bytes = unsafe { std::slice::from_raw_parts((&raw const r).cast::<u8>(), std::mem::size_of::<CashGrantRequest>()) };
+        assert_eq!(bytes.len(), 0x40);
+        assert_eq!(&bytes[0..8], &0x1_4670_ed20u64.to_le_bytes());
+        assert!(bytes[8..0x10].iter().all(|b| *b == 0), "no context");
+        assert_eq!(&bytes[0x10..0x14], &0xbc94_03c8u32.to_le_bytes());
+        assert_eq!(&bytes[0x18..0x1c], &0xe945_8527u32.to_le_bytes());
+        assert_eq!(&bytes[0x20..0x28], &[1, 0, 0, 0, 1, 0, 0, 0], "one entry, room for one");
+        assert_eq!(&bytes[0x28..0x30], &((&raw const entry) as u64).to_le_bytes());
+        assert!(bytes[0x30..0x40].iter().all(|b| *b == 0), "no extra entries");
+        // Every amount a batch can carry is exact as a float.
+        assert_eq!(cash_entry(99_999).amount as u32, 99_999);
+        assert_eq!((CASH_CURRENCY, CASH_ITEM, CASH_GRANT_VTABLE, CASH_GRANT_MODE), (0x7c40_7083, 0x96f2_de61, 0x670_ed20, 2));
+        assert_eq!(CASH, &[Site::GetLocalPlayerInventory, Site::CashBalance, Site::GrantCash]);
+        assert_eq!(SITES[Site::GetLocalPlayerInventory as usize].1, 0x2ed_e700);
+        assert_eq!(SITES[Site::CashBalance as usize].1, 0xb1_ef00);
+        assert_eq!(SITES[Site::GrantCash as usize].1, 0x1bd_fab0);
+    }
+
+    #[test]
+    fn the_person_pool_is_checked_with_its_own_record_size() {
+        let pool = Pool { storage: 0x1000, stride: 0x6a0, capacity: 1200, used: 80, _reserved: 0, _pages: 0, _free: 0, slots: 0x2000, mask: 0x1_ffff };
+        assert!(pool.sane_for_peds());
+        assert!(!pool.sane_for_vehicles(), "a person record is not 0x100 bytes");
+        assert!(Pool { stride: PED_STRIDE_MIN, ..pool }.sane_for_peds());
+        assert!(Pool { stride: PED_STRIDE_MAX, ..pool }.sane_for_peds());
+        assert!(!Pool { stride: 0xff, ..pool }.sane_for_peds());
+        assert!(!Pool { stride: 0x2001, ..pool }.sane_for_peds());
+        assert!(!Pool { capacity: 0, ..pool }.sane_for_peds());
+        assert!(!Pool { capacity: 16_385, ..pool }.sane_for_peds());
+        assert!(!Pool { mask: 0xffff, ..pool }.sane_for_peds());
+        assert!(!Pool { slots: 0, ..pool }.sane_for_peds());
+        assert!(!Pool { storage: 0, ..pool }.sane_for_peds());
+        // A handle's upper bits are the slot's generation.
+        assert_eq!(Pool::generation(0x0006_0000 | 0x1_ffff), 3);
+        assert_eq!(Pool::generation(0xfffe_0000 | 0x1_ffff), 0x7fff);
+    }
+
+    #[test]
     fn missing_sites_are_named() {
-        let all = (1u32 << SITES.len()) - 1;
+        let all = (1u64 << SITES.len()) - 1;
         assert!(missing(all, PEOPLE).is_empty());
         let without_destroy = all & !(1 << Site::Destroy as u8);
         assert_eq!(missing(without_destroy, PEOPLE), vec![Site::Destroy]);

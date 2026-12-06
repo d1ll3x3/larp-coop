@@ -108,6 +108,37 @@ up and attach_state Attached, the DLL is working inside the game.
 - You switch character with the game's own character wheel; the DLL follows.
 
 
+- Shared map waypoints: set a waypoint on your map and the other player sees
+  it on theirs as a marker of its own (and you see theirs); clearing it
+  removes the marker. Your own waypoint is never changed by the mod.
+  --no-map-blips turns this off together with the player markers.
+- Weapons, aiming and shots: the other player's stand-in holds their weapon,
+  aims where they aim and fires when they fire. Its bullets do no damage:
+  damage only ever comes from each player's own game.
+- Crouching, climbing and vaulting are copied by the stand-in.
+- Going down: while a partner is up, low health puts you down instead of
+  killing you. Your partner revives you by standing next to you for 2
+  seconds (no key to press). Nobody comes within 3 minutes, or every partner
+  is down too: the game's own death goes ahead. Turn it off with the
+  environment variable LARP_COOP_DOWN_STATE=0 (and the weapon mirroring with
+  LARP_COOP_COMBAT=0), set before starting the game.
+- Missions, cutscenes, combat mirror and shared mission cash:
+  * During story missions and cutscenes, automatic role switching and
+    companion hiding pause so the story scripts keep control. If the host
+    enters a cutscene while you are within 150 m, you wait safely held and
+    regroup behind the host once it ends.
+  * While fighting near the host, up to 12 nearby combat/mission people are
+    mirrored into your world (ambient pedestrians thinned) and your hits are
+    forwarded back to the host. Turn off with --no-combat-mirror (bridge) or
+    LARP_COOP_COMBAT_MIRROR=0 (game).
+  * Positive mission cash payouts on the host are shared with guests through
+    the game's own grant transaction (never raw memory writes). Turn off with
+    --no-share-cash (bridge) or LARP_COOP_SHARE_CASH=0 (game).
+- After updating, close every coop-bridge.exe window and start it again: the
+  DLL and coop-bridge.exe of this package speak shared-file version 6 (7936 B)
+  and protocol version 2 (both players need this same release).
+
+
 7. LIVE TUNING (OPTIONAL)
 -------------------------
 Copy larp-coop-tune.example.txt to  mods\larp-coop-tune.txt  and remove the #
@@ -126,7 +157,8 @@ if present). That is all: no file of the game or of larp is modified.
 - Each player runs their own game: missions, cutscenes, traffic, pedestrians
   and police are independent. Only the two players (on foot and in vehicles,
   also as passenger), the clock and the weather are shared.
-- No damage between players, no shared items.
+- No damage between players, no shared items. Name tags are published for an
+  external overlay, which is not included yet.
 - With high latency the other player is shown 0.10-0.26 s "in the past"
   (that is what makes them look smooth).
 - Parts of this are still to be confirmed in the real game: if something

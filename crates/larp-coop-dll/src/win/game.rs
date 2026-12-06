@@ -6,35 +6,74 @@
 //!   (`GET_SECONDARY_PLAYER_PED`) with their model and outfit; character
 //!   changes of either are logged;
 //! - stand-ins (`LARP_COOP_SPAWN=1` or `SPAWN_ENABLED`, with a live bridge):
-//!   one person per remote player, walked on foot, driving their vehicle
-//!   ([`crate::vehicle::Car`], steered by velocity, warped beyond
-//!   `car_warp_m`), or seated as a passenger in a vehicle here; destroyed
-//!   (with their vehicle) when the remote player goes;
+//!   one person per remote player, walked on foot (left standing to its idle
+//!   animations once there, turned when the player turns, put where it should
+//!   be when stuck; their jumps copied, [`crate::stance`]), driving their
+//!   vehicle ([`crate::vehicle::Car`], glided by a capped velocity, its
+//!   rotation eased, warped beyond `car_warp_m`, or 40 m while the local
+//!   player rides in it), or seated as a passenger in a vehicle here;
+//!   destroyed (with their vehicle, unless the local player sits in it) when
+//!   the remote player goes;
 //! - `DEDUP_SECONDARY`: the other protagonist's NPC is parked while a
 //!   stand-in plays them, and always put back ([`crate::protagonist`]);
-//! - `MAP_BLIPS`: a blip per remote player, on a keeper script ([`crate::map`]);
+//! - `MAP_BLIPS`: a blip per remote player, and one per remote player's map
+//!   waypoint, on a keeper script ([`crate::map`]);
+//! - every 500 ms: the local player's own map waypoint into the shared file
+//!   (read only: never set or cleared here);
 //! - `BESIDE_HOST` (joined): put beside the host once, safely ([`crate::beside`]);
 //! - `CLOCK_SYNC` (joined): clock and weather follow the host;
+//! - combat ([`crate::combat`], unless `LARP_COOP_COMBAT=0`): the local
+//!   player's weapon, shots (counted every tick) and aim point go out with
+//!   their state; each stand-in is given the remote player's weapon, aims with
+//!   them and shows their shots as zero-damage bullets;
+//! - stance ([`crate::stance`]): crouching, climbing, vaulting and diving are
+//!   sent as pose bits and copied by the stand-ins;
+//! - going down ([`crate::down`], unless `LARP_COOP_DOWN_STATE=0`): with a
+//!   partner up, low health puts the local player down instead of dying; a
+//!   partner standing beside them for 2 s revives them (the revive crosses the
+//!   bridge both ways through the shared file's counters);
+//! - every 33 ms: each stand-in's name tag as the local screen shows it
+//!   (on screen, where, how far, health, down) into the shared file for an
+//!   external overlay (the title has no verified text-drawing command);
+//! - story missions and cutscenes ([`crate::mission`]): `IN_MISSION` and
+//!   `IN_CUTSCENE` go out as pose bits; local role switch and secondary-NPC
+//!   parking yield to the story scripts; a nearby guest waits held through
+//!   the host's cutscene and is placed behind them once it ends;
+//! - combat mirror ([`crate::mirror`], unless `LARP_COOP_COMBAT_MIRROR=0` or
+//!   `--no-combat-mirror`): the host shares up to 12 nearby combat/mission
+//!   people; nearby guests mirror them (thinning ambient people meanwhile)
+//!   and forward their own hits to the host, who applies the damage;
+//! - mission cash ([`crate::economy`], unless `LARP_COOP_SHARE_CASH=0` or
+//!   `--no-share-cash`): positive mission payouts on the host are shared
+//!   with guests via the title's own reward transaction and confirmed by
+//!   balance readback;
 //! - `larp-coop-tune.txt` is read again when it changes ([`crate::tune`]).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use coop_ipc::{
-    AppearanceSnapshot, BridgeToGame, Liveness, MAX_OUTFIT_ITEMS, PlayerSnapshot, RemoteSlot, VehicleSnapshot, WorldSnapshot,
-    flags as ipc_flags, get_str,
+    AppearanceSnapshot, BridgeToGame, Liveness, MAX_MIRROR_NPCS, MAX_NPC_HITS, MAX_OUTFIT_ITEMS, MAX_REMOTES, MirrorNpcSnapshot, NameTagSnapshot,
+    NpcHitSnapshot, PlayerSnapshot, RemoteSlot, VehicleSnapshot, WaypointSnapshot, WorldSnapshot, flags as ipc_flags, get_str, hit_slot,
+    new_hits, npc_flag,
 };
 
-use super::rt::{self, ModelHold, call};
+use super::rt::{self, ModelHold, WeaponTx, call};
 use super::{SAMPLED_MS, clock_ms, try_publish};
 use crate::beside::{Beside, BesideAction, Me};
-use crate::map::{BLIP_STYLES, BLIPS_EVERY_MS, Keeper, OnKeeper, STYLES_AGAIN_MS, blip_at};
+use crate::combat::{self, AimOrder, GunfirePacer, ShotCounter, WeaponStep, WeaponSync};
+use crate::down::{self, DownInput, DownState, DownStep, Partner, ReviveWatch};
+use crate::economy::{GrantQueue, GrantStep, PayoutWatch};
+use crate::map::{BLIP_STYLES, BLIPS_EVERY_MS, Keeper, OnKeeper, STYLES_AGAIN_MS, WaypointBlip, blip_at, plan_waypoint_blips, waypoint_styles};
+use crate::mirror::{self, GuestMirror, HitQueue, HitTrap, HostMirror, MirrorMove, Seen};
+use crate::mission::{self, CutsceneHold, HoldAction, HostView, MeView, RoleGate, Signals, Story, StoryWatch};
 use crate::native::{Args, Entity, Native, entity_of, float_of, vector_of};
 use crate::outfit::{self, OutfitStep, OutfitSync};
 use crate::protagonist::{self, DedupEvent, LocalRoleSwitch, PedWorld, RoleWatch, SecondaryDedup, StandIn, SwitchEvent, SwitchWorld};
+use crate::stance::{self, StanceTracker, pose};
 use crate::tune::TuneFile;
 use crate::vehicle::{self, Car, CarWorld, DrivePlan, Leave, LeaveTimer, LocalRide, Nearby, Ride, SeatCheck, SeatFix, Seatable};
-use crate::walk::{self, ModelFrom, Tune, Vec3, Walk};
+use crate::walk::{self, Foot, ModelFrom, StuckWatch, Tune, Vec3, Walk};
 
 const SAMPLE_EVERY_MS: f64 = 33.0;
 const SLOW_EVERY_MS: f64 = 1000.0;
@@ -48,7 +87,16 @@ const WORLD_SETTLE_MS: f64 = 2_000.0;
 /// The bridge counts as alive while its heartbeat moved within this long.
 const BRIDGE_FRESH_MS: u64 = 2000;
 const CLOCK_SLACK_S: i32 = 90;
+/// The local map waypoint is read this often (ms), and logged when it moves this far (m).
+const WAYPOINT_EVERY_MS: f64 = 500.0;
+const WAYPOINT_LOG_MOVE_M: f32 = 2.0;
+/// Stand-ins put back on the player's level are logged at most this often (ms).
+const LEVEL_LOG_MS: f64 = 5000.0;
 const WEATHER_SLACK: f32 = 0.04;
+/// A stand-in's weapon is looked at this often (ms).
+const WEAPON_EVERY_MS: f64 = 250.0;
+/// A name tag sits this high above a stand-in's feet (m).
+const NAMETAG_HEAD_M: f32 = 1.1;
 
 /// Flags of `PlayerState` (`coop_proto::flag`), repeated: the DLL does not
 /// link the protocol crate.
@@ -69,6 +117,14 @@ static DEDUP_OFF: AtomicU8 = AtomicU8::new(0);
 static EXACT_REMOTE_MODEL: AtomicU8 = AtomicU8::new(0);
 /// `LARP_COOP_AUTO_ROLE_SWITCH=0`: 1.
 static AUTO_ROLE_SWITCH_OFF: AtomicU8 = AtomicU8::new(0);
+/// `LARP_COOP_COMBAT=0`: 1.
+static COMBAT_OFF: AtomicU8 = AtomicU8::new(0);
+/// `LARP_COOP_DOWN_STATE=0`: 1.
+static DOWN_OFF: AtomicU8 = AtomicU8::new(0);
+/// `LARP_COOP_COMBAT_MIRROR=0`: 1.
+static COMBAT_MIRROR_OFF: AtomicU8 = AtomicU8::new(0);
+/// `LARP_COOP_SHARE_CASH=0`: 1.
+static SHARE_CASH_OFF: AtomicU8 = AtomicU8::new(0);
 static STAND_INS: AtomicU32 = AtomicU32::new(0);
 /// Where the tuning file is (set by the worker).
 pub static TUNE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -96,6 +152,34 @@ pub fn set_auto_role_switch_off(off: bool) {
     AUTO_ROLE_SWITCH_OFF.store(u8::from(off), Ordering::Relaxed);
 }
 
+pub fn set_combat_off(off: bool) {
+    COMBAT_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+pub fn set_down_off(off: bool) {
+    DOWN_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+pub fn set_combat_mirror_off(off: bool) {
+    COMBAT_MIRROR_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+pub fn set_share_cash_off(off: bool) {
+    SHARE_CASH_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+fn combat_on() -> bool {
+    COMBAT_OFF.load(Ordering::Relaxed) == 0
+}
+
+fn combat_mirror_on() -> bool {
+    COMBAT_MIRROR_OFF.load(Ordering::Relaxed) == 0
+}
+
+fn share_cash_on() -> bool {
+    SHARE_CASH_OFF.load(Ordering::Relaxed) == 0
+}
+
 fn spawn_forced() -> Option<bool> {
     match SPAWN_FORCED.load(Ordering::Relaxed) {
         1 => Some(true),
@@ -113,6 +197,11 @@ pub fn stand_ins() -> u32 {
 unsafe fn asks(n: Native, e: Entity) -> bool {
     // SAFETY: as the caller's.
     unsafe { call(n, Args::new().entity(e)) }.is_some_and(|r| r[0] as u8 != 0)
+}
+
+unsafe fn asks0(n: Native) -> bool {
+    // SAFETY: as the caller's.
+    unsafe { call(n, Args::new()) }.is_some_and(|r| r[0] as u8 != 0)
 }
 
 unsafe fn exists(e: Entity) -> bool {
@@ -168,6 +257,42 @@ unsafe fn keep(e: Entity) {
         call(Native::SetEntityAsMissionEntity, Args::new().entity(e).flag(true).flag(true));
         call(Native::SetEntityInvincible, Args::new().entity(e).flag(true));
     }
+}
+
+/// `SET_ENTITY_HEALTH(entity, health, attacker, false, false)`: 7 cells.
+unsafe fn set_health_by(e: Entity, health: i32, attacker: Entity) {
+    // SAFETY: as the caller's.
+    unsafe { call(Native::SetEntityHealth, Args::new().entity(e).int(health).entity(attacker).flag(false).int(0)) };
+}
+
+/// `SET_ENTITY_HEALTH(entity, health, no attacker, false, false)`: 7 cells.
+unsafe fn set_health(e: Entity, health: i32) {
+    // SAFETY: as the caller's.
+    unsafe { set_health_by(e, health, [0, 0]) };
+}
+
+/// Maximum health of a person (0 if unknown).
+unsafe fn ped_max_health(e: Entity) -> i32 {
+    // SAFETY: as the caller's.
+    unsafe {
+        call(Native::GetPedMaxHealth, Args::new().entity(e))
+            .map(|r| r[0] as i32)
+            .filter(|m| *m > 0)
+            .or_else(|| call(Native::GetEntityMaxHealth, Args::new().entity(e)).map(|r| r[0] as i32))
+            .unwrap_or(0)
+    }
+}
+
+/// Whether `weapon` is a gun the title knows (never empty hands).
+unsafe fn is_gun(weapon: u32) -> bool {
+    // SAFETY: as the caller's; the command takes the hash alone.
+    weapon != 0 && weapon != combat::UNARMED && unsafe { call(Native::IsWeaponAGun, Args::new().cell(u64::from(weapon))) }.is_some_and(|r| r[0] as u8 != 0)
+}
+
+/// The weapon in `e`'s hands (0 none or unknown).
+unsafe fn held_weapon(e: Entity) -> u32 {
+    // SAFETY: as the caller's.
+    unsafe { call(Native::GetPedCurrentHeldWeapon, Args::new().entity(e)) }.map_or(0, |r| r[0] as u32)
 }
 
 unsafe fn unseat(id: Entity) {
@@ -371,6 +496,17 @@ struct Avatar {
     stage: Stage,
     walk: Option<Walk>,
     told_ms: f64,
+    /// It has its one stand-still order (left to its idle animations).
+    standing: bool,
+    /// Walking into something only this game has.
+    stuck: StuckWatch,
+    /// The remote player's moves (jumps) and the level checks after them.
+    stance: StanceTracker,
+    /// The first copied jump was logged.
+    jump_said: bool,
+    /// When a level fix was last logged, and how many since.
+    level_said_ms: f64,
+    level_fixes: u32,
     car: Car,
     /// The vehicle the stand-in sits in (its own, or someone else's).
     seated_in: Option<Entity>,
@@ -396,6 +532,21 @@ struct Avatar {
     plan_said: Option<u8>,
     /// Whether overlapping vehicles were already made not to collide (logged once).
     overlap_said: bool,
+    /// Its weapon, kept like the remote player's, when last looked at, and what it holds.
+    weapons: WeaponSync,
+    weapon_ms: f64,
+    held: u32,
+    /// The weapon whose arrival, and the weapon whose refusal, were last logged.
+    weapon_said: u32,
+    refused_said: u32,
+    /// The remote player's shots, shown one by one.
+    gunfire: GunfirePacer,
+    shot_said: bool,
+    /// Its aim order (while the remote player aims), and when it was given.
+    aim: Option<AimOrder>,
+    aim_ms: f64,
+    aim_said: bool,
+    climb_said: bool,
 }
 
 /// What every stand-in needs to know of this tick.
@@ -409,6 +560,8 @@ struct Ctx<'a> {
     seats: &'a [Seatable],
     local_last_vehicle: u64,
     can_vehicles: bool,
+    /// Weapons, aiming and gunfire are mirrored.
+    combat: bool,
 }
 
 impl Avatar {
@@ -423,6 +576,12 @@ impl Avatar {
             stage: Stage::None,
             walk: None,
             told_ms: f64::MIN,
+            standing: false,
+            stuck: StuckWatch::default(),
+            stance: StanceTracker::default(),
+            jump_said: false,
+            level_said_ms: f64::MIN,
+            level_fixes: 0,
             car: Car::None,
             seated_in: None,
             was_dead: false,
@@ -436,7 +595,26 @@ impl Avatar {
             local_vehicle: None,
             plan_said: None,
             overlap_said: false,
+            weapons: WeaponSync::default(),
+            weapon_ms: f64::MIN,
+            held: 0,
+            weapon_said: 0,
+            refused_said: 0,
+            gunfire: GunfirePacer::default(),
+            shot_said: false,
+            aim: None,
+            aim_ms: f64::MIN,
+            aim_said: false,
+            climb_said: false,
         }
+    }
+
+    /// Whatever it was told on foot is over (it was seated, put, made anew).
+    fn forget_orders(&mut self) {
+        self.walk = None;
+        self.standing = false;
+        self.aim = None;
+        self.stuck.reset();
     }
 
     fn here(&self) -> Option<Entity> {
@@ -465,7 +643,8 @@ impl Avatar {
         }
         self.let_car_go();
         self.stage = Stage::None;
-        self.walk = None;
+        self.forget_orders();
+        self.stance.reset();
         self.seated_in = None;
         self.was_dead = false;
         self.car_fail_said = false;
@@ -474,6 +653,10 @@ impl Avatar {
         self.leave.cancel();
         self.seat_check.clear();
         self.plan_said = None;
+        self.weapons.reset();
+        self.weapon_ms = f64::MIN;
+        self.held = 0;
+        self.gunfire = GunfirePacer::default();
     }
 
     /// Its own vehicle goes; if the local player sits in it, it stays theirs.
@@ -557,7 +740,8 @@ impl Avatar {
                                     vis
                                 );
                                 self.stage = Stage::Here { ped, id };
-                                self.walk = None;
+                                self.forget_orders();
+                                self.stance.reset();
                                 self.seated_in = None;
                                 self.was_dead = false;
                                 self.last_diag_ms = now;
@@ -643,6 +827,14 @@ impl Avatar {
                         };
                         log!("{}: stand-in status vis={vis:?} in_veh={}{veh} {gap}", self.name, self.seated_in.is_some());
                     }
+                    if ctx.combat {
+                        // Weapons change hands on foot only (a seated stand-in keeps what it has);
+                        // shots are shown wherever they are fired from.
+                        if state.flags & flag::IN_VEHICLE == 0 {
+                            self.arm(id, state, now);
+                        }
+                        self.fire(id, state, now);
+                    }
                     match vehicle::plan_ride(state, ctx.can_vehicles, ctx.local_last_vehicle) {
                         Ride::OnFoot => {
                             let has_car = matches!(self.car, Car::Here { .. } | Car::Loading { .. } | Car::Asked { .. });
@@ -661,7 +853,7 @@ impl Avatar {
                                 Leave::Wait | Leave::Nothing => {}
                             }
                             self.plan_said = None;
-                            self.on_foot(id, state, now, tune);
+                            self.on_foot(id, state, now, tune, ctx.combat);
                         }
                         Ride::Drive { model } => {
                             self.leave.cancel();
@@ -691,24 +883,108 @@ impl Avatar {
                 unseat(id);
                 place(id, at, h);
             }
-            self.walk = None;
+            self.forget_orders();
+            self.stance.reset();
         }
     }
 
-    unsafe fn on_foot(&mut self, id: Entity, state: &PlayerSnapshot, now: f64, tune: &Tune) {
-        // SAFETY (whole body): as `update`.
+    unsafe fn on_foot(&mut self, id: Entity, state: &PlayerSnapshot, now: f64, tune: &Tune, combat: bool) {
+        // SAFETY (whole body): as `update`. TASK_JUMP (entity), TASK_CLIMB
+        // (entity), TASK_DUCK (entity, ms), TASK_STAND_STILL (entity, ms) and
+        // SET_PED_DESIRED_HEADING (entity, radians) as their handlers read them
+        // in build 1.0.2.1.
         unsafe {
             self.get_out(id, state.position, state.heading);
             let (Some(here), Some(facing)) = (coords(id), heading(id)) else { return };
             if walk::far(here, state.position) > tune.warp_m {
                 place(id, state.position, state.heading);
-                self.walk = None;
+                self.forget_orders();
+                self.stance.reset();
                 return;
             }
-            let Some(next) = walk::walk_for(state, here, facing, tune) else { return };
+            // Their moves: a jump, climb or vault is copied as it starts; walking
+            // waits while it plays, and while they crouch standing still or are down.
+            let still = state.velocity[0].hypot(state.velocity[1]) < walk::STAND_SPEED;
+            let step = self.stance.update_posed(state.flags, state.pose_flags, stance::near(here, state.position), still, now);
+            if step.jump {
+                call(Native::TaskJump, Args::new().entity(id));
+                self.forget_orders();
+                if !self.jump_said {
+                    self.jump_said = true;
+                    log!("{}: jumps as the remote player jumps (walking held {} ms)", self.name, stance::JUMP_MS as u64);
+                }
+            }
+            if step.climb {
+                call(Native::TaskClimb, Args::new().entity(id));
+                self.forget_orders();
+                if !self.climb_said {
+                    self.climb_said = true;
+                    log!("{}: climbs as the remote player climbs or vaults (walking held {} ms)", self.name, stance::CLIMB_MS as u64);
+                }
+            }
+            if step.duck {
+                call(Native::TaskDuck, Args::new().entity(id).int(stance::DUCK_MS));
+                self.walk = None;
+                self.standing = false;
+                self.aim = None;
+            }
+            if step.check_level && stance::off_level(here, state.position) {
+                place(id, state.position, state.heading);
+                self.forget_orders();
+                self.level_fixes += 1;
+                if now - self.level_said_ms >= LEVEL_LOG_MS {
+                    log!(
+                        "{}: left on another level after a move ({:+.1} m): put beside the remote player ({} time(s) since the last line)",
+                        self.name,
+                        here[2] - state.position[2],
+                        self.level_fixes
+                    );
+                    self.level_said_ms = now;
+                    self.level_fixes = 0;
+                }
+                return;
+            }
+            if step.hold {
+                self.stuck.reset();
+                return;
+            }
+            // Aiming with them: the aim order walks it too.
+            if combat && self.aiming(id, state, here, now) {
+                self.stuck.reset();
+                return;
+            }
+            // Walking into something only this game has: put where it should be.
+            if self.stuck.step(here, state.position, self.walk.is_some(), now) {
+                place(id, state.position, state.heading);
+                self.forget_orders();
+                if let Some(n) = self.stuck.log_due(now) {
+                    log!(
+                        "{}: stuck {:.1} m short of the remote player (a door or something only in this game?): put there ({n} time(s) since the last line)",
+                        self.name,
+                        walk::far(here, state.position)
+                    );
+                }
+                return;
+            }
+            let (next, turning) = match walk::foot_plan(state, here, facing, self.standing, tune) {
+                Foot::Nothing => return,
+                Foot::StandStill => {
+                    // Once: then left to the title's own idle animations.
+                    call(Native::TaskStandStill, Args::new().entity(id).int(-1));
+                    self.walk = None;
+                    self.standing = true;
+                    self.told_ms = now;
+                    return;
+                }
+                Foot::Walk(w) => (w, false),
+                Foot::Turn(w) => (w, true),
+            };
             let soon = now - self.told_ms < f64::from(tune.every_ms);
             if (soon && !walk::changes_kind(self.walk.as_ref(), &next)) || !walk::worth_telling(self.walk.as_ref(), &next, tune) {
                 return;
+            }
+            if turning {
+                call(Native::SetPedDesiredHeading, Args::new().entity(id).float(next.heading));
             }
             let mut args = Args::new().entity(id);
             for cell in walk::walk_cells(&next) {
@@ -716,7 +992,132 @@ impl Avatar {
             }
             call(Native::TaskGoStraightToCoord, args);
             self.walk = Some(next);
+            self.standing = false;
             self.told_ms = now;
+        }
+    }
+
+    /// Keeps the stand-in's weapon like the remote player's: given through the
+    /// title's own transaction (the basic loadout collection when refused),
+    /// then put in its hands, every step checked against the title.
+    unsafe fn arm(&mut self, id: Entity, state: &PlayerSnapshot, now: f64) {
+        if now - self.weapon_ms < WEAPON_EVERY_MS {
+            return;
+        }
+        self.weapon_ms = now;
+        let want = state.weapon;
+        // SAFETY (whole body): as `update`. IS_WEAPON_VALID (hash), HAS_PED_GOT_WEAPON
+        // (entity, hash, int, bool), SET_CURRENT_PED_WEAPON (entity, hash, bool, int,
+        // bool, bool, int), SET_PED_INFINITE_AMMO_CLIP (entity, bool) and
+        // _GIVE_WEAPON_COLLECTION_TO_PED (entity, hash, hash) as their handlers read
+        // them in build 1.0.2.1.
+        unsafe {
+            self.held = held_weapon(id);
+            let valid = want != 0
+                && want != combat::UNARMED
+                && call(Native::IsWeaponValid, Args::new().cell(u64::from(want))).is_some_and(|r| r[0] as u8 != 0);
+            let has = valid && call(Native::HasPedGotWeapon, Args::new().entity(id).cell(u64::from(want)).int(0).flag(false)).is_some_and(|r| r[0] as u8 != 0);
+            let mut step = self.weapons.step(want, valid, has, self.held, now);
+            if let WeaponStep::Submit(w) = step {
+                let tx = rt::submit_weapon(id, w);
+                if tx != WeaponTx::Submitted {
+                    log!("{}: weapon {w:#x} not given by the title's transaction ({tx:?}): basic loadout collection instead", self.name);
+                }
+                step = self.weapons.submitted(tx == WeaponTx::Submitted, now);
+            }
+            let equip = |w: u32| {
+                call(Native::SetCurrentPedWeapon, Args::new().entity(id).cell(u64::from(w)).flag(true).int(0).flag(false).flag(false).int(0));
+            };
+            match step {
+                WeaponStep::Collection => {
+                    call(Native::GiveWeaponCollectionToPed, Args::new().entity(id).cell(u64::from(combat::LOADOUT_COLLECTION)).cell(u64::from(combat::LOADOUT)));
+                }
+                WeaponStep::Equip(w) => {
+                    equip(w);
+                    call(Native::SetPedInfiniteAmmoClip, Args::new().entity(id).flag(true));
+                }
+                WeaponStep::Holster => equip(combat::UNARMED),
+                WeaponStep::Nothing | WeaponStep::Submit(_) => {}
+            }
+            if let Some(w) = self.weapons.equipped()
+                && w != self.weapon_said
+            {
+                self.weapon_said = w;
+                log!("{}: holds the remote player's weapon {w:#x}", self.name);
+            }
+            if self.weapons.is_refused(want) && want != self.refused_said {
+                self.refused_said = want;
+                log!("{}: weapon {want:#x} could not be given or equipped; asked again in {} s (shots are still shown)", self.name, combat::REFUSED_MS as u64 / 1000);
+            }
+        }
+    }
+
+    /// Shows the remote player's new shots as the title's own bullets at zero
+    /// damage, paced, from the stand-in's weapon to where they aim (or ahead).
+    unsafe fn fire(&mut self, id: Entity, state: &PlayerSnapshot, now: f64) {
+        self.gunfire.observe(state.shots);
+        if self.gunfire.pending() == 0 {
+            return;
+        }
+        // SAFETY (whole body): as `update`. GET_CURRENT_PED_WEAPON_ENTITY_INDEX
+        // (entity, int) and SHOOT_SINGLE_BULLET_BETWEEN_COORDS (12 cells) as
+        // their handlers read them in build 1.0.2.1.
+        unsafe {
+            let weapon = if is_gun(self.held) {
+                self.held
+            } else if is_gun(state.weapon) {
+                state.weapon
+            } else {
+                self.gunfire.clear();
+                return;
+            };
+            if !self.gunfire.tick(now) {
+                return;
+            }
+            let muzzle = call(Native::GetCurrentPedWeaponEntityIndex, Args::new().entity(id).int(0)).and_then(entity_of).and_then(|w| coords(w));
+            let Some(from) = muzzle.or_else(|| coords(id).map(combat::muzzle_fallback)) else { return };
+            let to = if state.pose_flags & pose::AIMING != 0 { state.aim_at } else { combat::hip_fire_target(state.position, state.heading) };
+            call(Native::ShootSingleBulletBetweenCoords, combat::shot_args(from, to, weapon, id));
+            if !self.shot_said {
+                self.shot_said = true;
+                log!(
+                    "{}: shows the remote player's shots as zero-damage bullets (weapon {weapon:#x}, from the {})",
+                    self.name,
+                    if muzzle.is_some() { "weapon" } else { "stand-in" }
+                );
+            }
+        }
+    }
+
+    /// While the remote player aims a gun the stand-in holds: aim with them
+    /// (and walk with them); whether it aims.
+    unsafe fn aiming(&mut self, id: Entity, state: &PlayerSnapshot, here: Vec3, now: f64) -> bool {
+        // SAFETY (whole body): as `update`. TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD
+        // (13 cells) as its handler reads it in build 1.0.2.1.
+        unsafe {
+            let wants = state.pose_flags & pose::AIMING != 0 && is_gun(state.weapon) && is_gun(self.held);
+            let order = if wants { combat::aim_order(state.position, state.velocity, state.aim_at, here) } else { None };
+            let Some(order) = order else {
+                if self.aim.take().is_some() {
+                    // Walking orders at once: the next one ends the aim.
+                    self.walk = None;
+                    self.standing = false;
+                    self.told_ms = f64::MIN;
+                }
+                return false;
+            };
+            if combat::aim_retask(self.aim.as_ref(), &order, now - self.aim_ms) {
+                call(Native::TaskGoToCoordWhileAimingAtCoord, combat::aim_args(id, &order));
+                self.aim = Some(order);
+                self.aim_ms = now;
+                self.walk = None;
+                self.standing = false;
+                if !self.aim_said {
+                    self.aim_said = true;
+                    log!("{}: aims with the remote player (weapon {:#x})", self.name, self.held);
+                }
+            }
+            true
         }
     }
 
@@ -804,7 +1205,24 @@ impl Avatar {
                     (Some(a), Some(b)) => Some(walk::far(a, b)),
                     _ => None,
                 };
-                match vehicle::seat_fix(occupant, id, protected, apart) {
+                // IS_VEHICLE_SEAT_FREE (vehicle, seat) as its handler reads it in build 1.0.2.1.
+                let free = if occupant.is_none() {
+                    call(Native::IsVehicleSeatFree, Args::new().entity(vid).int(i32::from(seat))).map(|r| r[0] as u8 != 0)
+                } else {
+                    None
+                };
+                let mut fix = vehicle::seat_fix(occupant, id, protected, apart, free);
+                if fix == SeatFix::Wait {
+                    if self.seat_check.wait_more() {
+                        break false;
+                    }
+                    log!("{}: seat {seat} stayed taken with nobody in it for {} checks: seated anyway", self.name, vehicle::SEAT_WAIT_CHECKS);
+                    fix = SeatFix::Reseat { evict: false, teleport: apart.is_none_or(|d| d > vehicle::SEAT_TELEPORT_M) };
+                } else {
+                    self.seat_check.settled();
+                }
+                match fix {
+                    SeatFix::Wait => break false,
                     SeatFix::Fine => break true,
                     SeatFix::Blocked => match vehicle::next_seat(seat) {
                         Some(next) => seat = next,
@@ -840,24 +1258,31 @@ impl Avatar {
         };
         self.seated_in = Some(vid);
         self.seat = seat;
-        self.walk = None;
+        self.forget_orders();
         self.seat_check.ok = Some(ok);
         ok
     }
 
-    /// Moves vehicle `vid` the way the remote driver's moves.
-    unsafe fn steer_vehicle(&mut self, vid: Entity, want: &VehicleSnapshot, tune: &Tune) {
-        // SAFETY (whole body): as `update`.
+    /// Moves vehicle `vid` the way the remote driver's moves; `local_inside`:
+    /// the local player rides in it (glided much longer before a warp).
+    unsafe fn steer_vehicle(&mut self, vid: Entity, want: &VehicleSnapshot, tune: &Tune, local_inside: bool) {
+        // SAFETY (whole body): as `update`. IS_ENTITY_IN_AIR (entity) and
+        // GET_ENTITY_ROTATION (entity, order; radians) as their handlers read
+        // them in build 1.0.2.1.
         unsafe {
             let Some(here) = coords(vid) else { return };
-            if vehicle::needs_warp(want.position, here, tune) {
+            if vehicle::needs_warp(want.position, here, tune, local_inside) {
                 place(vid, want.position, want.rotation[2]);
                 call(Native::SetEntityRotation, Args::new().entity(vid).vector(want.rotation).int(2).flag(true));
                 call(Native::SetEntityVelocity, Args::new().entity(vid).vector(want.velocity));
                 return;
             }
-            call(Native::SetEntityRotation, Args::new().entity(vid).vector(want.rotation).int(2).flag(true));
-            call(Native::SetEntityVelocity, Args::new().entity(vid).vector(vehicle::steer(want.position, want.velocity, here, tune)));
+            let current = velocity_of(vid).unwrap_or([0.0, 0.0, f32::NAN]);
+            let on_ground = !asks(Native::IsEntityInAir, vid);
+            let rotation = call(Native::GetEntityRotation, Args::new().entity(vid).int(2)).map_or([f32::NAN; 3], vector_of);
+            call(Native::SetEntityRotation, Args::new().entity(vid).vector(vehicle::blend_rotation(rotation, want.rotation)).int(2).flag(true));
+            let v = vehicle::steer(want.position, want.velocity, here, current, on_ground, tune);
+            call(Native::SetEntityVelocity, Args::new().entity(vid).vector(v));
         }
     }
 
@@ -906,7 +1331,7 @@ impl Avatar {
                     }
                     self.ensure_seated(id, vid, seat, now, ctx.protected);
                     if steer && self.seat == -1 {
-                        self.steer_vehicle(vid, want, tune);
+                        self.steer_vehicle(vid, want, tune, true);
                     }
                     return;
                 }
@@ -915,6 +1340,10 @@ impl Avatar {
                     if self.seated_in.is_some() && self.seated_in != Some(vid) {
                         self.get_out(id, want.position, state.heading);
                     }
+                    if self.car.here().is_some() && self.car.here() == self.local_vehicle {
+                        // Never destroyed with the local player inside: theirs now.
+                        self.let_car_go();
+                    }
                     self.car.adopt(&mut Live, model, record, vid);
                 }
                 DrivePlan::Own => {}
@@ -922,6 +1351,11 @@ impl Avatar {
             // Sitting in someone else's vehicle: out first.
             if self.seated_in.is_some() && self.seated_in != self.car.here() {
                 self.get_out(id, want.position, state.heading);
+            }
+            // Another model now, while the local player rides in the old one:
+            // that one is left to them, never destroyed under them.
+            if self.car.model().is_some_and(|m| m != model) && self.car.here().is_some() && self.car.here() == self.local_vehicle {
+                self.let_car_go();
             }
             let before = self.car.model();
             let Some(vid) = self.car.step(&mut Live, model, want.position, want.rotation[2], now) else {
@@ -965,7 +1399,8 @@ impl Avatar {
                 }
             }
             if self.seat == -1 {
-                self.steer_vehicle(vid, want, tune);
+                let local_inside = ctx.local_ride.is_some_and(|l| l.id == vid);
+                self.steer_vehicle(vid, want, tune, local_inside);
             }
         }
     }
@@ -985,7 +1420,7 @@ impl Avatar {
                             }
                             self.let_car_go();
                         }
-                        self.walk = None;
+                        self.forget_orders();
                     }
                     let ok = self.ensure_seated(id, host.id, seat, now, ctx.protected);
                     if first {
@@ -1012,6 +1447,11 @@ struct OnMap {
     tried_ms: f64,
     blips: Vec<(u8, i32)>,
     moved_ms: f64,
+    /// The remote players' waypoints: style, when styles were last tried,
+    /// and (player, blip, place) of each blip made.
+    waypoint_style: Option<u32>,
+    waypoint_tried_ms: f64,
+    waypoints: Vec<(u8, i32, Vec3)>,
 }
 
 unsafe fn remove_blip(blip: i32) {
@@ -1059,9 +1499,83 @@ unsafe fn add_blip(map: &mut OnMap, at: Vec3, now: f64) -> Option<i32> {
     }
 }
 
-/// Keeps a blip where each remote player is; with `wanted` off or no slots, takes them away.
+/// A blip for a remote player's waypoint, in a style of its own.
+unsafe fn add_waypoint_blip(map: &mut OnMap, at: Vec3, now: f64) -> Option<i32> {
+    // SAFETY (whole body): commands of the title on its script thread.
+    unsafe {
+        let make = |style: u32| -> Option<i32> {
+            let blip = call(Native::BlipAddForCoords, Args::new().cell(u64::from(style)).vector(at))?[0] as i32;
+            if blip == 0 {
+                return None;
+            }
+            if blip_exists(blip) {
+                Some(blip)
+            } else {
+                remove_blip(blip);
+                None
+            }
+        };
+        if let Some(style) = map.waypoint_style {
+            return make(style);
+        }
+        if now - map.waypoint_tried_ms < STYLES_AGAIN_MS {
+            return None;
+        }
+        for (name, style) in waypoint_styles(map.style) {
+            if let Some(blip) = make(style) {
+                log!("remote players' map waypoints shown with blip style {name}");
+                map.waypoint_style = Some(style);
+                return Some(blip);
+            }
+        }
+        map.waypoint_tried_ms = now;
+        log!("no waypoint blip style this build has was found: remote waypoints not shown");
+        None
+    }
+}
+
+/// Keeps one blip per remote player's map waypoint (`wanted`: shown at all).
+/// Only blips made here are touched, never the local player's own waypoint.
+unsafe fn show_waypoints(map: &mut OnMap, slots: &[RemoteSlot], wanted: bool, now: f64) {
+    // SAFETY (whole body): commands of the title on its script thread, on the keeper.
+    unsafe {
+        // Blips the title took away are made again.
+        map.waypoints.retain(|(player, blip, _)| {
+            let there = blip_exists(*blip);
+            if !there {
+                log!("waypoint blip of remote player {player} was removed by the game; made again");
+            }
+            there
+        });
+        let want: Vec<(u8, Vec3)> = if wanted { slots.iter().filter_map(|s| s.waypoint.get().map(|at| (s.player_id, at))).collect() } else { Vec::new() };
+        let have: Vec<(u8, Vec3)> = map.waypoints.iter().map(|(player, _, at)| (*player, *at)).collect();
+        for step in plan_waypoint_blips(&have, &want) {
+            match step {
+                WaypointBlip::Add { player, at } => {
+                    if let Some(blip) = add_waypoint_blip(map, at, now) {
+                        let name = slots.iter().find(|s| s.player_id == player).map_or_else(String::new, |s| get_str(&s.name));
+                        log!("{name}: map waypoint shown at {at:.0?}");
+                        map.waypoints.push((player, blip, at));
+                    }
+                }
+                WaypointBlip::Move { index, at } => {
+                    call(Native::SetBlipCoords, Args::new().int(map.waypoints[index].1).vector(at));
+                    map.waypoints[index].2 = at;
+                }
+                WaypointBlip::Remove { index } => {
+                    let (player, blip, _) = map.waypoints.remove(index);
+                    remove_blip(blip);
+                    log!("map waypoint of remote player {player} removed ({})", if wanted { "cleared or gone" } else { "blips off or bridge gone" });
+                }
+            }
+        }
+    }
+}
+
+/// Keeps a blip where each remote player is (and one where each one's
+/// waypoint is); with `wanted` off or no slots, takes them away.
 unsafe fn show_on_map(map: &mut OnMap, slots: &[RemoteSlot], wanted: bool, now: f64) {
-    if !wanted && map.blips.is_empty() {
+    if !wanted && map.blips.is_empty() && map.waypoints.is_empty() {
         return;
     }
     // SAFETY (whole body): commands of the title on its script thread.
@@ -1069,7 +1583,10 @@ unsafe fn show_on_map(map: &mut OnMap, slots: &[RemoteSlot], wanted: bool, now: 
         let Some(script) = rt::script_now() else { return };
         match map.keeper.ride(script, now) {
             OnKeeper::No => return,
-            OnKeeper::Yes { fresh: true } => map.blips.clear(),
+            OnKeeper::Yes { fresh: true } => {
+                map.blips.clear();
+                map.waypoints.clear();
+            }
             OnKeeper::Yes { fresh: false } => {}
         }
         let shown = |player: u8| wanted && slots.iter().any(|s| s.player_id == player);
@@ -1079,10 +1596,15 @@ unsafe fn show_on_map(map: &mut OnMap, slots: &[RemoteSlot], wanted: bool, now: 
             }
         }
         map.blips.retain(|(player, _)| shown(*player));
-        if !wanted || now - map.moved_ms < BLIPS_EVERY_MS {
+        if !wanted {
+            show_waypoints(map, slots, false, now);
+            return;
+        }
+        if now - map.moved_ms < BLIPS_EVERY_MS {
             return;
         }
         map.moved_ms = now;
+        show_waypoints(map, slots, true, now);
         for slot in slots {
             let at = blip_at(&slot.state);
             let known = map.blips.iter().position(|(p, _)| *p == slot.player_id);
@@ -1103,6 +1625,499 @@ unsafe fn show_on_map(map: &mut OnMap, slots: &[RemoteSlot], wanted: bool, now: 
                 }
             }
         }
+    }
+}
+
+// ---- combat mirror (guest) ----
+
+#[derive(Debug)]
+enum MirrorStage {
+    Loading { number: u32, since: f64 },
+    Here { ped: usize, id: Entity },
+    Failed { until: f64 },
+}
+
+struct MirroredPed {
+    npc_id: u16,
+    model: u64,
+    hold: ModelHold,
+    stage: MirrorStage,
+    trap: HitTrap,
+    dead_here_since: Option<f64>,
+    was_dead: bool,
+    told_ms: f64,
+    standing: bool,
+    shot_ms: f64,
+    weapons: WeaponSync,
+    weapon_ms: f64,
+    held: u32,
+    aim_ms: f64,
+}
+
+impl MirroredPed {
+    unsafe fn start(npc: &MirrorNpcSnapshot, now: f64) -> MirroredPed {
+        let mut m = MirroredPed {
+            npc_id: npc.id,
+            model: npc.model,
+            hold: ModelHold::default(),
+            stage: MirrorStage::Failed { until: now + RETRY_MS },
+            trap: HitTrap::new(200),
+            dead_here_since: None,
+            was_dead: false,
+            told_ms: f64::MIN,
+            standing: false,
+            shot_ms: f64::MIN,
+            weapons: WeaponSync::default(),
+            weapon_ms: f64::MIN,
+            held: 0,
+            aim_ms: f64::MIN,
+        };
+        // SAFETY: commands and engine lookups on the script thread.
+        unsafe {
+            if !rt::can_people() || !asks_model(Native::IsModelValid, npc.model) {
+                return m;
+            }
+            let Some(number) = rt::model_number(npc.model) else { return m };
+            m.hold = ModelHold::ask(npc.model);
+            m.stage = MirrorStage::Loading { number, since: now };
+        }
+        m
+    }
+
+    unsafe fn remove(&mut self) {
+        // SAFETY: on the script thread; touched only while it is there.
+        unsafe {
+            if let MirrorStage::Here { ped, id } = self.stage
+                && exists(id)
+            {
+                rt::destroy(ped);
+            }
+            self.hold.release();
+        }
+        self.stage = MirrorStage::Failed { until: f64::MAX };
+    }
+
+    unsafe fn arm(&mut self, id: Entity, want: u32, now: f64) {
+        if now - self.weapon_ms < WEAPON_EVERY_MS {
+            return;
+        }
+        self.weapon_ms = now;
+        // SAFETY: as `Avatar::arm`.
+        unsafe {
+            self.held = held_weapon(id);
+            let valid = want != 0
+                && want != combat::UNARMED
+                && call(Native::IsWeaponValid, Args::new().cell(u64::from(want))).is_some_and(|r| r[0] as u8 != 0);
+            let has = valid && call(Native::HasPedGotWeapon, Args::new().entity(id).cell(u64::from(want)).int(0).flag(false)).is_some_and(|r| r[0] as u8 != 0);
+            let mut step = self.weapons.step(want, valid, has, self.held, now);
+            if let WeaponStep::Submit(w) = step {
+                let tx = rt::submit_weapon(id, w);
+                step = self.weapons.submitted(tx == WeaponTx::Submitted, now);
+            }
+            let equip = |w: u32| {
+                call(Native::SetCurrentPedWeapon, Args::new().entity(id).cell(u64::from(w)).flag(true).int(0).flag(false).flag(false).int(0));
+            };
+            match step {
+                WeaponStep::Collection => {
+                    call(Native::GiveWeaponCollectionToPed, Args::new().entity(id).cell(u64::from(combat::LOADOUT_COLLECTION)).cell(u64::from(combat::LOADOUT)));
+                }
+                WeaponStep::Equip(w) => {
+                    equip(w);
+                    call(Native::SetPedInfiniteAmmoClip, Args::new().entity(id).flag(true));
+                }
+                WeaponStep::Holster => equip(combat::UNARMED),
+                WeaponStep::Nothing | WeaponStep::Submit(_) => {}
+            }
+        }
+    }
+}
+
+/// Drops every guest mirror ped cleanly.
+unsafe fn clear_mirrors(mirrors: &mut Vec<MirroredPed>) {
+    // SAFETY: on the script thread.
+    unsafe {
+        for m in mirrors.iter_mut() {
+            m.remove();
+        }
+    }
+    mirrors.clear();
+}
+
+/// Host: collects nearby combat/mission people and applies incoming guest hits.
+unsafe fn step_host_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, slots: &[RemoteSlot], world_settled: bool, now: f64) {
+    let active = world_settled
+        && combat_mirror_on()
+        && b.is_some_and(|b| b.is_host != 0 && b.flags & ipc_flags::COMBAT_MIRROR != 0)
+        && !slots.is_empty();
+    if !active {
+        if g.host_mirror.clear(now) {
+            g.mirror_out = [MirrorNpcSnapshot::default(); MAX_MIRROR_NPCS];
+            g.mirror_out_count = 0;
+            g.mirror_out_seq = g.host_mirror.seq();
+            if g.mirror_host_said > 0 {
+                g.mirror_host_said = 0;
+                log!("combat mirror (host): cleared shared people");
+            }
+        }
+        if b.is_none() {
+            g.host_hits_seen = None;
+        }
+        return;
+    }
+    // SAFETY (whole body): commands and pool reads on the script thread.
+    unsafe {
+        if let Some(b) = b {
+            if g.host_hits_seen.is_none() {
+                g.host_hits_seen = Some(b.npc_hit_seq);
+            }
+            for (_n, slot_idx) in new_hits(g.host_hits_seen, b.npc_hit_seq) {
+                let hit = b.npc_hits[slot_idx];
+                let from_player = b.npc_hit_from[slot_idx];
+                let Some(real_id) = g.host_mirror.entity_of(hit.npc_id) else { continue };
+                if !exists(real_id) || asks(Native::IsEntityDead, real_id) {
+                    continue;
+                }
+                let cur_hp = call(Native::GetEntityHealth, Args::new().entity(real_id)).map_or(0, |r| r[0] as i32);
+                let next_hp = mirror::damaged_health(cur_hp, hit.damage);
+                let attacker = g.avatars.iter().find(|a| a.player == from_player).and_then(Avatar::here).unwrap_or([0, 0]);
+                set_health_by(real_id, next_hp, attacker);
+                if !g.host_hit_said || next_hp == 0 {
+                    g.host_hit_said = true;
+                    log!(
+                        "combat mirror (host): applied player {from_player}'s hit on npc #{} (-{} hp -> {})",
+                        hit.npc_id,
+                        hit.damage,
+                        next_hp
+                    );
+                }
+            }
+            g.host_hits_seen = Some(b.npc_hit_seq);
+        }
+
+        if !g.host_mirror.due(now) {
+            return;
+        }
+        let Some(me_pos) = g.local.map(|l| l.position) else { return };
+        let mut skip: Vec<Entity> = Vec::with_capacity(g.avatars.len() + 3);
+        skip.push(me);
+        if let Some(sec) = rt::secondary_ped() {
+            skip.push(sec);
+        }
+        if let Some(orig) = g.role_switch.parked_orig() {
+            skip.push(orig);
+        }
+        skip.extend(g.avatars.iter().filter_map(Avatar::here));
+
+        let mut records: Vec<(u16, u16, usize)> = Vec::with_capacity(128);
+        rt::each_ped_at(|slot, generation, record| records.push((slot, generation, record)));
+
+        let mut seen: Vec<Seen> = Vec::new();
+        for (slot, generation, record) in records {
+            let Some(id) = rt::script_id(record) else { continue };
+            if skip.contains(&id) || !exists(id) {
+                continue;
+            }
+            let Some(at) = coords(id) else { continue };
+            if walk::far(at, me_pos) > mirror::HOST_RANGE_M {
+                continue;
+            }
+            if !asks(Native::IsPedHuman, id) || asks(Native::IsPedAPlayer, id) {
+                continue;
+            }
+            let in_veh = call(Native::IsPedInAnyVehicle, Args::new().entity(id).flag(false).flag(false).flag(false)).is_some_and(|r| r[0] as u8 != 0);
+            if in_veh {
+                continue;
+            }
+            let in_combat = call(Native::IsPedInCombat, Args::new().entity(id).entity([0, 0])).is_some_and(|r| r[0] as u8 != 0);
+            let mission = asks(Native::IsEntityAMissionEntity, id);
+            let relationship = call(Native::GetRelationshipBetweenPeds, Args::new().entity(id).entity(me)).map_or(255, |r| r[0] as u32);
+            if !(in_combat || mission || mirror::hostile_relationship(relationship)) {
+                continue;
+            }
+            let m = {
+                let m = model(id);
+                if m != 0 { m } else { rt::model_key(record).unwrap_or(0) }
+            };
+            if m == 0 {
+                continue;
+            }
+            let dead = asks(Native::IsEntityDead, id) || asks(Native::IsPedDeadOrDying, id);
+            let hp = call(Native::GetEntityHealth, Args::new().entity(id)).map_or(0, |r| r[0] as i32);
+            let max_hp = ped_max_health(id).max(100);
+            let w = held_weapon(id);
+            let shooting = !dead && asks(Native::IsPedShooting, id);
+            let aiming = !dead && (shooting || (in_combat && is_gun(w)));
+            seen.push(Seen {
+                key: (slot, generation),
+                entity: id,
+                model: m,
+                at,
+                heading: heading(id).unwrap_or(0.0),
+                weapon: w,
+                health_pct: if dead { 0 } else { down::health_pct(hp, max_hp) },
+                dead,
+                in_vehicle: false,
+                in_combat,
+                mission,
+                relationship,
+                shooting,
+                aiming,
+            });
+        }
+        let list = g.host_mirror.select(me_pos, &seen, now);
+        g.mirror_out = [MirrorNpcSnapshot::default(); MAX_MIRROR_NPCS];
+        for (dst, src) in g.mirror_out.iter_mut().zip(&list) {
+            *dst = *src;
+        }
+        g.mirror_out_count = list.len() as u8;
+        g.mirror_out_seq = g.host_mirror.seq();
+        if (list.is_empty()) != (g.mirror_host_said == 0) {
+            g.mirror_host_said = list.len();
+            log!("combat mirror (host): sharing {} nearby combat/mission person(s)", list.len());
+        }
+    }
+}
+
+/// Guest: mirrors the host's combat/mission people, thins ambient people while
+/// mirroring, and traps local player hits to send back to the host.
+unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, slots: &[RemoteSlot], world_settled: bool, now: f64) {
+    if let Some(b) = b.filter(|b| b.is_host == 0) {
+        let count = usize::from(b.mirror_npcs_count).min(MAX_MIRROR_NPCS);
+        g.guest_mirror.take(b.mirror_npcs_seq, &b.mirror_npcs[..count]);
+    } else {
+        g.guest_mirror.reset();
+        g.hit_queue.drop_pending();
+    }
+    let host_pos = slots.iter().find(|s| s.player_id == 0).map(|s| blip_at(&s.state));
+    let me_pos = g.local.map(|l| l.position);
+    let enabled = world_settled && combat_mirror_on() && b.is_some_and(|b| b.is_host == 0 && b.flags & ipc_flags::COMBAT_MIRROR != 0);
+    let active = mirror::guest_active(g.guest_mirror.active, enabled, host_pos, me_pos, !g.guest_mirror.npcs.is_empty());
+    if active != g.guest_mirror.active {
+        g.guest_mirror.active = active;
+        log!(
+            "combat mirror (guest): {}",
+            if active { "active near host (thinning ambient people)" } else { "inactive; clearing mirrored people" }
+        );
+    }
+    // SAFETY (whole body): commands and engine lookups on the script thread.
+    unsafe {
+        if !active {
+            if !g.mirrors.is_empty() {
+                clear_mirrors(&mut g.mirrors);
+            }
+            return;
+        }
+        // Thin ambient people while mirroring the host's fight.
+        for n in [
+            Native::SetPedDensityMultiplierThisFrame,
+            Native::SetScenarioPedDensityMultiplierThisFrame,
+            Native::SetAmbientPedDensityMultiplierThisFrame,
+        ] {
+            call(n, Args::new().float(0.0));
+        }
+
+        let existing: Vec<(u16, u64)> = g.mirrors.iter().map(|m| (m.npc_id, m.model)).collect();
+        let (remove_ids, make_idx) = mirror::plan_mirrors(&existing, &g.guest_mirror.npcs);
+        if !remove_ids.is_empty() {
+            g.mirrors.retain_mut(|m| {
+                if remove_ids.contains(&m.npc_id) {
+                    m.remove();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Some(idx) = make_idx
+            && let Some(npc) = g.guest_mirror.npcs.get(idx).copied()
+        {
+            g.mirrors.push(MirroredPed::start(&npc, now));
+        }
+
+        let local_weapon = g.local.map_or(0, |l| l.weapon);
+        let combat = combat_on();
+        let mut spawned_this_tick = false;
+        let mut drop_ids: Vec<u16> = Vec::new();
+        for m in &mut g.mirrors {
+            let Some(npc) = g.guest_mirror.npc(m.npc_id).copied() else {
+                drop_ids.push(m.npc_id);
+                continue;
+            };
+            match m.stage {
+                MirrorStage::Loading { number, since } => {
+                    if m.hold.loaded() && !spawned_this_tick {
+                        spawned_this_tick = true;
+                        match rt::make_person(number, npc.position, npc.heading, 0, 0).and_then(|(ped, _)| Some((ped, rt::script_id(ped)?))) {
+                            Some((ped, id)) => {
+                                call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
+                                rt::set_visible(id, true);
+                                call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
+                                call(Native::SetPedKeepTask, Args::new().entity(id).flag(true));
+                                let trap_hp = ped_max_health(id).max(200);
+                                set_health(id, trap_hp);
+                                call(Native::ClearEntityLastDamageEntity, Args::new().entity(id));
+                                m.trap = HitTrap::new(trap_hp);
+                                m.dead_here_since = None;
+                                m.was_dead = false;
+                                m.stage = MirrorStage::Here { ped, id };
+                            }
+                            None => {
+                                m.hold.release();
+                                m.stage = MirrorStage::Failed { until: now + RETRY_MS };
+                            }
+                        }
+                    } else if now - since > MODEL_WAIT_MS {
+                        m.hold.release();
+                        m.stage = MirrorStage::Failed { until: now + RETRY_MS };
+                    }
+                }
+                MirrorStage::Failed { until } => {
+                    if now >= until {
+                        drop_ids.push(m.npc_id);
+                    }
+                }
+                MirrorStage::Here { id, .. } => {
+                    if !exists(id) {
+                        drop_ids.push(m.npc_id);
+                        continue;
+                    }
+                    let host_dead = npc.flags & npc_flag::DEAD != 0;
+                    if host_dead {
+                        if !m.was_dead {
+                            m.was_dead = true;
+                            call(Native::SetPedCanRagdoll, Args::new().entity(id).flag(true));
+                            set_health(id, 0);
+                        }
+                        continue;
+                    }
+                    let dead_here = asks(Native::IsEntityDead, id) || asks(Native::IsPedDeadOrDying, id);
+                    // HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(entity, damager, true, true): 6 cells in build 1.0.2.1.
+                    let by_me = call(Native::HasEntityBeenDamagedByEntity, Args::new().entity(id).entity(me).flag(true).flag(true))
+                        .is_some_and(|r| r[0] as u8 != 0);
+                    let cur_hp = call(Native::GetEntityHealth, Args::new().entity(id)).map_or(m.trap.baseline, |r| r[0] as i32);
+                    if by_me {
+                        call(Native::ClearEntityLastDamageEntity, Args::new().entity(id));
+                        if let Some(dmg) = m.trap.observe(cur_hp, true, dead_here) {
+                            g.hit_queue.add(m.npc_id, dmg, local_weapon);
+                            if !g.guest_hit_said {
+                                g.guest_hit_said = true;
+                                log!("combat mirror (guest): forwarded local hit on npc #{} (-{} hp)", m.npc_id, dmg);
+                            }
+                        }
+                        if !dead_here {
+                            set_health(id, m.trap.baseline);
+                        }
+                    } else if !dead_here && cur_hp < m.trap.baseline {
+                        set_health(id, m.trap.baseline);
+                    }
+                    if dead_here {
+                        let since = *m.dead_here_since.get_or_insert(now);
+                        if now - since >= mirror::DEAD_HERE_MS {
+                            drop_ids.push(m.npc_id);
+                        }
+                        continue;
+                    }
+                    m.dead_here_since = None;
+                    if combat {
+                        m.arm(id, npc.weapon, now);
+                    }
+                    let Some(here) = coords(id) else { continue };
+                    let aim_target = if npc.flags & npc_flag::HOSTILE != 0 {
+                        me_pos
+                            .filter(|p| walk::far(here, *p) <= 60.0)
+                            .map(|p| [p[0], p[1], p[2] + 1.0])
+                            .unwrap_or_else(|| combat::hip_fire_target(npc.position, npc.heading))
+                    } else {
+                        combat::hip_fire_target(npc.position, npc.heading)
+                    };
+                    let aiming_gun = combat && (npc.flags & (npc_flag::AIMING | npc_flag::SHOOTING) != 0) && is_gun(m.held);
+                    match mirror::mirror_move(here, &npc) {
+                        MirrorMove::Warp => {
+                            place(id, npc.position, npc.heading);
+                            m.standing = false;
+                            m.told_ms = now;
+                        }
+                        MirrorMove::Go { fast } => {
+                            if now - m.told_ms >= 350.0 {
+                                if aiming_gun {
+                                    let order = AimOrder { go_to: npc.position, aim_at: aim_target, blend: if fast { 2.0 } else { 1.0 }, still: false };
+                                    call(Native::TaskGoToCoordWhileAimingAtCoord, combat::aim_args(id, &order));
+                                } else {
+                                    let w = Walk { to: npc.position, pace: if fast { 2.0 } else { 1.0 }, heading: npc.heading };
+                                    let mut args = Args::new().entity(id);
+                                    for cell in walk::walk_cells(&w) {
+                                        args = args.cell(cell);
+                                    }
+                                    call(Native::TaskGoStraightToCoord, args);
+                                }
+                                m.told_ms = now;
+                                m.standing = false;
+                            }
+                        }
+                        MirrorMove::Stand => {
+                            if aiming_gun {
+                                if now - m.aim_ms >= 400.0 {
+                                    let order = AimOrder { go_to: here, aim_at: aim_target, blend: 0.0, still: true };
+                                    call(Native::TaskGoToCoordWhileAimingAtCoord, combat::aim_args(id, &order));
+                                    m.aim_ms = now;
+                                    m.standing = false;
+                                }
+                            } else if !m.standing {
+                                call(Native::SetPedDesiredHeading, Args::new().entity(id).float(npc.heading));
+                                call(Native::TaskStandStill, Args::new().entity(id).int(-1));
+                                m.standing = true;
+                                m.told_ms = now;
+                            }
+                        }
+                    }
+                    if combat && npc.flags & npc_flag::SHOOTING != 0 && now - m.shot_ms >= mirror::SHOT_EVERY_MS {
+                        let w = if is_gun(m.held) {
+                            m.held
+                        } else if is_gun(npc.weapon) {
+                            npc.weapon
+                        } else {
+                            0
+                        };
+                        if w != 0 {
+                            let muzzle = call(Native::GetCurrentPedWeaponEntityIndex, Args::new().entity(id).int(0))
+                                .and_then(entity_of)
+                                .and_then(|e| coords(e));
+                            let from = muzzle.unwrap_or_else(|| combat::muzzle_fallback(here));
+                            call(Native::ShootSingleBulletBetweenCoords, combat::shot_args(from, aim_target, w, id));
+                            m.shot_ms = now;
+                        }
+                    }
+                }
+            }
+        }
+        if !drop_ids.is_empty() {
+            g.mirrors.retain_mut(|m| {
+                if drop_ids.contains(&m.npc_id) {
+                    m.remove();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for (seq, hit) in g.hit_queue.flush(now) {
+            g.hit_ring[hit_slot(seq)] = hit;
+            g.hit_seq = seq;
+        }
+    }
+}
+
+/// Releases the guest cutscene hold if active, restoring control unless downed.
+unsafe fn release_cutscene_hold(g: &mut Game, me: Entity, why: &str) {
+    if g.cutscene_hold.reset() {
+        // SAFETY: commands of the title on its script thread.
+        unsafe {
+            if !g.down.is_down() {
+                freeze(me, false);
+                call(Native::SetEntityInvincible, Args::new().entity(me).flag(false));
+            }
+        }
+        log!("cutscene hold: released ({why})");
     }
 }
 
@@ -1143,12 +2158,52 @@ struct Game {
     outfits_said: Vec<u64>,
     /// Last non-zero named outfit observed per character model (fallback for `dress`).
     named_outfits: Vec<(u64, u32)>,
-    /// Last active map waypoint observed for the local player.
-    last_waypoint: Option<Vec3>,
+    /// The local player's own map waypoint (read only), when last read and logged.
+    local_waypoint: Option<Vec3>,
+    waypoint_ms: f64,
+    waypoint_said: Option<Vec3>,
     /// Latest equipped layered MetaPed clothing items read from the local player.
     local_appearance: AppearanceSnapshot,
     /// Last local appearance hash logged.
     last_appearance_hash: u32,
+    /// The local player's shots, counted every tick.
+    shots: ShotCounter,
+    /// The local player's health and most health, as last read.
+    local_health: i32,
+    local_max_health: i32,
+    /// Down instead of dead, and reviving downed partners.
+    down: DownState,
+    revive: ReviveWatch,
+    /// Revives the local player gave (the counter for the bridge) and to whom.
+    revive_seq: u32,
+    revive_target: u8,
+    /// The bridge's count of revives received, as last seen (`None`: no bridge).
+    revive_seen: Option<u32>,
+    /// The remote players' name tags as this screen shows them.
+    nametags: [NameTagSnapshot; MAX_REMOTES],
+    /// The local weapon last logged.
+    weapon_said: u32,
+    /// Story mission and cutscene detection (debounced) + guest cutscene hold.
+    story: StoryWatch,
+    cutscene_hold: CutsceneHold,
+    /// Combat mirror (host selection + guest mirrored peds + hit ring).
+    host_mirror: HostMirror,
+    mirror_out: [MirrorNpcSnapshot; MAX_MIRROR_NPCS],
+    mirror_out_count: u8,
+    mirror_out_seq: u32,
+    mirror_host_said: usize,
+    host_hits_seen: Option<u32>,
+    host_hit_said: bool,
+    guest_mirror: GuestMirror,
+    mirrors: Vec<MirroredPed>,
+    hit_queue: HitQueue,
+    hit_ring: [NpcHitSnapshot; MAX_NPC_HITS],
+    hit_seq: u32,
+    guest_hit_said: bool,
+    /// Shared mission cash (host payout watch + guest grant queue + balance read).
+    payout: PayoutWatch,
+    grant_queue: GrantQueue,
+    local_cash: i64,
 }
 
 static GAME: Mutex<Option<Game>> = Mutex::new(None);
@@ -1175,7 +2230,7 @@ impl Game {
             weather_held: false,
             tune,
             said_spawn: None,
-            map: Some(OnMap { tried_ms: f64::MIN, moved_ms: f64::MIN, ..OnMap::default() }),
+            map: Some(OnMap { tried_ms: f64::MIN, moved_ms: f64::MIN, waypoint_tried_ms: f64::MIN, ..OnMap::default() }),
             beside: Beside::default(),
             dedup: SecondaryDedup::default(),
             role_switch: LocalRoleSwitch::default(),
@@ -1186,9 +2241,39 @@ impl Game {
             world_settled_said: false,
             outfits_said: Vec::new(),
             named_outfits: Vec::new(),
-            last_waypoint: None,
+            local_waypoint: None,
+            waypoint_ms: f64::MIN,
+            waypoint_said: None,
             local_appearance: AppearanceSnapshot::default(),
             last_appearance_hash: 0,
+            shots: ShotCounter::default(),
+            local_health: 0,
+            local_max_health: 0,
+            down: DownState::default(),
+            revive: ReviveWatch::default(),
+            revive_seq: 0,
+            revive_target: 0,
+            revive_seen: None,
+            nametags: [NameTagSnapshot::default(); MAX_REMOTES],
+            weapon_said: 0,
+            story: StoryWatch::default(),
+            cutscene_hold: CutsceneHold::default(),
+            host_mirror: HostMirror::default(),
+            mirror_out: [MirrorNpcSnapshot::default(); MAX_MIRROR_NPCS],
+            mirror_out_count: 0,
+            mirror_out_seq: 0,
+            mirror_host_said: 0,
+            host_hits_seen: None,
+            host_hit_said: false,
+            guest_mirror: GuestMirror::default(),
+            mirrors: Vec::new(),
+            hit_queue: HitQueue::default(),
+            hit_ring: [NpcHitSnapshot::default(); MAX_NPC_HITS],
+            hit_seq: 0,
+            guest_hit_said: false,
+            payout: PayoutWatch::default(),
+            grant_queue: GrantQueue::default(),
+            local_cash: -1,
         }
     }
 
@@ -1234,12 +2319,22 @@ unsafe fn sample(g: &mut Game, me: Entity, now: f64) -> Option<PlayerSnapshot> {
     unsafe {
         let position = coords(me)?;
         let gone = speed(&mut g.was, now, position);
+        let health = call(Native::GetEntityHealth, Args::new().entity(me)).map_or(0, |r| r[0] as i32);
+        let max_health = call(Native::GetPedMaxHealth, Args::new().entity(me))
+            .map(|r| r[0] as i32)
+            .filter(|m| *m > 0)
+            .or_else(|| call(Native::GetEntityMaxHealth, Args::new().entity(me)).map(|r| r[0] as i32))
+            .unwrap_or(0);
+        g.local_health = health;
+        g.local_max_health = max_health;
         let mut s = PlayerSnapshot {
             time_ms: (now as u32).max(1),
             position,
             velocity: velocity_of(me).unwrap_or(gone),
             heading: heading(me)?,
-            health: call(Native::GetEntityHealth, Args::new().entity(me)).map_or(0, |r| (r[0] as i32).clamp(0, 65535) as u16),
+            health: health.clamp(0, 65535) as u16,
+            health_pct: down::health_pct(health, max_health),
+            shots: g.shots.shots(),
             model: model(me),
             outfit: rt::ped_of(me).map_or(0, |ped| rt::outfit_of(ped)),
             gait: if asks(Native::IsPedSprinting, me) {
@@ -1264,6 +2359,21 @@ unsafe fn sample(g: &mut Game, me: Entity, now: f64) -> Option<PlayerSnapshot> {
                 s.flags |= bit;
             }
         }
+        // Stance: IS_PED_DUCKING / _CLIMBING / _VAULTING / _DIVING (entity) in build 1.0.2.1.
+        for (n, bit) in [
+            (Native::IsPedDucking, pose::DUCKING),
+            (Native::IsPedClimbing, pose::CLIMBING),
+            (Native::IsPedVaulting, pose::VAULTING),
+            (Native::IsPedDiving, pose::DIVING),
+        ] {
+            if asks(n, me) {
+                s.pose_flags |= bit;
+            }
+        }
+        if g.down.is_down() {
+            s.pose_flags |= pose::DOWNED;
+        }
+        aim_now(g, me, &mut s);
         let seated = call(Native::IsPedInAnyVehicle, Args::new().entity(me).flag(false).flag(false).flag(false)).is_some_and(|r| r[0] as u8 != 0);
         let vehicle = call(Native::GetVehiclePedIsUsing, Args::new().entity(me).flag(false)).and_then(entity_of).filter(|_| seated);
         g.local_vehicle = None;
@@ -1289,6 +2399,116 @@ unsafe fn sample(g: &mut Game, me: Entity, now: f64) -> Option<PlayerSnapshot> {
         }
         Some(s)
     }
+}
+
+/// The local player's weapon, and while they aim a gun, where.
+unsafe fn aim_now(g: &mut Game, me: Entity, s: &mut PlayerSnapshot) {
+    // SAFETY (whole body): commands of the title on its script thread, each
+    // with the cells its handler reads in build 1.0.2.1; the target commands
+    // write one 16-byte entity id where they are told.
+    unsafe {
+        s.weapon = held_weapon(me);
+        if s.weapon != g.weapon_said {
+            g.weapon_said = s.weapon;
+            log!("local weapon in hand: {:#x}", s.weapon);
+        }
+        if !is_gun(s.weapon) {
+            return;
+        }
+        let player = call(Native::GetPlayerIndex, Args::new()).map_or(0, |r| r[0] as i32);
+        let locked = asks_player(Native::IsPlayerTargettingAnything, player);
+        if !locked && !asks_player(Native::IsPlayerFreeAiming, player) {
+            return;
+        }
+        let mut target: Entity = [0, 0];
+        let how = if locked { Native::GetPlayerTargetEntity } else { Native::GetEntityPlayerIsFreeAimingAt };
+        let on = call(how, Args::new().int(player).cell(&raw mut target as u64)).is_some_and(|r| r[0] as u8 != 0);
+        let target_at = if on && target != [0, 0] && exists(target) { coords(target) } else { None };
+        let cam = call(Native::GetGameplayCamCoord, Args::new())
+            .map(vector_of)
+            .zip(call(Native::GetGameplayCamRot, Args::new().int(2)).map(vector_of));
+        if let Some(at) = combat::local_aim_point(target_at, s.position, cam).filter(|a| a.iter().all(|c| c.abs() <= 20_000.0)) {
+            s.pose_flags |= pose::AIMING;
+            s.aim_at = at;
+        }
+    }
+}
+
+unsafe fn asks_player(n: Native, player: i32) -> bool {
+    // SAFETY: as the caller's; the command takes the player index alone.
+    unsafe { call(n, Args::new().int(player)) }.is_some_and(|r| r[0] as u8 != 0)
+}
+
+/// Not down any more: vulnerable and free to move again.
+unsafe fn release_down(me: Entity) {
+    // SAFETY: commands of the title on its script thread.
+    unsafe {
+        call(Native::SetEntityInvincible, Args::new().entity(me).flag(false));
+        freeze(me, false);
+    }
+}
+
+/// Does what the down state asks this tick.
+unsafe fn apply_down(me: Entity, step: DownStep, max_health: i32) {
+    if let Some(why) = step.why {
+        log!("down: {why}");
+    }
+    // SAFETY (whole body): commands of the title on its script thread, each
+    // with the cells its handler reads in build 1.0.2.1.
+    unsafe {
+        if step.resurrect {
+            call(Native::ResurrectPed, Args::new().entity(me));
+            call(Native::ReviveInjuredPed, Args::new().entity(me));
+            call(Native::AnimpostfxStopAll, Args::new());
+        }
+        if step.go_down {
+            set_health(me, (max_health * down::DOWN_HEALTH_PCT / 100).max(1));
+            call(Native::SetEntityInvincible, Args::new().entity(me).flag(true));
+            freeze(me, true);
+            call(Native::TaskDuck, Args::new().entity(me).int(down::DOWN_DUCK_MS));
+        }
+        if step.duck {
+            call(Native::TaskDuck, Args::new().entity(me).int(down::DOWN_DUCK_MS));
+        }
+        if step.get_up {
+            release_down(me);
+            set_health(me, (max_health * down::REVIVED_HEALTH_PCT / 100).max(1));
+            call(Native::ClearPedTasksImmediately, Args::new().entity(me).flag(false).flag(false));
+        }
+        if step.let_die {
+            release_down(me);
+            set_health(me, 0);
+        }
+    }
+}
+
+/// A stand-in's name tag as this screen shows it.
+unsafe fn nametag(id: Entity, player: u8, state: &PlayerSnapshot, me: Vec3) -> NameTagSnapshot {
+    let mut t = NameTagSnapshot {
+        player_id: player,
+        downed: u8::from(state.pose_flags & pose::DOWNED != 0),
+        health_pct: state.health_pct.min(100),
+        ..NameTagSnapshot::default()
+    };
+    // SAFETY (whole body): commands of the title on its script thread;
+    // GET_SCREEN_COORD_FROM_WORLD_COORD writes one float to each place it is told.
+    unsafe {
+        let Some(at) = coords(id) else { return t };
+        t.distance_m = walk::far(at, me);
+        if !asks(Native::IsEntityOnScreen, id) {
+            return t;
+        }
+        let (mut x, mut y) = (0f32, 0f32);
+        let head = [at[0], at[1], at[2] + NAMETAG_HEAD_M];
+        let ok = call(Native::GetScreenCoordFromWorldCoord, Args::new().vector(head).cell(&raw mut x as u64).cell(&raw mut y as u64))
+            .is_some_and(|r| r[0] & 1 != 0);
+        if ok && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+            t.visible = 1;
+            t.screen_x = x;
+            t.screen_y = y;
+        }
+    }
+    t
 }
 
 unsafe fn world_now() -> Option<WorldSnapshot> {
@@ -1425,6 +2645,8 @@ unsafe fn tick_inner() {
     // SAFETY (whole body): as this function's.
     unsafe {
         let Some(mut me) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) else { return };
+        // IS_PED_SHOOTING is true only around the frame a shot leaves: looked at every tick.
+        g.shots.observe(asks(Native::IsPedShooting, me));
         if let Some(t) = g.tune.as_mut()
             && let Some(new) = t.poll(now)
         {
@@ -1447,19 +2669,41 @@ unsafe fn tick_inner() {
 
         // The session ends: everything this DLL changed is given back.
         if g.session_on && b.is_none() {
-            log!("the bridge is gone: stand-ins, vehicles, parking, freezing, role switch and weather given back");
+            log!("the bridge is gone: stand-ins, vehicles, mirrors, parking, freezing, role switch and weather given back");
             if matches!(g.beside, Beside::Held { .. }) {
                 freeze(me, false);
             }
             g.beside.reset();
+            release_cutscene_hold(g, me, "bridge disconnected");
+            clear_mirrors(&mut g.mirrors);
+            g.guest_mirror.reset();
+            g.hit_queue.drop_pending();
+            g.host_hits_seen = None;
+            g.grant_queue.forget_bridge();
+            let dropped_cash = g.grant_queue.drop_owed();
+            if dropped_cash > 0 {
+                log!("shared cash: bridge disconnected; dropped {dropped_cash} unsubmitted");
+            }
             let me_pos = g.local.map(|l| l.position);
             log_switch(g.role_switch.restore(&mut Live, me_pos, "bridge disconnected"));
             if let Some(new_me) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) {
                 me = new_me;
             }
             log_dedup(g.dedup.release(&mut Live, me_pos));
+            if g.down.is_down() {
+                release_down(me);
+                log!("down: the bridge is gone: up again");
+            }
+            g.down = DownState::default();
+            g.revive = ReviveWatch::default();
         }
         g.session_on = b.is_some();
+        // Down: the controls are disabled every tick (the command lasts one frame).
+        if g.down.is_down() {
+            for action in down::DOWN_CONTROLS {
+                call(Native::DisableControlAction, Args::new().int(0).cell(u64::from(action)).flag(true));
+            }
+        }
 
         // Slow: clock, weather, the other protagonist, character changes.
         let slow = now - g.slow_ms >= SLOW_EVERY_MS;
@@ -1501,19 +2745,6 @@ unsafe fn tick_inner() {
                     g.local_appearance = app;
                 }
             }
-            let wp = rt::waypoint();
-            let wp_changed = match (g.last_waypoint, wp) {
-                (None, Some(_)) | (Some(_), None) => true,
-                (Some(a), Some(b)) => walk::far(a, b) > 5.0,
-                (None, None) => false,
-            };
-            if wp_changed {
-                g.last_waypoint = wp;
-                match wp {
-                    Some(at) => log!("local map waypoint set at {at:.1?}"),
-                    None => log!("local map waypoint cleared"),
-                }
-            }
             if let Some(prev) = g.roles.secondary(g.secondary) {
                 match seen {
                     Some((id, m, o, at)) => {
@@ -1551,12 +2782,45 @@ unsafe fn tick_inner() {
             g.mismatch_said = mismatch;
         }
 
+        // The local player's own map waypoint (read only), twice a second.
+        if now - g.waypoint_ms >= WAYPOINT_EVERY_MS {
+            g.waypoint_ms = now;
+            g.local_waypoint = rt::waypoint();
+            let said = match (g.waypoint_said, g.local_waypoint) {
+                (None, None) => true,
+                (Some(a), Some(b)) => walk::far([a[0], a[1], 0.0], [b[0], b[1], 0.0]) <= WAYPOINT_LOG_MOVE_M,
+                _ => false,
+            };
+            if !said {
+                match (g.waypoint_said, g.local_waypoint) {
+                    (None, Some(at)) => log!("local map waypoint set at {at:.1?} (shared with the other players)"),
+                    (Some(_), Some(at)) => log!("local map waypoint moved to {at:.1?}"),
+                    _ => log!("local map waypoint cleared"),
+                }
+                g.waypoint_said = g.local_waypoint;
+            }
+        }
+
         // The local player.
         if now - g.sampled_ms >= SAMPLE_EVERY_MS {
             g.sampled_ms = now;
             g.local = sample(g, me, now);
+            let signals = Signals {
+                mission_flag: asks0(Native::GetMissionFlag),
+                gameplay_cam: asks0(Native::IsGameplayCamRendering),
+                cinematic_cam: asks0(Native::IsCinematicCamRendering),
+                faded_out: asks0(Native::IsScreenFadedOut),
+                fading_out: asks0(Native::IsScreenFadingOut),
+                loading: asks0(Native::GetIsLoadingScreenActive),
+                in_vehicle: g.local.is_some_and(|l| l.flags & flag::IN_VEHICLE != 0),
+            };
+            let (story, story_changed) = g.story.step(signals, now);
+            if story_changed {
+                log!("story state: mission={} cutscene={}", story.in_mission, story.in_cutscene);
+            }
             if let Some(l) = g.local.as_mut() {
                 l.role = local_role;
+                l.pose_flags |= story.pose_bits();
             }
             let col_ok = call(Native::HasCollisionLoadedAroundEntity, Args::new().entity(me)).is_some_and(|r| r[0] & 1 != 0);
             let ready_now = g.local.is_some_and(|l| protagonist::local_in_world(l.model, l.position, col_ok));
@@ -1575,6 +2839,9 @@ unsafe fn tick_inner() {
                 }
             } else if g.world_ready_since.is_some() {
                 log!("left playable world (loading screen or menu); pausing co-op actions");
+                release_cutscene_hold(g, me, "left playable world");
+                clear_mirrors(&mut g.mirrors);
+                g.story.reset();
                 log_switch(g.role_switch.restore(&mut Live, None, "left playable world"));
                 if let Some(new_me) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) {
                     me = new_me;
@@ -1587,16 +2854,81 @@ unsafe fn tick_inner() {
                 g.world_settled_said = true;
                 log!("world ready: publishing local state and enabling stand-ins");
             }
+            let story = g.story.story();
+            // Down instead of dead, and reviving downed partners.
+            let revived = match (g.revive_seen, b.map(|b| b.revive_received_seq)) {
+                (Some(before), Some(seq)) => before != seq,
+                _ => false,
+            };
+            g.revive_seen = b.map(|b| b.revive_received_seq);
+            if revived && !g.down.is_down() {
+                log!("down: a partner's revive arrived while not down: nothing to do");
+            }
+            let down_on = world_settled && b.is_some() && DOWN_OFF.load(Ordering::Relaxed) == 0 && !g.cutscene_hold.holding();
+            match g.local.filter(|_| down_on) {
+                Some(l) => {
+                    let dead = l.flags & flag::DEAD != 0 || asks(Native::IsPedDeadOrDying, me);
+                    let up = slots.iter().filter(|s| s.state.flags & flag::DEAD == 0 && s.state.pose_flags & pose::DOWNED == 0).count();
+                    let step = g.down.step(&DownInput {
+                        health: g.local_health,
+                        max_health: g.local_max_health,
+                        dead,
+                        in_vehicle: l.flags & flag::IN_VEHICLE != 0,
+                        partners: slots.len(),
+                        partners_up: up,
+                        revived,
+                        now,
+                    });
+                    apply_down(me, step, g.local_max_health);
+                    let partners: Vec<Partner> = slots
+                        .iter()
+                        .map(|s| Partner {
+                            player: s.player_id,
+                            at: s.state.position,
+                            downed: s.state.pose_flags & pose::DOWNED != 0 && s.state.flags & flag::DEAD == 0,
+                        })
+                        .collect();
+                    let able = !g.down.is_down() && !dead && l.flags & flag::IN_VEHICLE == 0;
+                    if let Some(target) = g.revive.step(able, l.position, &partners, now) {
+                        g.revive_seq = g.revive_seq.wrapping_add(1);
+                        g.revive_target = target;
+                        let name = slots.iter().find(|s| s.player_id == target).map_or_else(String::new, |s| get_str(&s.name));
+                        log!("revived {name} (player {target}) by standing beside them for {} s", down::REVIVE_HOLD_MS / 1000.0);
+                    }
+                }
+                None => {
+                    if g.down.is_down() {
+                        release_down(me);
+                        log!("down: no session, world or down state any more: up again");
+                    }
+                    g.down = DownState::default();
+                }
+            }
+            if let Some(l) = g.local.as_mut() {
+                if g.down.is_down() {
+                    l.pose_flags |= pose::DOWNED;
+                } else {
+                    l.pose_flags &= !pose::DOWNED;
+                }
+            }
             // Automatically switch the local ped to the assigned protagonist role
             // (e.g. secondary protagonist when joining as `secondary` from a primary save)
-            // via CHANGE_PLAYER_PED, keeping the original story ped parked and restoring
-            // it cleanly on death, disconnect, or game takeover.
+            // via CHANGE_PLAYER_PED, yielding whenever a story mission or cutscene plays.
             let switch_enabled = world_settled && b.is_some() && AUTO_ROLE_SWITCH_OFF.load(Ordering::Relaxed) == 0;
             if let Some(l) = g.local {
-                let busy = l.flags & (flag::IN_VEHICLE | flag::DEAD | flag::RAGDOLL) != 0 || matches!(g.beside, Beside::Held { .. });
+                let busy = l.flags & (flag::IN_VEHICLE | flag::DEAD | flag::RAGDOLL) != 0
+                    || g.down.is_down()
+                    || matches!(g.beside, Beside::Held { .. })
+                    || g.cutscene_hold.holding();
                 let target_m = protagonist::known_model_for_role(local_role);
                 let fb_outfit = g.fallback_outfit(target_m);
-                let ev = g.role_switch.step(&mut Live, switch_enabled, local_role, l.model, me, l.position, l.heading, busy, fb_outfit, now);
+                let ev = match mission::role_switch_gate(switch_enabled, story, g.role_switch.is_active()) {
+                    RoleGate::Hold => SwitchEvent::Nothing,
+                    RoleGate::Restore => g.role_switch.restore(&mut Live, Some(l.position), "story mission started"),
+                    RoleGate::Run { enabled } => {
+                        g.role_switch.step(&mut Live, enabled, local_role, l.model, me, l.position, l.heading, busy, fb_outfit, now)
+                    }
+                };
                 log_switch(ev);
                 if matches!(ev, SwitchEvent::Switched { .. } | SwitchEvent::Restored { .. })
                     && let Some(new_me) = call(Native::PlayerPedId, Args::new()).and_then(entity_of)
@@ -1605,6 +2937,10 @@ unsafe fn tick_inner() {
                     g.slow_ms = f64::MIN;
                     if let Some(mut fresh) = sample(g, me, now) {
                         fresh.role = local_role;
+                        fresh.pose_flags |= story.pose_bits();
+                        if g.down.is_down() {
+                            fresh.pose_flags |= pose::DOWNED;
+                        }
                         g.local = Some(fresh);
                     }
                 }
@@ -1615,7 +2951,10 @@ unsafe fn tick_inner() {
             // Beside the host (joined games), on the same rhythm (wait briefly while role model loads).
             let host = slots.iter().find(|s| s.player_id == 0).map(|s| (blip_at(&s.state), s.state.heading));
             let enabled = world_settled && !g.role_switch.is_loading() && b.is_some_and(|b| b.is_host == 0 && b.flags & ipc_flags::BESIDE_HOST != 0);
-            let mine = g.local.map(|l| Me { at: l.position, busy: l.flags & (flag::IN_VEHICLE | flag::DEAD) != 0 });
+            let mine = g.local.map(|l| Me {
+                at: l.position,
+                busy: l.flags & (flag::IN_VEHICLE | flag::DEAD) != 0 || g.down.is_down() || g.cutscene_hold.holding(),
+            });
             match g.beside.step(
                 now,
                 enabled,
@@ -1673,6 +3012,128 @@ unsafe fn tick_inner() {
                     log!("beside the host: let go {}", if ground.is_some() { "on the ground" } else { "(ground not found in 12 s)" });
                 }
             }
+            // Guest cutscene hold: wait safely while the host watches a cutscene, then regroup behind them.
+            let host_view = slots.iter().find(|s| s.player_id == 0).map(|s| {
+                let hs = Story::of_pose(s.state.pose_flags);
+                HostView {
+                    at: blip_at(&s.state),
+                    heading: s.state.heading,
+                    cutscene: hs.in_cutscene,
+                    down: s.state.flags & flag::DEAD != 0 || s.state.pose_flags & pose::DOWNED != 0,
+                }
+            });
+            let me_view = g.local.map(|l| MeView {
+                at: l.position,
+                own_cutscene: story.in_cutscene,
+                busy: l.flags & (flag::IN_VEHICLE | flag::DEAD) != 0 || g.down.is_down() || matches!(g.beside, Beside::Held { .. }),
+            });
+            let hold_enabled = world_settled && b.is_some_and(|b| b.is_host == 0);
+            match g.cutscene_hold.step(
+                now,
+                hold_enabled,
+                host_view,
+                me_view,
+                || call(Native::HasCollisionLoadedAroundEntity, Args::new().entity(me)).is_some_and(|r| r[0] & 1 != 0),
+                |to| {
+                    call(
+                        Native::IsPositionOccupied,
+                        Args::new()
+                            .vector(to)
+                            .float(crate::beside::BESIDE_CLEAR_M)
+                            .flag(false)
+                            .flag(true)
+                            .flag(false)
+                            .flag(false)
+                            .flag(false)
+                            .entity(me)
+                            .flag(false),
+                    )
+                    .is_some_and(|r| r[0] & 1 != 0)
+                },
+                |to| {
+                    let (mut height, mut normal) = (0f32, [0f32; 4]);
+                    let found = call(
+                        Native::GetGroundZAndNormalFor3dCoord,
+                        Args::new().vector([to[0], to[1], to[2] + 2.0]).cell(&raw mut height as u64).cell(&raw mut normal as u64),
+                    )?;
+                    (found[0] & 1 != 0 && height.is_finite()).then_some(height)
+                },
+            ) {
+                HoldAction::Nothing => {}
+                HoldAction::Freeze => {
+                    freeze(me, true);
+                    call(Native::SetEntityInvincible, Args::new().entity(me).flag(true));
+                    log!("cutscene hold: host is in a cutscene; holding local player in place");
+                }
+                HoldAction::Warp { to, heading } => {
+                    call(Native::RequestCollisionAtCoord, Args::new().vector(to));
+                    place(me, to, heading);
+                    log!("cutscene hold: host cutscene ended; moving behind host at {to:.1?} while collision loads");
+                }
+                HoldAction::Collision { at } => {
+                    call(Native::RequestCollisionAtCoord, Args::new().vector(at));
+                }
+                HoldAction::Release { to, ground } => {
+                    if let Some(at) = to {
+                        let z = ground.map_or(at[2], |gz| gz + 1.0);
+                        let h = heading(me).unwrap_or(0.0);
+                        place(me, [at[0], at[1], z], h);
+                    }
+                    if !g.down.is_down() {
+                        freeze(me, false);
+                        call(Native::SetEntityInvincible, Args::new().entity(me).flag(false));
+                    }
+                    log!(
+                        "cutscene hold: released{}",
+                        if to.is_some() {
+                            if ground.is_some() { " on the ground behind host" } else { " behind host (ground not found)" }
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+            // Shared mission cash: watch balance every 500 ms (host shares mission deltas; guest grants via transaction).
+            if let Some(br) = b.filter(|br| br.is_host == 0) {
+                let offered = g.grant_queue.offer(br.party_reward_seq, br.party_reward_amount);
+                if offered > 0 {
+                    log!("shared cash: queued mission reward +{offered} from host (owed {})", g.grant_queue.owed());
+                }
+            }
+            if g.payout.due(now) {
+                let inv = if world_settled && rt::can_cash() { rt::local_inventory() } else { None };
+                let bal = if inv.is_some() { rt::read_cash_balance() } else { None };
+                g.local_cash = bal.unwrap_or(-1);
+                let grant_ready = world_settled
+                    && !story.in_cutscene
+                    && rt::can_cash()
+                    && share_cash_on()
+                    && b.is_some_and(|br| br.is_host == 0 && br.flags & ipc_flags::SHARE_CASH != 0);
+                match g.grant_queue.step(grant_ready, bal, inv, now) {
+                    GrantStep::Nothing => {}
+                    GrantStep::Submit(amount) => {
+                        if let (Some(before), Some(inv_ptr)) = (bal, inv) {
+                            let ok = rt::submit_cash_grant(amount);
+                            log!("shared cash: submitted grant +{amount} (ok={ok}, balance before={before})");
+                            if let GrantStep::GaveUp { amount: a, owed, why } = g.grant_queue.submitted(amount, ok, before, inv_ptr, now) {
+                                log!("shared cash: gave up grant of {a} ({owed} remaining dropped): {why}");
+                            }
+                        }
+                    }
+                    GrantStep::Confirmed(amount) => {
+                        g.payout.note_granted(amount);
+                        log!("shared cash: confirmed +{amount} in balance (total granted {})", g.grant_queue.granted());
+                    }
+                    GrantStep::GaveUp { amount, owed, why } => {
+                        log!("shared cash: gave up grant of {amount} ({owed} remaining dropped): {why}");
+                    }
+                }
+                let sharing = share_cash_on() && b.is_some_and(|br| br.is_host != 0 && br.flags & ipc_flags::SHARE_CASH != 0) && !slots.is_empty();
+                let payout_ready = world_settled && !story.in_cutscene;
+                if let Some(share) = g.payout.step(bal, payout_ready, story.in_mission, sharing, g.grant_queue.busy(), now) {
+                    log!("shared cash: mission payout +{share} shared with {} partner(s)", slots.len());
+                }
+            }
             let remotes: Vec<(u8, u64)> = slots.iter().map(|s| (s.role, s.model)).collect();
             let warn = world_settled && protagonist::role_warning(local_role, g.local.map_or(0, |l| l.model), &remotes);
             if warn != g.role_warning {
@@ -1682,10 +3143,26 @@ unsafe fn tick_inner() {
                 }
             }
             let (local, world, secondary, local_appearance) = (g.local, g.world, g.secondary, g.local_appearance);
+            let local_waypoint = g.local_waypoint.filter(|_| world_settled && local.is_some()).map_or_else(WaypointSnapshot::default, WaypointSnapshot::at);
             let count = g.avatars.iter().filter(|a| a.here().is_some()).count() as u32;
             let vehicles = g.avatars.iter().filter(|a| a.car.here().is_some()).count();
             let blips = g.map.as_ref().map_or(0, |m| m.blips.len());
             let (parked, warning) = (g.dedup.is_parked(), g.role_warning);
+            // The stand-ins' name tags on this screen.
+            g.nametags = [NameTagSnapshot::default(); MAX_REMOTES];
+            if let Some(me_at) = local.filter(|_| world_settled).map(|l| l.position) {
+                for (tag, a) in g.nametags.iter_mut().zip(g.avatars.iter().filter(|a| a.here().is_some())) {
+                    if let (Some(id), Some(slot)) = (a.here(), slots.iter().find(|s| s.player_id == a.player)) {
+                        *tag = nametag(id, a.player, &slot.state, me_at);
+                    }
+                }
+            }
+            let (nametags, revive_seq, revive_target) = (g.nametags, g.revive_seq, g.revive_target);
+            let (reward_seq, reward_amount) = g.payout.counters();
+            let (mirror_seq, mirror_count, mirror_npcs) = (g.mirror_out_seq, g.mirror_out_count, g.mirror_out);
+            let (hit_seq, hit_ring) = (g.hit_seq, g.hit_ring);
+            let local_cash = g.local_cash;
+            let cutscene_hold = u8::from(g.cutscene_hold.holding());
             STAND_INS.store(count, Ordering::Relaxed);
             try_publish(|s| {
                 s.local_valid = u8::from(world_settled && local.is_some());
@@ -1710,6 +3187,19 @@ unsafe fn tick_inner() {
                 } else {
                     AppearanceSnapshot::default()
                 };
+                s.local_waypoint = local_waypoint;
+                s.nametags = nametags;
+                s.revive_target_seq = revive_seq;
+                s.revive_target_player = revive_target;
+                s.mirror_npcs_seq = mirror_seq;
+                s.mirror_npcs_count = mirror_count;
+                s.mirror_npcs = mirror_npcs;
+                s.npc_hit_seq = hit_seq;
+                s.npc_hits = hit_ring;
+                s.party_reward_seq = reward_seq;
+                s.party_reward_amount = reward_amount;
+                s.local_cash = local_cash;
+                s.cutscene_hold = cutscene_hold;
             });
         }
 
@@ -1777,6 +3267,7 @@ unsafe fn tick_inner() {
             seats: &seats,
             local_last_vehicle: g.local_last_vehicle,
             can_vehicles: rt::can_vehicles(),
+            combat: combat_on(),
         };
         let local = g.local.map_or((0, 0), |l| (l.model, l.outfit));
         let prefer_role_model = EXACT_REMOTE_MODEL.load(Ordering::Relaxed) == 0;
@@ -1790,13 +3281,20 @@ unsafe fn tick_inner() {
             }
         }
 
-        // Never two of one protagonist: park the NPC while a stand-in plays them.
+        // Combat mirror (host shares up to 12 nearby combat/mission people; guest mirrors and forwards hits).
+        step_host_mirror(g, me, b.as_ref(), &slots, world_settled, now);
+        step_guest_mirror(g, me, b.as_ref(), &slots, world_settled, now);
+
+        // Never two of one protagonist: park the NPC while a stand-in plays them (never during a mission or cutscene).
         if now - g.dedup_ms >= DEDUP_EVERY_MS {
             g.dedup_ms = now;
             let stand_ins: Vec<StandIn> = g.avatars.iter().map(|a| StandIn { role: a.role, model: a.model, here: a.here().is_some() }).collect();
             let on = world_settled && bflags & ipc_flags::DEDUP_SECONDARY != 0 && DEDUP_OFF.load(Ordering::Relaxed) == 0;
             let local_model = g.local.map_or(0, |l| l.model);
-            let want = protagonist::should_dedup(on, local_role, local_model, &stand_ins, g.secondary.map(|s| s.0));
+            let want = mission::dedup_allowed(
+                protagonist::should_dedup(on, local_role, local_model, &stand_ins, g.secondary.map(|s| s.0)),
+                g.story.story(),
+            );
             let me_pos = g.local.map(|l| l.position);
             log_dedup(g.dedup.step(&mut Live, want, me, me_pos, g.role_switch.parked_orig(), now));
         }

@@ -86,7 +86,7 @@ pub fn try_publish(edit: impl FnOnce(&mut GameToBridge)) -> bool {
 }
 
 fn publish_locked(slot: &mut Option<GameToBridge>, edit: impl FnOnce(&mut GameToBridge)) {
-    let s = slot.get_or_insert_with(GameToBridge::default);
+    let s = slot.get_or_insert_with(|| GameToBridge { local_cash: -1, ..GameToBridge::default() });
     edit(s);
     s.game_heartbeat += 1;
     s.game_pid = std::process::id();
@@ -180,6 +180,26 @@ fn worker_main() {
     if exact_remote {
         log!("remote stand-in model: exact remote model forced ({}=1)", env::EXACT_REMOTE_MODEL);
     }
+    let combat_off = std::env::var(env::COMBAT).is_ok_and(|v| v.trim() == "0");
+    game::set_combat_off(combat_off);
+    if combat_off {
+        log!("weapons, aiming and gunfire of remote players not mirrored ({}=0)", env::COMBAT);
+    }
+    let down_off = std::env::var(env::DOWN_STATE).is_ok_and(|v| v.trim() == "0");
+    game::set_down_off(down_off);
+    if down_off {
+        log!("going down and reviving off ({}=0)", env::DOWN_STATE);
+    }
+    let combat_mirror_off = std::env::var(env::COMBAT_MIRROR).is_ok_and(|v| v.trim() == "0");
+    game::set_combat_mirror_off(combat_mirror_off);
+    if combat_mirror_off {
+        log!("combat and mission people not mirrored ({}=0)", env::COMBAT_MIRROR);
+    }
+    let share_cash_off = std::env::var(env::SHARE_CASH).is_ok_and(|v| v.trim() == "0");
+    game::set_share_cash_off(share_cash_off);
+    if share_cash_off {
+        log!("mission cash sharing off ({}=0)", env::SHARE_CASH);
+    }
     let auto_switch_off = std::env::var(env::AUTO_ROLE_SWITCH).is_ok_and(|v| v.trim() == "0");
     game::set_auto_role_switch_off(auto_switch_off);
     log!(
@@ -269,7 +289,7 @@ fn worker_main() {
     match unsafe { ride::attach(base, size, info.as_ref()) } {
         Ok(found) => {
             log!(
-                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}",
+                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}, cash {}",
                 found.commands,
                 found.of,
                 found.people,
@@ -277,7 +297,8 @@ fn worker_main() {
                 if found.secondary { "ok" } else { "no" },
                 if found.visibility { "ok" } else { "no" },
                 if found.waypoint { "ok" } else { "no" },
-                if found.role_switch { "ok" } else { "no" }
+                if found.role_switch { "ok" } else { "no" },
+                if found.cash { "ok" } else { "no" }
             );
             publish(|s| {
                 s.attach_state = AttachState::Attached as u32;

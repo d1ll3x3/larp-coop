@@ -13,12 +13,29 @@ Story missions run inside each player's own script VM. True mission sync therefo
 ### Phase M1 — Mission-Safe Free-Roam & Companion Yield (Implemented, pending live mission test)
 - **Companion deduplication yield**: `SecondaryDedup` only parks the inactive companion NPC when it is within `250 m`, at playable height `[-100, 1500]`, and outside the off-map holding area `[4000, 4000]`. Whenever a mission or cutscene script moves the companion back into play, the DLL immediately unfreezes and yields with exponential backoff (`20 s → 60 s → 180 s`).
 - **World-settle guard**: Co-op actions pause automatically whenever a player enters a loading screen / title menu (`MODEL_PLACEHOLDER = 0xb7b4fc806678d5d2`, origin, or holding area) and settle for `2000 ms` after entering the live playable world before publishing state or requesting models.
-- **Map waypoint telemetry (implemented)**: `IS_WAYPOINT_ACTIVE` (`0x3954A11BDFD4E440`) and `GET_WAYPOINT_COORDS` (`0x3C0878C4D64CF2F8`) are resolved via the PE exception directory and polled at 1 Hz.
+- **Map waypoint telemetry (implemented)**: `IS_WAYPOINT_ACTIVE` (`0x3954A11BDFD4E440`) and `GET_WAYPOINT_COORDS` (`0x3C0878C4D64CF2F8`) are resolved via the PE exception directory and polled at 2 Hz (read only).
 
-### Phase M2 — Shared Waypoints & Mission-Start Grouping (Next)
-- Extend `coop-proto` (`World` / dedicated `Waypoint` message, protocol v2 or backward-compatible extension) and `coop-ipc` to replicate the host's active map waypoint (`[f32; 3]`, active flag) to clients.
-- Render a dedicated map blip on the client for the host's waypoint so both players can drive/walk to the exact mission trigger together.
-- Add a clean `--regroup` / hotkey-less bridge command (`coop-bridge regroup`) that triggers a safe ground-loaded `Beside` move on demand whenever players split up after a mission cutscene.
+### Phase M2 — Shared Waypoints & Mission-Start Grouping
+- **Shared map waypoints (implemented, unit- and network-tested; pending live verification)**:
+  - `coop-proto`: `Message::Waypoint { player, waypoint: WaypointState { active, position } }` (kind 11; 2 bytes when
+    cleared, 14 when set; decoding refuses non-finite or off-map coordinates beyond `±20 000 m`, unknown flags and
+    trailing bytes). Protocol version unchanged: a bridge of the previous release counts the new kind as a decode
+    error and ignores it.
+  - `coop-ipc` **version 4** (6720 bytes): a 16-byte `WaypointSnapshot` appended to `GameToBridge`
+    (`local_waypoint` at 824) and to each `RemoteSlot` (`waypoint` at 680).
+  - `coop-bridge`: the local waypoint is sent when set, moved more than `2 m` or cleared, to a newcomer at once, and
+    every `5 s` (lost packets); the host relays each client's waypoint to the others; `inspect` and `--status-json`
+    show every waypoint; `--fake-waypoint` for headless tests (used by `test-chaos.sh` and `test-wine.sh`).
+  - `larp_coop.dll`: reads the local waypoint twice a second (logged when set, moved or cleared) and keeps one map
+    blip per remote player's waypoint on the keeper script, in a style of `WAYPOINT_BLIP_STYLES` other than the
+    players' own (`BLIP_STYLE_WAYPOINT`, `BLIP_STYLE_GANG_WAYPOINT`, `BLIP_STYLE_OBJECTIVE`, `BLIP_STYLE_DEBUG_YELLOW`,
+    `BLIP_STYLE_DEBUG_PINK`, first that works); removed when cleared, when the player leaves, when blips are turned
+    off and when the bridge goes. The local player's own waypoint is never set or cleared.
+  - To confirm live: which waypoint style build `1.0.2.1` accepts, and whether `GET_WAYPOINT_COORDS` reports a
+    ground height or `0` for `z` (the blip only uses `x`/`y` visually).
+- **Next**: an optional GPS route to the host's waypoint while the player has none of their own (needs a verified
+  route command in build `1.0.2.1`), and a clean `coop-bridge regroup` command that triggers a safe ground-loaded
+  `Beside` move on demand whenever players split up after a mission cutscene.
 
 ### Phase M3 — Synchronized Story Entry (Host Save Snapshot Sharing)
 - **Why**: Two players can only trigger the same story mission if their save progression matches.
@@ -29,9 +46,11 @@ Story missions run inside each player's own script VM. True mission sync therefo
 - **Layered MetaPed outfit sync (reworked after 2-window run 3, pending live verification)**: Free-roam protagonist clothes are composed of layered MetaPed items (with optional palette/swatch hashes) rather than a single named outfit. The DLL reads every equipped `(item, palette)` pair from the local ped's MetaPed component (`+0x160` / `+0x168`), replicates up to 64 of them over `Message::Appearance` and IPC v3 (`AppearanceSnapshot`, 528 bytes), and layers onto the stand-in only the items it lacks (or wears in another colour), within the title's 24-layer cap (`MetaPed + 0x154 > 23` refuses new items, read in build `1.0.2.1`), 4 items every 60 ms (`ModelSex` + `ItemHandlePalette`/`ItemHandle` + `LayerPriority` + `ApplyOutfit(..., mode=1, class=2)`), then reads the stand-in back after 1 s and logs `verified M/N remote items present on stand-in`, with one retry pass.
 - **Next outfit steps**: (1) if the live read-back still shows items missing because the `PickOutfit` base outfit occupies the slot, replicate the remote ped's *layers* (`MetaPed + 0x158`, 12-byte handles at layer `+0x3e0`) instead of the flattened item list; (2) find the title's own "remove layer" path so base-outfit items the remote player does not wear can be taken off.
 
-### Phase M4 — Mission State Observation & Objective Sync (Research)
-- Investigate mission-active script state flags and mission trigger scripts in build `1.0.2.1` (read-only first: detect when either player enters/leaves a mission, auto-suspend companion dedup for the duration of the mission, and broadcast mission-active status to the partner).
-- Full synchronized mission AI/NPC entity replication is explicitly out of scope for v1/v2 because each client simulates its own mission scripts independently; shared objectives + synchronized entry + stand-in presence + companion yield is the stable foundation.
+### Phase M4 — Mission/Cutscene Guards & Lightweight Combat Mirror (Block 3 — implemented, unit- and session-tested; pending live verification)
+- **Mission & cutscene detection (`mission.rs`)**: polls `GET_MISSION_FLAG`, `IS_GAMEPLAY_CAM_RENDERING`, `IS_CINEMATIC_CAM_RENDERING`, `IS_SCREEN_FADED_OUT`, `IS_SCREEN_FADING_OUT`, and `GET_IS_LOADING_SCREEN_ACTIVE` (debounced `400 ms` on / `750 ms` off) and sends `pose::IN_MISSION` and `pose::IN_CUTSCENE`. Story script globals are never read or modified.
+- **Story-script guards**: `LocalRoleSwitch` holds through a cutscene and restores the original story protagonist when a mission starts; `SecondaryDedup` releases/disables parking during any mission or cutscene so story scripts keep full ownership of both protagonists.
+- **Guest cutscene hold (`CutsceneHold`)**: when the host enters a cutscene (not downed/dead) and a guest is within `150 m`, the guest is frozen + invincible (`cutscene_hold = 1` in IPC v6). When the host's cutscene ends, a guest farther than `20 m` requests collision (`REQUEST_COLLISION_AT_COORD`), waits for `HAS_COLLISION_LOADED_AROUND_ENTITY` (cap `10 s`), warps to a free spot `2.5 m` behind the host, and releases.
+- **Lightweight `CombatMirror` (`mirror.rs`)**: while partners are connected and `COMBAT_MIRROR` is on (`--no-combat-mirror` / `LARP_COOP_COMBAT_MIRROR=0` to disable), the host walks `PED_POOL` every `150 ms` and shares up to `12` nearby (`<= 75 m`) human on-foot combat/mission/hostile people (`WorldNpcs`, stable `u16` IDs, `3 s` dead keep window). Nearby guests (`<= 120 m`, drop beyond `140 m`) thin ambient ped density, maintain mirrored peds (max 1 spawn/tick), mirror movement/aim/zero-damage gunfire, trap local player hits (`HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY` + `CLEAR_ENTITY_LAST_DAMAGE_ENTITY`), and forward `NpcHit` back to the host, who applies real `SET_ENTITY_HEALTH` damage attributed to the shooter's stand-in.
 
 ---
 
@@ -50,11 +69,51 @@ Story missions run inside each player's own script VM. True mission sync therefo
   - Seats: the local player's seat is found among `-1..2` (their vehicle is protected in every seat); the stand-in's seat is checked with `GET_PED_IN_VEHICLE_SEAT` at once and every `200 ms`, and re-seated (an NPC in the seat is cleared first, the local player and other stand-ins never are; a blocked passenger seat moves to the next one).
   - Steering: vertical pull `0.5 × car_pull`, vertical speed within `±12 m/s`; overlapping vehicles of the two players do not collide (`SET_ENTITY_NO_COLLISION_ENTITY`, called only while they overlap; the lifetime of its third argument is not verified).
 
+- **Block 1 polish (unit-tested; pending live verification)**:
+  - Capped glide: the horizontal velocity (their velocity plus `car_pull` per metre off) never exceeds their speed
+    plus `15 m/s`, so a burst of packets after a hiccup never slingshots the vehicle.
+  - Gravity on the ground: while `IS_ENTITY_IN_AIR` is false and the height error is under `0.8 m`, the vehicle keeps
+    its own vertical speed (the suspension holds it on the road); otherwise the soft vertical pull applies.
+  - Rotation eased by `0.25` of the short-way difference per tick (pitch, roll and yaw, radians as
+    `GET_ENTITY_ROTATION` returns them in build `1.0.2.1`) instead of snapped every tick; snapped only with a warp.
+  - A vehicle the local player rides in is warped only beyond `40 m` (glided otherwise) and is never destroyed under
+    them (also when the remote driver switches to another model or an empty vehicle is adopted).
+  - `IS_VEHICLE_SEAT_FREE` (`0x355B131B1FAD3E4E`, `(vehicle, seat) -> bool`, read in build `1.0.2.1`): a seat that is
+    not free while nobody sits in it (someone getting in) is waited for up to 10 seat checks (2 s) before the stand-in
+    is seated anyway; an NPC in the seat is still cleared first; the local player and other stand-ins never are.
+
 ### Next Vehicle Milestones
 1. **Live 2-player validation**: Verify `VehicleRequest` spawning, steering smoothness, and entering/exiting the same vehicle in a live 2-window and LAN/WAN session.
 2. **Seat & door fidelity**: Replicate exact passenger seat indices (`0`, `1`, `2`, ...) and smooth entry/exit transitions instead of instant teleport out.
 3. **Vehicle appearance & state**: Replicate primary/secondary colors, engine state, siren/lights, and damage/repair state (verified `1.0.2.1` command: `SET_VEHICLE_FIXED = 0x562E51A9867EED7D`, `SET_VEHICLE_ENGINE_ON = 0x3465D18749B305EB`).
 4. **Driver handoff**: Support cleanly swapping driver/passenger roles when both players share one vehicle.
+
+---
+
+## Priority 2b — On-Foot Movement (Block 1, unit-tested; pending live verification)
+
+- Tighter walking for ~130 ms RTT: a walk order at most every `200 ms`, towards a point `0.7 s` of the player's speed
+  ahead (at least `1.5 m`), retold when it moved `0.6 m` (old `larp-coop-tune.txt` files still read the same names).
+- Natural idle: a still player's stand-in within `0.6 m` gets one `TASK_STAND_STILL(ped, -1)` and is then left to the
+  title's idle animations; it is turned (walked round to their place facing their heading, with
+  `SET_PED_DESIRED_HEADING`) only when facing more than `0.35 rad` off.
+- Stuck watch: a stand-in under a walk order `≥ 1.5 m` short of the player that moved `< 0.3 m` for `1.5 s` (a door
+  closed only in this game, a railing, a parked car) is put where the player is; logged at most every `5 s`.
+- `StanceTracker` (`stance.rs`): a jump is copied as it starts (`TASK_JUMP`, the entity alone) when the stand-in is
+  within `3.5 m` and no other move plays, and walking orders wait `800 ms`; one second after a jump, fall or ragdoll
+  ends, a stand-in left more than `1.5 m` above or below the player within `6 m` is put beside them.
+- Interpolation never blends across getting into or out of a vehicle or a change of character model: the nearer
+  state is shown whole (`Shown::Boundary`).
+- Block 2 adds pose bits (`coop_proto::pose`): a climb or vault is copied as it starts (`TASK_CLIMB`, the entity
+  alone: two cells, as its handler reads them) with walking held `1.2 s`; while the player crouches standing still, or
+  is down, the stand-in crouches (`TASK_DUCK(ped, 1500)` every `1 s`) and gets no walking orders; a dive is a move
+  followed by the level check. Crouching is read with `IS_PED_DUCKING` (the database's "crouch movement" entry is a
+  false positive in this build).
+- Not mirrored (no command verified in build `1.0.2.1`, or an empty one): crouch-walking, ragdolls, cover
+  (`IS_PED_GOING_INTO_COVER` and `IS_PED_AIMING_FROM_COVER` are empty in this build), swimming animations.
+- Argument layouts read in build `1.0.2.1` before use: `TASK_JUMP` `(entity)`, `TASK_STAND_STILL` `(entity, ms)`,
+  `SET_PED_DESIRED_HEADING` `(entity, radians)`, `IS_VEHICLE_SEAT_FREE` `(vehicle, seat) -> bool`,
+  `IS_ENTITY_IN_AIR` `(entity) -> bool`.
 
 ---
 
@@ -64,35 +123,72 @@ Story missions run inside each player's own script VM. True mission sync therefo
 - Local health (`GetEntityHealth = 0x158C3F087DC97878`) and death flag (`IsEntityDead = 0x18AFB44582A4E077`) are already replicated in every `PlayerSnapshot`.
 - **Stand-in death & respawn mirroring**: When the remote player's `DEAD` flag transitions `false → true`, the DLL unseats the stand-in, drops its invincibility, enables ragdoll, and sets its health to `0` (`SetEntityHealth = 0x742054EA53D89812` with verified 5-argument signature `(ped, 0, [0, 0], false, 0)`). When `DEAD` clears (`true → false`), the stand-in is cleanly recreated alive and invincible.
 
+### Block 2 — Down State & Proximity Revive (implemented, unit- and session-tested; pending live verification)
+- Health percentage (`GET_PED_MAX_HEALTH`, falling back to `GET_ENTITY_MAX_HEALTH`: two cells, as its handler reads
+  them) travels in every state (protocol v2).
+- `DownState` (`down.rs`): with at least one partner up, health at or below `15 %` puts the local player down
+  (health `10 %`, invincible, frozen, `TASK_DUCK(me, 2000)` every `2 s`, attack/aim/move/jump/sprint/enter/melee
+  controls disabled every tick with `DISABLE_CONTROL_ACTION`, pose bit `DOWNED`). Up again at `50 %` on a revive or
+  when every partner leaves; the title's own death after `180 s` without a revive, or when every partner is down too.
+  A one-shot death while a partner could help is undone for at most `5 s` (`RESURRECT_PED` + `REVIVE_INJURED_PED` +
+  `ANIMPOSTFX_STOP_ALL`, every `250 ms`), then the title's respawn goes ahead (never stuck dead).
+- `ReviveWatch`: a player up, alive and on foot within `2.5 m` of a downed partner for `2 s` revives them (no key);
+  sent again after `4 s` if the partner is still down. The DLL bumps `GameToBridge::revive_target_seq`; the bridge
+  sends `Message::Revive { from, target, seq }` three times `250 ms` apart; the host relays it to the target; the
+  target's bridge takes each `(from, seq)` once and bumps `BridgeToGame::revive_received_seq`, which the downed
+  player's DLL follows.
+- Not used (absent or unidentified in build `1.0.2.1`): `SET_PLAYER_CONTROL`, `SET_PED_TO_RAGDOLL`,
+  `PAUSE_DEATH_ARREST_RESTART`, `DO_SCREEN_FADE_IN/OUT`. The control action hashes are the title's name hashes of the
+  `INPUT_*` names (whether this build knows each one is to be confirmed live; an unknown one disables nothing).
+
 ### Next Health / Revive Milestones
-1. **Armor & max health telemetry**: Read `GetPedMaxHealth` (`0x17CDB10CB8FF5BE9`) and armor limits (`0x9B2B5774602469A3` / `0xC3357AF4A6E5DEC9`) for bridge HUD/status display.
+1. **Armor telemetry**: armor limits (`0x9B2B5774602469A3` / `0xC3357AF4A6E5DEC9`) for bridge HUD/status display.
 2. **Co-op respawn beside partner**: Optional `--respawn-beside` flag that triggers a safe ground-loaded `Beside` relocation after a player respawns from death so partners don't have to drive across the map after a wipe.
-3. **Optional friendly-fire / down-state revival**: Use `HasEntityBeenDamagedByEntity` (`0xEEBC537984918413`) and `ClearEntityLastDamageEntity` (`0xB23102F044E65382`) (already resolved in `NATIVES`) if PvP or revive mechanics are enabled later.
+3. **Name-tag overlay**: an external overlay process that draws the name tags, health and down state the DLL
+   already publishes (`GameToBridge::nametags`), and a "down, bleeding out in N s" banner.
 
 ---
 
 ## Priority 4 — Weapons and Inventory Items
 
-### Verified Build `1.0.2.1` Building Blocks (Not Yet Wired)
-- `IS_WEAPON_VALID`: `0xA30CCB4C6C838EE9`
-- `HAS_PED_GOT_WEAPON`: `0x770BD74372134FD0`
-- `GIVE_WEAPON_COLLECTION_TO_PED`: `0x338DA2FB7665FB50`
-- Engine weapon-component lookup RVA: `+0x052DA260`; `WeaponInventoryRequest` layout (`0x90` bytes, weapon hash at `+0x64`, reason at `+0x70`, flags at `+0x80`).
+### Block 2 — Phases W1 and W2 (implemented, unit-tested; pending live verification)
+- Protocol v2 / shared-file v5: `weapon` (the hash in hand, `_GET_PED_CURRENT_HELD_WEAPON`, no out-pointer), a
+  wrapping `shots` counter (rising edges of `IS_PED_SHOOTING`, read every tick), and while aiming a gun
+  (`IS_PLAYER_TARGETTING_ANYTHING` / `IS_PLAYER_FREE_AIMING` of `GET_PLAYER_INDEX()`) the pose bit `AIMING` with
+  `aim_at`: the locked or free-aim target's place (`GET_PLAYER_TARGET_ENTITY` /
+  `GET_ENTITY_PLAYER_IS_FREE_AIMING_AT`, each writing a 16-byte entity id; the out-pointer read in the binary), unless
+  it is the player themselves, else `50 m` along `GET_GAMEPLAY_CAM_COORD` + `GET_GAMEPLAY_CAM_ROT(2)` (radians in this
+  build). Interpolation never blends the counter; the aim point turns smoothly between two aiming states.
+- Stand-in weapon (`WeaponSync`, every `250 ms`, on foot): `HAS_PED_GOT_WEAPON`, else the title's own inventory
+  transaction (`GetPedInventoryComp` `+0x4DD470`, `SubmitWeaponAcq` `+0x2EE4C60`, both checked by their first 12
+  bytes; `WeaponAcqRequest` `0x90` bytes, every byte defined; refused while `tx` keeps the sentinel at `+0xAB3CD80`),
+  then `_GIVE_WEAPON_COLLECTION_TO_PED` with the basic loadout as a fallback, then `SET_CURRENT_PED_WEAPON` and
+  `SET_PED_INFINITE_AMMO_CLIP`; a weapon refused twice over is not asked for again for `30 s`.
+- Aiming: `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD` (13 cells; blend `0` standing, `1` walking, `2` running), retold
+  when the aim point or destination moves `1 m` or every `400 ms` while walking; not within `10 m`: walks first.
+- Gunfire: each new shot queued (at most `12`), one every `90 ms`, as `SHOOT_SINGLE_BULLET_BETWEEN_COORDS` at **zero
+  damage** (12 cells, audible, seen, the weapon's own speed) from the stand-in's weapon entity (else `1.4 m` above
+  its feet) to the aim point (else `30 m` ahead); owner the stand-in. Damage only ever comes from the shooter's own
+  game.
+- Never called (absent in this build): `GIVE_WEAPON_TO_PED`, `TASK_AIM_GUN_AT_COORD`, `SET_PED_SHOOTS_AT_COORD`.
+- Kill switch: `LARP_COOP_COMBAT=0`.
 
-### Phased Plan
-1. **Phase W1 — Equipped weapon visual sync**: Add `weapon_hash: u32` and `aiming / shooting` flags to `PlayerSnapshot` (protocol v2), read the local player's active weapon hash, and equip the matching weapon on the remote stand-in (gated by `IS_WEAPON_VALID` and `HAS_PED_GOT_WEAPON`).
-2. **Phase W2 — Aim & firing visuals**: Replicate aim target point / firing pulse so stand-ins visibly aim and fire alongside the player.
-3. **Phase W3 — Optional loadout sharing**: Allow opt-in loadout/item sharing between players using validated inventory requests (strictly opt-in to avoid modifying a player's story save inventory unexpectedly).
+### Next
+1. **Phase W3 — Optional loadout sharing**: Allow opt-in loadout/item sharing between players using validated inventory requests (strictly opt-in to avoid modifying a player's story save inventory unexpectedly).
+2. **Bows and thrown weapons**: shown only for guns today (`IS_WEAPON_A_GUN`).
 
 ---
 
 ## Priority 5 — Money / Shared Cash
 
-### Verified Build `1.0.2.1` Building Blocks (Not Yet Wired)
-- Local player inventory accessor RVA: `+0x02EDE700`
-- Cash balance reader RVA: `+0x00B1EF00` (`currency = 0x7C407083`, `item = 0x96F2DE61`)
-- Cash grant transaction RVA: `+0x01BDFAB0` (`RewardRequest` `0x40` bytes, vtable `+0x0670ED20`, `CashReward { 0x64C35A35, amount, 0 }`, invalid-transaction guard `+0x0AB3CD80`).
+### Block 3 — Mission Cash Sharing (implemented, unit- and session-tested; pending live verification)
+- **Verified build `1.0.2.1` sites** (first 12 bytes checked at startup; never writes raw inventory memory):
+  - `GetLocalPlayerInventory` (`+0x02EDE700`)
+  - `CashBalance` (`+0x00B1EF00`, `currency = 0x7C407083`, `item = 0x96F2DE61`)
+  - `GrantCash` (`+0x01BDFAB0`, `CashGrantRequest` `0x40` bytes, vtable `+0x0670ED20`, entry `{ 0x64C35A35, amount, 0 }`, invalid-transaction guard `+0x0AB3CD80`).
+- **Host (`PayoutWatch`, `economy.rs`)**: reads `CashBalance` every `500 ms` (published as `local_cash` in IPC v6 and `coop-bridge inspect`). Positive cash deltas earned during a mission (plus a `5 s` post-mission tail), excluding mod-granted cash and capped at `500,000` per payout, are broadcast via `Message::PartyReward { seq, amount }` (3× `250 ms` retries). Save loads, initial cash, and free-roam earnings are never shared.
+- **Guest (`GrantQueue`, `economy.rs`)**: deduplicates each reward by `seq`, submits grants in `<= 100,000` batches via `GrantCash`, and confirms each batch by `CashBalance` readback (`10 s` timeout, abandoning remaining owed cash on refusal/player change so nothing is ever double-granted).
+- **Opt-out**: `--no-share-cash` on `coop-bridge` or `LARP_COOP_SHARE_CASH=0` on the game side.
 
-### Phased Plan
-1. **Phase C1 — Read-only cash telemetry**: Read both players' cash balance at 1 Hz (verify first-byte site signatures before any call, just like `layout::SITES`) and report balances in `coop-bridge inspect` / `--status-json`.
-2. **Phase C2 — Opt-in shared earnings (`--share-cash`)**: Track positive cash deltas earned during a live co-op session (ignoring save loads and initial balance) and grant a configurable share (e.g. 50% or 100%) to the partner via a rate-limited, capped transaction message. Always opt-in and off by default so story saves are never altered unexpectedly.
+### Next
+- Optional player-to-player cash transfers if a verified debit transaction is identified in build `1.0.2.1`.

@@ -13,6 +13,8 @@
 //! ```
 
 mod json;
+mod revive;
+mod reward;
 mod session;
 mod tools;
 
@@ -71,6 +73,16 @@ struct SessionArgs {
     /// them (DEDUP_SECONDARY is on by default).
     #[arg(long)]
     no_dedup_secondary: bool,
+    /// Do not share the host's combat and mission people with the guests, nor
+    /// mirror them on a guest (COMBAT_MIRROR is on by default).
+    #[arg(long)]
+    no_combat_mirror: bool,
+    /// Do not share the host's positive mission cash with the guests, nor take
+    /// it on a guest (SHARE_CASH is on by default: only cash the host earns
+    /// while in a story mission, at most 500000 a reward, granted through the
+    /// game's own transaction and checked by reading the balance back).
+    #[arg(long)]
+    no_share_cash: bool,
     /// Write counters as JSON to this file (every 500 ms and on exit).
     #[arg(long)]
     status_json: Option<PathBuf>,
@@ -84,6 +96,9 @@ struct SessionArgs {
     /// Headless tests: send this position (x,y,z) when no game feeds the file.
     #[arg(long, allow_hyphen_values = true, value_parser = parse_vec3)]
     fake_pos: Option<[f32; 3]>,
+    /// Headless tests (with --fake-pos): share this map waypoint (x,y,z).
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_vec3, requires = "fake_pos")]
+    fake_waypoint: Option<[f32; 3]>,
     /// Stop after this many seconds.
     #[arg(long)]
     duration: Option<f64>,
@@ -226,11 +241,13 @@ fn main() -> Result<()> {
                 beside: false,
                 map_blips: !s.no_map_blips,
                 dedup_secondary: !s.no_dedup_secondary,
+                combat_mirror: !s.no_combat_mirror,
+                share_cash: !s.no_share_cash,
                 status_json: s.status_json.clone(),
                 track_log: s.track_log.clone(),
                 delay: delay_mode(s.interp_delay_ms),
                 source: match s.fake_pos {
-                    Some(p) => session::Source::Fake(p),
+                    Some(p) => session::Source::Fake { position: p, waypoint: s.fake_waypoint },
                     None => session::Source::Game,
                 },
                 duration: s.duration,
@@ -251,11 +268,13 @@ fn main() -> Result<()> {
                 beside: !a.no_beside,
                 map_blips: !s.no_map_blips,
                 dedup_secondary: !s.no_dedup_secondary,
+                combat_mirror: !s.no_combat_mirror,
+                share_cash: !s.no_share_cash,
                 status_json: s.status_json.clone(),
                 track_log: s.track_log.clone(),
                 delay: delay_mode(s.interp_delay_ms),
                 source: match s.fake_pos {
-                    Some(p) => session::Source::Fake(p),
+                    Some(p) => session::Source::Fake { position: p, waypoint: s.fake_waypoint },
                     None => session::Source::Game,
                 },
                 duration: s.duration,
@@ -293,6 +312,8 @@ fn main() -> Result<()> {
                 beside: false,
                 map_blips: false,
                 dedup_secondary: false,
+                combat_mirror: false,
+                share_cash: false,
                 status_json: a.status_json.clone(),
                 track_log: None,
                 delay: coop_proto::interp::DelayMode::Adaptive,
@@ -360,6 +381,7 @@ mod tests {
                 assert_eq!((h.port, h.role, h.bind.as_str()), (27060, Protagonist::Primary, "0.0.0.0"));
                 assert_eq!(h.session.interp_delay_ms, None, "adaptive by default");
                 assert!(!h.session.no_spawn && !h.session.no_map_blips && !h.session.no_dedup_secondary, "on by default");
+                assert!(!h.session.no_combat_mirror && !h.session.no_share_cash, "mirroring and cash sharing on by default");
             }
             other => panic!("{other:?}"),
         }
@@ -367,12 +389,13 @@ mod tests {
         assert!(matches!(&cli.command, Command::Join(j) if j.role == Protagonist::Secondary && !j.no_clock_sync && !j.no_beside && !j.session.no_spawn));
         let cli = Cli::try_parse_from([
             "coop-bridge", "join", "h", "--secret", "s", "--no-spawn", "--no-clock-sync", "--no-beside", "--no-map-blips",
-            "--no-dedup-secondary", "--interp-delay-ms", "200", "--spawn", "--clock-sync",
+            "--no-dedup-secondary", "--interp-delay-ms", "200", "--spawn", "--clock-sync", "--no-combat-mirror", "--no-share-cash",
         ])
         .unwrap();
         match cli.command {
             Command::Join(j) => {
                 assert!(j.no_clock_sync && j.no_beside && j.session.no_spawn && j.session.no_map_blips && j.session.no_dedup_secondary);
+                assert!(j.session.no_combat_mirror && j.session.no_share_cash);
                 assert_eq!(delay_mode(j.session.interp_delay_ms), coop_proto::interp::DelayMode::Fixed(200.0));
             }
             other => panic!("{other:?}"),

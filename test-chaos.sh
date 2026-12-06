@@ -55,7 +55,7 @@ start_session() {
   local dir=$1 profile=$2 seed=${3:-}
   mkdir -p "$dir"
   HP=$(free_port)
-  "$BIN" host --bind 127.0.0.1 --port "$HP" --secret "$SECRET" --name Host --role primary --fake-pos 0,0,0 \
+  "$BIN" host --bind 127.0.0.1 --port "$HP" --secret "$SECRET" --name Host --role primary --fake-pos 0,0,0 --fake-waypoint 10,20,0 \
     --ipc "$dir/host.bin" --status-json "$dir/host-live.json" --track-log "$dir/host-track.jsonl" 2>"$dir/host.log" &
   local h=$!
   local seed_args=(); [ -n "$seed" ] && seed_args=(--seed "$seed")
@@ -74,7 +74,7 @@ start_clients() {
   "$BIN" bot --target "127.0.0.1:$LISTEN" --secret "$SECRET" --name BotTest --center 0,0,0 --orbit-radius 6 --speed 2.2 \
     --ipc "$dir/none.bin" --status-json "$dir/bot-live.json" 2>"$dir/bot.log" &
   local b=$!
-  "$BIN" join "127.0.0.1:$LISTEN" --secret "$SECRET" --name Joiner --role auto --fake-pos 3,4,0 \
+  "$BIN" join "127.0.0.1:$LISTEN" --secret "$SECRET" --name Joiner --role auto --fake-pos 3,4,0 --fake-waypoint -30,40,0 \
     --ipc "$dir/join.bin" --status-json "$dir/join-live.json" --track-log "$dir/join-track.jsonl" 2>"$dir/join.log" &
   local j=$!
   "$BIN" bot --target "127.0.0.1:$LISTEN" --secret "$SECRET" --name CarBot --vehicle-demo --center 50,0,0 --orbit-radius 10 \

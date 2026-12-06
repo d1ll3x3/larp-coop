@@ -28,9 +28,9 @@ larp-coop/
 ├── packaging/         sources of the player packages (English, CRLF applied for Windows)
 ├── LICENSE            GPL-3.0 (verbatim)      NOTICE.md  third-party material
 └── crates/
-    ├── coop-proto/    protocol v1 (no unsafe): messages (incl. layered Appearance), Protagonist, BLAKE3 seal, replay window, adaptive interpolation, bot
-    ├── coop-ipc/      6528-byte shared file (v3), two seqlock regions, mmap (Linux) / CreateFileW+MapViewOfFile (Windows)
-    ├── coop-bridge/   binary: host | join | bot | inspect (+ hidden qa-track)
+    ├── coop-proto/    protocol v2 (no unsafe): messages (incl. layered Appearance, Waypoint, Revive, WorldNpcs, NpcHit, PartyReward), combat/stance/mission bits in every state, Protagonist, BLAKE3 seal, replay window, adaptive interpolation, bot
+    ├── coop-ipc/      7936-byte shared file (v6), two seqlock regions, mmap (Linux) / CreateFileW+MapViewOfFile (Windows)
+    ├── coop-bridge/   binary: host | join | bot | inspect (+ hidden qa-track); revive & reward relays; tests/{revive,block3}.rs (two real bridges)
     └── larp-coop-dll/ cdylib larp_coop.dll: pure logic (tested on Linux) + win/ (cfg(windows))
 ```
 
@@ -41,38 +41,51 @@ Flow: `larp.exe` (no network) ⇄ `larp_coop.dll` ⇄ **shared file** ⇄ `coop-
 - `Protagonist { Any = 0, Primary = 1, Secondary = 2 }`; `parse` accepts `primary`/`p1`/`a`/`1`,
   `secondary`/`p2`/`b`/`2`, `auto`/`any`/`0`. `assign_role`: a free request is granted; `auto` or a clash with the
   host gets the complement; with both taken (a third player) the request stands.
-- Messages: `Hello`, `Welcome`, `State`, `World`, `Ping`/`Pong`, `Roster`, `Leave`, `Refuse`, `Appearance` (layered clothing items + palette swatches, capped at 64 items: 527 bytes of body, one datagram); strict decoding.
+- Messages: `Hello`, `Welcome`, `State`, `World`, `Ping`/`Pong`, `Roster`, `Leave`, `Refuse`, `Appearance` (layered clothing items + palette swatches, capped at 64 items: 527 bytes of body, one datagram), `Waypoint` (kind 11: `player`, `active`, and the position only while active — 2 or 14 bytes; finite coordinates within `±20 000 m`, `active` 0/1, no trailing bytes); strict decoding. **Version 2** (Block 2): every `State` also carries `weapon` (u32), `shots` (a wrapping u8 counter), `health_pct` (u8, refused above 100) and `pose` (u16 bits `DUCKING` 1, `CLIMBING` 2, `VAULTING` 4, `DIVING` 8, `AIMING` 16, `DOWNED` 32, reserved `IN_MISSION` 64 and `IN_CUTSCENE` 128; unknown bits refused), then `aim_at` (12 bytes, within `±20 000 m`) only while `AIMING`: 8 or 20 bytes more per state; `Revive { from, target, seq }` (kind 12, 6 bytes). Bridges of version 1 and 2 refuse each other (`Refuse(Version)` / `bad_version`).
 - Seal: 12-byte clear header, body XORed with a BLAKE3 XOF keyed stream, 16-byte BLAKE3 tag compared in constant
   time; replay window of 64 per `(sender, run)`.
 - Interpolation: 32 samples per remote, skew from the least-delayed packet, lerp + short-way angles, coasting ≤ 250 ms,
-  snap > 25 m, stale after 3.5 s. **Adaptive delay** (default): lateness against the 10th percentile of the last
+  snap > 25 m, stale after 3.5 s; never blended across getting into/out of a vehicle (`IN_VEHICLE` differs) or a
+  change of character model: the nearer state is shown whole (`Shown::Boundary`); weapon, shot counter, health
+  percentage and pose bits always come from the nearer state (never blended, so the counter only moves forward), and
+  the aim point is blended only between two aiming states. **Adaptive delay** (default): lateness against the 10th percentile of the last
   2.5 s of transit times, target `2.5·p90 + 110 ms`, clamped 100–260 ms, slewing +30/−10 ms/s, starting at 160 ms.
   (A strict minimum as baseline let one reordered packet inflate the delay to 260 ms — seen in a chaos run.)
 - Bot: deterministic by Unix time; on foot (walk 5 s, run 4 s, still 2 s) or `vehicle_demo` (walk 2 s, run 2 s,
   drive 4 s, driver's seat); `Follow` re-centres the orbit on a wandering player (> 25 m, 4 m/s).
 
-### 2.2 coop-ipc (version 3, 6528 bytes, offsets pinned by `const` asserts)
-`Header` (64 B: `"LARPCOOP"`, version 3, size) · `Region<GameToBridge>` at 64 (written by the DLL only) ·
-`Region<BridgeToGame>` at 960 (written by the bridge only). Seqlock: CAS even→odd, `fence(Release)`, word copies with
+### 2.2 coop-ipc (version 6, 7936 bytes, offsets pinned by `const` asserts)
+`Header` (64 B: `"LARPCOOP"`, version 6, size) · `Region<GameToBridge>` at 64 (written by the DLL only) ·
+`Region<BridgeToGame>` at 1600 (written by the bridge only). Seqlock: CAS even→odd, `fence(Release)`, word copies with
 relaxed `AtomicU64`, even store with `Release`; readers retry 64 times and never block; a writer that finds an odd
 sequence left by a dead writer takes it over. Flags: `SPAWN_ENABLED` 1, `CLOCK_SYNC` 2, `BESIDE_HOST` 4,
-`MAP_BLIPS` 8, `DEDUP_SECONDARY` 16. Version 2 appended `AppearanceSnapshot` to `GameToBridge` and each `RemoteSlot`;
-version 3 makes it 528 B (up to 64 `(item, palette)` pairs + FNV-1a digest), same offsets, larger tails. Whichever
-side opens a file with another version's header lays it out anew (version 3, 6528 bytes); a side of the old version
-that is still running does not notice and keeps its old layout, so **restart the bridges after updating the DLL**
-(and the reverse).
+`MAP_BLIPS` 8, `DEDUP_SECONDARY` 16, `COMBAT_MIRROR` 32, `SHARE_CASH` 64. Version 6 (Block 3) appends to
+`GameToBridge` (1472 B) and `BridgeToGame` (6224 B): `mirror_npcs` (`[MirrorNpcSnapshot; 12]`, 32 B each) +
+`mirror_npcs_seq`/`mirror_npcs_count`, `npc_hits` (`[NpcHitSnapshot; 8]`, 8 B each, ring indexed by `hit_slot`) +
+`npc_hit_seq` (plus `npc_hit_from: [u8; 8]` on `BridgeToGame`), `party_reward_seq`/`party_reward_amount` (cumulative
+running total), `local_cash: i64` (`-1` while unknown) and `cutscene_hold: u8` on `GameToBridge`. Whichever side opens
+a file with another version's header lays it out anew (version 6, 7936 bytes); a side of the old version that is still
+running does not notice and keeps its old layout, so **restart the bridges after updating the DLL** (and the reverse).
 
 ### 2.3 coop-bridge
 `host` (default role primary, name Player1), `join` (secondary, Player2), `bot` (secondary, CoopBot). Spawn, map
 blips and companion dedup are on by default; a joining game also gets clock sync and beside-host; each has a `--no-*`
 switch. Local state at 20 Hz, ping/roster/world at 1 Hz, `LOST_MS` 8 s with `Hello` every 500 ms, remotes written to
-the shared file at 50 Hz, `--status-json` every 500 ms.
+the shared file at 50 Hz, `--status-json` every 500 ms. Waypoints: the local one (from the file while the DLL is live
+and the player in the world; `--fake-waypoint x,y,z` with `--fake-pos` for headless tests; none for a bot) is sent
+when set, moved > 2 m on the map, or cleared, at once to a newcomer (the host also sends it the others' set
+waypoints), and every 5 s; the host relays each client's; every remote's goes into its slot; `inspect` (text and
+JSON) and `--status-json` show them. Revives (`revive.rs`): a change of the DLL's `revive_target_seq` (the first
+reading only sets the start, and a game that went away starts afresh) is sent as `Revive` at once and twice more
+250 ms apart; the host takes one aimed at itself, or relays it to the target client; each `(from, seq)` is taken
+once and bumps `revive_received_seq`. `inspect` shows weapon, shots, health %, pose bits, aim point, name tags and
+both revive counters; `--status-json` the remotes' combat fields and `revives_received`.
 
 ### 2.4 larp-coop-dll
-- Pure modules (Linux tests): `native` (71 command ids/offsets + PE exception-directory scans for secondary ped, visibility, waypoint, and `CHANGE_PLAYER_PED`), `layout` (25 engine
-  sites incl. layered MetaPed outfit helpers `ModelSex`/`ItemHandle`/`ItemHandlePalette`/`LayerPriority`, records, vehicle pool checks), `title` (PE64 parsing, `title_by`, signatures), `walk` (walking plan, model
-  choice, death transitions), `vehicle` (`Car` state machine over a `CarWorld` trait, `steer`, seats, `plan_drive` share/adopt/range, `LeaveTimer`,
-  `SeatCheck`/`seat_fix`), `outfit` (`OutfitSync`: lacking items within the 24-layer cap, batches, read-back), `protagonist` (`SecondaryDedup`, `LocalRoleSwitch`, known models, outfit probe, appearance hash), `map` (blip styles, keeper script), `beside`, `tune`.
+- Pure modules (Linux tests): `native` (124 command ids/offsets, handler table of 160 + PE exception-directory scans for secondary ped, visibility, waypoint, and `CHANGE_PLAYER_PED`), `layout` (30 engine
+  sites incl. `GetPedInventoryComp`/`SubmitWeaponAcq` with 0x90-byte `WeaponAcqRequest`, `GetLocalPlayerInventory`/`CashBalance`/`GrantCash` with 0x40-byte `CashGrantRequest`, layered MetaPed outfit helpers `ModelSex`/`ItemHandle`/`ItemHandlePalette`/`LayerPriority`, records, vehicle & ped pool checks), `title` (PE64 parsing, `title_by`, signatures), `walk` (walking plan, model
+  choice, death transitions, `foot_plan` stand/turn/walk, `StuckWatch`), `stance` (`StanceTracker`: copied jumps, walking held 800 ms, level check 1 s after a move, `off_level`; pose bits: climbs/vaults copied with the walk held 1.2 s, still crouches and downed players re-crouched every second), `combat` (`joaat`, camera aim point in radians, `ShotCounter`, `GunfirePacer`, `aim_order`/`aim_retask`, 12/13-cell layouts, `WeaponSync`), `down` (`DownState`, `ReviveWatch`, `health_pct`, `DOWN_CONTROLS`), `mission` (`StoryWatch` debouncing, `role_switch_gate`, `dedup_allowed`, `CutsceneHold`), `mirror` (`HostMirror`, `IdBook`, `GuestMirror`, `plan_mirrors`, `mirror_move`, `HitTrap`, `HitQueue`), `economy` (`PayoutWatch`, `GrantQueue`), `vehicle` (`Car` state machine over a `CarWorld` trait, `steer` capped glide with gravity on the ground, `blend_rotation`, `warp_limit`, seats, `plan_drive` share/adopt/range, `LeaveTimer`,
+  `SeatCheck`/`seat_fix` with the seat-free wait), `outfit` (`OutfitSync`: lacking items within the 24-layer cap, batches, read-back), `protagonist` (`SecondaryDedup`, `LocalRoleSwitch`, known models, outfit probe, appearance hash), `map` (blip styles, keeper script, `WAYPOINT_BLIP_STYLES`, `plan_waypoint_blips`), `beside`, `tune`.
 - `win/`: `DllMain` (keep handle, disable thread calls, start the worker — nothing else under the loader lock); log
   with flush; worker: 250 ms polling (module list + `title_by`, else a `VirtualQuery` sweep for the PE stamp/size),
   read-only wait for the script thread count > 0 (or `LARP_COOP_ATTACH_DELAY_MS`), then the ride (a trampoline page
@@ -104,7 +117,104 @@ the shared file at 50 Hz, `--status-json` every 500 ms.
 - **Public release preparation**: English everywhere, neutral role names (primary/secondary), no third-party or
   personal names in sources or binaries, `LICENSE`/`NOTICE.md`, `MSVC_SYSROOT`/`CHAOS_PY` instead of fixed paths.
 
-## 5. Latest verification (2026-12-06, after the 2-window run 3 fixes, with the final code)
+## 5. Latest verification (2026-12-07, Block 3: missions/cutscenes, combat mirror, shared mission cash)
+
+| Gate | Result |
+|---|---|
+| `cargo test --offline --locked` | **200 tests, 0 failures** (bridge 19 + `revive` + `block3` two-process tests, ipc 7 + 8, proto 38, dll 126; 1 ignored as before) |
+| `cargo clippy --offline --locked --all-targets -- -D warnings`, Linux and `x86_64-pc-windows-msvc` | 0 warnings |
+| `MSVC_SYSROOT=… ./build-all.sh` | `BUILD: OK`; DLL imports only `kernel32`, `ntdll`, `api-ms-win-core-synch`; no local paths or forbidden words |
+| `MSVC_SYSROOT=… ./package-all.sh` | `PACKAGE: OK` (Windows zip + Linux tar.gz, identical DLL SHA-256, CRLF/permissions/Linux smoke verified) |
+| `./test-chaos.sh` | `RESULT: PASS`, 6/6 phases (protocol v2 + IPC v6 host flags `0b1111001`; 23 corrupted packets rejected in bit-flip phase) |
+| `MSVC_SYSROOT=… ./test-wine.sh` | `WINE: PASS` (Windows tests under Wine: ipc 7+8, proto 38, dll 130+1; Linux↔Wine v6 header 7936 bytes; v6 game/bridge fields read across; `join-secondary.bat` runs; `host-primary.bat` skipped: UDP 27060 held by a running bridge) |
+| Zero-leak audit | forbidden-term and Spanish grep over repository text: **0 matches**; `strings -a` on all 3 binaries: **0 matches**; all 6 reference repositories: **0 dirty** |
+
+Chaos phases (host's view; BotTest on foot, CarBot walking and driving at 8 m/s):
+
+| Phase | Dropped by the relay | Adaptive delay | BotTest median / p90 error | CarBot median / p90 error |
+|---|---|---|---|---|
+| high_latency_130ms | 20 | 148 ms | 0.012 / 0.084 m | 0.011 / 0.041 m |
+| transatlantic | 9 | 142 ms | 0.004 / 0.016 m | 0.008 / 0.027 m |
+| bad_wifi | 61 (31 burst) | 216 ms | 0.007 / 0.033 m | 0.025 / 0.111 m |
+| 5 % bit flips | — | — | 23 packets rejected, session intact | |
+| 3 s outage | 430 (411 by the cut) | 146 ms | 0.001 / 0.053 m | 0.023 / 0.137 m |
+| 9 s outage | 1111 (1084 by the cut) | 146 ms | 0.005 / 0.012 m | 0.037 / 0.123 m |
+
+Final hashes (SHA-256):
+```
+571b36aad94522a8ff1595ce9b4720865e0bbf4f45abbeb8e17eeefe637fd0e7  dist/larp-coop-windows-x86_64.zip
+df22d84a173cec06004ecc1c0f764050794d5860008d75fefbea6e8ec174764d  dist/larp-coop-linux-x86_64.tar.gz
+bbadfd60f3ecd55e650df3e884e562b54537e8be48cf595ca7c2f61c5b71ef56  dist/shared/larp_coop.dll  (= mods/larp_coop.dll in both packages)
+64f60577d7c56f57f185a2bdf0a252c41e0b2d533acbb2777f59d0b4f41587a1  dist/windows/coop-bridge.exe
+2902d19c084677f87e309ba3a78229872901135562f8470a59ee67f64dd51c3d  dist/linux/coop-bridge
+```
+
+## 5a. Previous verification (2026-12-06, Block 2: combat, stance, down state and revive, name tags)
+
+| Gate | Result |
+|---|---|
+| `cargo test --offline --locked` | **162 tests, 0 failures** (bridge 14 + 1 two-process revive test, ipc 5 + 8, proto 36, dll 98; 1 ignored as before) |
+| `cargo clippy --offline --locked --all-targets -- -D warnings`, Linux and `x86_64-pc-windows-msvc` | 0 warnings |
+| `MSVC_SYSROOT=… ./build-all.sh` | `BUILD: OK`; DLL imports only `kernel32`, `ntdll`, `api-ms-win-core-synch`; no local paths |
+| `MSVC_SYSROOT=… ./package-all.sh` | `PACKAGE: OK`, 40/40 checks |
+| `./test-chaos.sh` | `RESULT: PASS`, 6/6 phases (protocol v2 states through every phase; 22 corrupted packets rejected in the bit-flip phase) |
+| `MSVC_SYSROOT=… ./test-wine.sh` | `WINE: PASS` (dll 102 + 1 under Wine; Linux↔Wine file with the v5 header, 6976 bytes; the bot's and the host's v2 combat fields crossed UDP into the Wine-written file; name tags and revive counters read across; `join-secondary.bat` really runs; `host-primary.bat` skipped: UDP 27060 was taken by a running bridge) |
+| Zero-leak audit | forbidden-term and Spanish grep over the repository: 0 matches; `strings -a` on the 3 binaries: 0 matches (after reordering two stance command names whose Debug strings ran together into a match); the reference repositories: clean |
+| Deploy | `coop.sh activar` (game closed): `larp_coop.dll` SHA-256 `27dcb0fb…496c` in both `mods/` folders |
+
+Chaos phases (host's view; BotTest on foot, CarBot walking and driving at 8 m/s):
+
+| Phase | Dropped by the relay | Adaptive delay | BotTest median / p90 error | CarBot median / p90 error |
+|---|---|---|---|---|
+| high_latency_130ms | 20 | 150 ms | 0.008 / 0.038 m | 0.019 / 0.066 m |
+| transatlantic | 9 | 144 ms | 0.005 / 0.011 m | 0.005 / 0.018 m |
+| bad_wifi | 61 (31 burst) | 212 ms | 0.009 / 0.039 m | 0.026 / 0.079 m |
+| 5 % bit flips | — | — | 22 packets rejected, session intact | |
+| 3 s outage | 428 (409 by the cut) | 145 ms | 0.001 / 0.006 m | 0.042 / 0.110 m |
+| 9 s outage | 1111 (1084 by the cut) | 151 ms | 0.007 / 0.069 m | 0.005 / 0.023 m |
+
+Final hashes (SHA-256):
+```
+e72ea551ce906c8e2a2aca77d22af6e51e8b36b97aa3b1c1eacf64deeb59acfa  dist/larp-coop-windows-x86_64.zip
+babb2517fc53607cecee40d96b61fe9df453e1fa332f7d739d8ee3eeee04a7a4  dist/larp-coop-linux-x86_64.tar.gz
+27dcb0fbe398915b098d22c3ef344fe05226dbc20b69c60a5e7c0b2f55e4496c  dist/shared/larp_coop.dll  (= mods/larp_coop.dll in both packages)
+0588d0c15b665a74cd7baa284344cb0a29c02b735d1d29fce138ff1c0b3413c0  dist/windows/coop-bridge.exe
+4ac61a045253c12e7e42a003fc6698e38554c071cf66386a42de949b17bcb174  dist/linux/coop-bridge
+```
+
+## 5a. Previous verification (2026-12-06, Block 1: movement, stance, vehicle polish, shared waypoints)
+
+| Gate | Result |
+|---|---|
+| `cargo test --offline --locked` | **138 tests, 0 failures** (bridge 11, ipc 5 + 8, proto 34, dll 80; 1 ignored as before) |
+| `cargo clippy --offline --locked --all-targets -- -D warnings`, Linux and `x86_64-pc-windows-msvc` | 0 warnings |
+| `MSVC_SYSROOT=… ./build-all.sh` | `BUILD: OK`; DLL imports only `kernel32`, `ntdll`, `api-ms-win-core-synch`; no local paths |
+| `MSVC_SYSROOT=… ./package-all.sh` | `PACKAGE: OK`, 40/40 checks |
+| `./test-chaos.sh` | `RESULT: PASS`, 6/6 phases, now also asserting shared waypoints (Host's seen by join and bot, Joiner's by the host directly and by the bot through the host's relay, none for the bots, Joiner's in the host's shared file) in every phase, including after the 3 s and 9 s outages |
+| `MSVC_SYSROOT=… ./test-wine.sh` | `WINE: PASS` (dll 84 + 1 under Wine; Linux↔Wine file with the v4 header, 6720 bytes; the host's waypoint crossed UDP into the Wine-written file, Wine's waypoint reached the Linux host; `join-secondary.bat` really runs; `host-primary.bat` skipped because UDP 27060 was taken on this machine) |
+| Zero-leak audit | forbidden-term and Spanish grep over the repository: 0 matches; `strings -a` on the 3 binaries: 0 matches; the reference repositories: clean |
+
+Chaos phases (host's view; BotTest on foot, CarBot walking and driving at 8 m/s):
+
+| Phase | Dropped by the relay | Bot RTT | Adaptive delay | BotTest median / p90 error | CarBot median / p90 error |
+|---|---|---|---|---|---|
+| high_latency_130ms | 20 | 132 ms | 146 ms | 0.005 / 0.020 m | 0.030 / 0.082 m |
+| transatlantic | 9 | 177 ms | 140 ms | 0.002 / 0.010 m | 0.008 / 0.025 m |
+| bad_wifi | 61 (31 burst) | 101 ms | 217 ms | 0.010 / 0.066 m | 0.026 / 0.145 m |
+| 5 % bit flips | — | — | — | 24 packets rejected, session intact, 4 bridges alive | |
+| 3 s outage | 430 (411 by the cut) | 131 ms | 146 ms | 0.009 / 0.039 m | 0.021 / 0.133 m |
+| 9 s outage | 1109 (1082 by the cut) | 131 ms | 148 ms | 0.009 / 0.025 m | 0.008 / 0.020 m |
+
+Final hashes (SHA-256):
+```
+d793ce1988e68de37d0c407e7778be1e16496d4c2e28d39a44bfa49a2bf78073  dist/larp-coop-windows-x86_64.zip
+8f08c81bbfcef86e938c220a5cd5f5b9a5ca3ce7fd5b112a38393b0e68cba9db  dist/larp-coop-linux-x86_64.tar.gz
+10045283f8c644525d529a5209bbe7c90a68a72409dd60ea6137eec91ab8b3f8  dist/shared/larp_coop.dll  (= mods/larp_coop.dll in both packages)
+2e50c84af14762a5ad9e0fc3b50125e37ba3b4f45680a1248c10566cb59eed09  dist/windows/coop-bridge.exe
+97f68c3b75dcc67ffad83961d80bfa300cb33d898749a2aac8427ec8edd27939  dist/linux/coop-bridge
+```
+
+## 5b. Previous verification (2026-12-06, after the 2-window run 3 fixes)
 
 | Gate | Result |
 |---|---|
@@ -273,6 +383,102 @@ Found in that run:
 Items of the `PickOutfit` base that the remote player does not wear stay on (no verified "remove layer" path yet);
 the read-back line of the next run says whether that matters.
 
+## 7c. Block 1 — smooth movement, stance, vehicle polish, shared waypoints (tests only; not yet run live)
+
+### Argument layouts read in build 1.0.2.1 before use (read only, `objdump -d` of the target binary)
+Each handler begins `cmp dword [rcx+10h], 0 ; js` and its negative-count branch writes its own id (checked against
+`native.rs`); the cells it reads are those loaded from the argument pointer (`[rax]` = `args`):
+
+| Command | Id @ offset | Cells read | Notes |
+|---|---|---|---|
+| `TASK_JUMP` | `0xfb1f984ef51bf79e` @ `+0x44c6ef0` | entity (2 cells) | only `vmovups xmm0, [rax]`, then the task call with a pointer to that copy: no flag is read |
+| `TASK_STAND_STILL` | `0x126ce6a66e641ec1` @ `+0x44c84e0` | entity, int32 at `+0x10` | called with `-1` (no time limit) |
+| `SET_PED_DESIRED_HEADING` | `0xd557018f55a58131` @ `+0x4bd89b0` | entity, float at `+0x10` | radians: the callee wraps it with `±π` / `2π` constants, as `SET_ENTITY_HEADING` does |
+| `IS_VEHICLE_SEAT_FREE` | `0x355b131b1fad3e4e` @ `+0x4a8a720` | entity, int32 seat at `+0x10` | two arguments only (`r8` never set); result byte zero-extended into `results[0]` |
+| `IS_ENTITY_IN_AIR` | `0xb68dff497791c813` @ `+0x3c0ded0` | entity | result byte into `results[0]` |
+| `GET_ENTITY_ROTATION` | `0x3cd34b701f635079` @ `+0x3c0a7b0` | entity, int32 order | radians: the matrix-to-angles routine (`+0x1b4f1d0`) uses only `π`, `π/2` and atan polynomial constants, no `180/π` |
+
+Crouching, climbing, ragdoll and swimming animations are not mirrored: no command for them was read in this build.
+
+### What changed
+- `walk`: defaults `every_ms 200`, `lead_s 0.7`, `lead_min_m 1.5`, `retell_m 0.6` (`warp_m`, `car_warp_m` 15 and
+  `car_pull` 4 unchanged; old tuning files still parse); `foot_plan`: a still player (`gait 0`, `< 0.35 m/s`) whose
+  stand-in is within `0.6 m` gets one `TASK_STAND_STILL(-1)`, then nothing (idle animations play), turned only beyond
+  `0.35 rad` (`SET_PED_DESIRED_HEADING` + the walk record to their place with their heading); `StuckWatch`: under a walk
+  order, `≥ 1.5 m` short and `< 0.3 m` moved in `1.5 s` → put there, logged at most every 5 s.
+- `stance`: rising `JUMPING` with the stand-in within `3.5 m` and nothing holding → `TASK_JUMP` and no walk orders for
+  `800 ms`; a move (`JUMPING`/`IN_AIR`/`RAGDOLL`) that ended `1 s` ago → if `|dz| > 1.5 m` within `6 m` on the map, put
+  beside them; after `1 s` without updates (in a vehicle) a move under way only sets the start.
+- `vehicle`: `steer(want_pos, want_vel, here, current_vel, on_ground, tune)` — map speed capped at their speed +
+  `15 m/s`; on the ground within `0.8 m` of their height the vehicle's own vertical speed, else `vz + dz · 0.5 ·
+  car_pull` within `±12 m/s`; `blend_rotation` eases pitch/roll/yaw by `0.25` of the short-way difference per tick
+  (snapped only with a warp); `warp_limit`: `40 m` while the local player rides in that vehicle; a vehicle the local
+  player sits in is detached, never destroyed, on a model change or an adoption; `seat_fix` waits (up to 10 checks,
+  2 s) on a seat `IS_VEHICLE_SEAT_FREE` calls taken with nobody in it.
+- `interp`: `Shown::Boundary` (see 2.1).
+- Waypoints end to end (2.1–2.3); in the DLL the local waypoint is read every 500 ms (logged when set, moved > 2 m,
+  cleared) and published only while the world is settled; each remote waypoint gets a blip on the keeper script in
+  the first `WAYPOINT_BLIP_STYLES` style that works other than the players' own style, moved when it moves > 1 m,
+  removed when cleared, when the player leaves, with `MAP_BLIPS` off and when the bridge goes; blips the game removed
+  are made again. The local player's waypoint is never written.
+
+## 7d. Block 2 — combat, stance, down state, name tags (tests only; not yet run live)
+
+### Read in build 1.0.2.1 before use (read only)
+- All 34 new script commands were checked in the target binary with the same `is_handler` test the DLL runs at
+  start-up (id written by the negative-count branch at the listed offset): 34/34 match; and the two engine sites by
+  their first 12 bytes (`GetPedInventoryComp` `+0x4dd470` `48 83 ec 28 e8 17 00 00 00 48 85 c0`, `SubmitWeaponAcq`
+  `+0x2ee4c60` `41 57 41 56 41 55 41 54 56 57 55 53`): both match. The DLL checks them again at every start.
+- Cells as the handlers read them (from the byte-verified blueprint; three entries of the community database were
+  wrong and are corrected by the disassembly): `GET_ENTITY_MAX_HEALTH`, `IS_PED_DEAD_OR_DYING` and `TASK_CLIMB` take
+  the entity alone (2 cells); `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD` 13 cells; `SHOOT_SINGLE_BULLET_BETWEEN_COORDS`
+  12; `SET_CURRENT_PED_WEAPON` 8; `HAS_PED_GOT_WEAPON` 5; `GET_GAMEPLAY_CAM_ROT(2)` returns radians.
+- `GET_PLAYER_TARGET_ENTITY` (`+0x45014d0`) and `GET_ENTITY_PLAYER_IS_FREE_AIMING_AT` (`+0x44ff1e0`) disassembled
+  here: the player index is read as a byte from cell 0 and cell 1 is passed on as the out-pointer (`rdx`), the bool
+  result zero-extended into `results[0]`: the DLL passes a 16-byte entity id buffer.
+- Never called (absent, unidentified or empty in this build): `GIVE_WEAPON_TO_PED`, `TASK_AIM_GUN_AT_COORD`,
+  `SET_PED_SHOOTS_AT_COORD`, `GET_PED_STEALTH_MOVEMENT`, the database's `GET_PED_CROUCH_MOVEMENT` (a false positive),
+  `IS_PED_GOING_INTO_COVER` and `IS_PED_AIMING_FROM_COVER` (empty stubs), `SET_PLAYER_CONTROL`, `SET_PED_TO_RAGDOLL`,
+  `PAUSE_DEATH_ARREST_RESTART`, `DO_SCREEN_FADE_*`, `DRAW_TEXT`/`DRAW_RECT`.
+
+### What changed
+- Local player (every 33 ms; the shot counter every tick): weapon in hand, health % of `GET_PED_MAX_HEALTH`
+  (`GET_ENTITY_MAX_HEALTH` if 0), pose bits from `IS_PED_DUCKING`/`_CLIMBING`/`_VAULTING`/`_DIVING` and the down
+  state, and while aiming a gun the aim point (target's place unless within 1.5 m of the player, else 50 m along the
+  camera).
+- Stand-ins: weapon kept like the remote player's on foot every 250 ms (`WeaponSync`: the title's own inventory
+  transaction, else the basic loadout collection, then equip + infinite clip; refused weapons backed off 30 s; every
+  step logged once); aim orders while they aim; their new shots as zero-damage bullets 90 ms apart (at most 12
+  queued), from the weapon entity (else 1.4 m up) to the aim point (else 30 m ahead), with the stand-in's gun or, if
+  it has none, the remote player's; climbs/vaults copied; still crouches and downed players re-crouched.
+- Down state and revive as in `ROADMAP.md` (Priority 3, Block 2): the hold is released whenever the bridge goes, the
+  world is left or the session ends; the role switch and beside-host wait while down.
+- Name tags: each stand-in's head (`+1.1 m`) projected with `IS_ENTITY_ON_SCREEN` + `GET_SCREEN_COORD_FROM_WORLD_COORD`
+  every 33 ms, published with distance, health % and down state.
+- Kill switches (game side): `LARP_COOP_COMBAT=0`, `LARP_COOP_DOWN_STATE=0`.
+- Found by the Windows unit tests under Wine: the weapon request's last 8 bytes were struct padding (undefined); they
+  are now an explicit zeroed field, so every byte handed to the title is defined.
+
+### Unknown until a live run
+Whether a stand-in has an inventory component for the transaction (else the collection fallback is used); whether
+`SHOOT_SINGLE_BULLET_BETWEEN_COORDS` needs the weapon's asset loaded; which of the `INPUT_*` control hashes this build
+knows (an unknown one disables nothing); the empty-hands hash (`weapon_unarmed` by name hash); how `TASK_DUCK` and
+`TASK_CLIMB` look on a stand-in; whether `RESURRECT_PED` brings the local player back cleanly from the title's death.
+
+## 7e. Block 3 — missions/cutscenes, lightweight combat mirror, shared mission cash (tests only; not yet run live)
+
+### Read in build 1.0.2.1 before use (read only)
+- All 17 new script commands (`GetMissionFlag` through `RequestCollisionAtCoord`) checked in the target binary via `is_handler` at their exact offsets (124/124 total commands); `HasEntityBeenDamagedByEntity` (`+0x3c0d1a0`) disassembled and confirmed **6 cells** `(entity, damager, bool, bool) -> bool`, `ClearEntityLastDamageEntity` (`+0x3c063a0`) **2 cells** `(entity)`.
+- All 3 cash engine sites (`GetLocalPlayerInventory` `+0x2ede700`, `CashBalance` `+0xb1ef00`, `GrantCash` `+0x1bdfab0`) checked by their first 12 bytes (`SITES_FOUND` widened to `u64`, 30 sites total); `CashGrantRequest` (`0x40` B, entries at `+0x28`) verified by `const` layout assertions.
+- `each_ped_at` reads the dynamic record stride from the `PED_POOL` (`+0xabb6918`) header, validating `0x100..=0x2000` and memory readability before walking.
+- Story script globals are never read or written; raw inventory cash memory is never written.
+
+### What changed
+- `mission.rs` + `win/game.rs`: debounced `StoryWatch` (`400 ms` on / `750 ms` off) stamps `IN_MISSION` and `IN_CUTSCENE` pose bits; `role_switch_gate` holds through cutscenes and restores the original story protagonist on mission start; `dedup_allowed` releases parked companion NPCs during any mission or cutscene; guest `CutsceneHold` freezes/protects guests within `150 m` of a host in a cutscene (`cutscene_hold` byte in IPC v6) and warps behind the host (`RequestCollisionAtCoord` + `HasCollisionLoadedAroundEntity`, 10 s cap) when ended.
+- `mirror.rs` + `win/game.rs`: host walks `PED_POOL` every `150 ms` and publishes up to 12 nearby (`<= 75 m`) on-foot human combat/mission/hostile people (`WorldNpcs` ~7 Hz, stable `u16` IDs, 3 s dead window); nearby guests (`<= 120 m`, drop `> 140 m`) thin ambient ped density, maintain mirrors (max 1 spawn/tick), mirror weapons/aim/zero-damage gunfire, trap local player hits (`HitTrap`, `HitQueue`) and forward `NpcHit` back to the host, who applies real `SetEntityHealth` damage attributed to the shooter's stand-in.
+- `economy.rs` + `win/game.rs` + `coop-bridge/src/reward.rs`: host `PayoutWatch` monitors `CashBalance` every `500 ms` and shares positive mission deltas (plus 5 s post-mission tail, capped at `500,000`, never sharing self-granted cash or save loads) via `PartyReward` (3× `250 ms` retries); guest `GrantQueue` deduplicates by `seq`, submits `GrantCash` in `<= 100,000` batches, and confirms via `CashBalance` readback (`10 s` cap).
+- Kill switches: `--no-combat-mirror` / `LARP_COOP_COMBAT_MIRROR=0`, `--no-share-cash` / `LARP_COOP_SHARE_CASH=0`.
+
 ## 8. Still to confirm in `larp.exe`
 1. Run 2c live: `p1` visually seeing `p2` as the secondary protagonist on the same floor (`Beside` Z fix + `RoleOverride`
    + `DressOutcome` + `vis=Some(true)`), and `p2` seeing `p1`.
@@ -285,6 +491,22 @@ the read-back line of the next run says whether that matters.
 5. Double-clicking the `.bat` files on real Windows (SmartScreen with an unsigned `.exe`, firewall prompt, Tailscale
    address shown).
 6. The default shared-file path (`/tmp` ≡ `Z:\tmp`) inside `unshare -rnm` without setting `LARP_COOP_IPC`.
+7. Block 1 live: stand-ins standing still with idle animations and turning without snapping; the first
+   `jumps as the remote player jumps` line and the jump visible; `stuck … put there` only at real obstacles; vehicles
+   gliding without bounce or slingshot at ~130 ms RTT, riding along in a stand-in's vehicle without warps; which
+   waypoint blip style 1.0.2.1 accepts (`remote players' map waypoints shown with blip style …`) and that it is
+   visible and distinct; `GET_WAYPOINT_COORDS`' `z`.
+8. Block 2 live: the start-up line shows 124/124 commands and `cash ok` with no missing sites;
+   `holds the remote player's weapon …` (or the collection fallback line); `aims with the remote player`; `shows the
+   remote player's shots as zero-damage bullets` with sound, tracer and impact and no damage to anyone; climbs and
+   crouches seen; `down: low health: down`, then a revive by standing beside the downed player for 2 s
+   (`revived … by standing beside them`, `down: revived by a partner`), the 180 s bleed-out and a one-shot death
+   (`bringing them back`, at most 5 s); `coop-bridge inspect` showing name tags that follow the stand-in on screen.
+9. Block 3 live: `story state: mission=... cutscene=...` on story mission/cutscene entry with `LocalRoleSwitch` and
+   `SecondaryDedup` yielding cleanly; guest `cutscene hold` freeze and post-cutscene regroup behind host; host
+   `combat mirror (host): sharing N nearby combat/mission person(s)` and guest mirrored enemies + ambient thinning +
+   forwarded hits killing real host enemies; `local_cash` visible in `inspect`, host `shared cash: mission payout +N`,
+   and guest `shared cash: confirmed +N in balance` via `GrantCash`.
 
 ## 9. Reproduce
 ```

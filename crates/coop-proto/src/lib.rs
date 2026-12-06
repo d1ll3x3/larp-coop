@@ -20,7 +20,17 @@ pub mod interp;
 pub mod seal;
 
 /// The protocol version both ends must speak (in every packet header).
-pub const VERSION: u8 = 1;
+///
+/// Version 2: combat and stance in every state (weapon, shot counter, health
+/// percentage, pose bits, aim point while aiming) and [`Message::Revive`].
+/// [`Message::WorldNpcs`], [`Message::NpcHit`] and [`Message::PartyReward`]
+/// were added later as new kinds: an older peer drops them as unknown, so the
+/// version stays 2.
+pub const VERSION: u8 = 2;
+/// The most combat and mission people the host shares in one [`Message::WorldNpcs`].
+pub const MAX_MIRROR_NPCS: usize = 12;
+/// The largest mission cash reward one [`Message::PartyReward`] carries.
+pub const MAX_PARTY_REWARD: u32 = 500_000;
 /// The most remote players one game shows (and one session takes besides the host).
 pub const MAX_REMOTES: usize = 8;
 /// The longest player name in bytes of UTF-8.
@@ -28,6 +38,8 @@ pub const MAX_NAME: usize = 24;
 /// The most layered outfit items synced for one player (a full `Appearance`
 /// is 15 + 8·64 = 527 bytes of body, well inside one datagram).
 pub const MAX_OUTFIT_ITEMS: usize = 64;
+/// The farthest a map coordinate may be from the origin (m), as positions are checked.
+pub const MAX_COORD: f32 = 20_000.0;
 /// The UDP port a host listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 27060;
 /// Sender byte of the host, and of a client that has no number yet.
@@ -133,6 +145,61 @@ pub mod flag {
     pub const SYNTHETIC: u16 = 1 << 15;
 }
 
+/// What a player's body is doing, as bits of [`PlayerState::pose`].
+pub mod pose {
+    /// Crouched.
+    pub const DUCKING: u16 = 1 << 0;
+    pub const CLIMBING: u16 = 1 << 1;
+    pub const VAULTING: u16 = 1 << 2;
+    /// Diving into water.
+    pub const DIVING: u16 = 1 << 3;
+    /// Aiming a gun: [`PlayerState::aim_at`] is sent.
+    pub const AIMING: u16 = 1 << 4;
+    /// Down (low health, waiting for a partner's revive).
+    pub const DOWNED: u16 = 1 << 5;
+    /// In a story mission (the title's mission flag).
+    pub const IN_MISSION: u16 = 1 << 6;
+    /// In a cutscene, a scripted camera, a fade or a loading screen.
+    pub const IN_CUTSCENE: u16 = 1 << 7;
+    /// Every bit this version knows; others are refused.
+    pub const KNOWN: u16 = DUCKING | CLIMBING | VAULTING | DIVING | AIMING | DOWNED | IN_MISSION | IN_CUTSCENE;
+}
+
+/// What a mirrored person is doing, as bits of [`MirrorNpc::flags`].
+pub mod npc_flag {
+    /// Fights the players (in combat, or dislikes or hates them).
+    pub const HOSTILE: u8 = 1 << 0;
+    pub const DEAD: u8 = 1 << 1;
+    pub const SHOOTING: u8 = 1 << 2;
+    pub const AIMING: u8 = 1 << 3;
+    /// Every bit this version knows; others are refused.
+    pub const KNOWN: u8 = HOSTILE | DEAD | SHOOTING | AIMING;
+}
+
+/// One combat or mission person of the host's world, for the guests to mirror.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MirrorNpc {
+    /// The host's number for this person (stable while it lives; never 0).
+    pub id: u16,
+    /// The title's 64-bit model key.
+    pub model: u64,
+    pub position: [f32; 3],
+    /// Radians, 0 north, counter-clockwise.
+    pub heading: f32,
+    /// The weapon in hand (0: none).
+    pub weapon: u32,
+    /// 0..=100.
+    pub health_pct: u8,
+    /// [`npc_flag`] bits.
+    pub flags: u8,
+}
+
+impl MirrorNpc {
+    pub fn has(&self, f: u8) -> bool {
+        self.flags & f != 0
+    }
+}
+
 /// How fast a player on foot moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -187,9 +254,23 @@ pub struct PlayerState {
     pub outfit: u32,
     /// With [`flag::IN_VEHICLE`].
     pub vehicle: VehicleState,
+    /// The weapon in hand, by the title's hash for it (0: none).
+    pub weapon: u32,
+    /// A wrapping count of the shots fired (each new one is shown once).
+    pub shots: u8,
+    /// Health as a percentage of the most (0..=100).
+    pub health_pct: u8,
+    /// [`pose`] bits.
+    pub pose: u16,
+    /// Where they aim, with [`pose::AIMING`] (otherwise zero).
+    pub aim_at: [f32; 3],
 }
 
 impl PlayerState {
+    pub fn posed(&self, p: u16) -> bool {
+        self.pose & p != 0
+    }
+
     pub fn has(&self, f: u16) -> bool {
         self.flags & f != 0
     }
@@ -279,6 +360,31 @@ pub fn appearance_hash(model: u64, items: &[OutfitItem]) -> u32 {
     if h == 0 { 1 } else { h }
 }
 
+/// A player's map waypoint: `active` with where it is, or cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WaypointState {
+    pub active: bool,
+    /// Meaningful only while `active`.
+    pub position: [f32; 3],
+}
+
+impl WaypointState {
+    pub const CLEARED: WaypointState = WaypointState { active: false, position: [0.0; 3] };
+
+    pub fn at(position: [f32; 3]) -> WaypointState {
+        WaypointState { active: true, position }
+    }
+
+    /// Whether `self` is worth sending again after `last` was sent: set,
+    /// cleared, or moved more than `moved_m` metres (in the map plane).
+    pub fn differs(&self, last: &WaypointState, moved_m: f32) -> bool {
+        match (self.active, last.active) {
+            (true, true) => (self.position[0] - last.position[0]).hypot(self.position[1] - last.position[1]) > moved_m,
+            (a, b) => a != b,
+        }
+    }
+}
+
 /// The body of one packet.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -301,6 +407,22 @@ pub enum Message {
     Refuse(Refusal),
     /// Layered outfit items of `player` (the sender's own, or relayed by the host).
     Appearance { player: u8, appearance: Appearance },
+    /// The map waypoint of `player` (the sender's own, or relayed by the host).
+    Waypoint { player: u8, waypoint: WaypointState },
+    /// Player `from` revived the downed player `target` (sent up to three
+    /// times; `seq` tells repeats apart from a new revive). The host relays it
+    /// to `target`.
+    Revive { from: u8, target: u8, seq: u32 },
+    /// The host's combat and mission people near it (at most
+    /// [`MAX_MIRROR_NPCS`]; empty: none any more), numbered `seq` (wrapping)
+    /// so an older list arriving late is told apart.
+    WorldNpcs { seq: u16, npcs: Vec<MirrorNpc> },
+    /// A guest hit the host's person `npc_id` for `damage` with `weapon`
+    /// (guest to host only; the sender is the shooter).
+    NpcHit { npc_id: u16, damage: u16, weapon: u32 },
+    /// The host earned `amount` of mission cash, shared (host to guests; sent
+    /// up to three times, `seq` tells repeats apart).
+    PartyReward { seq: u32, amount: u32 },
 }
 
 const HELLO: u8 = 1;
@@ -313,6 +435,11 @@ const ROSTER: u8 = 7;
 const LEAVE: u8 = 8;
 const REFUSE: u8 = 9;
 const APPEARANCE: u8 = 10;
+const WAYPOINT: u8 = 11;
+const REVIVE: u8 = 12;
+const WORLD_NPCS: u8 = 13;
+const NPC_HIT: u8 = 14;
+const PARTY_REWARD: u8 = 15;
 
 struct Writer(Vec<u8>);
 
@@ -357,6 +484,13 @@ impl Writer {
             self.vector(s.vehicle.rotation);
             self.vector(s.vehicle.velocity);
             self.u8(s.vehicle.seat as u8);
+        }
+        self.u32(s.weapon);
+        self.u8(s.shots);
+        self.u8(s.health_pct.min(100));
+        self.u16(s.pose & pose::KNOWN);
+        if s.posed(pose::AIMING) {
+            self.vector(s.aim_at);
         }
     }
 }
@@ -412,7 +546,7 @@ impl Reader<'_> {
             health: self.u16()?,
             model: self.u64()?,
             outfit: self.u32()?,
-            vehicle: VehicleState::default(),
+            ..PlayerState::default()
         };
         if s.has(flag::IN_VEHICLE) {
             s.vehicle = VehicleState {
@@ -422,6 +556,13 @@ impl Reader<'_> {
                 velocity: self.vector()?,
                 seat: self.u8()? as i8,
             };
+        }
+        s.weapon = self.u32()?;
+        s.shots = self.u8()?;
+        s.health_pct = self.u8().filter(|p| *p <= 100)?;
+        s.pose = self.u16().filter(|p| p & !pose::KNOWN == 0)?;
+        if s.posed(pose::AIMING) {
+            s.aim_at = self.vector().filter(|v| v.iter().all(|c| c.abs() <= MAX_COORD))?;
         }
         Some(s)
     }
@@ -509,6 +650,46 @@ impl Message {
                 }
                 APPEARANCE
             }
+            Message::Waypoint { player, waypoint } => {
+                w.u8(*player);
+                w.u8(u8::from(waypoint.active));
+                if waypoint.active {
+                    w.vector(waypoint.position);
+                }
+                WAYPOINT
+            }
+            Message::Revive { from, target, seq } => {
+                w.u8(*from);
+                w.u8(*target);
+                w.u32(*seq);
+                REVIVE
+            }
+            Message::WorldNpcs { seq, npcs } => {
+                w.u16(*seq);
+                let n = npcs.len().min(MAX_MIRROR_NPCS);
+                w.u8(n as u8);
+                for p in &npcs[..n] {
+                    w.u16(p.id);
+                    w.u64(p.model);
+                    w.vector(p.position);
+                    w.f32(p.heading);
+                    w.u32(p.weapon);
+                    w.u8(p.health_pct.min(100));
+                    w.u8(p.flags & npc_flag::KNOWN);
+                }
+                WORLD_NPCS
+            }
+            Message::NpcHit { npc_id, damage, weapon } => {
+                w.u16(*npc_id);
+                w.u16(*damage);
+                w.u32(*weapon);
+                NPC_HIT
+            }
+            Message::PartyReward { seq, amount } => {
+                w.u32(*seq);
+                w.u32((*amount).min(MAX_PARTY_REWARD));
+                PARTY_REWARD
+            }
         };
         (kind, w.0)
     }
@@ -563,6 +744,38 @@ impl Message {
                 }
                 Message::Appearance { player, appearance: Appearance { model, hash, items } }
             }
+            WAYPOINT => {
+                let player = r.u8()?;
+                let waypoint = match r.u8()? {
+                    0 => WaypointState::CLEARED,
+                    1 => WaypointState::at(r.vector().filter(|v| v.iter().all(|c| c.abs() <= MAX_COORD))?),
+                    _ => return None,
+                };
+                Message::Waypoint { player, waypoint }
+            }
+            REVIVE => Message::Revive { from: r.u8()?, target: r.u8()?, seq: r.u32()? },
+            WORLD_NPCS => {
+                let seq = r.u16()?;
+                let n = usize::from(r.u8()?);
+                if n > MAX_MIRROR_NPCS {
+                    return None;
+                }
+                let mut npcs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    npcs.push(MirrorNpc {
+                        id: r.u16().filter(|id| *id != 0)?,
+                        model: r.u64()?,
+                        position: r.vector().filter(|v| v.iter().all(|c| c.abs() <= MAX_COORD))?,
+                        heading: r.f32()?,
+                        weapon: r.u32()?,
+                        health_pct: r.u8().filter(|p| *p <= 100)?,
+                        flags: r.u8().filter(|f| f & !npc_flag::KNOWN == 0)?,
+                    });
+                }
+                Message::WorldNpcs { seq, npcs }
+            }
+            NPC_HIT => Message::NpcHit { npc_id: r.u16().filter(|id| *id != 0)?, damage: r.u16()?, weapon: r.u32()? },
+            PARTY_REWARD => Message::PartyReward { seq: r.u32()?, amount: r.u32().filter(|a| (1..=MAX_PARTY_REWARD).contains(a))? },
             _ => return None,
         };
         r.0.is_empty().then_some(message)
@@ -586,7 +799,16 @@ mod tests {
             model: 0x1234_5678_9abc_def0,
             outfit: 0xdead_beef,
             vehicle: VehicleState::default(),
+            weapon: 0x1b06_d571,
+            shots: 250,
+            health_pct: 87,
+            pose: pose::DUCKING,
+            aim_at: [0.0; 3],
         }
+    }
+
+    fn aiming() -> PlayerState {
+        PlayerState { pose: pose::AIMING | pose::VAULTING, aim_at: [-1180.0, 3340.5, 33.0], shots: 3, ..walking() }
     }
 
     fn driving() -> PlayerState {
@@ -629,6 +851,10 @@ mod tests {
         }
         roundtrip(Message::State { player: 0, state: walking() });
         roundtrip(Message::State { player: 7, state: driving() });
+        roundtrip(Message::State { player: 2, state: aiming() });
+        roundtrip(Message::State { player: 2, state: PlayerState { pose: pose::DOWNED, health_pct: 10, ..driving() } });
+        roundtrip(Message::Revive { from: 1, target: 0, seq: 7 });
+        roundtrip(Message::Revive { from: 0, target: 3, seq: u32::MAX });
         roundtrip(Message::World(WorldState {
             hour: 23,
             minute: 59,
@@ -657,6 +883,8 @@ mod tests {
                 items,
             },
         });
+        roundtrip(Message::Waypoint { player: 2, waypoint: WaypointState::at([-1234.5, 2500.25, 31.0]) });
+        roundtrip(Message::Waypoint { player: 0, waypoint: WaypointState::CLEARED });
         let (kind, body) = Message::Leave.encode();
         assert!(body.is_empty());
         assert_eq!(Message::decode(kind, &body), Some(Message::Leave));
@@ -731,6 +959,165 @@ mod tests {
         let (kind, mut body) = Message::Hello { version: 1, role: Protagonist::Any, name: "x".into() }.encode();
         body[2] = 200; // a name longer than what follows
         assert_eq!(Message::decode(kind, &body), None);
+    }
+
+    #[test]
+    fn waypoints_are_compact_and_strictly_checked() {
+        // player + active, and the position only while active.
+        let (kind, body) = Message::Waypoint { player: 1, waypoint: WaypointState::CLEARED }.encode();
+        assert_eq!((kind, body.len()), (WAYPOINT, 2));
+        let set = Message::Waypoint { player: 1, waypoint: WaypointState::at([MAX_COORD, -MAX_COORD, 0.0]) };
+        let (kind, body) = set.encode();
+        assert_eq!(body.len(), 2 + 12);
+        assert_eq!(Message::decode(kind, &body), Some(set));
+        // A cleared waypoint carries no position: trailing bytes are refused.
+        let mut cleared_with_tail = body.clone();
+        cleared_with_tail[1] = 0;
+        assert_eq!(Message::decode(kind, &cleared_with_tail), None);
+        // Neither another "active" byte nor a missing position.
+        let mut odd = body.clone();
+        odd[1] = 2;
+        assert_eq!(Message::decode(kind, &odd), None);
+        assert_eq!(Message::decode(kind, &body[..2]), None);
+        // Non-finite or off-map coordinates.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, MAX_COORD + 1.0, -30_000.0] {
+            for axis in 0..3 {
+                let mut b = body.clone();
+                b[2 + 4 * axis..6 + 4 * axis].copy_from_slice(&bad.to_le_bytes());
+                assert_eq!(Message::decode(kind, &b), None, "{bad} on axis {axis}");
+            }
+        }
+        // What counts as a change worth sending.
+        let a = WaypointState::at([10.0, 10.0, 0.0]);
+        assert!(!a.differs(&a, 2.0));
+        assert!(!WaypointState::at([11.5, 10.0, 50.0]).differs(&a, 2.0), "height alone (and 1.5 m) is no move");
+        assert!(WaypointState::at([12.5, 10.0, 0.0]).differs(&a, 2.0));
+        assert!(WaypointState::CLEARED.differs(&a, 2.0) && a.differs(&WaypointState::CLEARED, 2.0));
+        assert!(!WaypointState::CLEARED.differs(&WaypointState { active: false, position: [5.0; 3] }, 2.0));
+    }
+
+    #[test]
+    fn combat_and_stance_travel_compactly_and_are_checked() {
+        // The aim point travels only while aiming: 12 bytes more.
+        let (_, plain) = Message::State { player: 1, state: walking() }.encode();
+        let (kind, aimed) = Message::State { player: 1, state: aiming() }.encode();
+        assert_eq!(aimed.len(), plain.len() + 12);
+        // Not aiming: whatever aim point the sender had is not sent, and arrives as zero.
+        let stray = PlayerState { aim_at: [5.0; 3], ..walking() };
+        let (k, b) = Message::State { player: 1, state: stray }.encode();
+        assert_eq!(b.len(), plain.len());
+        match Message::decode(k, &b) {
+            Some(Message::State { state, .. }) => assert_eq!(state.aim_at, [0.0; 3]),
+            other => panic!("{other:?}"),
+        }
+        // The tail: weapon(4) shots(1) health_pct(1) pose(2) aim(12).
+        let tail = aimed.len() - 20;
+        assert_eq!(&aimed[tail..tail + 4], &0x1b06_d571u32.to_le_bytes());
+        assert_eq!(aimed[tail + 4], 3);
+        assert_eq!(aimed[tail + 5], 87);
+        // A health percentage over 100, an unknown pose bit or an off-map aim point is no state.
+        let mut bad = aimed.clone();
+        bad[tail + 5] = 101;
+        assert_eq!(Message::decode(kind, &bad), None);
+        let mut bad = aimed.clone();
+        bad[tail + 7] = 0x80;
+        assert_eq!(Message::decode(kind, &bad), None);
+        for v in [f32::NAN, MAX_COORD * 2.0] {
+            let mut bad = aimed.clone();
+            bad[tail + 8..tail + 12].copy_from_slice(&v.to_le_bytes());
+            assert_eq!(Message::decode(kind, &bad), None, "{v}");
+        }
+        // The sender's health percentage is capped and its unknown pose bits dropped.
+        let (k, b) = Message::State { player: 1, state: PlayerState { health_pct: 250, pose: 0xff00 | pose::DIVING, ..walking() } }.encode();
+        match Message::decode(k, &b) {
+            Some(Message::State { state, .. }) => assert_eq!((state.health_pct, state.pose), (100, pose::DIVING)),
+            other => panic!("{other:?}"),
+        }
+        // Pose bits are distinct, and the reserved ones are kept for later.
+        let all = [pose::DUCKING, pose::CLIMBING, pose::VAULTING, pose::DIVING, pose::AIMING, pose::DOWNED, pose::IN_MISSION, pose::IN_CUTSCENE];
+        assert_eq!(all.iter().fold(0, |a, b| a | b), pose::KNOWN);
+        assert_eq!(pose::KNOWN.count_ones(), 8);
+        // A revive is 6 bytes; the version moved with the state's shape.
+        let (kind, body) = Message::Revive { from: 1, target: 0, seq: 9 }.encode();
+        assert_eq!((kind, body.len()), (REVIVE, 6));
+        assert_eq!(VERSION, 2);
+    }
+
+    fn hostile(id: u16) -> MirrorNpc {
+        MirrorNpc {
+            id,
+            model: 0x0123_4567_89ab_cdef,
+            position: [-1200.0 + f32::from(id), 3300.5, 31.25],
+            heading: 2.5,
+            weapon: 0x1b06_d571,
+            health_pct: 64,
+            flags: npc_flag::HOSTILE | npc_flag::SHOOTING | npc_flag::AIMING,
+        }
+    }
+
+    #[test]
+    fn the_people_around_the_host_travel_compactly_and_are_checked() {
+        roundtrip(Message::WorldNpcs { seq: 0, npcs: vec![] });
+        roundtrip(Message::WorldNpcs { seq: u16::MAX, npcs: vec![hostile(1), MirrorNpc { flags: npc_flag::DEAD, health_pct: 0, ..hostile(2) }] });
+        let full = Message::WorldNpcs { seq: 7, npcs: (1..=MAX_MIRROR_NPCS as u16).map(hostile).collect() };
+        roundtrip(full.clone());
+        // 32 bytes a person: a full list is well inside one datagram.
+        let (kind, body) = full.encode();
+        assert_eq!((kind, body.len()), (WORLD_NPCS, 3 + 32 * MAX_MIRROR_NPCS));
+        let key = seal::Key::from_secret("npcs");
+        let packet = seal::seal(&key, seal::Header { kind, sender: 0, run: 1, number: 1 }, &body);
+        assert!(packet.len() < 450, "{} bytes", packet.len());
+        // More than the cap is never encoded; a count over it is no message.
+        let (_, body) = Message::WorldNpcs { seq: 1, npcs: (1..=20).map(hostile).collect() }.encode();
+        assert_eq!(body.len(), 3 + 32 * MAX_MIRROR_NPCS);
+        let mut bad = body.clone();
+        bad[2] = (MAX_MIRROR_NPCS + 1) as u8;
+        assert_eq!(Message::decode(WORLD_NPCS, &bad), None);
+        // One person: id(2) model(8) position(12) heading(4) weapon(4) health(1) flags(1).
+        let (_, one) = Message::WorldNpcs { seq: 1, npcs: vec![hostile(5)] }.encode();
+        let refused = |at: usize, bytes: &[u8]| {
+            let mut b = one.clone();
+            b[at..at + bytes.len()].copy_from_slice(bytes);
+            Message::decode(WORLD_NPCS, &b).is_none()
+        };
+        assert!(refused(3, &0u16.to_le_bytes()), "id 0 is no person");
+        assert!(refused(13, &f32::NAN.to_le_bytes()), "non-finite position");
+        assert!(refused(17, &(MAX_COORD * 2.0).to_le_bytes()), "off the map");
+        assert!(refused(25, &f32::INFINITY.to_le_bytes()), "non-finite heading");
+        assert!(refused(33, &[101]), "health over 100");
+        assert!(refused(34, &[0x10]), "an unknown flag");
+        // The sender's unknown flags are dropped and its health capped.
+        let (k, b) = Message::WorldNpcs { seq: 1, npcs: vec![MirrorNpc { flags: 0xf0 | npc_flag::DEAD, health_pct: 250, ..hostile(9) }] }.encode();
+        match Message::decode(k, &b) {
+            Some(Message::WorldNpcs { npcs, .. }) => assert_eq!((npcs[0].flags, npcs[0].health_pct), (npc_flag::DEAD, 100)),
+            other => panic!("{other:?}"),
+        }
+        assert!(hostile(1).has(npc_flag::SHOOTING) && !hostile(1).has(npc_flag::DEAD));
+        assert_eq!(npc_flag::KNOWN, 0x0f);
+    }
+
+    #[test]
+    fn hits_and_rewards_are_small_and_checked() {
+        roundtrip(Message::NpcHit { npc_id: 0x4001, damage: 35, weapon: 0x1b06_d571 });
+        roundtrip(Message::NpcHit { npc_id: u16::MAX, damage: u16::MAX, weapon: 0 });
+        let (kind, body) = Message::NpcHit { npc_id: 3, damage: 1, weapon: 2 }.encode();
+        assert_eq!((kind, body.len()), (NPC_HIT, 8));
+        let mut zero = body.clone();
+        zero[0..2].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(Message::decode(kind, &zero), None, "no person 0");
+        roundtrip(Message::PartyReward { seq: 1, amount: 1 });
+        roundtrip(Message::PartyReward { seq: u32::MAX, amount: MAX_PARTY_REWARD });
+        let (kind, body) = Message::PartyReward { seq: 4, amount: 250 }.encode();
+        assert_eq!((kind, body.len()), (PARTY_REWARD, 8));
+        // Nothing, or more than the cap, is no reward; the sender caps its own.
+        for bad in [0u32, MAX_PARTY_REWARD + 1, u32::MAX] {
+            let mut b = body.clone();
+            b[4..8].copy_from_slice(&bad.to_le_bytes());
+            assert_eq!(Message::decode(kind, &b), None, "{bad}");
+        }
+        let (k, b) = Message::PartyReward { seq: 9, amount: 2_000_000 }.encode();
+        assert_eq!(Message::decode(k, &b), Some(Message::PartyReward { seq: 9, amount: MAX_PARTY_REWARD }));
+        assert_eq!((WORLD_NPCS, NPC_HIT, PARTY_REWARD), (13, 14, 15));
     }
 
     #[test]

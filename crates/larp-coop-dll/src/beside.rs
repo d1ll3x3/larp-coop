@@ -65,6 +65,14 @@ pub fn beside_spot(host: Vec3, heading: f32, tried: u8) -> Vec3 {
     [host[0] + dist * angle.cos(), host[1] + dist * angle.sin(), host[2] + 1.0]
 }
 
+/// The free spots tried around the host after a cutscene, in order: `behind_m`
+/// behind them (a little above), then every [`beside_spot`].
+pub fn candidate_spots(host: Vec3, heading: f32, behind_m: f32) -> Vec<Vec3> {
+    // Forward is (-sin, cos) for a heading of 0 north, counter-clockwise.
+    let behind = [host[0] + behind_m * heading.sin(), host[1] - behind_m * heading.cos(), host[2] + 1.0];
+    std::iter::once(behind).chain((0..BESIDE_SPOTS).map(|k| beside_spot(host, heading, k))).collect()
+}
+
 /// The first spot beside the host: to their right, a little above.
 pub fn beside_point(host: Vec3, heading: f32) -> Vec3 {
     beside_spot(host, heading, 0)
@@ -243,5 +251,16 @@ mod tests {
         assert_eq!(b.step(0.0, true, below, Some(host), |_| false, |_| None), BesideAction::Nothing);
         let action = b.step(100.0, true, below, Some(host), |_| false, |_| None);
         assert!(matches!(action, BesideAction::FreezeAndPlace { .. }), "2.8 m vertical gap must trigger beside: {action:?}");
+    }
+    #[test]
+    fn the_spots_after_a_cutscene_start_behind_the_host() {
+        let spots = candidate_spots([10.0, 20.0, 5.0], 0.0, 2.5);
+        assert_eq!(spots.len(), 1 + usize::from(BESIDE_SPOTS));
+        // Facing north: behind is south.
+        assert!((spots[0][0] - 10.0).abs() < 1e-5 && (spots[0][1] - 17.5).abs() < 1e-5 && spots[0][2] == 6.0, "{:?}", spots[0]);
+        assert_eq!(spots[1], beside_spot([10.0, 20.0, 5.0], 0.0, 0));
+        // Facing west (a quarter turn counter-clockwise): behind is east.
+        let spots = candidate_spots([0.0; 3], std::f32::consts::FRAC_PI_2, 2.5);
+        assert!((spots[0][0] - 2.5).abs() < 1e-5 && spots[0][1].abs() < 1e-5, "{:?}", spots[0]);
     }
 }

@@ -138,7 +138,8 @@ impl Bot {
             health: 200,
             model: self.model,
             outfit: self.outfit,
-            vehicle: VehicleState::default(),
+            health_pct: 100,
+            ..PlayerState::default()
         };
         match motion {
             Motion::Foot(gait) => s.gait = gait,

@@ -233,6 +233,7 @@ pub struct Found {
     pub visibility: bool,
     pub waypoint: bool,
     pub role_switch: bool,
+    pub cash: bool,
 }
 
 /// Seats the DLL among the scripts of the running title.
@@ -313,6 +314,7 @@ pub unsafe fn attach(base: usize, size: usize, info: Option<&crate::title::PeInf
             visibility,
             waypoint,
             role_switch,
+            cash: rt::can_cash(),
         })
     }
 }

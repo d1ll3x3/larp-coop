@@ -62,10 +62,34 @@ memory-mapped file, and `coop-bridge` (outside the namespace, with network) does
 | `LARP_COOP_LOG` | (game side) where the DLL writes its log; default `mods/larp-coop.log`. |
 | `LARP_COOP_SPAWN=0` | (game side) telemetry only: no stand-ins are made. |
 | `LARP_COOP_DEDUP_SECONDARY=0` | (game side) never hide the companion protagonist. |
+| `LARP_COOP_COMBAT=0` | (game side) never mirror the other player's weapon, aim or shots. |
+| `LARP_COOP_DOWN_STATE=0` | (game side) never go down instead of dying, never revive. |
+| `LARP_COOP_COMBAT_MIRROR=0` | (game side) never mirror combat/mission people between host and guest. |
+| `LARP_COOP_SHARE_CASH=0` | (game side) never share or accept mission cash payouts. |
 
 `coop-bridge` options (append them to the script's command line): `--no-spawn`, `--no-map-blips`,
-`--no-dedup-secondary`, `--no-beside`, `--no-clock-sync`, `--interp-delay-ms N`, `--status-json FILE`.
+`--no-dedup-secondary`, `--no-beside`, `--no-clock-sync`, `--no-combat-mirror`, `--no-share-cash`,
+`--interp-delay-ms N`, `--status-json FILE`.
 `./coop-bridge --help` and `./coop-bridge host --help` list them all.
+
+## Shared map waypoints
+Set a waypoint on your map and the other player sees it on theirs as a marker of its own (and you see theirs);
+clearing it removes the marker. Your own waypoint is never changed by the mod. Turned off with `--no-map-blips`.
+
+## Combat, stance, missions and shared cash
+The other player's stand-in holds their weapon, aims where they aim and fires when they fire; its bullets do no
+damage (no friendly fire). Crouching, climbing and vaulting are copied. While a partner is up, low health puts you
+down instead of killing you; a partner standing next to you for 2 s revives you (no key). Nobody within 3 minutes,
+or every partner down too: the game's own death goes ahead.
+
+During story missions and cutscenes, role switching and companion hiding yield to the game's scripts; a nearby guest
+waits safely held during the host's cutscene and regroups behind the host afterwards. While fighting near the host,
+up to 12 nearby combat/mission people are mirrored to guests (ambient pedestrians thinned) with guest hits forwarded
+to the host. Positive host mission cash payouts are shared via official grant transactions (opt-out:
+`--no-combat-mirror`, `--no-share-cash`).
+
+The DLL and `coop-bridge` of this package speak shared-file version 6 (7936 B) and protocol version 2: both players
+need this same release, and after updating, close every running `coop-bridge` and start it again.
 
 ## Live tuning
 Copy `larp-coop-tune.example.txt` to `<larp>/mods/larp-coop-tune.txt` and uncomment what you want: it is re-read on
@@ -76,5 +100,5 @@ Delete `mods/larp_coop.dll` (and `mods/larp-coop.log`, `mods/larp-coop-tune.txt`
 
 ## Known limitations
 Missions, cutscenes, traffic, pedestrians and police are independent in each game; the two players (on foot,
-driving, as passenger), the clock and the weather are shared. No damage between players. Parts are still to be
+driving, as passenger), the clock, the weather and the map waypoints are shared. No damage between players. Parts are still to be
 confirmed in the real game (see `NOTES.md` in the source repository).

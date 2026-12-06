@@ -4,9 +4,18 @@ larp-coop is distributed under the GNU General Public License v3.0 or later (see
 
 ## Third-party material
 
-- Parts of the game-side code (the script-thread ride, the person and vehicle recipes, the stand-in movement
-  logic) are adapted from earlier community co-op and trainer projects for the same build, published under
+- Parts of the game-side code (the script-thread ride, the person and vehicle recipes, the weapon and cash
+  inventory transactions, the stand-in movement logic) are adapted from earlier community co-op and trainer projects for the same build, published under
   GPL-3.0-or-later. They are distributed here under the same license.
+- The stand-in movement refinements (one stand-still order then idle animations, turning on the spot, the stuck
+  watch), the stance tracking of jumps and level checks (`crates/larp-coop-dll/src/stance.rs`), the vehicle steering
+  (capped glide, gravity on the ground, eased rotation), the interpolation boundary rule, the shared map waypoint
+  synchronization, the combat mirroring (weapons, aiming, zero-damage gunfire), crouch/climb mirroring, the down
+  state with revives, the name-tag projection (`combat.rs`, `down.rs`, `stance.rs`), and the mission/cutscene hold,
+  lightweight combat mirror with hit forwarding, and shared mission cash patterns (`mission.rs`, `mirror.rs`,
+  `economy.rs`) follow patterns of earlier community co-op implementations for another open-world title, published
+  under GPL-3.0-or-later. The Rust code here is this project's own port of those patterns, distributed under the
+  same license.
 - The script command names, ids and argument layouts in `crates/larp-coop-dll/src/native.rs` come from a
   community-maintained native database for build 1.0.2.1, published under CC BY 4.0.
 - `test-chaos.sh` drives an external, MIT-licensed network chaos relay (`coop-anything/tools/chaos`); it is not
