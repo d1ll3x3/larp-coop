@@ -13,6 +13,10 @@ use crate::walk::Vec3;
 
 pub const BESIDE_M: f32 = 5.0;
 pub const NEAR_ALREADY_M: f32 = 30.0;
+/// Maximum vertical separation (m) that still counts as "already beside" the
+/// host: two players at the same XY on different floors (e.g. 2.8 m apart)
+/// still need to be moved to the host's floor.
+pub const NEAR_ALREADY_Z_M: f32 = 2.0;
 pub const HELD_AT_LEAST_MS: f64 = 1_500.0;
 pub const HELD_AT_MOST_MS: f64 = 12_000.0;
 pub const GIVEN_UP_MS: f64 = 90_000.0;
@@ -86,7 +90,8 @@ impl Beside {
                     return BesideAction::Nothing;
                 }
                 let apart = (me.at[0] - there[0]).hypot(me.at[1] - there[1]);
-                if apart <= NEAR_ALREADY_M && (me.at[2] - there[2]).abs() <= NEAR_ALREADY_M {
+                let dz = (me.at[2] - there[2]).abs();
+                if apart <= NEAR_ALREADY_M && dz <= NEAR_ALREADY_Z_M {
                     *self = Beside::Done;
                     return BesideAction::Nothing;
                 }
@@ -179,5 +184,16 @@ mod tests {
     fn the_spot_is_to_the_hosts_right() {
         let p = beside_point([0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2);
         assert!(p[0].abs() < 1e-5 && (p[1] - 5.0).abs() < 1e-5 && p[2] == 1.0, "{p:?}");
+    }
+
+    #[test]
+    fn a_player_on_another_floor_is_still_moved_beside_the_host() {
+        // Real 2-window run case: XY ~5 m apart, Z 2.8 m apart (different floor).
+        let host = ([-2357.1, -5517.8, 6.0], 0.0);
+        let below = Some(Me { at: [-2360.6, -5513.8, 3.2], busy: false });
+        let mut b = Beside::default();
+        assert_eq!(b.step(0.0, true, below, Some(host), |_| None), BesideAction::Nothing);
+        let action = b.step(100.0, true, below, Some(host), |_| None);
+        assert!(matches!(action, BesideAction::FreezeAndPlace { .. }), "2.8 m vertical gap must trigger beside: {action:?}");
     }
 }

@@ -12,6 +12,15 @@
 //!   of the right model within [`SEAT_WITHIN_M`] of where theirs is.
 //! - [`plan_ride`]: driver, passenger, or (no vehicle can be had) standing
 //!   where the vehicle is.
+//! - [`plan_drive`]: for a remote driver, which vehicle here: the one the
+//!   local player already sits in (shared, never a duplicate), an empty one
+//!   of that model right there (adopted), the stand-in's own, or none while
+//!   the remote vehicle is out of streaming range.
+//! - [`LeaveTimer`]: the stand-in's own vehicle after its player got out
+//!   (kept for a short grace, then removed; handed over to the local player
+//!   if they sit in it).
+//! - [`SeatCheck`] / [`seat_fix`]: the stand-in's seat is checked against the
+//!   game every [`SEAT_CHECK_MS`] and put right when it is not in it.
 //!
 //! Adapted from an earlier GPL-3.0-or-later co-op implementation
 //! (`Car`, `car_step`, `drop_car`, `steer`, `Seatable`, `ride`).
@@ -32,6 +41,27 @@ pub const FIND_WITHIN_M: f32 = 25.0;
 pub const SEAT_WITHIN_M: f32 = 4.0;
 /// `PlayerState` flag: in a vehicle.
 pub const IN_VEHICLE: u16 = 1 << 0;
+/// How long a stand-in's own vehicle stays after its player got out (ms).
+pub const CAR_LEAVE_GRACE_MS: f64 = 1500.0;
+/// No vehicle is asked for farther than this from the local player (m): the
+/// title does not stream one in there (a request at 150 m timed out live).
+pub const SPAWN_RANGE_M: f32 = 110.0;
+/// The local player's vehicle counts as the remote one when it is of the
+/// same model and this near where the remote one is (m).
+pub const SHARE_WITHIN_M: f32 = 6.0;
+/// An empty vehicle of the model this near is taken instead of a new one (m).
+pub const ADOPT_WITHIN_M: f32 = 5.0;
+/// How often a seated stand-in's seat is checked against the game (ms).
+pub const SEAT_CHECK_MS: f64 = 200.0;
+/// A stand-in farther than this from the vehicle it should sit in is moved
+/// beside it before it is seated again (m).
+pub const SEAT_TELEPORT_M: f32 = 5.0;
+/// A steered vehicle's vertical speed is held within this (m/s), and its
+/// vertical pull is this share of `car_pull` (no bouncing off the road).
+pub const CAR_VZ_MAX: f32 = 12.0;
+pub const CAR_PULL_Z: f32 = 0.5;
+/// Two different vehicles nearer than this overlap (m).
+pub const OVERLAP_M: f32 = 3.0;
 
 /// What [`Car`] needs of the title.
 pub trait CarWorld {
@@ -49,6 +79,8 @@ pub trait CarWorld {
     fn exists(&mut self, id: Entity) -> bool;
     /// Nothing may hurt or carry it off; its engine runs.
     fn keep(&mut self, id: Entity);
+    /// Undoes [`CarWorld::keep`]'s protection: the vehicle is the world's again.
+    fn let_go(&mut self, id: Entity);
     fn destroy(&mut self, record: usize, id: Entity);
 }
 
@@ -58,8 +90,11 @@ pub enum Car {
     None,
     Loading { model: u64, since: f64 },
     Asked { model: u64, since: f64, at: Vec3, before: Vec<usize> },
-    Here { model: u64, entity: usize, id: Entity },
-    Failed { model: u64, until: f64 },
+    /// `held`: this side asked for the model (and lets go of it with the vehicle).
+    Here { model: u64, entity: usize, id: Entity, held: bool },
+    /// `late`: where a request that timed out was made (and what was there
+    /// before): if its vehicle shows up after all, it is taken, not left.
+    Failed { model: u64, until: f64, late: Option<(Vec3, Vec<usize>)> },
 }
 
 impl Car {
@@ -86,7 +121,7 @@ impl Car {
         match self {
             Car::None => {
                 if model == 0 || !w.model_valid(model) {
-                    *self = Car::Failed { model, until: now + 6.0 * RETRY_MS };
+                    *self = Car::Failed { model, until: now + 6.0 * RETRY_MS, late: None };
                     return None;
                 }
                 w.request_model(model);
@@ -102,34 +137,23 @@ impl Car {
                         Car::Asked { model, since: now, at, before }
                     } else {
                         w.release_model(model);
-                        Car::Failed { model, until: now + RETRY_MS }
+                        Car::Failed { model, until: now + RETRY_MS, late: None }
                     };
                 } else if now - since > MODEL_WAIT_MS {
                     w.release_model(model);
-                    *self = Car::Failed { model, until: now + RETRY_MS };
+                    *self = Car::Failed { model, until: now + RETRY_MS, late: None };
                 }
                 None
             }
             Car::Asked { since, at, before, .. } => {
                 let (since, at) = (*since, *at);
-                let mut found = None;
-                for v in w.vehicles() {
-                    if before.contains(&v) || w.vehicle_model(v) != Some(model) {
-                        continue;
-                    }
-                    if let Some(id) = w.script_id(v)
-                        && w.coords(id).is_some_and(|c| far(c, at) < FIND_WITHIN_M)
-                    {
-                        found = Some((v, id));
-                        break;
-                    }
-                }
-                if let Some((entity, id)) = found {
+                if let Some((entity, id)) = new_vehicle(w, model, at, before) {
                     w.keep(id);
-                    *self = Car::Here { model, entity, id };
+                    *self = Car::Here { model, entity, id, held: true };
                 } else if now - since > CAR_WAIT_MS {
                     w.release_model(model);
-                    *self = Car::Failed { model, until: now + RETRY_MS };
+                    let before = std::mem::take(before);
+                    *self = Car::Failed { model, until: now + RETRY_MS, late: Some((at, before)) };
                 }
                 None
             }
@@ -142,7 +166,16 @@ impl Car {
                 }
                 Some(id)
             }
-            Car::Failed { until, .. } => {
+            Car::Failed { until, late, .. } => {
+                // The vehicle of a request that timed out came after all: it is
+                // taken (not left behind as a duplicate, not asked for again).
+                if let Some((at, before)) = late
+                    && let Some((entity, id)) = new_vehicle(w, model, *at, before)
+                {
+                    w.keep(id);
+                    *self = Car::Here { model, entity, id, held: false };
+                    return Some(id);
+                }
                 if now >= *until {
                     *self = Car::None;
                 }
@@ -151,14 +184,44 @@ impl Car {
         }
     }
 
+    /// Takes `id` (an empty vehicle of `model` already in the world) as this
+    /// stand-in's own, letting go of whatever it had.
+    pub fn adopt(&mut self, w: &mut impl CarWorld, model: u64, record: usize, id: Entity) {
+        if self.here() == Some(id) {
+            return;
+        }
+        self.drop_in(w);
+        w.keep(id);
+        *self = Car::Here { model, entity: record, id, held: false };
+    }
+
+    /// Lets go of the vehicle without taking it out of the world (the local
+    /// player sits in it now: it is theirs).
+    pub fn detach(&mut self, w: &mut impl CarWorld) {
+        match *self {
+            Car::Here { model, id, held, .. } => {
+                if w.exists(id) {
+                    w.let_go(id);
+                }
+                if held {
+                    w.release_model(model);
+                }
+                *self = Car::None;
+            }
+            _ => self.drop_in(w),
+        }
+    }
+
     /// Takes the vehicle out of the world, or lets go of what was asked for it.
     pub fn drop_in(&mut self, w: &mut impl CarWorld) {
         match *self {
-            Car::Here { model, entity, id } => {
+            Car::Here { model, entity, id, held } => {
                 if w.exists(id) {
                     w.destroy(entity, id);
                 }
-                w.release_model(model);
+                if held {
+                    w.release_model(model);
+                }
             }
             Car::Loading { model, .. } | Car::Asked { model, .. } => w.release_model(model),
             Car::None | Car::Failed { .. } => {}
@@ -167,14 +230,213 @@ impl Car {
     }
 }
 
+/// A vehicle of `model` near `at` that was not among `before`.
+fn new_vehicle(w: &mut impl CarWorld, model: u64, at: Vec3, before: &[usize]) -> Option<(usize, Entity)> {
+    for v in w.vehicles() {
+        if before.contains(&v) || w.vehicle_model(v) != Some(model) {
+            continue;
+        }
+        if let Some(id) = w.script_id(v)
+            && w.coords(id).is_some_and(|c| far(c, at) < FIND_WITHIN_M)
+        {
+            return Some((v, id));
+        }
+    }
+    None
+}
+
 /// The velocity that takes a vehicle at `here` to `want.position` while it
-/// moves as `want.velocity` says.
+/// moves as `want.velocity` says. The vertical pull is softer
+/// ([`CAR_PULL_Z`]) and the vertical speed bounded ([`CAR_VZ_MAX`]): the
+/// game's suspension keeps the wheels on the road, a hard pull made the
+/// vehicle bounce off it or sink through it.
 pub fn steer(want_position: Vec3, want_velocity: Vec3, here: Vec3, tune: &Tune) -> Vec3 {
     [
         want_velocity[0] + (want_position[0] - here[0]) * tune.car_pull,
         want_velocity[1] + (want_position[1] - here[1]) * tune.car_pull,
-        want_velocity[2] + (want_position[2] - here[2]) * tune.car_pull,
+        (want_velocity[2] + (want_position[2] - here[2]) * tune.car_pull * CAR_PULL_Z).clamp(-CAR_VZ_MAX, CAR_VZ_MAX),
     ]
+}
+
+/// The vehicle the local player sits in, and where.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalRide {
+    pub id: Entity,
+    pub model: u64,
+    pub at: Vec3,
+    /// -1 the driver's seat, 0.. a passenger's.
+    pub seat: i8,
+}
+
+/// A vehicle of the world near a remote driver's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Nearby {
+    pub record: usize,
+    pub id: Entity,
+    pub model: u64,
+    pub at: Vec3,
+    /// Nobody at the wheel, and neither the local player's nor a stand-in's.
+    pub free: bool,
+}
+
+/// Which vehicle here a remote driver's stand-in uses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DrivePlan {
+    /// Its own (kept, or asked for).
+    Own,
+    /// The remote vehicle is beyond [`SPAWN_RANGE_M`]: nothing is asked for;
+    /// the stand-in stands where the vehicle is.
+    TooFar,
+    /// The local player sits in that very vehicle here: no second one. The
+    /// stand-in sits in `seat`; with the wheel (`steer`) it moves it.
+    Share { id: Entity, seat: i8, steer: bool },
+    /// An empty vehicle of that model is right there: it becomes the stand-in's.
+    Adopt { record: usize, id: Entity },
+}
+
+/// The local player's vehicle, when it is the remote driver's one here.
+pub fn shared_ride(model: u64, want_at: Vec3, local: Option<LocalRide>) -> Option<DrivePlan> {
+    let l = local.filter(|l| model != 0 && l.model == model && far(l.at, want_at) < SHARE_WITHIN_M)?;
+    Some(if l.seat == -1 {
+        // Both at the wheel of one vehicle: the stand-in rides beside the local player.
+        DrivePlan::Share { id: l.id, seat: 0, steer: false }
+    } else {
+        // The local player is a passenger: the stand-in drives that vehicle.
+        DrivePlan::Share { id: l.id, seat: -1, steer: true }
+    })
+}
+
+/// The nearest free vehicle of `model` within [`ADOPT_WITHIN_M`] of `at`.
+pub fn adoptable(near: &[Nearby], model: u64, at: Vec3) -> Option<Nearby> {
+    near.iter()
+        .filter(|n| n.free && n.model == model && far(n.at, at) < ADOPT_WITHIN_M)
+        .min_by(|a, b| far(a.at, at).total_cmp(&far(b.at, at)))
+        .copied()
+}
+
+/// Decides which vehicle a remote driver's stand-in uses; `near` (the
+/// world's vehicles around, costly to list) is asked only when needed.
+pub fn plan_drive(model: u64, want_at: Vec3, car: &Car, local_pos: Option<Vec3>, local: Option<LocalRide>, near: impl FnOnce() -> Vec<Nearby>) -> DrivePlan {
+    if let Some(share) = shared_ride(model, want_at, local) {
+        return share;
+    }
+    let underway = car.model() == Some(model) && matches!(car, Car::Here { .. } | Car::Loading { .. } | Car::Asked { .. });
+    if underway {
+        return DrivePlan::Own;
+    }
+    if local_pos.is_some_and(|p| far(p, want_at) > SPAWN_RANGE_M) {
+        return DrivePlan::TooFar;
+    }
+    if matches!(car, Car::Failed { .. }) {
+        // Waiting to try again (a late arrival is taken by `Car::step`): the
+        // world is looked through once per attempt, not every tick.
+        return DrivePlan::Own;
+    }
+    match adoptable(&near(), model, want_at) {
+        Some(n) => DrivePlan::Adopt { record: n.record, id: n.id },
+        None => DrivePlan::Own,
+    }
+}
+
+/// What becomes of a stand-in's own vehicle while its player is on foot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leave {
+    Nothing,
+    /// Within the grace: the player may get back in.
+    Wait,
+    /// Out of the world with it.
+    Destroy,
+    /// The local player sits in it: theirs now, left in the world.
+    Detach,
+}
+
+/// The grace after a remote player got out of their vehicle.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LeaveTimer {
+    since: Option<f64>,
+}
+
+impl LeaveTimer {
+    /// The remote player is in a vehicle again.
+    pub fn cancel(&mut self) {
+        self.since = None;
+    }
+
+    pub fn step(&mut self, has_car: bool, local_inside: bool, now: f64) -> Leave {
+        if !has_car {
+            self.since = None;
+            return Leave::Nothing;
+        }
+        if local_inside {
+            self.since = None;
+            return Leave::Detach;
+        }
+        let since = *self.since.get_or_insert(now);
+        if now - since >= CAR_LEAVE_GRACE_MS {
+            self.since = None;
+            Leave::Destroy
+        } else {
+            Leave::Wait
+        }
+    }
+}
+
+/// What to do about a stand-in that should sit in a seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatFix {
+    /// It sits there.
+    Fine,
+    /// Seat it again: `evict` an NPC sitting there first; `teleport` it
+    /// beside the vehicle first (too far away, or where it is unknown).
+    Reseat { evict: bool, teleport: bool },
+    /// The local player or another stand-in sits there: another seat is needed.
+    Blocked,
+}
+
+/// `occupant`: who the game says sits in the seat; `me`: the stand-in;
+/// `protected`: the local player and the other stand-ins; `apart`: the
+/// stand-in's distance to the vehicle.
+pub fn seat_fix(occupant: Option<Entity>, me: Entity, protected: &[Entity], apart: Option<f32>) -> SeatFix {
+    match occupant {
+        Some(o) if o == me => SeatFix::Fine,
+        Some(o) if protected.contains(&o) => SeatFix::Blocked,
+        Some(_) => SeatFix::Reseat { evict: true, teleport: apart.is_none_or(|d| d > SEAT_TELEPORT_M) },
+        None => SeatFix::Reseat { evict: false, teleport: apart.is_none_or(|d| d > SEAT_TELEPORT_M) },
+    }
+}
+
+/// The next passenger seat to try when one is blocked (none for the driver's).
+pub fn next_seat(seat: i8) -> Option<i8> {
+    (0..2).contains(&seat).then_some(seat + 1)
+}
+
+/// When a stand-in's seat is checked: at once for a new vehicle or seat,
+/// then every [`SEAT_CHECK_MS`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SeatCheck {
+    vehicle: Option<Entity>,
+    seat: i8,
+    next_ms: f64,
+    /// The last check's answer (for the log).
+    pub ok: Option<bool>,
+    /// Times the stand-in had to be seated again.
+    pub fixes: u32,
+}
+
+impl SeatCheck {
+    pub fn due(&mut self, vehicle: Entity, seat: i8, now: f64) -> bool {
+        if self.vehicle != Some(vehicle) || self.seat != seat || now >= self.next_ms {
+            self.vehicle = Some(vehicle);
+            self.seat = seat;
+            self.next_ms = now + SEAT_CHECK_MS;
+            return true;
+        }
+        false
+    }
+
+    pub fn clear(&mut self) {
+        *self = SeatCheck { fixes: self.fixes, ..SeatCheck::default() };
+    }
 }
 
 /// Whether a remote driver's vehicle is too far off to be steered there (warped instead).
@@ -250,6 +512,7 @@ mod tests {
         vehicles: BTreeMap<usize, (u64, Entity, Vec3, bool)>,
         next: usize,
         kept: Vec<Entity>,
+        let_go: Vec<Entity>,
         destroyed: Vec<usize>,
     }
 
@@ -309,6 +572,9 @@ mod tests {
         }
         fn keep(&mut self, id: Entity) {
             self.kept.push(id);
+        }
+        fn let_go(&mut self, id: Entity) {
+            self.let_go.push(id);
         }
         fn destroy(&mut self, record: usize, _id: Entity) {
             self.destroyed.push(record);
@@ -427,6 +693,11 @@ mod tests {
         let v = steer([10.0, 0.0, 0.0], [5.0, 0.0, 0.0], [9.0, 0.5, 0.0], &t);
         assert_eq!(v, [5.0 + t.car_pull, -0.5 * t.car_pull, 0.0]);
         assert_eq!(steer([1.0; 3], [2.0, 3.0, 4.0], [1.0; 3], &t), [2.0, 3.0, 4.0], "on the spot: their speed");
+        // Vertically: half the pull, and never faster than CAR_VZ_MAX (live: dz +0.7..+1.2 m bounces).
+        let v = steer([0.0, 0.0, 2.4], [0.0; 3], [0.0, 0.0, 3.4], &t);
+        assert!((v[2] + t.car_pull * CAR_PULL_Z).abs() < 1e-6, "{v:?}");
+        assert_eq!(steer([0.0, 0.0, 100.0], [0.0; 3], [0.0; 3], &t)[2], CAR_VZ_MAX);
+        assert_eq!(steer([0.0, 0.0, -100.0], [0.0, 0.0, -30.0], [0.0; 3], &t)[2], -CAR_VZ_MAX);
         assert!(!needs_warp([0.0; 3], [t.car_warp_m - 0.1, 0.0, 0.0], &t));
         assert!(needs_warp([0.0; 3], [t.car_warp_m + 0.1, 0.0, 0.0], &t));
         assert!((12.0..=20.0).contains(&t.car_warp_m));
@@ -463,5 +734,164 @@ mod tests {
         assert_eq!(plan_ride(&s, true, 0), Ride::Passenger { model: 0x55, seat: 0 });
         assert_eq!(choose_vehicle_model(3, 4), 3);
         assert_eq!(choose_vehicle_model(0, 4), 4);
+    }
+
+    #[test]
+    fn a_stand_ins_vehicle_goes_after_the_grace_unless_its_player_gets_back_in() {
+        let mut l = LeaveTimer::default();
+        assert_eq!(l.step(false, false, 0.0), Leave::Nothing, "no vehicle: nothing to do");
+        assert_eq!(l.step(true, false, 100.0), Leave::Wait);
+        assert_eq!(l.step(true, false, 100.0 + CAR_LEAVE_GRACE_MS - 1.0), Leave::Wait);
+        assert_eq!(l.step(true, false, 100.0 + CAR_LEAVE_GRACE_MS), Leave::Destroy);
+        // Getting back in within the grace cancels it; the next exit starts over.
+        let mut l = LeaveTimer::default();
+        assert_eq!(l.step(true, false, 0.0), Leave::Wait);
+        l.cancel();
+        assert_eq!(l.step(true, false, 1400.0), Leave::Wait, "a fresh grace");
+        assert_eq!(l.step(true, false, 1400.0 + CAR_LEAVE_GRACE_MS), Leave::Destroy);
+        // The dropped vehicle really goes, and its model is let go.
+        let mut w = world();
+        let mut car = Car::None;
+        let mut t = 0.0;
+        while car.here().is_none() {
+            car.step(&mut w, 7, [0.0; 3], 0.0, t);
+            t += 10.0;
+        }
+        let Car::Here { entity, .. } = car else { unreachable!() };
+        car.drop_in(&mut w);
+        assert_eq!(w.destroyed, vec![entity]);
+        assert_eq!(w.released, vec![7]);
+    }
+
+    #[test]
+    fn a_vehicle_the_local_player_sits_in_is_handed_over_not_destroyed() {
+        let mut l = LeaveTimer::default();
+        assert_eq!(l.step(true, false, 0.0), Leave::Wait);
+        assert_eq!(l.step(true, true, 500.0), Leave::Detach, "the local player got in during the grace");
+        let mut w = world();
+        let mut car = Car::None;
+        let mut t = 0.0;
+        while car.here().is_none() {
+            car.step(&mut w, 7, [0.0; 3], 0.0, t);
+            t += 10.0;
+        }
+        let id = car.here().unwrap();
+        car.detach(&mut w);
+        assert_eq!(car, Car::None);
+        assert!(w.destroyed.is_empty(), "left in the world");
+        assert_eq!(w.let_go, vec![id]);
+        assert_eq!(w.released, vec![7]);
+        assert!(w.exists(id));
+        // Detaching while it was only asked for simply lets go.
+        let mut car = Car::Loading { model: 8, since: 0.0 };
+        car.detach(&mut w);
+        assert_eq!(car, Car::None);
+        assert!(w.released.contains(&8));
+    }
+
+    #[test]
+    fn no_duplicate_when_the_local_player_sits_in_that_vehicle_or_an_empty_one_stands_there() {
+        let at = [100.0, 0.0, 5.0];
+        let mine = LocalRide { id: [50, 0], model: 7, at: [101.0, 0.0, 5.0], seat: -1 };
+        let nothing = || -> Vec<Nearby> { panic!("not looked at") };
+        // Live case: the local player drives the car the remote player is reported in.
+        assert_eq!(plan_drive(7, at, &Car::None, Some(at), Some(mine), nothing), DrivePlan::Share { id: [50, 0], seat: 0, steer: false });
+        // The local player is a passenger: the stand-in drives that same vehicle.
+        let passenger = LocalRide { seat: 0, ..mine };
+        assert_eq!(plan_drive(7, at, &Car::None, Some(at), Some(passenger), nothing), DrivePlan::Share { id: [50, 0], seat: -1, steer: true });
+        // Even with a vehicle of its own already here, no second one is driven on top.
+        let own = Car::Here { model: 7, entity: 1, id: [9, 0], held: true };
+        assert!(matches!(plan_drive(7, at, &own, Some(at), Some(mine), nothing), DrivePlan::Share { .. }));
+        // Another model, or too far: not shared.
+        assert_eq!(shared_ride(8, at, Some(mine)), None);
+        assert_eq!(shared_ride(7, [110.0, 0.0, 5.0], Some(mine)), None);
+        assert_eq!(shared_ride(0, at, Some(LocalRide { model: 0, ..mine })), None, "an unknown model is never shared");
+        // An empty vehicle of the model right there is adopted.
+        let near = vec![
+            Nearby { record: 1, id: [1, 0], model: 7, at: [103.0, 0.0, 5.0], free: true },
+            Nearby { record: 2, id: [2, 0], model: 7, at: [100.5, 0.0, 5.0], free: false },
+            Nearby { record: 3, id: [3, 0], model: 9, at: [100.0, 0.0, 5.0], free: true },
+            Nearby { record: 4, id: [4, 0], model: 7, at: [101.0, 0.5, 5.0], free: true },
+        ];
+        assert_eq!(plan_drive(7, at, &Car::None, Some(at), None, || near.clone()), DrivePlan::Adopt { record: 4, id: [4, 0] });
+        assert_eq!(adoptable(&near, 7, [120.0, 0.0, 5.0]), None, "farther than ADOPT_WITHIN_M");
+        assert_eq!(plan_drive(7, at, &Car::None, Some(at), None, Vec::new), DrivePlan::Own, "nothing to take: ask for one");
+        // A vehicle of its own on its way is not second-guessed.
+        assert_eq!(plan_drive(7, at, &Car::Loading { model: 7, since: 0.0 }, Some(at), None, nothing), DrivePlan::Own);
+        // Adopting keeps it (protected), without holding a model request.
+        let mut w = world();
+        let r = w.add(7, [101.0, 0.5, 5.0]);
+        let id = w.script_id(r).unwrap();
+        let mut car = Car::None;
+        car.adopt(&mut w, 7, r, id);
+        assert_eq!(car, Car::Here { model: 7, entity: r, id, held: false });
+        assert_eq!(w.kept, vec![id]);
+        car.drop_in(&mut w);
+        assert!(w.released.is_empty(), "never asked for, never released");
+    }
+
+    #[test]
+    fn nothing_is_asked_for_beyond_streaming_range() {
+        let at = [150.0, 0.0, 0.0];
+        let none = Vec::new;
+        assert_eq!(plan_drive(7, at, &Car::None, Some([0.0; 3]), None, none), DrivePlan::TooFar, "150 m (live: the request timed out)");
+        assert_eq!(plan_drive(7, at, &Car::Failed { model: 7, until: 0.0, late: None }, Some([0.0; 3]), None, none), DrivePlan::TooFar);
+        assert_eq!(plan_drive(7, at, &Car::None, Some([45.0, 0.0, 0.0]), None, none), DrivePlan::Own, "105 m: asked for");
+        assert_eq!(plan_drive(7, at, &Car::None, None, None, none), DrivePlan::Own, "the local player's place unknown");
+        let waiting = Car::Failed { model: 7, until: 0.0, late: None };
+        assert_eq!(plan_drive(7, at, &waiting, Some([45.0, 0.0, 0.0]), None, || panic!("not every tick")), DrivePlan::Own);
+        // Its own vehicle that it already has follows it out of range.
+        let own = Car::Here { model: 7, entity: 1, id: [9, 0], held: true };
+        assert_eq!(plan_drive(7, at, &own, Some([0.0; 3]), None, none), DrivePlan::Own);
+    }
+
+    #[test]
+    fn a_vehicle_that_arrives_after_its_request_timed_out_is_taken_not_asked_for_again() {
+        let mut w = World { appear_steps: u32::MAX, ..world() };
+        let mut car = Car::None;
+        let at = [10.0, 0.0, 0.0];
+        for t in [0.0, 10.0, 20.0, 30.0] {
+            car.step(&mut w, 7, at, 0.0, t);
+        }
+        assert!(matches!(car, Car::Asked { .. }));
+        car.step(&mut w, 7, at, 0.0, 30.0 + CAR_WAIT_MS + 1.0);
+        assert!(matches!(car, Car::Failed { late: Some(_), .. }), "{car:?}");
+        // It comes late, near where it was asked for.
+        w.pending = None;
+        let late = w.add(7, [11.0, 0.0, 0.0]);
+        let got = car.step(&mut w, 7, at, 0.0, 30.0 + CAR_WAIT_MS + 100.0);
+        assert_eq!(got, w.script_id(late));
+        assert!(matches!(car, Car::Here { held: false, .. }), "{car:?}");
+        assert_eq!(w.kept.last().copied(), got);
+    }
+
+    #[test]
+    fn a_stand_in_not_in_its_seat_is_seated_again() {
+        let me = [7, 0];
+        let local = [1, 0];
+        let other_stand_in = [2, 0];
+        let protected = [local, other_stand_in];
+        assert_eq!(seat_fix(Some(me), me, &protected, Some(0.5)), SeatFix::Fine);
+        // Live: in_veh=true but beside the vehicle (dz +0.7..+1.2 m): seat again.
+        assert_eq!(seat_fix(None, me, &protected, Some(1.2)), SeatFix::Reseat { evict: false, teleport: false });
+        assert_eq!(seat_fix(None, me, &protected, Some(40.0)), SeatFix::Reseat { evict: false, teleport: true });
+        assert_eq!(seat_fix(None, me, &protected, None), SeatFix::Reseat { evict: false, teleport: true });
+        // An NPC took the seat: out with it.
+        assert_eq!(seat_fix(Some([9, 9]), me, &protected, Some(1.0)), SeatFix::Reseat { evict: true, teleport: false });
+        // The local player (or another stand-in) is never pulled out.
+        assert_eq!(seat_fix(Some(local), me, &protected, Some(1.0)), SeatFix::Blocked);
+        assert_eq!(seat_fix(Some(other_stand_in), me, &protected, Some(1.0)), SeatFix::Blocked);
+        assert_eq!((next_seat(0), next_seat(1), next_seat(2), next_seat(-1)), (Some(1), Some(2), None, None));
+        // Checked at once for a new vehicle or seat, then every SEAT_CHECK_MS.
+        let mut c = SeatCheck::default();
+        assert!(c.due([5, 0], -1, 0.0));
+        assert!(!c.due([5, 0], -1, SEAT_CHECK_MS - 1.0));
+        assert!(c.due([5, 0], -1, SEAT_CHECK_MS));
+        assert!(c.due([5, 0], 0, SEAT_CHECK_MS + 1.0), "another seat");
+        assert!(c.due([6, 0], 0, SEAT_CHECK_MS + 2.0), "another vehicle");
+        c.fixes = 3;
+        c.clear();
+        assert_eq!(c.fixes, 3, "the count survives");
+        assert!(c.due([6, 0], 0, SEAT_CHECK_MS + 3.0));
     }
 }

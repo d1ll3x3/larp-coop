@@ -52,6 +52,8 @@ fn game_json(g: &GameToBridge) -> String {
         .bool("role_warning", g.role_warning != 0)
         .str("secondary_model", &format!("{:#x}", g.secondary_model))
         .str("secondary_outfit", &format!("{:#x}", g.secondary_outfit))
+        .int("appearance_items", g.local_appearance.count)
+        .str("appearance_hash", &format!("{:#x}", g.local_appearance.hash))
         .str("last_error", &get_str(&g.last_error))
         .finish()
 }
@@ -74,6 +76,8 @@ fn bridge_json(b: &BridgeToGame) -> String {
                 .int("flags", r.state.flags)
                 .bool("in_vehicle", r.state.flags & coop_proto::flag::IN_VEHICLE != 0)
                 .str("vehicle_model", &format!("{:#x}", r.state.vehicle.model))
+                .int("appearance_items", r.appearance.count)
+                .str("appearance_hash", &format!("{:#x}", r.appearance.hash))
                 .finish()
         })
         .collect();

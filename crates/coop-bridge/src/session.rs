@@ -21,14 +21,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use coop_ipc::{BridgeToGame, Ipc, Liveness, PlayerSnapshot, SessionPhase, WorldSnapshot};
+use coop_ipc::{AppearanceSnapshot, BridgeToGame, Ipc, Liveness, OutfitItemSnapshot, PlayerSnapshot, SessionPhase, WorldSnapshot};
 use coop_proto::interp::{DelayMode, Shown, Track};
 use coop_proto::seal::{self, Header, Key, OpenError, ReplayGuard};
-use coop_proto::{HOST_ID, MAX_REMOTES, Member, Message, NEWCOMER, PlayerState, Protagonist, Refusal, VERSION, WorldState, bot::Bot, flag};
+use coop_proto::{
+    Appearance, HOST_ID, MAX_OUTFIT_ITEMS, MAX_REMOTES, Member, Message, NEWCOMER, OutfitItem, PlayerState, Protagonist, Refusal, VERSION,
+    WorldState, bot::Bot, flag,
+};
 
 use crate::json::{self, Obj};
 
 pub const SEND_STATE_MS: f64 = 50.0;
+pub const APPEARANCE_MS: f64 = 2000.0;
 pub const PING_MS: f64 = 1000.0;
 pub const WORLD_MS: f64 = 1000.0;
 pub const HELLO_MS: f64 = 500.0;
@@ -159,6 +163,7 @@ struct Remote {
     role: Protagonist,
     track: Track,
     shown: Option<(PlayerState, Shown)>,
+    appearance: Option<Appearance>,
 }
 
 pub struct Session {
@@ -189,6 +194,7 @@ pub struct Session {
     game_fresh: bool,
     last_attach: u32,
     last_error: String,
+    last_sent_appearance_hash: u32,
     bridge_heartbeat: u64,
     bot: Option<Bot>,
     /// A following bot's orbit centre (re-centred near a wandering player).
@@ -201,6 +207,7 @@ pub struct Session {
 #[derive(Default)]
 struct Timers {
     state: f64,
+    appearance: f64,
     ping: f64,
     world: f64,
     hello: f64,
@@ -292,12 +299,13 @@ impl Session {
             game_fresh: false,
             last_attach: u32::MAX,
             last_error: String::new(),
+            last_sent_appearance_hash: 0,
             bridge_heartbeat: 0,
             bot,
             follow: coop_proto::bot::Follow::default(),
             follow_ms: f64::MIN,
             track_log,
-            timers: Timers { state: f64::MIN, ping: f64::MIN, world: f64::MIN, hello: f64::MIN, ..Timers::default() },
+            timers: Timers { state: f64::MIN, appearance: f64::MIN, ping: f64::MIN, world: f64::MIN, hello: f64::MIN, ..Timers::default() },
             config,
         })
     }
@@ -454,6 +462,19 @@ impl Session {
                     self.send(to, &Message::State { player: id, state });
                 }
             }
+            Message::Appearance { player, appearance } => {
+                if player != id {
+                    self.stats.decode_errors += 1;
+                    return;
+                }
+                if let Some(r) = self.remotes.get_mut(&id) {
+                    r.appearance = Some(appearance.clone());
+                }
+                let others: Vec<SocketAddr> = self.peers.iter().filter(|p| p.id != id).map(|p| p.addr).collect();
+                for to in others {
+                    self.send(to, &Message::Appearance { player: id, appearance: appearance.clone() });
+                }
+            }
             Message::Ping(t) => self.send(from, &Message::Pong(t)),
             Message::Pong(t) => {
                 let rtt = now - f64::from(t);
@@ -504,13 +525,28 @@ impl Session {
                 }
                 tracing::info!(id, name = %name, %from, requested = %requested, assigned = %role, "joined the session");
                 self.peers.push(Peer { id, addr: from, run, name: name.clone(), role, heard: now, rtt: Rtt::default() });
-                self.remotes.insert(id, Remote { name: name.clone(), role, track: Track::with_mode(self.config.delay), shown: None });
+                self.remotes.insert(
+                    id,
+                    Remote { name: name.clone(), role, track: Track::with_mode(self.config.delay), shown: None, appearance: None },
+                );
                 self.peers.len() - 1
             }
         };
         let (id, role) = (self.peers[index].id, self.peers[index].role);
         self.stats.welcomes += 1;
         self.send(from, &Message::Welcome { id, role, host_role: self.my_role, host_name: self.config.name.clone() });
+        if let Some(app) = self.local_appearance() {
+            self.send(from, &Message::Appearance { player: HOST_ID, appearance: app });
+        }
+        let existing: Vec<(u8, Appearance)> = self
+            .remotes
+            .iter()
+            .filter(|(rid, _)| **rid != id)
+            .filter_map(|(rid, r)| r.appearance.clone().map(|a| (*rid, a)))
+            .collect();
+        for (rid, appearance) in existing {
+            self.send(from, &Message::Appearance { player: rid, appearance });
+        }
     }
 
     fn roster(&self) -> Vec<Member> {
@@ -546,6 +582,7 @@ impl Session {
                     b.role = role;
                 }
                 self.phase = SessionPhase::Joined;
+                self.last_sent_appearance_hash = 0;
                 self.ensure_remote(HOST_ID, &host_name, host_role);
             }
             Message::Refuse(why) => {
@@ -564,8 +601,23 @@ impl Session {
                     role: state.role,
                     track: Track::with_mode(delay),
                     shown: None,
+                    appearance: None,
                 });
                 r.track.push(state, now);
+            }
+            Message::Appearance { player, appearance } => {
+                if Some(player) == self.my_id {
+                    return;
+                }
+                let delay = self.config.delay;
+                let r = self.remotes.entry(player).or_insert_with(|| Remote {
+                    name: format!("player {player}"),
+                    role: Protagonist::Any,
+                    track: Track::with_mode(delay),
+                    shown: None,
+                    appearance: None,
+                });
+                r.appearance = Some(appearance);
             }
             Message::World(w) => self.world_target = Some(w),
             Message::Roster(members) => {
@@ -590,9 +642,23 @@ impl Session {
 
     fn ensure_remote(&mut self, id: u8, name: &str, role: Protagonist) {
         let delay = self.config.delay;
-        let r = self.remotes.entry(id).or_insert_with(|| Remote { name: name.to_string(), role, track: Track::with_mode(delay), shown: None });
+        let r = self.remotes.entry(id).or_insert_with(|| Remote {
+            name: name.to_string(),
+            role,
+            track: Track::with_mode(delay),
+            shown: None,
+            appearance: None,
+        });
         r.name = name.to_string();
         r.role = role;
+    }
+
+    fn local_appearance(&self) -> Option<Appearance> {
+        if !matches!(self.config.source, Source::Game) {
+            return None;
+        }
+        let g = self.game.filter(|g| self.game_fresh && g.local_valid != 0)?;
+        snapshot_to_appearance(&g.local_appearance)
     }
 
     // ---- local state ----
@@ -736,6 +802,16 @@ impl Session {
                 self.send(*addr, &Message::World(w));
             }
         }
+        if let Some(app) = self.local_appearance()
+            && (app.hash != self.last_sent_appearance_hash || Self::due(&mut self.timers.appearance, now, APPEARANCE_MS))
+        {
+            self.last_sent_appearance_hash = app.hash;
+            self.timers.appearance = now;
+            let msg = Message::Appearance { player: HOST_ID, appearance: app };
+            for addr in &to {
+                self.send(*addr, &msg);
+            }
+        }
     }
 
     fn client_timers(&mut self, now: f64) {
@@ -757,6 +833,13 @@ impl Session {
             && let (Some(id), Some(state)) = (self.my_id, self.local_state())
         {
             self.send(server, &Message::State { player: id, state });
+        }
+        if let (Some(id), Some(app)) = (self.my_id, self.local_appearance())
+            && (app.hash != self.last_sent_appearance_hash || Self::due(&mut self.timers.appearance, now, APPEARANCE_MS))
+        {
+            self.last_sent_appearance_hash = app.hash;
+            self.timers.appearance = now;
+            self.send(server, &Message::Appearance { player: id, appearance: app });
         }
         if Self::due(&mut self.timers.ping, now, PING_MS) {
             let t = self.clock();
@@ -852,6 +935,9 @@ impl Session {
             slot.model = state.model;
             slot.outfit = state.outfit;
             slot.state = state_to_snapshot(&state);
+            if let Some(app) = &r.appearance {
+                slot.appearance = appearance_to_snapshot(app);
+            }
             n += 1;
         }
         b.remote_count = n as u8;
@@ -1077,9 +1163,64 @@ pub fn state_to_snapshot(s: &PlayerState) -> PlayerSnapshot {
     }
 }
 
+pub fn snapshot_to_appearance(a: &AppearanceSnapshot) -> Option<Appearance> {
+    let n = usize::from(a.count).min(MAX_OUTFIT_ITEMS);
+    if a.model == 0 || a.hash == 0 || n == 0 {
+        return None;
+    }
+    let items: Vec<OutfitItem> = a.items[..n]
+        .iter()
+        .filter(|it| it.item != 0)
+        .map(|it| OutfitItem { item: it.item, palette: it.palette })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some(Appearance { model: a.model, hash: a.hash, items })
+}
+
+pub fn appearance_to_snapshot(a: &Appearance) -> AppearanceSnapshot {
+    let mut out = AppearanceSnapshot { model: a.model, hash: a.hash, ..AppearanceSnapshot::default() };
+    let n = a.items.len().min(MAX_OUTFIT_ITEMS);
+    out.count = n as u8;
+    for (dst, src) in out.items[..n].iter_mut().zip(&a.items[..n]) {
+        *dst = OutfitItemSnapshot { item: src.item, palette: src.palette };
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearances_cross_the_shared_file_unchanged() {
+        let items = vec![
+            OutfitItem { item: 0x1111_2222, palette: 0x3333_4444 },
+            OutfitItem { item: 0x5555_6666, palette: 0 },
+        ];
+        let a = Appearance { model: 0xabcd_ef01_2345_6789, hash: coop_proto::appearance_hash(0xabcd_ef01_2345_6789, &items), items };
+        assert_eq!(snapshot_to_appearance(&appearance_to_snapshot(&a)), Some(a));
+        assert_eq!(snapshot_to_appearance(&AppearanceSnapshot::default()), None);
+    }
+
+    #[test]
+    fn a_full_64_item_appearance_crosses_the_shared_file_and_more_is_cut() {
+        assert_eq!(MAX_OUTFIT_ITEMS, 64);
+        assert_eq!(coop_ipc::MAX_OUTFIT_ITEMS, MAX_OUTFIT_ITEMS, "wire and shared-file caps agree");
+        let model = 0xfbf1_dae4_1545_b75d;
+        // Ascending hashes, as the title lists them: the upper half used to be dropped.
+        let items: Vec<OutfitItem> = (0..64u32).map(|i| OutfitItem { item: 0x0300_0000 * (i + 1), palette: 0x44e2_1c90 }).collect();
+        let a = Appearance { model, hash: coop_proto::appearance_hash(model, &items), items: items.clone() };
+        let snap = appearance_to_snapshot(&a);
+        assert_eq!(snap.count, 64);
+        assert_eq!(snap.items[63].item, 0x0300_0000 * 64);
+        assert_eq!(snapshot_to_appearance(&snap), Some(a));
+        let mut more = items;
+        more.push(OutfitItem { item: 7, palette: 0 });
+        let snap = appearance_to_snapshot(&Appearance { model, hash: 1, items: more });
+        assert_eq!(snap.count, 64, "never past the shared file's capacity");
+    }
 
     #[test]
     fn states_cross_the_shared_file_unchanged() {

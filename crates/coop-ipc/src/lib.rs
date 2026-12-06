@@ -7,9 +7,9 @@
 //! checked by `const` assertions so the ELF and PE builds agree):
 //!
 //! ```text
-//!    0  Header        magic "LARPCOOP", version 1, struct_size
+//!    0  Header        magic "LARPCOOP", version 3, struct_size
 //!   64  Region<GameToBridge>   written by the DLL only
-//!  448  Region<BridgeToGame>   written by the bridge only
+//!  960  Region<BridgeToGame>   written by the bridge only
 //! ```
 //!
 //! Each region is a seqlock: a 32-bit sequence (odd while a write is under
@@ -33,8 +33,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 pub const MAGIC: [u8; 8] = *b"LARPCOOP";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 3;
 pub const MAX_REMOTES: usize = 8;
+pub const MAX_OUTFIT_ITEMS: usize = 64;
 pub const NAME_LEN: usize = 24;
 pub const ERROR_LEN: usize = 128;
 pub const FILE_NAME: &str = "larp-coop-ipc.bin";
@@ -190,6 +191,23 @@ pub struct WorldSnapshot {
     pub weather_mix: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct OutfitItemSnapshot {
+    pub item: u32,
+    pub palette: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct AppearanceSnapshot {
+    pub model: u64,
+    pub hash: u32,
+    pub count: u8,
+    pub _pad0: [u8; 3],
+    pub items: [OutfitItemSnapshot; MAX_OUTFIT_ITEMS],
+}
+
 /// What the DLL tells the bridge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
@@ -224,6 +242,8 @@ pub struct GameToBridge {
     pub world: WorldSnapshot,
     /// NUL-terminated UTF-8.
     pub last_error: [u8; ERROR_LEN],
+    /// Equipped layered clothing items for the local character.
+    pub local_appearance: AppearanceSnapshot,
 }
 
 /// One remote player, as the bridge shows them now (interpolated).
@@ -244,6 +264,8 @@ pub struct RemoteSlot {
     pub outfit: u32,
     pub _pad1: u32,
     pub state: PlayerSnapshot,
+    /// Equipped layered clothing items synced from the remote player.
+    pub appearance: AppearanceSnapshot,
 }
 
 /// What the bridge tells the DLL.
@@ -275,9 +297,17 @@ pub struct BridgeToGame {
 unsafe impl Pod for VehicleSnapshot {}
 unsafe impl Pod for PlayerSnapshot {}
 unsafe impl Pod for WorldSnapshot {}
+unsafe impl Pod for OutfitItemSnapshot {}
+unsafe impl Pod for AppearanceSnapshot {}
 unsafe impl Pod for GameToBridge {}
 unsafe impl Pod for RemoteSlot {}
 unsafe impl Pod for BridgeToGame {}
+
+impl Default for AppearanceSnapshot {
+    fn default() -> Self {
+        Pod::zeroed()
+    }
+}
 
 impl Default for GameToBridge {
     fn default() -> Self {
@@ -341,6 +371,13 @@ const _: () = {
     assert!(size_of::<WorldSnapshot>() == 16);
     assert!(offset_of!(WorldSnapshot, weather_mix) == 12);
 
+    assert!(size_of::<OutfitItemSnapshot>() == 8);
+    assert!(size_of::<AppearanceSnapshot>() == 528);
+    assert!(offset_of!(AppearanceSnapshot, model) == 0);
+    assert!(offset_of!(AppearanceSnapshot, hash) == 8);
+    assert!(offset_of!(AppearanceSnapshot, count) == 12);
+    assert!(offset_of!(AppearanceSnapshot, items) == 16);
+
     assert!(offset_of!(GameToBridge, game_heartbeat) == 0);
     assert!(offset_of!(GameToBridge, game_pid) == 8);
     assert!(offset_of!(GameToBridge, attach_state) == 12);
@@ -361,14 +398,16 @@ const _: () = {
     assert!(offset_of!(GameToBridge, local) == 48);
     assert!(offset_of!(GameToBridge, world) == 152);
     assert!(offset_of!(GameToBridge, last_error) == 168);
-    assert!(size_of::<GameToBridge>() == 296);
+    assert!(offset_of!(GameToBridge, local_appearance) == 296);
+    assert!(size_of::<GameToBridge>() == 824);
 
     assert!(offset_of!(RemoteSlot, age_ms) == 4);
     assert!(offset_of!(RemoteSlot, name) == 8);
     assert!(offset_of!(RemoteSlot, model) == 32);
     assert!(offset_of!(RemoteSlot, outfit) == 40);
     assert!(offset_of!(RemoteSlot, state) == 48);
-    assert!(size_of::<RemoteSlot>() == 152);
+    assert!(offset_of!(RemoteSlot, appearance) == 152);
+    assert!(size_of::<RemoteSlot>() == 680);
 
     assert!(offset_of!(BridgeToGame, bridge_heartbeat) == 0);
     assert!(offset_of!(BridgeToGame, bridge_pid) == 8);
@@ -382,15 +421,15 @@ const _: () = {
     assert!(offset_of!(BridgeToGame, rtt_ms) == 24);
     assert!(offset_of!(BridgeToGame, world_target) == 32);
     assert!(offset_of!(BridgeToGame, remotes) == 48);
-    assert!(size_of::<BridgeToGame>() == 48 + 8 * 152);
+    assert!(size_of::<BridgeToGame>() == 48 + 8 * 680);
 
     assert!(size_of::<Header>() == 64);
     assert!(size_of::<GameToBridge>().is_multiple_of(8) && size_of::<BridgeToGame>().is_multiple_of(8));
-    assert!(size_of::<Region<GameToBridge>>() == 64 + 320);
-    assert!(size_of::<Region<BridgeToGame>>() == 64 + 1280);
+    assert!(size_of::<Region<GameToBridge>>() == 64 + 832);
+    assert!(size_of::<Region<BridgeToGame>>() == 64 + 5504);
     assert!(offset_of!(IpcFile, game_to_bridge) == 64);
-    assert!(offset_of!(IpcFile, bridge_to_game) == 448);
-    assert!(FILE_SIZE == 1792);
+    assert!(offset_of!(IpcFile, bridge_to_game) == 960);
+    assert!(FILE_SIZE == 6528);
     assert!(align_of::<IpcFile>() == 64);
 };
 
@@ -831,17 +870,34 @@ mod tests {
         let all = [flags::SPAWN_ENABLED, flags::CLOCK_SYNC, flags::BESIDE_HOST, flags::MAP_BLIPS, flags::DEDUP_SECONDARY];
         assert_eq!(all, [1, 2, 4, 8, 16]);
         assert_eq!(all.iter().fold(0u8, |a, f| a | f).count_ones(), 5);
-        // Fields added later live where version 1 had padding: same size, same offsets.
-        assert_eq!(FILE_SIZE, 1792);
-        assert_eq!(VERSION, 1);
-        let g = GameToBridge { secondary_parked: 1, active_vehicles: 2, blips_active: 3, role_warning: 1, ..GameToBridge::default() };
+        // Version 2 appended layered appearance snapshots after the v1 fields;
+        // version 3 doubles their capacity to 64 items (same offsets, larger tails).
+        assert_eq!(FILE_SIZE, 6528);
+        assert_eq!(VERSION, 3);
+        assert_eq!(MAX_OUTFIT_ITEMS, 64);
+        let mut g = GameToBridge { secondary_parked: 1, active_vehicles: 2, blips_active: 3, role_warning: 1, ..GameToBridge::default() };
+        g.local_appearance.model = 0x1122_3344_5566_7788;
+        g.local_appearance.hash = 0xdead_beef;
+        g.local_appearance.count = 1;
+        g.local_appearance.items[0] = OutfitItemSnapshot { item: 0x1234, palette: 0x5678 };
+        g.local_appearance.items[MAX_OUTFIT_ITEMS - 1] = OutfitItemSnapshot { item: 0xfeed_f00d, palette: 0x44e2_1c90 };
         // SAFETY: reading a plain repr(C) value's bytes.
         let bytes = unsafe { std::slice::from_raw_parts((&raw const g).cast::<u8>(), size_of::<GameToBridge>()) };
         assert_eq!(&bytes[25..29], &[1, 2, 3, 1]);
-        let b = BridgeToGame { interp_delay_ms: 0x1234, ..BridgeToGame::default() };
+        assert_eq!(&bytes[304..308], &0xdead_beefu32.to_le_bytes());
+        // The 64th item is the last 8 bytes of the payload.
+        assert_eq!(&bytes[296 + 16 + 63 * 8..296 + 16 + 63 * 8 + 4], &0xfeed_f00du32.to_le_bytes());
+        assert_eq!(296 + 16 + 64 * 8, size_of::<GameToBridge>());
+        let mut b = BridgeToGame { interp_delay_ms: 0x1234, ..BridgeToGame::default() };
+        b.remotes[0].appearance.hash = 0xcafe_babe;
+        b.remotes[7].appearance.items[63].palette = 0x0bad_cafe;
         // SAFETY: as above.
         let bytes = unsafe { std::slice::from_raw_parts((&raw const b).cast::<u8>(), size_of::<BridgeToGame>()) };
         assert_eq!(&bytes[22..24], &[0x34, 0x12]);
+        assert_eq!(&bytes[48 + 152 + 8..48 + 152 + 12], &0xcafe_babeu32.to_le_bytes());
+        let last = 48 + 7 * 680 + 152 + 16 + 63 * 8 + 4;
+        assert_eq!(&bytes[last..last + 4], &0x0bad_cafeu32.to_le_bytes());
+        assert_eq!(last + 4, size_of::<BridgeToGame>());
     }
 
     #[test]

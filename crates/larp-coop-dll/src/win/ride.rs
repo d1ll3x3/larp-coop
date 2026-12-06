@@ -228,7 +228,11 @@ pub struct Found {
     pub commands: usize,
     pub of: usize,
     pub people: bool,
+    pub outfit_items: bool,
     pub secondary: bool,
+    pub visibility: bool,
+    pub waypoint: bool,
+    pub role_switch: bool,
 }
 
 /// Seats the DLL among the scripts of the running title.
@@ -255,14 +259,32 @@ pub unsafe fn attach(base: usize, size: usize, info: Option<&crate::title::PeInf
         if !missing_sites.is_empty() {
             log!("engine functions that do not begin as known (not used): {missing_sites:?}");
         }
-        let secondary = match rt::resolve_secondary(base, size, info) {
-            Ok(at) => {
-                log!("GET_SECONDARY_PLAYER_PED handler at +{at:#x}");
-                true
+        let (secondary, visibility, waypoint, role_switch) = match rt::resolve_extra_natives(base, size, info) {
+            Ok(extra) => {
+                if let Some(at) = extra.secondary {
+                    log!("GET_SECONDARY_PLAYER_PED handler at +{at:#x} (scanned {} functions)", extra.scanned_functions);
+                } else {
+                    log!("GET_SECONDARY_PLAYER_PED not found among {} functions", extra.scanned_functions);
+                }
+                if let (Some(set_v), Some(is_v)) = (extra.set_visible, extra.is_visible) {
+                    log!("visibility commands at +{set_v:#x} / +{is_v:#x}");
+                }
+                if let (Some(wp_a), Some(wp_c)) = (extra.waypoint_active, extra.waypoint_coords) {
+                    log!("waypoint commands at +{wp_a:#x} / +{wp_c:#x}");
+                }
+                if let Some(sw) = extra.change_player_ped {
+                    log!("CHANGE_PLAYER_PED handler at +{sw:#x}");
+                }
+                (
+                    extra.secondary.is_some(),
+                    extra.set_visible.is_some() && extra.is_visible.is_some(),
+                    extra.waypoint_active.is_some() && extra.waypoint_coords.is_some(),
+                    extra.change_player_ped.is_some(),
+                )
             }
             Err(why) => {
-                log!("GET_SECONDARY_PLAYER_PED not resolved ({why}): the other protagonist is not reported");
-                false
+                log!("extra commands not resolved ({why}): secondary ped, visibility, waypoint and switch helpers unavailable");
+                (false, false, false, false)
             }
         };
         let page = near(base, size).ok_or("no free page within 2 GiB of the image")?;
@@ -282,7 +304,16 @@ pub unsafe fn attach(base: usize, size: usize, info: Option<&crate::title::PeInf
         if !(changed && all) {
             return Err("the game's code would not take the change (threads could not be stopped clear of it)".into());
         }
-        Ok(Found { commands: found, of: NATIVES.len(), people: rt::can_people(), secondary })
+        Ok(Found {
+            commands: found,
+            of: NATIVES.len(),
+            people: rt::can_people(),
+            outfit_items: rt::can_outfit_items(),
+            secondary,
+            visibility,
+            waypoint,
+            role_switch,
+        })
     }
 }
 

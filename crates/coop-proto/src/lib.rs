@@ -25,6 +25,9 @@ pub const VERSION: u8 = 1;
 pub const MAX_REMOTES: usize = 8;
 /// The longest player name in bytes of UTF-8.
 pub const MAX_NAME: usize = 24;
+/// The most layered outfit items synced for one player (a full `Appearance`
+/// is 15 + 8·64 = 527 bytes of body, well inside one datagram).
+pub const MAX_OUTFIT_ITEMS: usize = 64;
 /// The UDP port a host listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 27060;
 /// Sender byte of the host, and of a client that has no number yet.
@@ -242,6 +245,40 @@ pub struct Member {
     pub name: String,
 }
 
+/// One equipped layered clothing item (MetaPed item hash and optional palette/swatch hash).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OutfitItem {
+    pub item: u32,
+    pub palette: u32,
+}
+
+/// A player's equipped layered outfit items for `model`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Appearance {
+    pub model: u64,
+    pub hash: u32,
+    pub items: Vec<OutfitItem>,
+}
+
+/// Deterministic 32-bit FNV-1a digest of `(model, items)` (never 0 when `items` is non-empty).
+pub fn appearance_hash(model: u64, items: &[OutfitItem]) -> u32 {
+    if model == 0 || items.is_empty() {
+        return 0;
+    }
+    let mut h: u32 = 0x811c_9dc5;
+    for b in model.to_le_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    for it in items.iter().take(MAX_OUTFIT_ITEMS) {
+        for b in it.item.to_le_bytes().into_iter().chain(it.palette.to_le_bytes()) {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
 /// The body of one packet.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -262,6 +299,8 @@ pub enum Message {
     /// The sender leaves.
     Leave,
     Refuse(Refusal),
+    /// Layered outfit items of `player` (the sender's own, or relayed by the host).
+    Appearance { player: u8, appearance: Appearance },
 }
 
 const HELLO: u8 = 1;
@@ -273,6 +312,7 @@ const PONG: u8 = 6;
 const ROSTER: u8 = 7;
 const LEAVE: u8 = 8;
 const REFUSE: u8 = 9;
+const APPEARANCE: u8 = 10;
 
 struct Writer(Vec<u8>);
 
@@ -457,6 +497,18 @@ impl Message {
                 w.u8(*why as u8);
                 REFUSE
             }
+            Message::Appearance { player, appearance } => {
+                w.u8(*player);
+                w.u64(appearance.model);
+                w.u32(appearance.hash);
+                let n = appearance.items.len().min(MAX_OUTFIT_ITEMS);
+                w.u8(n as u8);
+                for it in &appearance.items[..n] {
+                    w.u32(it.item);
+                    w.u32(it.palette);
+                }
+                APPEARANCE
+            }
         };
         (kind, w.0)
     }
@@ -497,6 +549,20 @@ impl Message {
             }
             LEAVE => Message::Leave,
             REFUSE => Message::Refuse(Refusal::from_u8(r.u8()?)?),
+            APPEARANCE => {
+                let player = r.u8()?;
+                let model = r.u64()?;
+                let hash = r.u32()?;
+                let n = usize::from(r.u8()?);
+                if n > MAX_OUTFIT_ITEMS {
+                    return None;
+                }
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(OutfitItem { item: r.u32()?, palette: r.u32()? });
+                }
+                Message::Appearance { player, appearance: Appearance { model, hash, items } }
+            }
             _ => return None,
         };
         r.0.is_empty().then_some(message)
@@ -579,9 +645,61 @@ mod tests {
         ]));
         roundtrip(Message::Refuse(Refusal::Full));
         roundtrip(Message::Refuse(Refusal::Version));
+        let items = vec![
+            OutfitItem { item: 0x1122_3344, palette: 0x5566_7788 },
+            OutfitItem { item: 0x99aa_bbcc, palette: 0 },
+        ];
+        roundtrip(Message::Appearance {
+            player: 0,
+            appearance: Appearance {
+                model: 0x1234_5678_9abc_def0,
+                hash: appearance_hash(0x1234_5678_9abc_def0, &items),
+                items,
+            },
+        });
         let (kind, body) = Message::Leave.encode();
         assert!(body.is_empty());
         assert_eq!(Message::decode(kind, &body), Some(Message::Leave));
+    }
+
+    #[test]
+    fn appearance_hash_and_limits_work() {
+        let items = [OutfitItem { item: 0x10, palette: 0x20 }, OutfitItem { item: 0x30, palette: 0 }];
+        assert_eq!(appearance_hash(0, &items), 0);
+        assert_eq!(appearance_hash(0x1234, &[]), 0);
+        let h1 = appearance_hash(0x1234, &items);
+        let h2 = appearance_hash(0x1234, &[OutfitItem { item: 0x10, palette: 0x21 }, OutfitItem { item: 0x30, palette: 0 }]);
+        assert_ne!(h1, 0);
+        assert_ne!(h1, h2);
+        // Reject item count > MAX_OUTFIT_ITEMS.
+        let mut bad = vec![0u8; 1 + 8 + 4 + 1];
+        bad[13] = (MAX_OUTFIT_ITEMS + 1) as u8;
+        assert_eq!(Message::decode(APPEARANCE, &bad), None);
+    }
+
+    #[test]
+    fn a_full_64_item_appearance_fits_one_sealed_datagram() {
+        assert_eq!(MAX_OUTFIT_ITEMS, 64);
+        let items: Vec<OutfitItem> =
+            (0..MAX_OUTFIT_ITEMS as u32).map(|i| OutfitItem { item: 0x8000_0000 | i, palette: 0x44e2_1c90 }).collect();
+        let model = 0xfbf1_dae4_1545_b75d;
+        let m = Message::Appearance { player: 3, appearance: Appearance { model, hash: appearance_hash(model, &items), items: items.clone() } };
+        let (kind, body) = m.encode();
+        assert_eq!(body.len(), 1 + 8 + 4 + 1 + 8 * MAX_OUTFIT_ITEMS);
+        assert_eq!(Message::decode(kind, &body), Some(m));
+        let key = seal::Key::from_secret("fits");
+        let packet = seal::seal(&key, seal::Header { kind, sender: 1, run: 1, number: 1 }, &body);
+        assert!(packet.len() < 1200, "{} bytes", packet.len());
+        assert_eq!(seal::open(&key, &packet).map(|(_, b)| b), Ok(body.clone()));
+        // The upper half of the hash range (dropped by the old 32-item cap) is hashed too.
+        let mut fewer = items.clone();
+        fewer.truncate(32);
+        assert_ne!(appearance_hash(model, &items), appearance_hash(model, &fewer));
+        // More than the cap is never encoded.
+        let mut too_many = items;
+        too_many.push(OutfitItem { item: 1, palette: 0 });
+        let (_, body) = Message::Appearance { player: 3, appearance: Appearance { model, hash: 1, items: too_many } }.encode();
+        assert_eq!(body.len(), 1 + 8 + 4 + 1 + 8 * MAX_OUTFIT_ITEMS);
     }
 
     #[test]

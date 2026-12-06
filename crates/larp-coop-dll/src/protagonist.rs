@@ -56,6 +56,29 @@ pub const HOLDING_AREA_M: f32 = 100.0;
 /// the local player as the primary, `GET_SECONDARY_PLAYER_PED` as the secondary).
 pub const MODEL_PRIMARY: u64 = 0xfbf1_dae4_1545_b75d;
 pub const MODEL_SECONDARY: u64 = 0x6b13_b6b4_3f95_9856;
+/// Non-playable placeholder ped seen while the title is still on its loading
+/// screen / menu; requesting it via `RequestModel` triggers an engine assert.
+pub const MODEL_PLACEHOLDER: u64 = 0xb7b4_fc80_6678_d5d2;
+
+/// Whether a model key is a real, spawnable character model (not zero and not
+/// the loading-screen placeholder).
+pub fn is_playable_model(model: u64) -> bool {
+    model != 0 && model != MODEL_PLACEHOLDER
+}
+
+/// Whether the local player appears to be in the live playable world (and not
+/// on the loading screen / title menu or parked in the off-map holding area).
+pub fn local_in_world(model: u64, pos: Vec3, collision_loaded: bool) -> bool {
+    if !is_playable_model(model) || !pos.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let at_origin = pos[0] == 0.0 && pos[1] == 0.0 && pos[2] == 0.0;
+    let in_holding = (pos[0] - HOLDING_AREA[0]).hypot(pos[1] - HOLDING_AREA[1]) < HOLDING_AREA_M;
+    !at_origin
+        && !in_holding
+        && (PLAY_MIN_Z..=PLAY_MAX_Z).contains(&pos[2])
+        && (collision_loaded || known_role_for_model(model).is_some())
+}
 
 /// The known model of a role (0 for `Any` or an unknown byte).
 pub fn known_model_for_role(role: u8) -> u64 {
@@ -188,9 +211,16 @@ impl SecondaryDedup {
     }
 
     /// One step. `want`: a remote player plays the other protagonist now
-    /// (and dedup is on); `me`: the local player.
-    pub fn step(&mut self, w: &mut impl PedWorld, want: bool, me: Entity, me_pos: Option<Vec3>, now: f64) -> DedupEvent {
+    /// (and dedup is on); `me`: the local player; `owned`: a ped the local
+    /// role switch already parked ([`LocalRoleSwitch::parked_orig`]), never
+    /// touched here.
+    pub fn step(&mut self, w: &mut impl PedWorld, want: bool, me: Entity, me_pos: Option<Vec3>, owned: Option<Entity>, now: f64) -> DedupEvent {
         if let Some(p) = self.parked {
+            if owned == Some(p.id) {
+                // The role switch took this ped over: it is its to park and put back.
+                self.parked = None;
+                return DedupEvent::Nothing;
+            }
             if !w.exists(p.id) {
                 self.parked = None;
                 return DedupEvent::Vanished { id: p.id };
@@ -220,7 +250,7 @@ impl SecondaryDedup {
         if now < self.cooldown_until {
             return DedupEvent::Nothing;
         }
-        let Some(other) = w.secondary().filter(|o| *o != me && *o != [0, 0]) else {
+        let Some(other) = w.secondary().filter(|o| *o != me && *o != [0, 0] && Some(*o) != owned) else {
             return DedupEvent::Nothing;
         };
         if !w.exists(other) || w.dead(other) {
@@ -260,16 +290,252 @@ pub struct StandIn {
     pub here: bool,
 }
 
-/// Whether the other protagonist's NPC must be parked: dedup is on and a
-/// stand-in in the world plays the other protagonist (by role, or by being
-/// made as the NPC's own model).
-pub fn should_dedup(enabled: bool, local_role: u8, stand_ins: &[StandIn], secondary_model: Option<u64>) -> bool {
-    enabled
-        && stand_ins.iter().any(|s| {
-            s.here
-                && ((local_role != ROLE_ANY && s.role == complement(local_role) && s.role != ROLE_ANY)
-                    || secondary_model.is_some_and(|m| m != 0 && m == s.model))
-        })
+/// Whether the other protagonist's NPC must be parked: dedup is on and either
+/// the local player (e.g. after switching character) or a stand-in in the world
+/// plays the NPC's protagonist.
+pub fn should_dedup(enabled: bool, local_role: u8, local_model: u64, stand_ins: &[StandIn], secondary_model: Option<u64>) -> bool {
+    if !enabled {
+        return false;
+    }
+    if let Some(m) = secondary_model.filter(|m| *m != 0) {
+        if local_model == m {
+            return true;
+        }
+        let npc_role = known_role_for_model(m);
+        return stand_ins.iter().any(|s| s.here && (s.model == m || npc_role.is_some_and(|r| s.role == r)));
+    }
+    stand_ins.iter().any(|s| s.here && local_role != ROLE_ANY && s.role == complement(local_role) && s.role != ROLE_ANY)
+}
+
+/// How long to wait for the assigned protagonist model to stream in before
+/// retrying (ms).
+pub const SWITCH_MODEL_WAIT_MS: f64 = 15_000.0;
+pub const SWITCH_RETRY_MS: f64 = 10_000.0;
+pub const SWITCH_YIELD_MS: f64 = 30_000.0;
+
+/// What [`LocalRoleSwitch`] needs of the title.
+pub trait SwitchWorld {
+    fn can_switch(&self) -> bool;
+    fn model_number(&mut self, model: u64) -> Option<u32>;
+    fn request_model(&mut self, number: u32) -> u32;
+    fn model_loaded(&mut self, token: u32) -> bool;
+    fn release_model(&mut self, token: u32);
+    fn spawn_ped(&mut self, number: u32, pos: Vec3, heading: f32, outfit: u32) -> Option<(usize, Entity)>;
+    fn change_player_ped(&mut self, new_ped: Entity) -> bool;
+    fn player_ped(&mut self) -> Option<Entity>;
+    fn exists(&mut self, id: Entity) -> bool;
+    fn dead(&mut self, id: Entity) -> bool;
+    fn coords(&mut self, id: Entity) -> Option<Vec3>;
+    fn park_original(&mut self, id: Entity, at: Vec3);
+    fn unpark_original(&mut self, id: Entity, at: Vec3);
+    fn destroy_ped(&mut self, ped: usize, id: Entity);
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum SwitchState {
+    #[default]
+    Idle,
+    Loading {
+        target_role: u8,
+        target_model: u64,
+        number: u32,
+        token: u32,
+        since: f64,
+    },
+    Active {
+        target_role: u8,
+        target_model: u64,
+        orig_id: Entity,
+        orig_saved: Vec3,
+        borrowed_ped: usize,
+        borrowed_id: Entity,
+        token: u32,
+    },
+    Cooldown {
+        until: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SwitchEvent {
+    Nothing,
+    Loading { role: u8, model: u64 },
+    Switched { role: u8, model: u64, orig_id: Entity, borrowed_id: Entity },
+    Restored { reason: &'static str, orig_id: Entity },
+    Failed { reason: &'static str },
+}
+
+/// Automatically switches the local player ped to match their assigned co-op
+/// role (e.g. secondary protagonist when joining as `secondary` from a primary
+/// save) via `CHANGE_PLAYER_PED`, preserving the original story protagonist
+/// parked and restoring it automatically on death, disconnect, or game takeover.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LocalRoleSwitch {
+    state: SwitchState,
+}
+
+impl LocalRoleSwitch {
+    pub fn state(&self) -> SwitchState {
+        self.state
+    }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self.state, SwitchState::Loading { .. })
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, SwitchState::Active { .. })
+    }
+
+    /// The original story ped this switch parked (while it is active).
+    pub fn parked_orig(&self) -> Option<Entity> {
+        match self.state {
+            SwitchState::Active { orig_id, .. } => Some(orig_id),
+            _ => None,
+        }
+    }
+
+    /// Restores the original story protagonist immediately (e.g. session ended,
+    /// left playable world, or borrowed ped died).
+    pub fn restore(&mut self, w: &mut impl SwitchWorld, current_pos: Option<Vec3>, reason: &'static str) -> SwitchEvent {
+        match self.state {
+            SwitchState::Loading { token, .. } => {
+                w.release_model(token);
+                self.state = SwitchState::Idle;
+                SwitchEvent::Nothing
+            }
+            SwitchState::Active { orig_id, orig_saved, borrowed_ped, borrowed_id, token, .. } => {
+                let restore_pos = current_pos
+                    .or_else(|| w.coords(borrowed_id))
+                    .filter(|c| c.iter().all(|v| v.is_finite()) && (PLAY_MIN_Z..=PLAY_MAX_Z).contains(&c[2]))
+                    .unwrap_or(orig_saved);
+                if w.exists(orig_id) {
+                    w.unpark_original(orig_id, restore_pos);
+                    if w.player_ped() != Some(orig_id) {
+                        let _ = w.change_player_ped(orig_id);
+                    }
+                }
+                w.destroy_ped(borrowed_ped, borrowed_id);
+                w.release_model(token);
+                self.state = SwitchState::Idle;
+                SwitchEvent::Restored { reason, orig_id }
+            }
+            SwitchState::Idle | SwitchState::Cooldown { .. } => {
+                self.state = SwitchState::Idle;
+                SwitchEvent::Nothing
+            }
+        }
+    }
+
+    /// One step on the script thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        w: &mut impl SwitchWorld,
+        enabled: bool,
+        local_role: u8,
+        local_model: u64,
+        me: Entity,
+        pos: Vec3,
+        heading: f32,
+        busy: bool,
+        fallback_outfit: u32,
+        now: f64,
+    ) -> SwitchEvent {
+        match self.state {
+            SwitchState::Active { target_role, orig_id, orig_saved, borrowed_ped, borrowed_id, token, .. } => {
+                if !enabled {
+                    return self.restore(w, Some(pos), "session paused or ended");
+                }
+                if local_role != target_role {
+                    return self.restore(w, Some(pos), "assigned role changed");
+                }
+                if me != borrowed_id {
+                    // The game or character wheel switched player control elsewhere:
+                    // make sure the original story ped is unparked and yield cleanly.
+                    if w.exists(orig_id) {
+                        let at = if me == orig_id { pos } else { orig_saved };
+                        w.unpark_original(orig_id, at);
+                    }
+                    w.destroy_ped(borrowed_ped, borrowed_id);
+                    w.release_model(token);
+                    self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
+                    return SwitchEvent::Restored { reason: "game took player control", orig_id };
+                }
+                if !w.exists(borrowed_id) {
+                    let ev = self.restore(w, Some(pos), "borrowed ped removed");
+                    self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
+                    return ev;
+                }
+                if w.dead(borrowed_id) {
+                    let ev = self.restore(w, Some(pos), "borrowed ped died");
+                    self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
+                    return ev;
+                }
+                SwitchEvent::Nothing
+            }
+            SwitchState::Loading { target_role, target_model, number, token, since } => {
+                if !enabled || local_role != target_role || !role_mismatch(local_role, local_model) {
+                    w.release_model(token);
+                    self.state = SwitchState::Idle;
+                    return SwitchEvent::Nothing;
+                }
+                if now - since > SWITCH_MODEL_WAIT_MS {
+                    w.release_model(token);
+                    self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
+                    return SwitchEvent::Failed { reason: "model did not load in time" };
+                }
+                if busy || !w.model_loaded(token) {
+                    return SwitchEvent::Nothing;
+                }
+                let Some((ped, new_id)) = w.spawn_ped(number, pos, heading, fallback_outfit) else {
+                    w.release_model(token);
+                    self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
+                    return SwitchEvent::Failed { reason: "could not spawn role ped" };
+                };
+                if w.change_player_ped(new_id) && w.player_ped() == Some(new_id) {
+                    w.park_original(me, [pos[0], pos[1], PARK_Z]);
+                    self.state = SwitchState::Active {
+                        target_role,
+                        target_model,
+                        orig_id: me,
+                        orig_saved: pos,
+                        borrowed_ped: ped,
+                        borrowed_id: new_id,
+                        token,
+                    };
+                    SwitchEvent::Switched { role: target_role, model: target_model, orig_id: me, borrowed_id: new_id }
+                } else {
+                    w.destroy_ped(ped, new_id);
+                    w.release_model(token);
+                    self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
+                    SwitchEvent::Failed { reason: "CHANGE_PLAYER_PED refused" }
+                }
+            }
+            SwitchState::Cooldown { until } => {
+                if !enabled || now >= until {
+                    self.state = SwitchState::Idle;
+                }
+                SwitchEvent::Nothing
+            }
+            SwitchState::Idle => {
+                if !enabled || busy || !w.can_switch() || !role_mismatch(local_role, local_model) {
+                    return SwitchEvent::Nothing;
+                }
+                let target_model = known_model_for_role(local_role);
+                if target_model == 0 {
+                    return SwitchEvent::Nothing;
+                }
+                let Some(number) = w.model_number(target_model) else {
+                    self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
+                    return SwitchEvent::Failed { reason: "role model not in this build" };
+                };
+                let token = w.request_model(number);
+                self.state = SwitchState::Loading { target_role: local_role, target_model, number, token, since: now };
+                SwitchEvent::Loading { role: local_role, model: target_model }
+            }
+        }
+    }
 }
 
 /// Whether something about the protagonists is off: a remote player plays
@@ -347,6 +613,26 @@ pub fn classify_outfit(comp: Option<usize>, layers: Option<u32>, first_layer: Op
         Some(0) => OutfitProbe::NamedZero,
         Some(n) => OutfitProbe::Named(n),
     }
+}
+
+/// Deterministic 32-bit FNV-1a digest of `(model, items)` matching
+/// `coop_proto::appearance_hash` (never 0 when `model != 0` and `items` is non-empty).
+pub fn appearance_hash(model: u64, items: &[(u32, u32)]) -> u32 {
+    if model == 0 || items.is_empty() {
+        return 0;
+    }
+    let mut h: u32 = 0x811c_9dc5;
+    for b in model.to_le_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    for &(item, palette) in items.iter().take(coop_ipc::MAX_OUTFIT_ITEMS) {
+        for b in item.to_le_bytes().into_iter().chain(palette.to_le_bytes()) {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+    }
+    if h == 0 { 1 } else { h }
 }
 
 /// Notices changes of the local and secondary characters (for the log).
@@ -428,17 +714,17 @@ mod tests {
     fn the_npc_is_parked_while_wanted_and_restored_exactly_after() {
         let mut w = World::with_other_at([100.0, 50.0, 30.0]);
         let mut d = SecondaryDedup::default();
-        assert_eq!(d.step(&mut w, false, ME, Some([0.0; 3]), 0.0), DedupEvent::Nothing, "not wanted: untouched");
+        assert_eq!(d.step(&mut w, false, ME, Some([0.0; 3]), None, 0.0), DedupEvent::Nothing, "not wanted: untouched");
         assert_eq!(w.pos(OTHER), [100.0, 50.0, 30.0]);
-        let e = d.step(&mut w, true, ME, Some([0.0; 3]), 10.0);
+        let e = d.step(&mut w, true, ME, Some([0.0; 3]), None, 10.0);
         assert_eq!(e, DedupEvent::Parked { id: OTHER, saved: [100.0, 50.0, 30.0] });
         assert_eq!(w.pos(OTHER), [100.0, 50.0, PARK_Z]);
         assert!(w.frozen.contains(&OTHER));
         assert!(d.is_parked());
         // Staying wanted: nothing more is done (saved once).
-        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), 20.0), DedupEvent::Nothing);
+        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), None, 20.0), DedupEvent::Nothing);
         // The stand-in goes: restored where she was, unfrozen.
-        let e = d.step(&mut w, false, ME, Some([0.0; 3]), 30.0);
+        let e = d.step(&mut w, false, ME, Some([0.0; 3]), None, 30.0);
         assert_eq!(e, DedupEvent::Restored { id: OTHER, to: [100.0, 50.0, 30.0] });
         assert_eq!(w.pos(OTHER), [100.0, 50.0, 30.0]);
         assert!(w.frozen.is_empty());
@@ -449,7 +735,7 @@ mod tests {
     fn a_far_saved_place_restores_beside_the_player() {
         let mut w = World::with_other_at([100.0, 0.0, 30.0]);
         let mut d = SecondaryDedup::default();
-        d.step(&mut w, true, ME, Some([0.0; 3]), 0.0);
+        d.step(&mut w, true, ME, Some([0.0; 3]), None, 0.0);
         let me = [2000.0, 0.0, 10.0];
         assert_eq!(d.release(&mut w, Some(me)), DedupEvent::Restored { id: OTHER, to: [2002.5, 0.0, 10.0] });
         assert_eq!(restore_to([1.0, 1.0, 1.0], None), [1.0, 1.0, 1.0]);
@@ -460,9 +746,9 @@ mod tests {
     fn switching_into_the_parked_character_puts_it_back_at_once() {
         let mut w = World::with_other_at([5.0, 5.0, 5.0]);
         let mut d = SecondaryDedup::default();
-        d.step(&mut w, true, ME, Some([0.0; 3]), 0.0);
+        d.step(&mut w, true, ME, Some([0.0; 3]), None, 0.0);
         // The game's character wheel: the player is now the parked character.
-        let e = d.step(&mut w, true, OTHER, Some([5.0, 5.0, PARK_Z]), 10.0);
+        let e = d.step(&mut w, true, OTHER, Some([5.0, 5.0, PARK_Z]), None, 10.0);
         assert!(matches!(e, DedupEvent::Restored { id: OTHER, .. }), "{e:?}");
         assert!(w.frozen.is_empty(), "the player is never left frozen under the map");
         assert_eq!(w.pos(OTHER), [5.0, 5.0, 5.0]);
@@ -472,12 +758,12 @@ mod tests {
     fn a_new_secondary_restores_the_old_one_first() {
         let mut w = World::with_other_at([5.0, 5.0, 5.0]);
         let mut d = SecondaryDedup::default();
-        d.step(&mut w, true, ME, Some([0.0; 3]), 0.0);
+        d.step(&mut w, true, ME, Some([0.0; 3]), None, 0.0);
         w.secondary = Some([9, 0]);
         w.alive.push([9, 0]);
         w.at.push(([9, 0], [1.0, 1.0, 1.0]));
-        assert!(matches!(d.step(&mut w, true, ME, Some([0.0; 3]), 10.0), DedupEvent::Restored { id: OTHER, .. }));
-        assert!(matches!(d.step(&mut w, true, ME, Some([0.0; 3]), 20.0), DedupEvent::Parked { id: [9, 0], .. }));
+        assert!(matches!(d.step(&mut w, true, ME, Some([0.0; 3]), None, 10.0), DedupEvent::Restored { id: OTHER, .. }));
+        assert!(matches!(d.step(&mut w, true, ME, Some([0.0; 3]), None, 20.0), DedupEvent::Parked { id: [9, 0], .. }));
     }
 
     #[test]
@@ -487,28 +773,28 @@ mod tests {
         let mut d = SecondaryDedup::default();
         let mut t = 0.0;
         for (round, pause) in RECLAIM_BACKOFF_MS.iter().chain(std::iter::once(&RECLAIM_BACKOFF_MS[2])).enumerate() {
-            assert!(matches!(d.step(&mut w, true, ME, near, t), DedupEvent::Parked { .. }), "round {round}");
+            assert!(matches!(d.step(&mut w, true, ME, near, None, t), DedupEvent::Parked { .. }), "round {round}");
             // A mission puts her back into play.
             w.place(OTHER, [7.0, 7.0, 7.0]);
             t += 250.0;
-            assert_eq!(d.step(&mut w, true, ME, near, t), DedupEvent::Reclaimed { id: OTHER });
+            assert_eq!(d.step(&mut w, true, ME, near, None, t), DedupEvent::Reclaimed { id: OTHER });
             assert!(w.frozen.is_empty());
             assert_eq!(w.pos(OTHER), [7.0, 7.0, 7.0], "left where the game put her");
             assert_eq!(d.backoff_ms(), *pause, "round {round}: 20 s, 60 s, then 180 s");
-            assert_eq!(d.step(&mut w, true, ME, near, t + pause - 1.0), DedupEvent::Nothing, "still pausing");
+            assert_eq!(d.step(&mut w, true, ME, near, None, t + pause - 1.0), DedupEvent::Nothing, "still pausing");
             t += pause;
         }
         // The remote player leaves: the pause starts over from the shortest.
-        assert_eq!(d.step(&mut w, false, ME, near, t), DedupEvent::Nothing);
+        assert_eq!(d.step(&mut w, false, ME, near, None, t), DedupEvent::Nothing);
         assert_eq!(d.backoff_ms(), 0.0);
-        assert!(matches!(d.step(&mut w, true, ME, near, t + 1.0), DedupEvent::Parked { .. }));
+        assert!(matches!(d.step(&mut w, true, ME, near, None, t + 1.0), DedupEvent::Parked { .. }));
         w.place(OTHER, [7.0, 7.0, 7.0]);
-        d.step(&mut w, true, ME, near, t + 2.0);
+        d.step(&mut w, true, ME, near, None, t + 2.0);
         assert_eq!(d.backoff_ms(), RECLAIM_BACKOFF_MS[0]);
         // Removed by the game while parked.
-        d.step(&mut w, true, ME, near, t + 1e9);
+        d.step(&mut w, true, ME, near, None, t + 1e9);
         w.alive.retain(|e| *e != OTHER);
-        assert_eq!(d.step(&mut w, true, ME, near, t + 2e9), DedupEvent::Vanished { id: OTHER });
+        assert_eq!(d.step(&mut w, true, ME, near, None, t + 2e9), DedupEvent::Vanished { id: OTHER });
         assert!(!d.is_parked());
     }
 
@@ -521,7 +807,7 @@ mod tests {
             let mut w = World::with_other_at(held);
             let mut d = SecondaryDedup::default();
             for t in 0..200 {
-                assert_eq!(d.step(&mut w, true, ME, me, f64::from(t) * 250.0), DedupEvent::Nothing, "{held:?}");
+                assert_eq!(d.step(&mut w, true, ME, me, None, f64::from(t) * 250.0), DedupEvent::Nothing, "{held:?}");
             }
             assert_eq!(w.pos(OTHER), held, "not moved");
             assert!(w.frozen.is_empty(), "not frozen");
@@ -529,7 +815,7 @@ mod tests {
         }
         // Even with the player standing right there, the holding area is the game's.
         let mut w = World::with_other_at([4000.0, 4000.0, 20.0]);
-        assert_eq!(SecondaryDedup::default().step(&mut w, true, ME, Some([3990.0, 4000.0, 20.0]), 0.0), DedupEvent::Nothing);
+        assert_eq!(SecondaryDedup::default().step(&mut w, true, ME, Some([3990.0, 4000.0, 20.0]), None, 0.0), DedupEvent::Nothing);
     }
 
     #[test]
@@ -546,9 +832,9 @@ mod tests {
         // Near: parked, then put back exactly.
         let mut w = World::with_other_at([150.0, 120.0, 22.0]);
         let mut d = SecondaryDedup::default();
-        assert!(matches!(d.step(&mut w, true, ME, me, 0.0), DedupEvent::Parked { .. }));
+        assert!(matches!(d.step(&mut w, true, ME, me, None, 0.0), DedupEvent::Parked { .. }));
         assert_eq!(w.pos(OTHER), [150.0, 120.0, PARK_Z]);
-        assert!(matches!(d.step(&mut w, false, ME, me, 250.0), DedupEvent::Restored { to: [150.0, 120.0, 22.0], .. }));
+        assert!(matches!(d.step(&mut w, false, ME, me, None, 250.0), DedupEvent::Restored { to: [150.0, 120.0, 22.0], .. }));
         assert!(w.frozen.is_empty());
     }
 
@@ -594,32 +880,182 @@ mod tests {
     fn nothing_is_parked_that_is_out_of_play_dead_or_the_player() {
         let mut d = SecondaryDedup::default();
         let mut w = World::with_other_at([5.0, 5.0, -180.0]);
-        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), 0.0), DedupEvent::Nothing, "already parked by the game");
+        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), None, 0.0), DedupEvent::Nothing, "already parked by the game");
         let mut w = World::with_other_at([5.0, 5.0, 5.0]);
         w.dead.push(OTHER);
-        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), 0.0), DedupEvent::Nothing, "dead");
+        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), None, 0.0), DedupEvent::Nothing, "dead");
         let mut w = World::with_other_at([5.0, 5.0, 5.0]);
         w.secondary = Some(ME);
-        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), 0.0), DedupEvent::Nothing, "the player");
+        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), None, 0.0), DedupEvent::Nothing, "the player");
         w.secondary = None;
-        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), 0.0), DedupEvent::Nothing, "none");
+        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), None, 0.0), DedupEvent::Nothing, "none");
         assert_eq!(d.release(&mut w, None), DedupEvent::Nothing);
     }
 
     #[test]
     fn dedup_is_wanted_only_for_a_stand_in_of_the_other_protagonist() {
-        let secondary_here = StandIn { role: ROLE_SECONDARY, model: 0x11, here: true };
-        assert!(should_dedup(true, ROLE_PRIMARY, &[secondary_here], None));
-        assert!(!should_dedup(false, ROLE_PRIMARY, &[secondary_here], None), "turned off");
-        assert!(!should_dedup(true, ROLE_PRIMARY, &[StandIn { here: false, ..secondary_here }], None), "not made yet");
-        assert!(!should_dedup(true, ROLE_SECONDARY, &[secondary_here], None), "same role: not the NPC's");
+        let secondary_here = StandIn { role: ROLE_SECONDARY, model: MODEL_SECONDARY, here: true };
+        let primary_here = StandIn { role: ROLE_PRIMARY, model: MODEL_PRIMARY, here: true };
+        assert!(should_dedup(true, ROLE_PRIMARY, MODEL_PRIMARY, &[secondary_here], None));
+        assert!(!should_dedup(false, ROLE_PRIMARY, MODEL_PRIMARY, &[secondary_here], None), "turned off");
+        assert!(!should_dedup(true, ROLE_PRIMARY, MODEL_PRIMARY, &[StandIn { here: false, ..secondary_here }], None), "not made yet");
+        assert!(!should_dedup(true, ROLE_SECONDARY, MODEL_SECONDARY, &[secondary_here], None), "same role: not the NPC's");
+        // Client playing primary with secondary NPC present and host playing primary:
+        // host is NOT the secondary NPC, so do NOT park the secondary NPC!
+        assert!(!should_dedup(true, ROLE_SECONDARY, MODEL_PRIMARY, &[primary_here], Some(MODEL_SECONDARY)));
+        // Client auto-switched to secondary while secondary NPC is also secondary:
+        // local player duplicates the NPC, so park the NPC!
+        assert!(should_dedup(true, ROLE_SECONDARY, MODEL_SECONDARY, &[primary_here], Some(MODEL_SECONDARY)));
         // A bot made as the NPC's own model counts whatever its role.
         let bot = StandIn { role: ROLE_ANY, model: 0x22, here: true };
-        assert!(should_dedup(true, ROLE_ANY, &[bot], Some(0x22)));
-        assert!(!should_dedup(true, ROLE_ANY, &[bot], Some(0x33)));
-        assert!(!should_dedup(true, ROLE_ANY, &[bot], Some(0)));
+        assert!(should_dedup(true, ROLE_ANY, MODEL_PRIMARY, &[bot], Some(0x22)));
+        assert!(!should_dedup(true, ROLE_ANY, MODEL_PRIMARY, &[bot], Some(0x33)));
+        assert!(!should_dedup(true, ROLE_ANY, MODEL_PRIMARY, &[bot], Some(0)));
         assert_eq!(complement(ROLE_PRIMARY), ROLE_SECONDARY);
         assert_eq!(complement(ROLE_ANY), ROLE_ANY);
+    }
+
+    #[derive(Default)]
+    struct MockSwitch {
+        can: bool,
+        loaded: bool,
+        accept_swap: bool,
+        current: Entity,
+        alive: Vec<Entity>,
+        dead: Vec<Entity>,
+        parked: Vec<(Entity, Vec3)>,
+        unparked: Vec<(Entity, Vec3)>,
+        destroyed: Vec<(usize, Entity)>,
+        released: Vec<u32>,
+    }
+
+    impl SwitchWorld for MockSwitch {
+        fn can_switch(&self) -> bool {
+            self.can
+        }
+        fn model_number(&mut self, model: u64) -> Option<u32> {
+            (model == MODEL_SECONDARY).then_some(42)
+        }
+        fn request_model(&mut self, number: u32) -> u32 {
+            number + 100
+        }
+        fn model_loaded(&mut self, _token: u32) -> bool {
+            self.loaded
+        }
+        fn release_model(&mut self, token: u32) {
+            self.released.push(token);
+        }
+        fn spawn_ped(&mut self, _number: u32, _pos: Vec3, _heading: f32, _outfit: u32) -> Option<(usize, Entity)> {
+            let id = [99, 0];
+            self.alive.push(id);
+            Some((0xdead_beef, id))
+        }
+        fn change_player_ped(&mut self, new_ped: Entity) -> bool {
+            if self.accept_swap {
+                self.current = new_ped;
+                true
+            } else {
+                false
+            }
+        }
+        fn player_ped(&mut self) -> Option<Entity> {
+            Some(self.current)
+        }
+        fn exists(&mut self, id: Entity) -> bool {
+            self.alive.contains(&id)
+        }
+        fn dead(&mut self, id: Entity) -> bool {
+            self.dead.contains(&id)
+        }
+        fn coords(&mut self, _id: Entity) -> Option<Vec3> {
+            Some([10.0, 20.0, 5.0])
+        }
+        fn park_original(&mut self, id: Entity, at: Vec3) {
+            self.parked.push((id, at));
+        }
+        fn unpark_original(&mut self, id: Entity, at: Vec3) {
+            self.unparked.push((id, at));
+        }
+        fn destroy_ped(&mut self, ped: usize, id: Entity) {
+            self.destroyed.push((ped, id));
+            self.alive.retain(|e| *e != id);
+        }
+    }
+
+    #[test]
+    fn local_role_switch_swaps_parks_original_and_restores_on_death_or_disconnect() {
+        let orig = ME;
+        let mut w = MockSwitch { can: true, loaded: false, accept_swap: true, current: orig, alive: vec![orig], ..MockSwitch::default() };
+        let mut sw = LocalRoleSwitch::default();
+        let pos = [1.0, 2.0, 3.0];
+
+        // No mismatch (primary playing primary): nothing done.
+        assert_eq!(sw.step(&mut w, true, ROLE_PRIMARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, 0.0), SwitchEvent::Nothing);
+        // Role mismatch (secondary playing primary): begins loading secondary model.
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, 100.0),
+            SwitchEvent::Loading { role: ROLE_SECONDARY, model: MODEL_SECONDARY }
+        );
+        assert!(sw.is_loading());
+        // Still loading: waits.
+        assert_eq!(sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, 200.0), SwitchEvent::Nothing);
+        // Loaded: spawns, switches via CHANGE_PLAYER_PED, parks original.
+        w.loaded = true;
+        let ev = sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, 300.0);
+        assert_eq!(ev, SwitchEvent::Switched { role: ROLE_SECONDARY, model: MODEL_SECONDARY, orig_id: orig, borrowed_id: [99, 0] });
+        assert!(sw.is_active());
+        assert_eq!(w.current, [99, 0]);
+        assert_eq!(w.parked, vec![(orig, [1.0, 2.0, PARK_Z])]);
+
+        // Borrowed ped dies: automatically restores original story ped and cleans up borrowed ped.
+        w.dead.push([99, 0]);
+        let ev = sw.step(&mut w, true, ROLE_SECONDARY, MODEL_SECONDARY, [99, 0], [10.0, 20.0, 5.0], 0.0, false, 0, 500.0);
+        assert_eq!(ev, SwitchEvent::Restored { reason: "borrowed ped died", orig_id: orig });
+        assert_eq!(w.current, orig);
+        assert_eq!(w.unparked, vec![(orig, [10.0, 20.0, 5.0])]);
+        assert_eq!(w.destroyed, vec![(0xdead_beef, [99, 0])]);
+        assert_eq!(w.released, vec![142]);
+        assert!(!sw.is_active());
+
+        // After cooldown, switches again and restores cleanly on session disconnect.
+        let t = 500.0 + SWITCH_RETRY_MS + 1.0;
+        sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, t);
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, t + 10.0),
+            SwitchEvent::Loading { role: ROLE_SECONDARY, model: MODEL_SECONDARY }
+        );
+        w.dead.clear();
+        assert!(matches!(
+            sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, t + 20.0),
+            SwitchEvent::Switched { .. }
+        ));
+        let ev = sw.step(&mut w, false, ROLE_SECONDARY, MODEL_SECONDARY, [99, 0], [5.0, 6.0, 7.0], 0.0, false, 0, t + 30.0);
+        assert_eq!(ev, SwitchEvent::Restored { reason: "session paused or ended", orig_id: orig });
+        assert_eq!(w.current, orig);
+    }
+
+    #[test]
+    fn local_role_switch_cleans_up_if_change_player_ped_refuses_or_game_takes_over() {
+        let orig = ME;
+        let mut w = MockSwitch { can: true, loaded: true, accept_swap: false, current: orig, alive: vec![orig], ..MockSwitch::default() };
+        let mut sw = LocalRoleSwitch::default();
+        sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, [0.0; 3], 0.0, false, 0, 0.0);
+        let ev = sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, [0.0; 3], 0.0, false, 0, 10.0);
+        assert_eq!(ev, SwitchEvent::Failed { reason: "CHANGE_PLAYER_PED refused" });
+        assert_eq!(w.destroyed.len(), 1);
+        assert_eq!(w.released.len(), 1);
+
+        // Now accept swap, then simulate the game switching player control to another ped.
+        w.accept_swap = true;
+        sw.step(&mut w, false, ROLE_SECONDARY, MODEL_PRIMARY, orig, [0.0; 3], 0.0, false, 0, 20.0);
+        sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, [0.0; 3], 0.0, false, 0, 30.0);
+        assert!(matches!(
+            sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, [0.0; 3], 0.0, false, 0, 40.0),
+            SwitchEvent::Switched { .. }
+        ));
+        let ev = sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, [3.0, 4.0, 5.0], 0.0, false, 0, 50.0);
+        assert_eq!(ev, SwitchEvent::Restored { reason: "game took player control", orig_id: orig });
+        assert_eq!(w.unparked.last(), Some(&(orig, [3.0, 4.0, 5.0])));
     }
 
     #[test]
@@ -638,5 +1074,58 @@ mod tests {
         assert_eq!(w.secondary(Some((7, 2))), Some(None));
         assert_eq!(w.secondary(Some((7, 2))), None);
         assert_eq!(w.secondary(None), Some(Some((7, 2))));
+    }
+
+    #[test]
+    fn dedup_leaves_alone_the_story_ped_the_role_switch_parked() {
+        // Live run (joined as secondary from a primary save): the role switch
+        // parked the original primary ped; GET_SECONDARY_PLAYER_PED then
+        // names it, still near the player for a moment. Dedup must not park
+        // it a second time (the game took it back 260 ms later).
+        let mut sw = LocalRoleSwitch::default();
+        assert_eq!(sw.parked_orig(), None, "idle: nothing parked");
+        let orig = OTHER;
+        sw.state = SwitchState::Active {
+            target_role: ROLE_SECONDARY,
+            target_model: MODEL_SECONDARY,
+            orig_id: orig,
+            orig_saved: [5.0, 5.0, 6.0],
+            borrowed_ped: 0x1000,
+            borrowed_id: ME,
+            token: 1,
+        };
+        assert_eq!(sw.parked_orig(), Some(orig));
+        let mut w = World::with_other_at([5.0, 5.0, 6.0]);
+        let mut d = SecondaryDedup::default();
+        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), sw.parked_orig(), 0.0), DedupEvent::Nothing);
+        assert!(!d.is_parked());
+        assert!(w.frozen.is_empty(), "not touched");
+        assert_eq!(w.pos(OTHER), [5.0, 5.0, 6.0]);
+        // Without the role switch the same ped would be parked.
+        assert!(matches!(d.step(&mut w, true, ME, Some([0.0; 3]), None, 10.0), DedupEvent::Parked { id: OTHER, .. }));
+        // ...and if the role switch takes it over while dedup holds it, dedup lets go without moving it.
+        let held = w.pos(OTHER);
+        assert_eq!(d.step(&mut w, true, ME, Some([0.0; 3]), Some(OTHER), 20.0), DedupEvent::Nothing);
+        assert!(!d.is_parked());
+        assert_eq!(w.pos(OTHER), held);
+        // Another NPC is still deduplicated while the switch holds the original.
+        let third = [3, 0];
+        w.secondary = Some(third);
+        w.alive.push(third);
+        w.at.push((third, [6.0, 6.0, 6.0]));
+        assert!(matches!(d.step(&mut w, true, ME, Some([0.0; 3]), Some(OTHER), 30.0), DedupEvent::Parked { id: [3, 0], .. }));
+    }
+
+    #[test]
+    fn appearance_hash_is_deterministic_and_sensitive() {
+        assert_eq!(appearance_hash(0, &[(1, 2)]), 0);
+        assert_eq!(appearance_hash(MODEL_PRIMARY, &[]), 0);
+        let a = appearance_hash(MODEL_PRIMARY, &[(0x1122_3344, 0x5566_7788), (0x99aa_bbcc, 0)]);
+        let b = appearance_hash(MODEL_PRIMARY, &[(0x1122_3344, 0x5566_7789), (0x99aa_bbcc, 0)]);
+        let c = appearance_hash(MODEL_SECONDARY, &[(0x1122_3344, 0x5566_7788), (0x99aa_bbcc, 0)]);
+        assert_ne!(a, 0);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a, appearance_hash(MODEL_PRIMARY, &[(0x1122_3344, 0x5566_7788), (0x99aa_bbcc, 0)]));
     }
 }

@@ -20,16 +20,20 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use coop_ipc::{BridgeToGame, Liveness, PlayerSnapshot, RemoteSlot, VehicleSnapshot, WorldSnapshot, flags as ipc_flags, get_str};
+use coop_ipc::{
+    AppearanceSnapshot, BridgeToGame, Liveness, MAX_OUTFIT_ITEMS, PlayerSnapshot, RemoteSlot, VehicleSnapshot, WorldSnapshot,
+    flags as ipc_flags, get_str,
+};
 
 use super::rt::{self, ModelHold, call};
 use super::{SAMPLED_MS, clock_ms, try_publish};
 use crate::beside::{Beside, BesideAction, Me};
 use crate::map::{BLIP_STYLES, BLIPS_EVERY_MS, Keeper, OnKeeper, STYLES_AGAIN_MS, blip_at};
 use crate::native::{Args, Entity, Native, entity_of, float_of, vector_of};
-use crate::protagonist::{self, DedupEvent, PedWorld, RoleWatch, SecondaryDedup, StandIn};
+use crate::outfit::{self, OutfitStep, OutfitSync};
+use crate::protagonist::{self, DedupEvent, LocalRoleSwitch, PedWorld, RoleWatch, SecondaryDedup, StandIn, SwitchEvent, SwitchWorld};
 use crate::tune::TuneFile;
-use crate::vehicle::{self, Car, CarWorld, Ride, Seatable};
+use crate::vehicle::{self, Car, CarWorld, DrivePlan, Leave, LeaveTimer, LocalRide, Nearby, Ride, SeatCheck, SeatFix, Seatable};
 use crate::walk::{self, ModelFrom, Tune, Vec3, Walk};
 
 const SAMPLE_EVERY_MS: f64 = 33.0;
@@ -37,6 +41,10 @@ const SLOW_EVERY_MS: f64 = 1000.0;
 const DEDUP_EVERY_MS: f64 = 250.0;
 const MODEL_WAIT_MS: f64 = 15_000.0;
 const RETRY_MS: f64 = 5_000.0;
+const TELEMETRY_EVERY_MS: f64 = 30_000.0;
+/// Wait this long after the local player enters the playable world before
+/// publishing state or requesting remote models (avoids loading-screen asserts).
+const WORLD_SETTLE_MS: f64 = 2_000.0;
 /// The bridge counts as alive while its heartbeat moved within this long.
 const BRIDGE_FRESH_MS: u64 = 2000;
 const CLOCK_SLACK_S: i32 = 90;
@@ -57,6 +65,10 @@ mod flag {
 static SPAWN_FORCED: AtomicU8 = AtomicU8::new(0);
 /// `LARP_COOP_DEDUP_SECONDARY=0`: 1.
 static DEDUP_OFF: AtomicU8 = AtomicU8::new(0);
+/// `LARP_COOP_EXACT_REMOTE_MODEL=1`: 1.
+static EXACT_REMOTE_MODEL: AtomicU8 = AtomicU8::new(0);
+/// `LARP_COOP_AUTO_ROLE_SWITCH=0`: 1.
+static AUTO_ROLE_SWITCH_OFF: AtomicU8 = AtomicU8::new(0);
 static STAND_INS: AtomicU32 = AtomicU32::new(0);
 /// Where the tuning file is (set by the worker).
 pub static TUNE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -74,6 +86,14 @@ pub fn set_spawn_override(v: Option<bool>) {
 
 pub fn set_dedup_off(off: bool) {
     DEDUP_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+pub fn set_exact_remote_model(exact: bool) {
+    EXACT_REMOTE_MODEL.store(u8::from(exact), Ordering::Relaxed);
+}
+
+pub fn set_auto_role_switch_off(off: bool) {
+    AUTO_ROLE_SWITCH_OFF.store(u8::from(off), Ordering::Relaxed);
 }
 
 fn spawn_forced() -> Option<bool> {
@@ -203,9 +223,39 @@ impl CarWorld for Live {
             call(Native::SetVehicleEngineOn, Args::new().entity(id).flag(true).flag(true).flag(false));
         }
     }
+    fn let_go(&mut self, id: Entity) {
+        unsafe { call(Native::SetEntityInvincible, Args::new().entity(id).flag(false)) };
+    }
     fn destroy(&mut self, record: usize, _id: Entity) {
         unsafe { rt::destroy(record) };
     }
+}
+
+/// The world's vehicles of `model` near `at` (for adoption); `taken`: the
+/// local player's vehicle and the stand-ins' own.
+unsafe fn nearby_vehicles(model: u64, at: Vec3, taken: &[Entity]) -> Vec<Nearby> {
+    let mut records = Vec::with_capacity(256);
+    // SAFETY (whole body): commands and records of the title on its script thread.
+    unsafe {
+        rt::each_vehicle(|v| records.push(v));
+        let mut out = Vec::new();
+        for r in records {
+            if rt::model_key(r) != Some(model) {
+                continue;
+            }
+            let Some(id) = rt::script_id(r) else { continue };
+            let Some(c) = coords(id).filter(|c| walk::far(*c, at) < 2.0 * vehicle::ADOPT_WITHIN_M) else { continue };
+            let driver = call(Native::GetPedInVehicleSeat, Args::new().entity(id).int(-1)).and_then(entity_of);
+            out.push(Nearby { record: r, id, model, at: c, free: driver.is_none() && !taken.contains(&id) });
+        }
+        out
+    }
+}
+
+/// Who sits in `seat` of vehicle `v`.
+unsafe fn in_seat(v: Entity, seat: i8) -> Option<Entity> {
+    // SAFETY: as the caller's.
+    unsafe { call(Native::GetPedInVehicleSeat, Args::new().entity(v).int(i32::from(seat))) }.and_then(entity_of)
 }
 
 impl PedWorld for Live {
@@ -227,6 +277,77 @@ impl PedWorld for Live {
     }
     fn place(&mut self, id: Entity, at: Vec3) {
         unsafe { put(id, at) }
+    }
+}
+
+impl SwitchWorld for Live {
+    fn can_switch(&self) -> bool {
+        rt::can_people() && rt::has_change_player_ped()
+    }
+    fn model_number(&mut self, model: u64) -> Option<u32> {
+        // SAFETY (each method): commands of the title on its script thread.
+        unsafe { rt::model_number(model) }
+    }
+    fn request_model(&mut self, number: u32) -> u32 {
+        unsafe { ModelHold::ask(number) }.raw()
+    }
+    fn model_loaded(&mut self, token: u32) -> bool {
+        unsafe { ModelHold::from_raw(token).loaded() }
+    }
+    fn release_model(&mut self, token: u32) {
+        let mut h = ModelHold::from_raw(token);
+        unsafe { h.release() };
+    }
+    fn spawn_ped(&mut self, number: u32, pos: Vec3, heading: f32, outfit: u32) -> Option<(usize, Entity)> {
+        unsafe {
+            let (ped, dress) = rt::make_person(number, pos, heading, 0, outfit)?;
+            let id = rt::script_id(ped)?;
+            call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
+            rt::set_visible(id, true);
+            let vis = rt::is_visible(id);
+            log!("auto role switch: spawned local role ped (dress {dress:?}, vis {vis:?}) at {pos:.1?}");
+            Some((ped, id))
+        }
+    }
+    fn change_player_ped(&mut self, new_ped: Entity) -> bool {
+        unsafe { rt::change_player_ped(new_ped) }
+    }
+    fn player_ped(&mut self) -> Option<Entity> {
+        unsafe { call(Native::PlayerPedId, Args::new()).and_then(entity_of) }
+    }
+    fn exists(&mut self, id: Entity) -> bool {
+        unsafe { exists(id) }
+    }
+    fn dead(&mut self, id: Entity) -> bool {
+        unsafe { asks(Native::IsEntityDead, id) }
+    }
+    fn coords(&mut self, id: Entity) -> Option<Vec3> {
+        unsafe { coords(id) }
+    }
+    fn park_original(&mut self, id: Entity, at: Vec3) {
+        unsafe {
+            freeze(id, true);
+            rt::set_visible(id, false);
+            call(Native::SetEntityInvincible, Args::new().entity(id).flag(true));
+            call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
+            put(id, at);
+        }
+    }
+    fn unpark_original(&mut self, id: Entity, at: Vec3) {
+        unsafe {
+            put(id, at);
+            freeze(id, false);
+            rt::set_visible(id, true);
+            call(Native::SetEntityInvincible, Args::new().entity(id).flag(false));
+            call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(false));
+        }
+    }
+    fn destroy_ped(&mut self, ped: usize, id: Entity) {
+        unsafe {
+            if exists(id) {
+                rt::destroy(ped);
+            }
+        }
     }
 }
 
@@ -253,6 +374,41 @@ struct Avatar {
     car: Car,
     /// The vehicle the stand-in sits in (its own, or someone else's).
     seated_in: Option<Entity>,
+    /// Whether the stand-in was downed to mirror the remote player's `DEAD` flag.
+    was_dead: bool,
+    /// Last time stand-in visibility/position diagnostics were logged.
+    last_diag_ms: f64,
+    /// Avoid repeating vehicle-spawn failure logs while in `Car::Failed`.
+    car_fail_said: bool,
+    /// The remote player's layered items, put on this stand-in a few at a time and read back.
+    dressing: OutfitSync,
+    /// Earliest time (ms) to try layering synced outfit items onto this stand-in.
+    appearance_next_ms: f64,
+    /// The grace of its own vehicle after the remote player got out.
+    leave: LeaveTimer,
+    /// The stand-in's seat, checked against the game.
+    seat_check: SeatCheck,
+    /// The seat it sits in (or should).
+    seat: i8,
+    /// The vehicle the local player sits in (any seat), as of this tick.
+    local_vehicle: Option<Entity>,
+    /// The last vehicle plan logged (by kind).
+    plan_said: Option<u8>,
+    /// Whether overlapping vehicles were already made not to collide (logged once).
+    overlap_said: bool,
+}
+
+/// What every stand-in needs to know of this tick.
+struct Ctx<'a> {
+    local_pos: Option<Vec3>,
+    local_ride: Option<LocalRide>,
+    /// The local player and every stand-in: never pulled out of a seat.
+    protected: &'a [Entity],
+    /// The local player's vehicle and the stand-ins' own: never adopted.
+    taken: &'a [Entity],
+    seats: &'a [Seatable],
+    local_last_vehicle: u64,
+    can_vehicles: bool,
 }
 
 impl Avatar {
@@ -269,6 +425,17 @@ impl Avatar {
             told_ms: f64::MIN,
             car: Car::None,
             seated_in: None,
+            was_dead: false,
+            last_diag_ms: f64::MIN,
+            car_fail_said: false,
+            dressing: OutfitSync::default(),
+            appearance_next_ms: f64::MIN,
+            leave: LeaveTimer::default(),
+            seat_check: SeatCheck::default(),
+            seat: -1,
+            local_vehicle: None,
+            plan_said: None,
+            overlap_said: false,
         }
     }
 
@@ -296,21 +463,39 @@ impl Avatar {
             }
             self.hold.release();
         }
-        self.car.drop_in(&mut Live);
+        self.let_car_go();
         self.stage = Stage::None;
         self.walk = None;
         self.seated_in = None;
+        self.was_dead = false;
+        self.car_fail_said = false;
+        self.dressing.reset();
+        self.appearance_next_ms = f64::MIN;
+        self.leave.cancel();
+        self.seat_check.clear();
+        self.plan_said = None;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn update(&mut self, slot: &RemoteSlot, wanted: (u64, u32, ModelFrom), now: f64, tune: &Tune, seats: &[Seatable], local_last_vehicle: u64, can_vehicles: bool) {
+    /// Its own vehicle goes; if the local player sits in it, it stays theirs.
+    fn let_car_go(&mut self) {
+        if self.car.here().is_some() && self.car.here() == self.local_vehicle {
+            log!("{}: their vehicle is left to the local player, who sits in it", self.name);
+            self.car.detach(&mut Live);
+        } else {
+            self.car.drop_in(&mut Live);
+        }
+    }
+
+    unsafe fn update(&mut self, slot: &RemoteSlot, wanted: (u64, u32, ModelFrom), fallback_outfit: u32, now: f64, tune: &Tune, ctx: &Ctx) {
         let state = &slot.state;
+        let local_pos = ctx.local_pos;
         self.role = slot.role;
+        self.local_vehicle = ctx.local_ride.map(|l| l.id);
         // SAFETY (whole body): on the script thread; entities touched only while there.
         unsafe {
             if wanted.0 != 0 && wanted.0 != self.model {
                 if self.model != 0 {
-                    log!("{}: another character ({:#x} -> {:#x}), made anew", self.name, self.model, wanted.0);
+                    log!("{}: another character ({:#x} -> {:#x}, {:?}), made anew", self.name, self.model, wanted.0, wanted.2);
                 }
                 self.remove();
                 self.model = wanted.0;
@@ -320,6 +505,20 @@ impl Avatar {
                 Stage::None => {
                     if self.model == 0 || !rt::can_people() {
                         return;
+                    }
+                    if !protagonist::is_playable_model(self.model)
+                        || (protagonist::known_role_for_model(self.model).is_none() && !asks_model(Native::IsModelValid, self.model))
+                    {
+                        let fallback = protagonist::known_model_for_role(self.role);
+                        if fallback != 0 && fallback != self.model {
+                            log!("{}: model {:#x} is not spawnable; falling back to role model {:#x}", self.name, self.model, fallback);
+                            self.model = fallback;
+                            self.outfit = 0;
+                        } else {
+                            log!("{}: model {:#x} is not valid in this game; skipping", self.name, self.model);
+                            self.stage = Stage::Failed { until: now + 6.0 * RETRY_MS };
+                            return;
+                        }
                     }
                     let Some(number) = rt::model_number(self.model) else {
                         log!("{}: this game has no model {:#x}", self.name, self.model);
@@ -332,16 +531,39 @@ impl Avatar {
                 }
                 Stage::Loading { number, since } => {
                     if self.hold.loaded() {
-                        match rt::make_person(number, state.position, state.heading, self.outfit).and_then(|ped| Some((ped, rt::script_id(ped)?))) {
-                            Some((ped, id)) => {
+                        match rt::make_person(number, state.position, state.heading, self.outfit, fallback_outfit)
+                            .and_then(|(ped, dress)| Some((ped, dress, rt::script_id(ped)?)))
+                        {
+                            Some((ped, dress, id)) => {
                                 keep(id);
+                                rt::set_visible(id, true);
                                 call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
                                 call(Native::SetPedKeepTask, Args::new().entity(id).flag(true));
                                 call(Native::SetPedCanRagdoll, Args::new().entity(id).flag(false));
-                                log!("{}: stand-in is here ({:?})", self.name, wanted.2);
+                                let actual = coords(id);
+                                let vis = rt::is_visible(id);
+                                let where_str = match (actual, local_pos) {
+                                    (Some(a), Some(me_p)) => format!("at {a:.1?} (dist {:.1} m, dz {:+.1} m)", walk::far(a, me_p), a[2] - me_p[2]),
+                                    (Some(a), None) => format!("at {a:.1?}"),
+                                    (None, _) => "at <unknown>".into(),
+                                };
+                                log!(
+                                    "{}: stand-in is here ({:?}, model {:#x}, outfit {:#x}, dress {:?}, vis {:?}) {where_str}",
+                                    self.name,
+                                    wanted.2,
+                                    self.model,
+                                    self.outfit,
+                                    dress,
+                                    vis
+                                );
                                 self.stage = Stage::Here { ped, id };
                                 self.walk = None;
                                 self.seated_in = None;
+                                self.was_dead = false;
+                                self.last_diag_ms = now;
+                                self.dressing.reset();
+                                self.seat_check.clear();
+                                self.appearance_next_ms = now + 350.0;
                             }
                             None => {
                                 log!("{}: the game did not make the stand-in", self.name);
@@ -360,18 +582,95 @@ impl Avatar {
                         self.stage = Stage::None;
                     }
                 }
-                Stage::Here { id, .. } => {
+                Stage::Here { ped, id } => {
                     if !exists(id) {
                         log!("{}: the game took the stand-in away; made again", self.name);
                         self.hold.release();
                         self.stage = Stage::None;
                         self.seated_in = None;
+                        self.was_dead = false;
+                        self.dressing.reset();
+                        self.seat_check.clear();
                         return;
                     }
-                    match vehicle::plan_ride(state, can_vehicles, local_last_vehicle) {
-                        Ride::OnFoot => self.on_foot(id, state, now, tune),
-                        Ride::Drive { model } => self.drive(id, state, model, now, tune),
-                        Ride::Passenger { model, seat } => self.passenger(id, state, model, seat, seats),
+                    self.dress_like_remote(ped, &slot.appearance, now);
+                    // Mirror remote player death and respawn cleanly.
+                    let is_dead = state.flags & flag::DEAD != 0;
+                    match walk::death_transition(self.was_dead, is_dead) {
+                        walk::DeathAction::Kill => {
+                            self.was_dead = true;
+                            self.get_out(id, state.position, state.heading);
+                            self.let_car_go();
+                            call(Native::SetEntityInvincible, Args::new().entity(id).flag(false));
+                            call(Native::SetPedCanRagdoll, Args::new().entity(id).flag(true));
+                            call(Native::SetEntityHealth, Args::new().entity(id).int(0).entity([0, 0]).flag(false).int(0));
+                            log!("{}: remote player died; stand-in downed", self.name);
+                            return;
+                        }
+                        walk::DeathAction::Respawn => {
+                            log!("{}: remote player respawned; recreating stand-in", self.name);
+                            self.remove();
+                            return;
+                        }
+                        walk::DeathAction::None if is_dead => return,
+                        walk::DeathAction::None => {}
+                    }
+                    if now - self.last_diag_ms >= TELEMETRY_EVERY_MS {
+                        self.last_diag_ms = now;
+                        let vis = rt::is_visible(id);
+                        if vis == Some(false) {
+                            rt::set_visible(id, true);
+                        }
+                        let gap = match (coords(id), local_pos) {
+                            (Some(a), Some(me_p)) => format!(
+                                "at {a:.1?} (target {:.1?}, dist {:.1} m, dz {:+.1} m)",
+                                state.position,
+                                walk::far(a, me_p),
+                                a[2] - me_p[2]
+                            ),
+                            _ => format!("target {:.1?}", state.position),
+                        };
+                        let veh = match self.seated_in {
+                            Some(v) => format!(
+                                " seat {} seated_ok={:?} veh_pos {:.1?} ped_pos {:.1?} reseats {}",
+                                self.seat,
+                                self.seat_check.ok,
+                                coords(v),
+                                coords(id),
+                                self.seat_check.fixes
+                            ),
+                            None => String::new(),
+                        };
+                        log!("{}: stand-in status vis={vis:?} in_veh={}{veh} {gap}", self.name, self.seated_in.is_some());
+                    }
+                    match vehicle::plan_ride(state, ctx.can_vehicles, ctx.local_last_vehicle) {
+                        Ride::OnFoot => {
+                            let has_car = matches!(self.car, Car::Here { .. } | Car::Loading { .. } | Car::Asked { .. });
+                            let local_inside = self.car.here().is_some() && self.car.here() == self.local_vehicle;
+                            match self.leave.step(has_car, local_inside, now) {
+                                Leave::Detach => {
+                                    log!("{}: got out; the local player sits in their vehicle, so it is left to them", self.name);
+                                    self.car.detach(&mut Live);
+                                }
+                                Leave::Destroy => {
+                                    if self.car.here().is_some() {
+                                        log!("{}: got out {} ms ago; their vehicle is removed", self.name, vehicle::CAR_LEAVE_GRACE_MS as u64);
+                                    }
+                                    self.car.drop_in(&mut Live);
+                                }
+                                Leave::Wait | Leave::Nothing => {}
+                            }
+                            self.plan_said = None;
+                            self.on_foot(id, state, now, tune);
+                        }
+                        Ride::Drive { model } => {
+                            self.leave.cancel();
+                            self.drive(id, state, model, now, tune, ctx);
+                        }
+                        Ride::Passenger { model, seat } => {
+                            self.leave.cancel();
+                            self.passenger(id, state, model, seat, now, ctx);
+                        }
                         Ride::StandAt(at) => {
                             self.get_out(id, at, state.heading);
                             if coords(id).is_none_or(|here| walk::far(here, at) > 3.0) {
@@ -385,6 +684,7 @@ impl Avatar {
     }
 
     unsafe fn get_out(&mut self, id: Entity, at: Vec3, h: f32) {
+        self.seat_check.clear();
         if self.seated_in.take().is_some() {
             // SAFETY: as `update`.
             unsafe {
@@ -420,32 +720,135 @@ impl Avatar {
         }
     }
 
-    unsafe fn drive(&mut self, id: Entity, state: &PlayerSnapshot, model: u64, now: f64, tune: &Tune) {
-        let want = &state.vehicle;
+    /// Layers the remote player's items onto the stand-in: only what it
+    /// lacks, within the title's layer cap, a few per tick, then read back.
+    unsafe fn dress_like_remote(&mut self, ped: usize, app: &AppearanceSnapshot, now: f64) {
+        let count = usize::from(app.count).min(MAX_OUTFIT_ITEMS);
+        if !rt::can_outfit_items() || now < self.appearance_next_ms || app.hash == 0 || count == 0 || app.model != self.model {
+            return;
+        }
+        let remote: Vec<(u32, u32)> = app.items[..count].iter().map(|it| (it.item, it.palette)).collect();
         // SAFETY (whole body): as `update`.
         unsafe {
-            // Sitting in someone else's vehicle: out first.
-            if self.seated_in.is_some() && self.seated_in != self.car.here() {
-                self.get_out(id, want.position, state.heading);
+            if self.dressing.wants_plan(app.hash) {
+                let here = if rt::has_metaped_layers(ped) { rt::metaped_items(ped) } else { None };
+                let Some(here) = here else {
+                    self.appearance_next_ms = now + 250.0;
+                    return;
+                };
+                let p = self.dressing.plan(app.hash, &remote, &here.items, here.layers, now);
+                log!(
+                    "{}: outfit sync (hash {:#x}, pass {}): {} remote items, {} already on the stand-in, {} to layer{}; stand-in has {} items in {} of {} layers",
+                    self.name,
+                    app.hash,
+                    p.pass,
+                    p.wanted,
+                    p.already,
+                    p.to_apply,
+                    if p.over_budget > 0 { format!(", {} left out by the layer cap", p.over_budget) } else { String::new() },
+                    here.items.len(),
+                    p.layers,
+                    outfit::MAX_PED_LAYERS
+                );
             }
-            let before = self.car.model();
-            let Some(vid) = self.car.step(&mut Live, model, want.position, want.rotation[2], now) else {
-                if before.is_some() && self.car.model().is_none() && self.seated_in.is_some() {
-                    // The title took the vehicle away.
-                    self.seated_in = None;
+            match self.dressing.step(now) {
+                OutfitStep::Nothing => {}
+                OutfitStep::Apply(batch) => {
+                    let (handed, skipped, capped) = rt::apply_appearance_items(ped, self.model, &batch);
+                    if capped {
+                        self.dressing.stop(now);
+                        log!("{}: outfit sync stopped at the title's {}-layer cap ({handed} of this batch handed over)", self.name, outfit::MAX_PED_LAYERS);
+                    } else if skipped > 0 {
+                        log!("{}: outfit sync: {skipped} of {} items have no handle in this build", self.name, batch.len());
+                    }
                 }
-                if matches!(self.car, Car::Failed { .. }) && coords(id).is_none_or(|here| walk::far(here, want.position) > 3.0) {
-                    self.get_out(id, want.position, state.heading);
-                    place(id, want.position, state.heading);
+                OutfitStep::Verify => {
+                    let Some(here) = rt::metaped_items(ped) else {
+                        // Unreadable now: settle rather than wait forever.
+                        self.dressing.verified(outfit::Verified::default(), outfit::MAX_PED_LAYERS);
+                        return;
+                    };
+                    let v = outfit::verify(&remote, &here.items);
+                    let again = self.dressing.verified(v, here.layers);
+                    log!(
+                        "{}: verified {}/{} remote items present on stand-in ({} in another colour), stand-in total={}, layers {}{}",
+                        self.name,
+                        v.present,
+                        v.wanted,
+                        v.wrong_colour,
+                        here.items.len(),
+                        here.layers,
+                        if again { "; trying the rest once more" } else { "" }
+                    );
                 }
-                return;
-            };
-            if self.seated_in != Some(vid) {
-                call(Native::SetPedIntoVehicle, Args::new().entity(id).entity(vid).int(-1));
-                self.seated_in = Some(vid);
-                self.walk = None;
-                log!("{}: driving a {:#x}", self.name, model);
             }
+        }
+    }
+
+    /// Keeps the stand-in `id` in `seat` of `vid`, checked against the game
+    /// at once for a new vehicle and every `SEAT_CHECK_MS`; whether it sits there.
+    unsafe fn ensure_seated(&mut self, id: Entity, vid: Entity, seat: i8, now: f64, protected: &[Entity]) -> bool {
+        if self.seated_in != Some(vid) {
+            self.seat_check.clear();
+        }
+        if !self.seat_check.due(vid, seat, now) {
+            return self.seat_check.ok.unwrap_or(false);
+        }
+        let first = self.seated_in != Some(vid);
+        let mut seat = seat;
+        // SAFETY (whole body): as `update`.
+        let ok = unsafe {
+            loop {
+                let occupant = in_seat(vid, seat);
+                let apart = match (coords(id), coords(vid)) {
+                    (Some(a), Some(b)) => Some(walk::far(a, b)),
+                    _ => None,
+                };
+                match vehicle::seat_fix(occupant, id, protected, apart) {
+                    SeatFix::Fine => break true,
+                    SeatFix::Blocked => match vehicle::next_seat(seat) {
+                        Some(next) => seat = next,
+                        None => break false,
+                    },
+                    SeatFix::Reseat { evict, teleport } => {
+                        if evict && let Some(o) = occupant {
+                            unseat(o);
+                        }
+                        unseat(id);
+                        if teleport && let Some(at) = coords(vid) {
+                            put(id, [at[0], at[1], at[2] + 1.0]);
+                        }
+                        call(Native::SetPedIntoVehicle, Args::new().entity(id).entity(vid).int(i32::from(seat)));
+                        let ok = in_seat(vid, seat) == Some(id);
+                        if !first {
+                            self.seat_check.fixes += 1;
+                            let n = self.seat_check.fixes;
+                            if n <= 3 || n.is_multiple_of(25) {
+                                log!(
+                                    "{}: was not in seat {seat} of its vehicle (apart {:.1?} m{}); seated again (#{n}, now {})",
+                                    self.name,
+                                    apart,
+                                    if evict { ", an NPC sat there" } else { "" },
+                                    if ok { "seated" } else { "not yet" }
+                                );
+                            }
+                        }
+                        break ok;
+                    }
+                }
+            }
+        };
+        self.seated_in = Some(vid);
+        self.seat = seat;
+        self.walk = None;
+        self.seat_check.ok = Some(ok);
+        ok
+    }
+
+    /// Moves vehicle `vid` the way the remote driver's moves.
+    unsafe fn steer_vehicle(&mut self, vid: Entity, want: &VehicleSnapshot, tune: &Tune) {
+        // SAFETY (whole body): as `update`.
+        unsafe {
             let Some(here) = coords(vid) else { return };
             if vehicle::needs_warp(want.position, here, tune) {
                 place(vid, want.position, want.rotation[2]);
@@ -458,25 +861,137 @@ impl Avatar {
         }
     }
 
-    unsafe fn passenger(&mut self, id: Entity, state: &PlayerSnapshot, model: u64, seat: i8, seats: &[Seatable]) {
+    unsafe fn drive(&mut self, id: Entity, state: &PlayerSnapshot, model: u64, now: f64, tune: &Tune, ctx: &Ctx) {
+        let want = &state.vehicle;
+        // SAFETY (whole body): as `update`.
+        unsafe {
+            let plan = vehicle::plan_drive(model, want.position, &self.car, ctx.local_pos, ctx.local_ride, || nearby_vehicles(model, want.position, ctx.taken));
+            let kind = match plan {
+                DrivePlan::Own => 0,
+                DrivePlan::TooFar => 1,
+                DrivePlan::Share { .. } => 2,
+                DrivePlan::Adopt { .. } => 3,
+            };
+            let said = self.plan_said.replace(kind) == Some(kind);
+            match plan {
+                DrivePlan::TooFar => {
+                    if !said {
+                        let apart = ctx.local_pos.map_or(0.0, |p| walk::far(p, want.position));
+                        log!(
+                            "{}: drives a {model:#x} {apart:.0} m away (beyond {:.0} m): standing at its place, no vehicle asked for until nearer",
+                            self.name,
+                            vehicle::SPAWN_RANGE_M
+                        );
+                    }
+                    self.get_out(id, want.position, state.heading);
+                    if coords(id).is_none_or(|here| walk::far(here, want.position) > 3.0) {
+                        place(id, want.position, state.heading);
+                    }
+                    return;
+                }
+                DrivePlan::Share { id: vid, seat, steer } => {
+                    if self.car.here().is_some() && self.car.here() != Some(vid) {
+                        log!("{}: the local player sits in the {model:#x} they drive: their duplicate is removed", self.name);
+                        self.car.drop_in(&mut Live);
+                    }
+                    if !said {
+                        log!(
+                            "{}: shares the local player's {model:#x} (no duplicate): stand-in in seat {seat}{}",
+                            self.name,
+                            if steer { ", steering it" } else { "" }
+                        );
+                    }
+                    if !exists(vid) {
+                        return;
+                    }
+                    self.ensure_seated(id, vid, seat, now, ctx.protected);
+                    if steer && self.seat == -1 {
+                        self.steer_vehicle(vid, want, tune);
+                    }
+                    return;
+                }
+                DrivePlan::Adopt { record, id: vid } => {
+                    log!("{}: takes the empty {model:#x} already there instead of making a duplicate", self.name);
+                    if self.seated_in.is_some() && self.seated_in != Some(vid) {
+                        self.get_out(id, want.position, state.heading);
+                    }
+                    self.car.adopt(&mut Live, model, record, vid);
+                }
+                DrivePlan::Own => {}
+            }
+            // Sitting in someone else's vehicle: out first.
+            if self.seated_in.is_some() && self.seated_in != self.car.here() {
+                self.get_out(id, want.position, state.heading);
+            }
+            let before = self.car.model();
+            let Some(vid) = self.car.step(&mut Live, model, want.position, want.rotation[2], now) else {
+                if before.is_some() && self.car.model().is_none() && self.seated_in.is_some() {
+                    // The title took the vehicle away.
+                    self.seated_in = None;
+                    self.seat_check.clear();
+                }
+                if matches!(self.car, Car::Failed { .. }) {
+                    if !self.car_fail_said {
+                        self.car_fail_said = true;
+                        log!("{}: vehicle {model:#x} could not be spawned; standing at vehicle coords until retry", self.name);
+                    }
+                    if coords(id).is_none_or(|here| walk::far(here, want.position) > 3.0) {
+                        self.get_out(id, want.position, state.heading);
+                        place(id, want.position, state.heading);
+                    }
+                }
+                return;
+            };
+            self.car_fail_said = false;
+            if !exists(vid) {
+                self.seated_in = None;
+                self.seat_check.clear();
+                return;
+            }
+            let first = self.seated_in != Some(vid);
+            self.ensure_seated(id, vid, -1, now, ctx.protected);
+            if first {
+                log!("{}: driving a {:#x}", self.name, model);
+            }
+            // Two players at the wheel of two vehicles on top of each other: no crash between them.
+            if let Some(l) = ctx.local_ride
+                && l.id != vid
+                && coords(vid).is_some_and(|c| walk::far(c, l.at) < vehicle::OVERLAP_M)
+            {
+                call(Native::SetEntityNoCollisionEntity, Args::new().entity(l.id).entity(vid).flag(false));
+                if !self.overlap_said {
+                    self.overlap_said = true;
+                    log!("{}: their vehicle overlaps the local player's: no collision between the two", self.name);
+                }
+            }
+            if self.seat == -1 {
+                self.steer_vehicle(vid, want, tune);
+            }
+        }
+    }
+
+    unsafe fn passenger(&mut self, id: Entity, state: &PlayerSnapshot, model: u64, seat: i8, now: f64, ctx: &Ctx) {
         let at = state.vehicle.position;
         // SAFETY (whole body): as `update`.
         unsafe {
-            match vehicle::find_seat(seats, model, at) {
-                Some(host) if self.seated_in != Some(host.id) => {
-                    // Its own vehicle is not needed any more.
-                    if self.car.model().is_some() {
-                        if self.seated_in == self.car.here() {
-                            unseat(id);
+            match vehicle::find_seat(ctx.seats, model, at) {
+                Some(host) => {
+                    let first = self.seated_in != Some(host.id);
+                    if first {
+                        // Its own vehicle is not needed any more.
+                        if self.car.model().is_some() && self.car.here() != Some(host.id) {
+                            if self.seated_in.is_some() && self.seated_in == self.car.here() {
+                                unseat(id);
+                            }
+                            self.let_car_go();
                         }
-                        self.car.drop_in(&mut Live);
+                        self.walk = None;
                     }
-                    call(Native::SetPedIntoVehicle, Args::new().entity(id).entity(host.id).int(i32::from(seat)));
-                    self.seated_in = Some(host.id);
-                    self.walk = None;
-                    log!("{}: passenger (seat {seat})", self.name);
+                    let ok = self.ensure_seated(id, host.id, seat, now, ctx.protected);
+                    if first {
+                        log!("{}: passenger (seat {}, seated {ok})", self.name, self.seat);
+                    }
                 }
-                Some(_) => {}
                 None => {
                     self.get_out(id, at, state.heading);
                     if coords(id).is_none_or(|here| walk::far(here, at) > 2.0) {
@@ -601,7 +1116,10 @@ struct Game {
     was: Option<(f64, Vec3)>,
     car_was: Option<(f64, Vec3)>,
     local: Option<PlayerSnapshot>,
+    /// The vehicle the local player sits in, in any seat (protected from
+    /// removal and never duplicated), and that seat (-1 the driver's).
     local_vehicle: Option<Entity>,
+    local_seat: i8,
     local_last_vehicle: u64,
     world: Option<WorldSnapshot>,
     secondary: Option<(u64, u32)>,
@@ -614,11 +1132,23 @@ struct Game {
     map: Option<OnMap>,
     beside: Beside,
     dedup: SecondaryDedup,
+    role_switch: LocalRoleSwitch,
     roles: RoleWatch,
     role_warning: bool,
     mismatch_said: bool,
+    /// When the local player first entered the live playable world (`None` on loading/menu).
+    world_ready_since: Option<f64>,
+    world_settled_said: bool,
     /// Character models whose outfit reading was already explained in the log.
     outfits_said: Vec<u64>,
+    /// Last non-zero named outfit observed per character model (fallback for `dress`).
+    named_outfits: Vec<(u64, u32)>,
+    /// Last active map waypoint observed for the local player.
+    last_waypoint: Option<Vec3>,
+    /// Latest equipped layered MetaPed clothing items read from the local player.
+    local_appearance: AppearanceSnapshot,
+    /// Last local appearance hash logged.
+    last_appearance_hash: u32,
 }
 
 static GAME: Mutex<Option<Game>> = Mutex::new(None);
@@ -635,6 +1165,7 @@ impl Game {
             car_was: None,
             local: None,
             local_vehicle: None,
+            local_seat: -1,
             local_last_vehicle: 0,
             world: None,
             secondary: None,
@@ -647,15 +1178,41 @@ impl Game {
             map: Some(OnMap { tried_ms: f64::MIN, moved_ms: f64::MIN, ..OnMap::default() }),
             beside: Beside::default(),
             dedup: SecondaryDedup::default(),
+            role_switch: LocalRoleSwitch::default(),
             roles: RoleWatch::default(),
             role_warning: false,
             mismatch_said: false,
+            world_ready_since: None,
+            world_settled_said: false,
             outfits_said: Vec::new(),
+            named_outfits: Vec::new(),
+            last_waypoint: None,
+            local_appearance: AppearanceSnapshot::default(),
+            last_appearance_hash: 0,
         }
     }
 
     fn tune(&self) -> Tune {
         self.tune.as_ref().map_or(Tune::DEFAULT, TuneFile::current)
+    }
+
+    fn remember_outfit(&mut self, model: u64, outfit: u32) {
+        if model == 0 || outfit == 0 {
+            return;
+        }
+        if let Some((_, saved)) = self.named_outfits.iter_mut().find(|(m, _)| *m == model) {
+            *saved = outfit;
+        } else {
+            self.named_outfits.push((model, outfit));
+        }
+    }
+
+    fn fallback_outfit(&self, model: u64) -> u32 {
+        self.named_outfits
+            .iter()
+            .find(|(m, _)| *m == model)
+            .or_else(|| self.named_outfits.first())
+            .map_or(0, |(_, o)| *o)
     }
 }
 
@@ -714,18 +1271,19 @@ unsafe fn sample(g: &mut Game, me: Entity, now: f64) -> Option<PlayerSnapshot> {
             Some(v) => {
                 let at = coords(v)?;
                 let rotation = call(Native::GetEntityRotation, Args::new().entity(v).int(2)).map(vector_of).filter(|r| r.iter().all(|c| c.is_finite()))?;
-                let drives = call(Native::GetPedInVehicleSeat, Args::new().entity(v).int(-1)).and_then(entity_of) == Some(me);
+                // Every seat, not only the driver's: a passenger's vehicle is
+                // theirs too (never removed, never duplicated).
+                let seat = [-1i8, 0, 1, 2].into_iter().find(|&k| in_seat(v, k) == Some(me)).unwrap_or(0);
                 s.flags |= flag::IN_VEHICLE;
                 let gone = speed(&mut g.car_was, now, at);
                 let vmodel = model(v);
-                s.vehicle = VehicleSnapshot { model: vmodel, position: at, rotation, velocity: velocity_of(v).unwrap_or(gone), seat: if drives { -1 } else { 0 }, _pad: [0; 3] };
+                s.vehicle = VehicleSnapshot { model: vmodel, position: at, rotation, velocity: velocity_of(v).unwrap_or(gone), seat, _pad: [0; 3] };
                 if vmodel != 0 && g.local_last_vehicle != vmodel {
                     g.local_last_vehicle = vmodel;
                     log!("local player in vehicle model {vmodel:#x} (used for bots that send no vehicle model)");
                 }
-                if drives {
-                    g.local_vehicle = Some(v);
-                }
+                g.local_vehicle = Some(v);
+                g.local_seat = seat;
             }
             None => g.car_was = None,
         }
@@ -828,6 +1386,27 @@ fn log_dedup(e: DedupEvent) {
     }
 }
 
+fn log_switch(e: SwitchEvent) {
+    match e {
+        SwitchEvent::Nothing => {}
+        SwitchEvent::Loading { role, model } => {
+            log!("auto role switch: loading {} ({model:#x}) to match assigned role", protagonist::role_name(role));
+        }
+        SwitchEvent::Switched { role, model, .. } => {
+            log!(
+                "auto role switch: local player is now {} ({model:#x}); original story ped safely parked",
+                protagonist::role_name(role)
+            );
+        }
+        SwitchEvent::Restored { reason, .. } => {
+            log!("auto role switch: original story ped restored ({reason})");
+        }
+        SwitchEvent::Failed { reason } => {
+            log!("auto role switch: skipped ({reason}); keeping current protagonist");
+        }
+    }
+}
+
 /// One step on the title's script thread.
 ///
 /// # Safety
@@ -839,7 +1418,7 @@ pub unsafe fn tick() {
     let Some(ipc) = super::IPC.get() else { return };
     // SAFETY (whole body): as this function's.
     unsafe {
-        let Some(me) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) else { return };
+        let Some(mut me) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) else { return };
         if let Some(t) = g.tune.as_mut()
             && let Some(new) = t.poll(now)
         {
@@ -862,12 +1441,16 @@ pub unsafe fn tick() {
 
         // The session ends: everything this DLL changed is given back.
         if g.session_on && b.is_none() {
-            log!("the bridge is gone: stand-ins, vehicles, parking, freezing and weather given back");
+            log!("the bridge is gone: stand-ins, vehicles, parking, freezing, role switch and weather given back");
             if matches!(g.beside, Beside::Held { .. }) {
                 freeze(me, false);
             }
             g.beside.reset();
             let me_pos = g.local.map(|l| l.position);
+            log_switch(g.role_switch.restore(&mut Live, me_pos, "bridge disconnected"));
+            if let Some(new_me) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) {
+                me = new_me;
+            }
             log_dedup(g.dedup.release(&mut Live, me_pos));
         }
         g.session_on = b.is_some();
@@ -879,6 +1462,52 @@ pub unsafe fn tick() {
             g.world = world_now();
             let seen = secondary(me);
             g.secondary = seen.map(|(_, m, o, _)| (m, o));
+            if let Some((_, m, o, _)) = seen {
+                g.remember_outfit(m, o);
+            }
+            if let Some(l) = g.local {
+                g.remember_outfit(l.model, l.outfit);
+                if protagonist::is_playable_model(l.model) {
+                    let read = rt::ped_of(me).and_then(|p| rt::metaped_items(p));
+                    let app = read.as_ref().map_or_else(AppearanceSnapshot::default, |r| rt::appearance_of(l.model, &r.items));
+                    if app.hash != g.last_appearance_hash {
+                        g.last_appearance_hash = app.hash;
+                        let n = usize::from(app.count).min(MAX_OUTFIT_ITEMS);
+                        let (distinct, listed, layers) = read.as_ref().map_or((0, 0, 0), |r| (r.items.len(), r.listed, r.layers));
+                        let first: Vec<String> = app.items[..n.min(4)]
+                            .iter()
+                            .map(|it| format!("{:#x}:{:#x}", it.item, it.palette))
+                            .collect();
+                        let last = n.checked_sub(1).map(|i| format!("{:#x}:{:#x}", app.items[i].item, app.items[i].palette)).unwrap_or_default();
+                        log!(
+                            "local appearance: kept {n}/{distinct} items ({listed} listed, {layers} layers; model {:#x}, hash {:#x}, first [{}], last {last})",
+                            l.model,
+                            app.hash,
+                            first.join(", ")
+                        );
+                        if distinct > MAX_OUTFIT_ITEMS {
+                            log!(
+                                "local appearance: {} items do not fit the {MAX_OUTFIT_ITEMS}-item snapshot and are not synced",
+                                distinct - MAX_OUTFIT_ITEMS
+                            );
+                        }
+                    }
+                    g.local_appearance = app;
+                }
+            }
+            let wp = rt::waypoint();
+            let wp_changed = match (g.last_waypoint, wp) {
+                (None, Some(_)) | (Some(_), None) => true,
+                (Some(a), Some(b)) => walk::far(a, b) > 5.0,
+                (None, None) => false,
+            };
+            if wp_changed {
+                g.last_waypoint = wp;
+                match wp {
+                    Some(at) => log!("local map waypoint set at {at:.1?}"),
+                    None => log!("local map waypoint cleared"),
+                }
+            }
             if let Some(prev) = g.roles.secondary(g.secondary) {
                 match seen {
                     Some((id, m, o, at)) => {
@@ -923,12 +1552,63 @@ pub unsafe fn tick() {
             if let Some(l) = g.local.as_mut() {
                 l.role = local_role;
             }
-            if g.local.is_some() {
+            let col_ok = call(Native::HasCollisionLoadedAroundEntity, Args::new().entity(me)).is_some_and(|r| r[0] & 1 != 0);
+            let ready_now = g.local.is_some_and(|l| protagonist::local_in_world(l.model, l.position, col_ok));
+            if ready_now {
+                if g.world_ready_since.is_none() {
+                    g.world_ready_since = Some(now);
+                    g.world_settled_said = false;
+                    if let Some(l) = g.local {
+                        log!(
+                            "playable world entered: {} at {:.1?}; settling {} ms before co-op actions",
+                            protagonist::character_name(l.model),
+                            l.position,
+                            WORLD_SETTLE_MS as u64
+                        );
+                    }
+                }
+            } else if g.world_ready_since.is_some() {
+                log!("left playable world (loading screen or menu); pausing co-op actions");
+                log_switch(g.role_switch.restore(&mut Live, None, "left playable world"));
+                if let Some(new_me) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) {
+                    me = new_me;
+                }
+                g.world_ready_since = None;
+                g.world_settled_said = false;
+            }
+            let world_settled = g.world_ready_since.is_some_and(|t| now - t >= WORLD_SETTLE_MS);
+            if world_settled && !g.world_settled_said {
+                g.world_settled_said = true;
+                log!("world ready: publishing local state and enabling stand-ins");
+            }
+            // Automatically switch the local ped to the assigned protagonist role
+            // (e.g. secondary protagonist when joining as `secondary` from a primary save)
+            // via CHANGE_PLAYER_PED, keeping the original story ped parked and restoring
+            // it cleanly on death, disconnect, or game takeover.
+            let switch_enabled = world_settled && b.is_some() && AUTO_ROLE_SWITCH_OFF.load(Ordering::Relaxed) == 0;
+            if let Some(l) = g.local {
+                let busy = l.flags & (flag::IN_VEHICLE | flag::DEAD | flag::RAGDOLL) != 0 || matches!(g.beside, Beside::Held { .. });
+                let target_m = protagonist::known_model_for_role(local_role);
+                let fb_outfit = g.fallback_outfit(target_m);
+                let ev = g.role_switch.step(&mut Live, switch_enabled, local_role, l.model, me, l.position, l.heading, busy, fb_outfit, now);
+                log_switch(ev);
+                if matches!(ev, SwitchEvent::Switched { .. } | SwitchEvent::Restored { .. })
+                    && let Some(new_me) = call(Native::PlayerPedId, Args::new()).and_then(entity_of)
+                {
+                    me = new_me;
+                    g.slow_ms = f64::MIN;
+                    if let Some(mut fresh) = sample(g, me, now) {
+                        fresh.role = local_role;
+                        g.local = Some(fresh);
+                    }
+                }
+            }
+            if world_settled && g.local.is_some() {
                 SAMPLED_MS.store(now as u64, Ordering::Relaxed);
             }
-            // Beside the host (joined games), on the same rhythm.
+            // Beside the host (joined games), on the same rhythm (wait briefly while role model loads).
             let host = slots.iter().find(|s| s.player_id == 0).map(|s| (blip_at(&s.state), s.state.heading));
-            let enabled = b.is_some_and(|b| b.is_host == 0 && b.flags & ipc_flags::BESIDE_HOST != 0);
+            let enabled = world_settled && !g.role_switch.is_loading() && b.is_some_and(|b| b.is_host == 0 && b.flags & ipc_flags::BESIDE_HOST != 0);
             let mine = g.local.map(|l| Me { at: l.position, busy: l.flags & (flag::IN_VEHICLE | flag::DEAD) != 0 });
             match g.beside.step(now, enabled, mine, host, |to| {
                 let loaded = call(Native::HasCollisionLoadedAroundEntity, Args::new().entity(me)).is_some_and(|r| r[0] & 1 != 0);
@@ -958,26 +1638,26 @@ pub unsafe fn tick() {
                 }
             }
             let remotes: Vec<(u8, u64)> = slots.iter().map(|s| (s.role, s.model)).collect();
-            let warn = protagonist::role_warning(local_role, g.local.map_or(0, |l| l.model), &remotes);
+            let warn = world_settled && protagonist::role_warning(local_role, g.local.map_or(0, |l| l.model), &remotes);
             if warn != g.role_warning {
                 g.role_warning = warn;
                 if warn {
                     log!("role warning: a remote player plays the same protagonist (role or model) as this player");
                 }
             }
-            let (local, world, secondary) = (g.local, g.world, g.secondary);
+            let (local, world, secondary, local_appearance) = (g.local, g.world, g.secondary, g.local_appearance);
             let count = g.avatars.iter().filter(|a| a.here().is_some()).count() as u32;
             let vehicles = g.avatars.iter().filter(|a| a.car.here().is_some()).count();
             let blips = g.map.as_ref().map_or(0, |m| m.blips.len());
             let (parked, warning) = (g.dedup.is_parked(), g.role_warning);
             STAND_INS.store(count, Ordering::Relaxed);
             try_publish(|s| {
-                s.local_valid = u8::from(local.is_some());
-                if let Some(l) = local {
+                s.local_valid = u8::from(world_settled && local.is_some());
+                if let Some(l) = local.filter(|_| world_settled) {
                     s.local = l;
                 }
-                s.world_valid = u8::from(world.is_some());
-                if let Some(w) = world {
+                s.world_valid = u8::from(world_settled && world.is_some());
+                if let Some(w) = world.filter(|_| world_settled) {
                     s.world = w;
                 }
                 s.secondary_ped_present = u8::from(secondary.is_some());
@@ -989,11 +1669,18 @@ pub unsafe fn tick() {
                 s.active_vehicles = vehicles.min(255) as u8;
                 s.blips_active = blips.min(255) as u8;
                 s.role_warning = u8::from(warning);
+                s.local_appearance = if world_settled && local.is_some() {
+                    local_appearance
+                } else {
+                    AppearanceSnapshot::default()
+                };
             });
         }
 
+        let world_settled = g.world_ready_since.is_some_and(|t| now - t >= WORLD_SETTLE_MS);
+
         // Clock and weather.
-        match b.filter(|b| b.is_host == 0 && b.flags & ipc_flags::CLOCK_SYNC != 0 && b.world_target.valid != 0) {
+        match b.filter(|b| world_settled && b.is_host == 0 && b.flags & ipc_flags::CLOCK_SYNC != 0 && b.world_target.valid != 0) {
             Some(b) if slow => follow_world(g, &b.world_target),
             Some(_) => {}
             None => let_weather_go(g),
@@ -1001,18 +1688,20 @@ pub unsafe fn tick() {
 
         // Blips (on every ride: the keeper is chosen by how often each script is ridden on).
         if let Some(mut map) = g.map.take() {
-            show_on_map(&mut map, &slots, b.is_some() && bflags & ipc_flags::MAP_BLIPS != 0, now);
+            show_on_map(&mut map, &slots, world_settled && b.is_some() && bflags & ipc_flags::MAP_BLIPS != 0, now);
             g.map = Some(map);
         }
 
         // Stand-ins.
-        let enabled = crate::spawn_enabled(spawn_forced(), alive, bflags);
+        let enabled = world_settled && crate::spawn_enabled(spawn_forced(), alive, bflags);
         if g.said_spawn != Some(enabled) {
             g.said_spawn = Some(enabled);
             log!("stand-ins {}", if enabled { "enabled" } else { "disabled (no live bridge, or not asked)" });
         }
         let slots = if enabled { slots } else { Vec::new() };
+        let local_vehicle = g.local_vehicle;
         g.avatars.retain_mut(|a| {
+            a.local_vehicle = local_vehicle;
             let stays = slots.iter().any(|s| s.player_id == a.player);
             if !stays {
                 log!("{}: gone; stand-in and vehicle removed", a.name);
@@ -1026,22 +1715,42 @@ pub unsafe fn tick() {
                 g.avatars.push(Avatar::new(s));
             }
         }
-        // Seats for passengers: the local player's vehicle, and the stand-ins' own.
+        // Seats for passengers: the local player's vehicle (any seat), and the stand-ins' own.
+        let local_ride = match (g.local_vehicle, g.local) {
+            (Some(v), Some(l)) if l.flags & flag::IN_VEHICLE != 0 => Some(LocalRide { id: v, model: l.vehicle.model, at: l.vehicle.position, seat: g.local_seat }),
+            _ => None,
+        };
         let mut seats: Vec<Seatable> = Vec::new();
-        if let (Some(v), Some(l)) = (g.local_vehicle, g.local) {
-            seats.push(Seatable { id: v, model: l.vehicle.model, at: l.vehicle.position });
+        if let Some(l) = local_ride {
+            seats.push(Seatable { id: l.id, model: l.model, at: l.at });
         }
         for s in &slots {
             if let Some(seat) = g.avatars.iter().find(|a| a.player == s.player_id).and_then(|a| a.seatable(&s.state)) {
                 seats.push(seat);
             }
         }
+        let mut protected: Vec<Entity> = vec![me];
+        protected.extend(g.avatars.iter().filter_map(Avatar::here));
+        let mut taken: Vec<Entity> = local_ride.map(|l| l.id).into_iter().collect();
+        taken.extend(g.avatars.iter().filter_map(|a| a.car.here()));
+        let ctx = Ctx {
+            local_pos: g.local.map(|l| l.position),
+            local_ride,
+            protected: &protected,
+            taken: &taken,
+            seats: &seats,
+            local_last_vehicle: g.local_last_vehicle,
+            can_vehicles: rt::can_vehicles(),
+        };
         let local = g.local.map_or((0, 0), |l| (l.model, l.outfit));
-        let (secondary, last_vehicle, can_vehicles) = (g.secondary, g.local_last_vehicle, rt::can_vehicles());
+        let prefer_role_model = EXACT_REMOTE_MODEL.load(Ordering::Relaxed) == 0;
+        let secondary = g.secondary;
         for s in &slots {
+            g.remember_outfit(s.model, s.outfit);
+            let wanted = walk::choose_model((s.model, s.outfit), s.role, secondary, local, local_role, prefer_role_model);
+            let fallback_outfit = g.fallback_outfit(wanted.0);
             if let Some(a) = g.avatars.iter_mut().find(|a| a.player == s.player_id) {
-                let wanted = walk::choose_model((s.model, s.outfit), s.role, secondary, local);
-                a.update(s, wanted, now, &tune, &seats, last_vehicle, can_vehicles);
+                a.update(s, wanted, fallback_outfit, now, &tune, &ctx);
             }
         }
 
@@ -1049,10 +1758,11 @@ pub unsafe fn tick() {
         if now - g.dedup_ms >= DEDUP_EVERY_MS {
             g.dedup_ms = now;
             let stand_ins: Vec<StandIn> = g.avatars.iter().map(|a| StandIn { role: a.role, model: a.model, here: a.here().is_some() }).collect();
-            let on = bflags & ipc_flags::DEDUP_SECONDARY != 0 && DEDUP_OFF.load(Ordering::Relaxed) == 0;
-            let want = protagonist::should_dedup(on, local_role, &stand_ins, g.secondary.map(|s| s.0));
+            let on = world_settled && bflags & ipc_flags::DEDUP_SECONDARY != 0 && DEDUP_OFF.load(Ordering::Relaxed) == 0;
+            let local_model = g.local.map_or(0, |l| l.model);
+            let want = protagonist::should_dedup(on, local_role, local_model, &stand_ins, g.secondary.map(|s| s.0));
             let me_pos = g.local.map(|l| l.position);
-            log_dedup(g.dedup.step(&mut Live, want, me, me_pos, now));
+            log_dedup(g.dedup.step(&mut Live, want, me, me_pos, g.role_switch.parked_orig(), now));
         }
     }
 }

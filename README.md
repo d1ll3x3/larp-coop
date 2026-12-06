@@ -10,9 +10,12 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
 *primary* protagonist (the host by default), the other the *secondary* one.
 
 > **Honest status:** everything is covered by automated tests (unit tests, real UDP under simulated network chaos,
-> Wine), and a **first ~8 minute run inside `larp.exe` (Linux, Proton, AMD)** with a bot worked. Vehicles, joining a
-> host over the internet, appearing beside the host, Windows and a real long-distance session have not been tried in
-> the game yet. The table below separates the three; `NOTES.md` has the details, commands and outputs.
+> Wine), a **first ~8 minute run inside `larp.exe` (Linux, Proton, AMD)** with a bot worked, and **local 2-window
+> host + client tests** verified crash-free startup, visible dual protagonists standing beside each other on the same
+> floor, automatic `CHANGE_PLAYER_PED` secondary-protagonist switching on the joining client, clock/weather sync and
+> map blips. The third 2-window run showed three gaps that are now fixed **in tests only** (pending the next live run):
+> outfits that did not match, duplicated vehicles, and stand-ins left beside the vehicle they should sit in. Windows
+> and a real long-distance session are still untested. See the table below, `NOTES.md`, and [`ROADMAP.md`](ROADMAP.md).
 
 ## Architecture
 
@@ -22,7 +25,7 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
  │ target title, build 1.0.2.1                        │
  │   └─ mods/larp_coop.dll ── script thread ─────┐    │
  └───────────────────────────────────────────────┼────┘
-                      shared file coop-ipc (mmap / MapViewOfFile, seqlock, 1792 B)
+                      shared file coop-ipc (mmap / MapViewOfFile, seqlock, 6528 B)
                                                   │
                                           coop-bridge ◀── UDP 27060, BLAKE3-sealed ──▶ coop-bridge ── ... ── larp_coop.dll
 ```
@@ -81,16 +84,43 @@ session's `larp-coop.log` (summary in `NOTES.md`, "Live run 1").
 | Map blips | Style hashes, keeper-script choice | `BLIP_STYLE_FRIENDLY` made a valid blip | Seen on the map, removed on close |
 | Protocol and network | Encryption/MAC, anti-replay, roles, reconnection; real UDP with chaos and 3 clients | Host + bot on one machine | A real long-distance session over Tailscale/IP (≥ 30 min) |
 | Interpolation | Adaptive delay 140–260 ms depending on the link | — | How it feels at ~130 ms RTT |
-| Vehicles | Vehicle state end to end; `Car`, `steer`, passenger seats against a pretend world | — | The game making the vehicle; driving and passenger live |
+| Vehicles | Vehicle state end to end; `Car`, `steer`, passenger seats, exit grace, no-duplicate sharing/adoption, streaming range, seat re-checks against a pretend world | Spawned and driven in the 2-window run, which also showed duplicates and unseated stand-ins (fixed since, not yet re-run) | The fixes live |
+| Outfits | 64-item snapshots end to end; only-what-is-lacking layering within the 24-layer cap, batches, read-back | Items read and handed over in the 2-window run (clothes did not match: cause found in the binary, fixed since, not yet re-run) | The `verified M/N` line in the next live log |
 | Beside the host, clock/weather | Pure logic | — | Live (needs a real `join`) |
 | Packages | Exact contents, the same DLL by SHA-256, `.bat`/`.sh` run (Wine/bash) | — | Double-click on real Windows (Defender/Firewall) |
 
 A clean exit with code 0 on close was reported by the tester (it is not in `larp-coop.log`).
 
-### Fixed after the live run
+### Fixed after live testing
+- **Outfits that did not match (2-window run 3)**: the snapshot kept only the first 32 items of a hash-sorted list,
+  and each synced item becomes one MetaPed layer, which build 1.0.2.1 refuses past 24 layers per person (read in the
+  binary). Now: 64 items (IPC version 3, 6528 bytes), only the items the stand-in lacks (or wears in another colour)
+  are layered, within the cap, 4 every 60 ms, and the stand-in is read back 1 s later (`verified M/N ...`).
+- **Duplicated vehicles and stand-ins beside their seat (2-window run 3)**: a stand-in's vehicle is removed 1.5 s
+  after its player gets out (left to the local player if they sit in it); a remote driver in the very vehicle the
+  local player sits in shares it instead of getting a copy; an empty vehicle of the model right there is adopted; no
+  vehicle is asked for beyond 110 m; the seat is checked every 200 ms in every seat and re-seated when wrong; the
+  vertical pull is softer and bounded.
+- **Companion parked twice after the role switch**: the companion dedup now leaves alone the story ped the local
+  role switch already parked.
+- **Loading-screen crash (`0x80000003` in `RequestModel`)**: During a 2-window test, a joining instance still on the
+  loading screen reported placeholder model `0xb7b4fc806678d5d2` and requested models before entering the world. The
+  DLL now filters `MODEL_PLACEHOLDER`, waits until the local player is inside the playable world plus a 2 s settle
+  window (`WORLD_SETTLE_MS`), and validates unknown models with `IsModelValid` before requesting them (verified
+  crash-free in the second 2-window run).
+- **Different-floor `Beside` and stand-in visibility diagnostics**: `Beside` previously skipped relocation whenever
+  `|dz| <= 30 m`, leaving two players on different floors (e.g. `2.8 m` apart vertically) separated; vertical
+  tolerance is now `NEAR_ALREADY_Z_M = 2.0 m`. The DLL also resolves `SET_ENTITY_VISIBLE` / `IS_ENTITY_VISIBLE` in
+  the single PE exception-directory scan, logs full `DressOutcome` + cached named-outfit fallback + coords/distance/
+  visibility on spawn and every 30 s, and uses `ModelFrom::RoleOverride` when complementary roles load the same save
+  before switching (opt-out: `LARP_COOP_EXACT_REMOTE_MODEL=1`).
+- **Death / respawn mirroring & waypoint foundation**: Stand-ins mirror remote `DEAD` transitions (downed via
+  `SetEntityHealth(..., 0, ...)`, recreated on respawn); `IS_WAYPOINT_ACTIVE` / `GET_WAYPOINT_COORDS` are resolved
+  and logged for upcoming shared waypoint sync. See [`ROADMAP.md`](ROADMAP.md) for the full gameplay roadmap
+  (missions, vehicles, health/revive, weapons/items, shared cash).
 - **Parking loop every 20 s**: the game holds the inactive protagonist at `[4000, 4000, 2500]`/`[4000, 4000, 20]`;
-  the DLL "parked" it there and the game put it back 250 ms later. Now only a companion within 250 m of the player,
-  at a playable height and outside that area, is parked; if the game reclaims it, the pause grows 20 s → 60 s → 180 s.
+  the DLL now only parks a companion within 250 m of the player, at a playable height and outside that area, with
+  20 s → 60 s → 180 s backoff if reclaimed (verified in the 2-window logs: `out of reach at [4000, 4000, 2500]`).
 - **The right stand-in at once**: a remote player without a model (the bot) whose role is secondary appears as the
   secondary protagonist right away (`KnownRole`), instead of a clone of the primary first.
 - **Outfit diagnosis** in the log (`named`, `layered (kind=3)`, `no layers`…) and a warning if the assigned role does
@@ -104,7 +134,7 @@ A clean exit with code 0 on close was reported by the tester (it is not in `larp
 | No combat between players | No damage or weapons are replicated. |
 | One build only | Only 1.0.2.1 under `larp`; with another one the DLL changes nothing and says so in `larp-coop.log`. |
 | Hiding the companion | May clash with missions that need it (the game wins: if it moves it back, it is let go). Can be turned off: `--no-dedup-secondary` or `LARP_COOP_DEDUP_SECONDARY=0`. |
-| Character switching | Done by the game (its character wheel); the DLL never forces a switch. |
+| Character switching | Automatic local role switch via `CHANGE_PLAYER_PED` (`0x0AB768C90340657C`, preserving and restoring the original story ped on death/disconnect/takeover; opt-out `LARP_COOP_AUTO_ROLE_SWITCH=0`), or manual via the game's character wheel. |
 | Visual delay | The other player is shown 0.10–0.26 s in the past (which is what keeps them smooth). |
 | Partly tested live | See the "Still to confirm" column and `NOTES.md`. |
 

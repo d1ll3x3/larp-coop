@@ -176,6 +176,11 @@ pub fn walk_cells(walk: &Walk) -> [u64; 10] {
 pub enum ModelFrom {
     /// The remote player's own character (their game told it).
     Remote,
+    /// The remote player sent the same character as the local player while
+    /// holding the complementary role (e.g. both loaded the same save before
+    /// switching): overridden to their assigned protagonist model so each
+    /// player appears distinct and the active player's MetaPed is not cloned.
+    RoleOverride,
     /// The other protagonist present in this world (secondary ped), when it
     /// is the protagonist the remote player plays (or they play `Any`): a bot
     /// (model 0) shows the real other protagonist, dressed as the game has them.
@@ -191,28 +196,72 @@ pub enum ModelFrom {
 
 /// The (model, outfit) a stand-in is made as.
 ///
-/// 1. `Remote`: the live model the remote game sent always wins (a later
-///    chapter or patch may change it).
-/// 2. `Secondary`: the other protagonist seen in this world, if it is the
+/// 1. `RoleOverride` (when `prefer_role_model` is true): if both players are
+///    assigned complementary roles (`Primary` vs `Secondary`), yet the remote
+///    game sent the exact same playable model as the local player, render the
+///    remote stand-in as their assigned role's known model (using the seen
+///    secondary's outfit when it matches).
+/// 2. `Remote`: the live model the remote game sent (a later chapter or patch
+///    may change it).
+/// 3. `Secondary`: the other protagonist seen in this world, if it is the
 ///    remote player's role (or their role is `Any`).
-/// 3. `KnownRole`: the known model of their role.
-/// 4. `Local`: this player's own model, only for a role of `Any`.
-pub fn choose_model(remote: (u64, u32), remote_role: u8, secondary: Option<(u64, u32)>, local: (u64, u32)) -> (u64, u32, ModelFrom) {
-    use crate::protagonist::{ROLE_ANY, known_model_for_role, known_role_for_model};
-    if remote.0 != 0 {
+/// 4. `KnownRole`: the known model of their role.
+/// 5. `Local`: this player's own model, only for a role of `Any`.
+pub fn choose_model(
+    remote: (u64, u32),
+    remote_role: u8,
+    secondary: Option<(u64, u32)>,
+    local: (u64, u32),
+    local_role: u8,
+    prefer_role_model: bool,
+) -> (u64, u32, ModelFrom) {
+    use crate::protagonist::{ROLE_ANY, complement, is_playable_model, known_model_for_role, known_role_for_model};
+    if prefer_role_model
+        && is_playable_model(remote.0)
+        && is_playable_model(local.0)
+        && remote.0 == local.0
+        && local_role != ROLE_ANY
+        && remote_role == complement(local_role)
+    {
+        let known = known_model_for_role(remote_role);
+        if known != 0 && known != local.0 {
+            let outfit = secondary.filter(|s| s.0 == known).map_or(0, |s| s.1);
+            return (known, outfit, ModelFrom::RoleOverride);
+        }
+    }
+    if is_playable_model(remote.0) {
         return (remote.0, remote.1, ModelFrom::Remote);
     }
-    if let Some((m, o)) = secondary.filter(|s| s.0 != 0 && (remote_role == ROLE_ANY || known_role_for_model(s.0) == Some(remote_role))) {
+    if let Some((m, o)) = secondary.filter(|s| is_playable_model(s.0) && (remote_role == ROLE_ANY || known_role_for_model(s.0) == Some(remote_role))) {
         return (m, o, ModelFrom::Secondary);
     }
     let known = known_model_for_role(remote_role);
     if known != 0 {
         return (known, 0, ModelFrom::KnownRole);
     }
-    if remote_role == ROLE_ANY && local.0 != 0 {
+    if remote_role == ROLE_ANY && is_playable_model(local.0) {
         return (local.0, local.1, ModelFrom::Local);
     }
     (0, 0, ModelFrom::None)
+}
+
+/// Stand-in lifecycle reaction to changes in the remote player's `DEAD` flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeathAction {
+    None,
+    /// Remote player just died: drop invincibility and set stand-in health to 0.
+    Kill,
+    /// Remote player respawned: recreate the stand-in alive and invincible.
+    Respawn,
+}
+
+/// Decides how a stand-in should react to the remote `DEAD` flag transition.
+pub fn death_transition(was_dead: bool, is_dead: bool) -> DeathAction {
+    match (was_dead, is_dead) {
+        (false, true) => DeathAction::Kill,
+        (true, false) => DeathAction::Respawn,
+        _ => DeathAction::None,
+    }
 }
 
 /// Whether the other protagonist, as `GET_SECONDARY_PLAYER_PED` gives
@@ -311,23 +360,49 @@ mod tests {
         use crate::protagonist::{MODEL_PRIMARY, MODEL_SECONDARY, ROLE_ANY, ROLE_PRIMARY, ROLE_SECONDARY};
         let local = (MODEL_PRIMARY, 1);
         let secondary_seen = Some((MODEL_SECONDARY, 7));
-        // The live model from the remote game always wins, even over the known one.
-        assert_eq!(choose_model((0x3333, 3), ROLE_SECONDARY, secondary_seen, local), (0x3333, 3, ModelFrom::Remote));
+        // The live model from the remote game wins when distinct from local.
+        assert_eq!(choose_model((0x3333, 3), ROLE_SECONDARY, secondary_seen, local, ROLE_PRIMARY, true), (0x3333, 3, ModelFrom::Remote));
+        // Complementary roles yet remote sent the exact same model as local (same save before switching):
+        // override to their assigned role's protagonist model (picking secondary's outfit if known).
+        assert_eq!(
+            choose_model((MODEL_PRIMARY, 0), ROLE_SECONDARY, secondary_seen, local, ROLE_PRIMARY, true),
+            (MODEL_SECONDARY, 7, ModelFrom::RoleOverride)
+        );
+        assert_eq!(
+            choose_model((MODEL_PRIMARY, 0), ROLE_SECONDARY, None, local, ROLE_PRIMARY, true),
+            (MODEL_SECONDARY, 0, ModelFrom::RoleOverride)
+        );
+        // Opt-out via LARP_COOP_EXACT_REMOTE_MODEL=1 keeps the exact remote model.
+        assert_eq!(
+            choose_model((MODEL_PRIMARY, 0), ROLE_SECONDARY, secondary_seen, local, ROLE_PRIMARY, false),
+            (MODEL_PRIMARY, 0, ModelFrom::Remote)
+        );
         // A bot playing the secondary role with the secondary ped seen: that ped (its outfit too).
-        assert_eq!(choose_model((0, 0), ROLE_SECONDARY, secondary_seen, local), (MODEL_SECONDARY, 7, ModelFrom::Secondary));
+        assert_eq!(choose_model((0, 0), ROLE_SECONDARY, secondary_seen, local, ROLE_PRIMARY, true), (MODEL_SECONDARY, 7, ModelFrom::Secondary));
         // The live run's case: the secondary ped not seen yet. Before, a clone of
         // the local primary was made and remade 2 s later; now the secondary at once.
-        assert_eq!(choose_model((0, 0), ROLE_SECONDARY, None, local), (MODEL_SECONDARY, 0, ModelFrom::KnownRole));
+        assert_eq!(choose_model((0, 0), ROLE_SECONDARY, None, local, ROLE_PRIMARY, true), (MODEL_SECONDARY, 0, ModelFrom::KnownRole));
         // A secondary that is the other protagonist than the remote's role is not used.
-        assert_eq!(choose_model((0, 0), ROLE_PRIMARY, secondary_seen, (MODEL_SECONDARY, 1)), (MODEL_PRIMARY, 0, ModelFrom::KnownRole));
+        assert_eq!(
+            choose_model((0, 0), ROLE_PRIMARY, secondary_seen, (MODEL_SECONDARY, 1), ROLE_SECONDARY, true),
+            (MODEL_PRIMARY, 0, ModelFrom::KnownRole)
+        );
         // Role Any: the secondary, else the local model as last resort.
-        assert_eq!(choose_model((0, 0), ROLE_ANY, Some((0x2222, 2)), local), (0x2222, 2, ModelFrom::Secondary));
-        assert_eq!(choose_model((0, 0), ROLE_ANY, None, (0x1111, 1)), (0x1111, 1, ModelFrom::Local));
-        assert_eq!(choose_model((0, 0), ROLE_ANY, Some((0, 5)), (0x1111, 1)), (0x1111, 1, ModelFrom::Local));
-        assert_eq!(choose_model((0, 0), ROLE_ANY, None, (0, 0)), (0, 0, ModelFrom::None));
+        assert_eq!(choose_model((0, 0), ROLE_ANY, Some((0x2222, 2)), local, ROLE_PRIMARY, true), (0x2222, 2, ModelFrom::Secondary));
+        assert_eq!(choose_model((0, 0), ROLE_ANY, None, (0x1111, 1), ROLE_ANY, true), (0x1111, 1, ModelFrom::Local));
+        assert_eq!(choose_model((0, 0), ROLE_ANY, Some((0, 5)), (0x1111, 1), ROLE_ANY, true), (0x1111, 1, ModelFrom::Local));
+        assert_eq!(choose_model((0, 0), ROLE_ANY, None, (0, 0), ROLE_ANY, true), (0, 0, ModelFrom::None));
         // An unknown role byte with nothing else known: nothing.
-        assert_eq!(choose_model((0, 0), 9, None, local), (0, 0, ModelFrom::None));
+        assert_eq!(choose_model((0, 0), 9, None, local, ROLE_PRIMARY, true), (0, 0, ModelFrom::None));
         assert!(secondary_in_play(31.0));
         assert!(!secondary_in_play(-200.0) && !secondary_in_play(5000.0) && !secondary_in_play(f32::NAN));
+    }
+
+    #[test]
+    fn death_transitions_trigger_kill_and_respawn_once() {
+        assert_eq!(death_transition(false, false), DeathAction::None);
+        assert_eq!(death_transition(false, true), DeathAction::Kill);
+        assert_eq!(death_transition(true, true), DeathAction::None);
+        assert_eq!(death_transition(true, false), DeathAction::Respawn);
     }
 }

@@ -175,6 +175,17 @@ fn worker_main() {
     let dedup_off = std::env::var(env::DEDUP_SECONDARY).is_ok_and(|v| v.trim() == "0");
     game::set_dedup_off(dedup_off);
     log!("other protagonist's NPC: {}", if dedup_off { "never parked (LARP_COOP_DEDUP_SECONDARY=0)" } else { "parked while a remote player plays them, when the bridge asks" });
+    let exact_remote = std::env::var(env::EXACT_REMOTE_MODEL).is_ok_and(|v| v.trim() == "1");
+    game::set_exact_remote_model(exact_remote);
+    if exact_remote {
+        log!("remote stand-in model: exact remote model forced ({}=1)", env::EXACT_REMOTE_MODEL);
+    }
+    let auto_switch_off = std::env::var(env::AUTO_ROLE_SWITCH).is_ok_and(|v| v.trim() == "0");
+    game::set_auto_role_switch_off(auto_switch_off);
+    log!(
+        "auto local role switch: {}",
+        if auto_switch_off { "disabled (LARP_COOP_AUTO_ROLE_SWITCH=0)" } else { "enabled (switches local ped to match assigned role)" }
+    );
     let tune_path = std::env::var_os(env::TUNE)
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -258,11 +269,15 @@ fn worker_main() {
     match unsafe { ride::attach(base, size, info.as_ref()) } {
         Ok(found) => {
             log!(
-                "riding the script thread: {}/{} commands, people {}, secondary ped command {}",
+                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}",
                 found.commands,
                 found.of,
                 found.people,
-                if found.secondary { "found" } else { "not found" }
+                if found.outfit_items { "ok" } else { "no" },
+                if found.secondary { "ok" } else { "no" },
+                if found.visibility { "ok" } else { "no" },
+                if found.waypoint { "ok" } else { "no" },
+                if found.role_switch { "ok" } else { "no" }
             );
             publish(|s| {
                 s.attach_state = AttachState::Attached as u32;

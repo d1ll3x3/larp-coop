@@ -137,6 +137,14 @@ fn concurrent_readers_never_see_a_torn_payload() {
                         ipc.write_bridge(&bridge_payload(k));
                     }
                     k += 1;
+                    // A short pause between writes: still tens of thousands of
+                    // writes a second (the real sides write at 30-50 Hz), but a
+                    // reader of the 5.5 KB version-3 payload is not starved by a
+                    // writer that never stops (back to back, almost every read
+                    // overlaps a write and is skipped, as a seqlock should).
+                    for _ in 0..2000 {
+                        std::hint::spin_loop();
+                    }
                 }
                 k
             })

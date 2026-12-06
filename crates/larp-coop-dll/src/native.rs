@@ -19,10 +19,15 @@ pub type Entity = [u64; 2];
 /// The most cells one call passes.
 pub const CELLS: usize = 24;
 
-/// `GET_SECONDARY_PLAYER_PED()`: the other protagonist
-/// as an entity of the world. No known offset: found through the image's
-/// exception directory (each RUNTIME_FUNCTION checked with [`is_handler`]).
+/// Extra build 1.0.2.1 script commands resolved through the image's exception
+/// directory (each `RUNTIME_FUNCTION` checked with [`is_handler`]).
 pub const SECONDARY_PLAYER_PED: u64 = 0xDA47_D31E_9BE2_9968;
+pub const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
+pub const IS_ENTITY_VISIBLE: u64 = 0x805B_FB35_0036_9134;
+pub const IS_WAYPOINT_ACTIVE: u64 = 0x3954_A11B_DFD4_E440;
+pub const GET_WAYPOINT_COORDS: u64 = 0x3C08_78C4_D64C_F2F8;
+/// `CHANGE_PLAYER_PED(player_index: u8, new_ped: Entity, keep_tasks: bool, reset_damage: bool, cleanup_old: bool) -> bool`.
+pub const CHANGE_PLAYER_PED: u64 = 0x0AB7_68C9_0340_657C;
 
 /// The argument cells of one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,27 +245,48 @@ pub fn is_handler(code: &[u8], id: u64) -> bool {
     code.get(target..(target + 24).min(code.len())).is_some_and(|block| block.windows(write.len()).any(|w| w == write))
 }
 
-/// The handler with `id` among the image's functions (`begin`/`end` image
-/// offsets, as the exception directory lists them). `read(offset, len)`
-/// gives the image's bytes. `None` unless exactly one function matches.
-pub fn find_handler(functions: &[(u32, u32)], id: u64, read: &dyn Fn(usize, usize) -> Option<Vec<u8>>) -> Option<usize> {
-    let mut found = None;
-    let needle = id.to_le_bytes();
+/// Finds multiple handlers by id in a single pass over the image's functions
+/// (`begin`/`end` image offsets, as the exception directory lists them).
+/// Each slot is `Some(offset)` only when exactly one function matches that id.
+pub fn find_handlers<const N: usize>(functions: &[(u32, u32)], ids: [u64; N], read: &dyn Fn(usize, usize) -> Option<Vec<u8>>) -> [Option<usize>; N] {
+    #[derive(Clone, Copy)]
+    enum Match {
+        None,
+        One(usize),
+        Ambiguous,
+    }
+    let needles: [[u8; 8]; N] = std::array::from_fn(|i| ids[i].to_le_bytes());
+    let mut found = [Match::None; N];
     for &(begin, end) in functions {
         if end <= begin {
             continue;
         }
         let Some(code) = read(begin as usize, 0x100) else { continue };
-        // Cheap pre-check: the id appears in the first bytes, then the full check.
-        if !code.windows(8).any(|w| w == needle) || !is_handler(&code, id) {
-            continue;
+        for i in 0..N {
+            if matches!(found[i], Match::Ambiguous) {
+                continue;
+            }
+            if !code.windows(8).any(|w| w == needles[i]) || !is_handler(&code, ids[i]) {
+                continue;
+            }
+            found[i] = match found[i] {
+                Match::None => Match::One(begin as usize),
+                Match::One(prev) if prev == begin as usize => Match::One(prev),
+                _ => Match::Ambiguous,
+            };
         }
-        if found.is_some_and(|f| f != begin as usize) {
-            return None;
-        }
-        found = Some(begin as usize);
     }
-    found
+    std::array::from_fn(|i| match found[i] {
+        Match::One(at) => Some(at),
+        Match::None | Match::Ambiguous => None,
+    })
+}
+
+/// The handler with `id` among the image's functions (`begin`/`end` image
+/// offsets, as the exception directory lists them). `read(offset, len)`
+/// gives the image's bytes. `None` unless exactly one function matches.
+pub fn find_handler(functions: &[(u32, u32)], id: u64, read: &dyn Fn(usize, usize) -> Option<Vec<u8>>) -> Option<usize> {
+    find_handlers(functions, [id], read)[0]
 }
 
 #[cfg(test)]
@@ -320,25 +346,34 @@ mod tests {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");
         }
-        assert!(NATIVES.iter().all(|(_, id, _)| *id != SECONDARY_PLAYER_PED));
+        let extras = [SECONDARY_PLAYER_PED, SET_ENTITY_VISIBLE, IS_ENTITY_VISIBLE, IS_WAYPOINT_ACTIVE, GET_WAYPOINT_COORDS, CHANGE_PLAYER_PED];
+        for (i, &extra) in extras.iter().enumerate() {
+            assert!(NATIVES.iter().all(|(_, id, _)| *id != extra), "extra {extra:#x} collides with NATIVES");
+            assert!(extras[..i].iter().all(|other| *other != extra), "duplicate extra {extra:#x}");
+        }
     }
 
     #[test]
     fn the_secondary_ped_handler_is_found_only_when_unique() {
-        let mut image = vec![0xccu8; 0x400];
+        let mut image = vec![0xccu8; 0x500];
         let handler = timer_handler(SECONDARY_PLAYER_PED);
         image[0x100..0x100 + handler.len()].copy_from_slice(&handler);
-        let other = timer_handler(0x1111);
+        let other = timer_handler(SET_ENTITY_VISIBLE);
         image[0x200..0x200 + other.len()].copy_from_slice(&other);
         let read = |at: usize, len: usize| image.get(at..(at + len).min(image.len())).map(<[u8]>::to_vec);
         let functions = [(0x80, 0xf0), (0x100, 0x140), (0x200, 0x240), (0x300, 0x300)];
         assert_eq!(find_handler(&functions, SECONDARY_PLAYER_PED, &read), Some(0x100));
-        assert_eq!(find_handler(&functions, 0x1111, &read), Some(0x200));
+        assert_eq!(find_handler(&functions, SET_ENTITY_VISIBLE, &read), Some(0x200));
         assert_eq!(find_handler(&functions, 0x2222, &read), None);
+        assert_eq!(
+            find_handlers(&functions, [SECONDARY_PLAYER_PED, SET_ENTITY_VISIBLE, 0x2222], &read),
+            [Some(0x100), Some(0x200), None]
+        );
         let mut twice = image.clone();
         twice[0x300..0x300 + handler.len()].copy_from_slice(&handler);
         let read2 = |at: usize, len: usize| twice.get(at..(at + len).min(twice.len())).map(<[u8]>::to_vec);
-        let functions = [(0x100, 0x140), (0x300, 0x340)];
+        let functions = [(0x100, 0x140), (0x200, 0x240), (0x300, 0x340)];
         assert_eq!(find_handler(&functions, SECONDARY_PLAYER_PED, &read2), None, "ambiguous");
+        assert_eq!(find_handlers(&functions, [SECONDARY_PLAYER_PED, SET_ENTITY_VISIBLE], &read2), [None, Some(0x200)]);
     }
 }

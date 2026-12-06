@@ -21,7 +21,7 @@
 //! under Proton on AMD and on Windows with NVIDIA. Everything it learns goes
 //! to the `coop-ipc` shared file; `coop-bridge` does the networking.
 //!
-//! The pure parts ([`native`], [`layout`], [`title`], [`walk`], [`vehicle`],
+//! The pure parts ([`native`], [`layout`], [`title`], [`walk`], [`vehicle`], [`outfit`],
 //! [`protagonist`], [`map`], [`beside`], [`tune`]) build and are tested on
 //! Linux; the Win32 parts live in `win` (`cfg(windows)`).
 
@@ -29,6 +29,7 @@ pub mod beside;
 pub mod layout;
 pub mod map;
 pub mod native;
+pub mod outfit;
 pub mod protagonist;
 pub mod title;
 pub mod tune;
@@ -52,6 +53,12 @@ pub mod env {
     pub const DISABLE: &str = "LARP_COOP_DISABLE";
     /// `0`: never park the other protagonist's NPC, whatever the bridge asks.
     pub const DEDUP_SECONDARY: &str = "LARP_COOP_DEDUP_SECONDARY";
+    /// `1`: always render a remote player's exact reported model even if it
+    /// duplicates the local player's active character while roles are complementary.
+    pub const EXACT_REMOTE_MODEL: &str = "LARP_COOP_EXACT_REMOTE_MODEL";
+    /// `0`: disable automatic local character switch when assigned role differs
+    /// from the loaded save's protagonist (default: enabled).
+    pub const AUTO_ROLE_SWITCH: &str = "LARP_COOP_AUTO_ROLE_SWITCH";
     /// Tuning file (default: `larp-coop-tune.txt` beside the DLL).
     pub const TUNE: &str = "LARP_COOP_TUNE";
     /// Defaults.

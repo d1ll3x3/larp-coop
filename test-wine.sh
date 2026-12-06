@@ -61,7 +61,7 @@ def check(cond, what):
     print(("  ok   " if cond else "  FAIL ") + what)
     ok &= bool(cond)
 a = json.loads((run / "wine-reads-linux.json").read_text() or "null")
-check(a and a["magic"] == "LARPCOOP" and a["struct_size"] == 1792, "Wine (MapViewOfFile) reads the Linux-written header")
+check(a and a["magic"] == "LARPCOOP" and a["version"] == 3 and a["struct_size"] == 6528, "Wine (MapViewOfFile) reads the Linux-written v3 header (6528 bytes, 64-item appearances)")
 rem = (a or {}).get("bridge", {}).get("remotes", [])
 check(any(r["name"] == "BotTest" for r in rem), "Wine sees the bot the Linux host wrote")
 b = json.loads((run / "linux-reads-wine.json").read_text() or "null")
@@ -104,7 +104,7 @@ if [ "$(free_port 27060)" = 27060 ]; then
 else
   HOST_BAT=skipped
 fi
-echo "--- host-primary.bat output (first lines)"; head -20 "$RUN/bat-host-primary.out" 2>/dev/null | tr -d '\r'
+if [ -f "$RUN/bat-host-primary.out" ]; then echo "--- host-primary.bat output (first lines)"; head -20 "$RUN/bat-host-primary.out" | tr -d '\r'; fi
 python3 -I - "$RUN" "$HOST_BAT" <<'PY'
 import json, sys, pathlib
 run = pathlib.Path(sys.argv[1]); ok = True
