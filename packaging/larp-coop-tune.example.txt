@@ -1,0 +1,34 @@
+# larp-coop - live tuning
+#
+# Copy this file next to larp_coop.dll as  larp-coop-tune.txt
+# (that is:  <larp folder>\mods\larp-coop-tune.txt ). The DLL reads it again
+# every time you save it; no need to restart the game.
+#
+# Format: name=value, one per line. Lines starting with # are ignored.
+# Remove the # from the ones you want to change. The values shown are the defaults.
+
+# --- On foot ------------------------------------------------------------------
+# Seconds of "lead" used to steer the other player's stand-in while they move
+# (higher = fewer stops, lower = follows their path more tightly).
+# lead_s=2.0
+# Minimum lead in metres.
+# lead_min_m=4.0
+# How often (ms) at most a new walk order is given.
+# every_ms=500
+# How far (m) the destination must move before a new walk order is given.
+# retell_m=1.5
+# The game's walk, run and sprint speeds (m/s).
+# walk_ms=1.75
+# run_ms=4.2
+# sprint_ms=7.0
+# How much the stand-in speeds up per metre it is behind.
+# catch_up=0.35
+# Beyond this distance (m) the stand-in is teleported instead of walked.
+# warp_m=15
+
+# --- In a vehicle -------------------------------------------------------------
+# Beyond this distance (m) the other player's vehicle is put back in place at once.
+# car_warp_m=15
+# How hard the vehicle is pulled towards where it should be (per second).
+# Higher = tighter but rougher; lower = smoother but further behind.
+# car_pull=4.0
