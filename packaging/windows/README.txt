@@ -25,17 +25,22 @@ goes wrong, delete the DLL (see "Uninstall") and the game is exactly as before.
 
 2. INSTALL (2 STEPS)
 --------------------
+Easiest way: double-click  coop-launcher.exe  (desktop GUI), pick your larp
+folder, and click "Install Mod DLL".
+
+Manual install:
 1) Copy mods\larp_coop.dll into larp's mods\ folder
    (the "mods" folder next to larp.exe; create it if it does not exist).
 2) Make sure the environment variable LARP_NO_MODS=1 is NOT set
    (with it, larp loads no mods at all).
 
-The rest of the package (coop-bridge.exe and the .bat files) can stay in any
-folder, for example where you extracted this zip.
+The rest of the package (coop-launcher.exe, coop-bridge.exe and the .bat
+files) can stay in any folder, for example where you extracted this zip.
 
 Checking the files (optional), in a console:
    certutil -hashfile mods\larp_coop.dll SHA256
    certutil -hashfile coop-bridge.exe SHA256
+   certutil -hashfile coop-launcher.exe SHA256
 and compare with SHA256SUMS.txt.
 
 
@@ -43,6 +48,12 @@ and compare with SHA256SUMS.txt.
 --------------
 One player hosts (primary protagonist), the other joins (secondary protagonist).
 
+Recommended (GUI): double-click  coop-launcher.exe
+- Pick Host, Join, or Test Bot; set Player Name and Session Secret (Host can
+  copy the Tailscale/LAN IP:27060 with one click); toggle advanced features if
+  needed; click Start Bridge (and optionally Launch larp).
+
+CLI fallback (.bat scripts):
 Joining:
 1) Start the game with larp as usual.
 2) Double-click  join-secondary.bat

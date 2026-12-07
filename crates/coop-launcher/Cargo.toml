@@ -1,0 +1,16 @@
+[package]
+name = "coop-launcher"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+coop-ipc.workspace = true
+coop-proto.workspace = true
+blake3.workspace = true
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
+
+[lints]
+workspace = true

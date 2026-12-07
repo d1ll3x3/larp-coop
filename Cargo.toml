@@ -4,6 +4,7 @@ members = [
     "crates/coop-proto",
     "crates/coop-ipc",
     "crates/coop-bridge",
+    "crates/coop-launcher",
     "crates/larp-coop-dll",
 ]
 

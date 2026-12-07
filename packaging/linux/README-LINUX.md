@@ -15,6 +15,7 @@ Supported build: the target title binary, **build 1.0.2.1** as `larp` accepts it
 | File | Purpose |
 |---|---|
 | `mods/larp_coop.dll` | The mod. **Byte-for-byte identical** to the one in the Windows package (see `SHA256SUMS.txt`). |
+| `coop-launcher` | Desktop GUI launcher (Wayland/X11): install/verify mod DLL, Host/Join/Test Bot, feature toggles, live status & logs. |
 | `coop-bridge` | The network bridge (ELF x86-64). |
 | `host-primary.sh [secret]` | Host (you play the primary protagonist). Shows your Tailscale / LAN address. |
 | `join-secondary.sh [host[:port]] [secret]` | Join a host (you play the secondary protagonist). |
@@ -24,6 +25,9 @@ Supported build: the target title binary, **build 1.0.2.1** as `larp` accepts it
 | `larp-coop-tune.example.txt` | Template of the live-tuning file. |
 
 ## Install
+Easiest way: run `./coop-launcher`, pick your `larp` folder, click **Install Mod DLL**, then click **Start Bridge**.
+
+Manual / CLI way:
 1. Copy `mods/larp_coop.dll` to `<larp folder>/mods/`.
 2. Start the game with larp as usual (without `LARP_NO_MODS=1`).
 3. In another terminal: `./host-primary.sh`, `./join-secondary.sh` or `./test-bot.sh`.

@@ -56,6 +56,9 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
   Proton, else `%TEMP%\larp-coop-ipc.bin`.
 - **`coop-bridge`** (`crates/coop-bridge`): `host`, `join`, `bot`, `inspect`. UDP with BLAKE3 encryption and MAC, a
   replay window, interpolation with an adaptive playback delay (100–260 ms), automatic reconnection after outages > 8 s.
+- **`coop-launcher`** (`crates/coop-launcher`): cross-platform desktop GUI (`eframe`/`egui`, Linux Wayland/X11 +
+  Windows x64) to host, join, or test with a bot, install/verify `mods/larp_coop.dll` in one click, copy Tailscale/LAN
+  addresses, toggle features, monitor live `coop-ipc` status, and stream bridge/game logs.
 - **`coop-proto`**: messages (protocol version 2: combat, stance and mission/cutscene bits in every state, `Revive`,
   `WorldNpcs`, `NpcHit`, `PartyReward`), sealing, interpolation and the test bot (deterministic by wall clock).
 
@@ -75,11 +78,12 @@ Requirements: Rust 1.98.1 with the `x86_64-unknown-linux-gnu` and `x86_64-pc-win
 
 ## Player packages
 
-- **Windows** (`larp-coop-windows-x86_64.zip`): `mods/larp_coop.dll`, `coop-bridge.exe`, `host-primary.bat`,
-  `join-secondary.bat`, `test-bot.bat`, `check-status.bat`, `larp-coop-tune.example.txt`, `SHA256SUMS.txt`, `README.txt`.
-- **Linux** (`larp-coop-linux-x86_64.tar.gz`, folder `larp-coop-linux-x86_64/`): the same `mods/larp_coop.dll`,
-  `coop-bridge`, `host-primary.sh`, `join-secondary.sh`, `test-bot.sh`, `check-status.sh`, `common.sh`,
-  `larp-coop-tune.example.txt`, `SHA256SUMS.txt`, `README-LINUX.md` (`unshare -rnm` and `LARP_COOP_IPC`).
+- **Windows** (`larp-coop-windows-x86_64.zip`): `coop-launcher.exe` (GUI), `mods/larp_coop.dll`, `coop-bridge.exe`,
+  `host-primary.bat`, `join-secondary.bat`, `test-bot.bat`, `check-status.bat`, `larp-coop-tune.example.txt`,
+  `SHA256SUMS.txt`, `README.txt`.
+- **Linux** (`larp-coop-linux-x86_64.tar.gz`, folder `larp-coop-linux-x86_64/`): `coop-launcher` (GUI), the same
+  `mods/larp_coop.dll`, `coop-bridge`, `host-primary.sh`, `join-secondary.sh`, `test-bot.sh`, `check-status.sh`,
+  `common.sh`, `larp-coop-tune.example.txt`, `SHA256SUMS.txt`, `README-LINUX.md` (`unshare -rnm` and `LARP_COOP_IPC`).
 
 Install = copy `mods/larp_coop.dll` to `<larp>/mods/`. Uninstall = delete it. Network: Tailscale (recommended) or
 UDP 27060 forwarded to the host.
