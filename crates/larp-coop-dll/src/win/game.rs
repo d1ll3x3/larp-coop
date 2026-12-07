@@ -81,19 +81,19 @@ use coop_ipc::{
     new_hits, npc_flag,
 };
 
-use super::rt::{self, ModelHold, WeaponTx, call};
+use super::rt::{self, DressOutcome, ModelHold, WeaponTx, call};
 use super::{SAMPLED_MS, clock_ms, try_publish};
 use crate::beside::{self, Beside, BesideAction, Me, Readiness};
 use crate::combat::{self, AimOrder, ExplosionWatch, GunfirePacer, ShotCounter, WeaponClass, WeaponStep, WeaponSync};
 use crate::down::{self, DownInput, DownState, DownStep, Partner, Rescuer, RevivedBy, Reviver, ReviverInput};
 use crate::economy::{GrantQueue, GrantStep, PayoutWatch};
 use crate::map::{BLIP_STYLES, BLIPS_EVERY_MS, Keeper, OnKeeper, STYLES_AGAIN_MS, WaypointBlip, blip_at, plan_waypoint_blips, waypoint_styles};
-use crate::mirror::{self, GuestMirror, HitQueue, HitTrap, HostMirror, MirrorMove, Seen};
+use crate::mirror::{self, GuestMirror, HitQueue, HitTrap, HostMirror, MirrorMove, ModelStrikes, Seen};
 use crate::mission::{self, CutsceneHold, HoldAction, HostView, MeView, RoleGate, Signals, Story, StoryWatch};
 use crate::native::{Args, Entity, Native, entity_of, float_of, vector_of};
 use crate::outfit::{self, OutfitStep, OutfitSync};
 use crate::protagonist::{self, DedupEvent, LocalRoleSwitch, PedWorld, RoleWatch, SecondaryDedup, StandIn, SwitchEvent, SwitchWorld};
-use crate::stance::{self, StanceTracker, pose};
+use crate::stance::{self, MoveGuard, StanceTracker, pose};
 use crate::tune::TuneFile;
 use crate::vehicle::{
     self, Boarding, Car, CarWorld, DrivePlan, Leave, LeaveTimer, LocalRide, Nearby, Ride, RideGuard, SeatCheck, SeatFix, Seatable, VehicleBook,
@@ -157,6 +157,7 @@ static DEDUP_OFF: AtomicU8 = AtomicU8::new(0);
 static EXACT_REMOTE_MODEL: AtomicU8 = AtomicU8::new(0);
 /// `LARP_COOP_AUTO_ROLE_SWITCH=0`: 1.
 static WORLD_TRAFFIC_OFF: AtomicU8 = AtomicU8::new(0);
+static CLIMB_SYNC_OFF: AtomicU8 = AtomicU8::new(0);
 static AUTO_ROLE_SWITCH_OFF: AtomicU8 = AtomicU8::new(0);
 /// `LARP_COOP_COMBAT=0`: 1.
 static COMBAT_OFF: AtomicU8 = AtomicU8::new(0);
@@ -211,6 +212,14 @@ pub fn set_world_traffic_off(off: bool) {
 
 fn world_traffic_on() -> bool {
     WORLD_TRAFFIC_OFF.load(Ordering::Relaxed) == 0
+}
+
+pub fn set_climb_sync_off(off: bool) {
+    CLIMB_SYNC_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+fn climb_sync_on() -> bool {
+    CLIMB_SYNC_OFF.load(Ordering::Relaxed) == 0
 }
 
 pub fn set_share_cash_off(off: bool) {
@@ -1180,7 +1189,18 @@ impl Avatar {
             // waits while it plays, and while they crouch standing still or are down.
             let still = state.velocity[0].hypot(state.velocity[1]) < walk::STAND_SPEED;
             let step = self.stance.update_posed(state.flags, state.pose_flags, stance::near(here, state.position), still, now);
-            if step.jump {
+            let may_move = |id: Entity, seated: bool| -> bool {
+                stance::may_take_move(&MoveGuard {
+                    dead: asks(Native::IsEntityDead, id) || asks(Native::IsPedDeadOrDying, id),
+                    seated,
+                    climbing: asks(Native::IsPedClimbing, id),
+                    vaulting: asks(Native::IsPedVaulting, id),
+                    jumping: asks(Native::IsPedJumping, id),
+                    falling: asks(Native::IsPedFalling, id),
+                    ragdoll: asks(Native::IsPedRagdoll, id),
+                })
+            };
+            if step.jump && may_move(id, self.seated_in.is_some()) {
                 call(Native::TaskJump, Args::new().entity(id));
                 self.forget_orders();
                 if !self.jump_said {
@@ -1188,7 +1208,7 @@ impl Avatar {
                     log!("{}: jumps as the remote player jumps (walking held {} ms)", self.name, stance::JUMP_MS as u64);
                 }
             }
-            if step.climb {
+            if step.climb && climb_sync_on() && may_move(id, self.seated_in.is_some()) {
                 call(Native::TaskClimb, Args::new().entity(id));
                 self.forget_orders();
                 if !self.climb_said {
@@ -1241,7 +1261,10 @@ impl Avatar {
             }
             // A curb or a low ledge it walked up to: climbed before it counts as stuck.
             let speed = velocity_of(id).map_or(0.0, |v| v[0].hypot(v[1]));
-            if self.curb.step(here, state.position, speed, self.walk.is_some(), now) {
+            if climb_sync_on()
+                && self.curb.step(here, state.position, speed, self.walk.is_some(), step.hold, now)
+                && may_move(id, self.seated_in.is_some())
+            {
                 call(Native::TaskClimb, Args::new().entity(id));
                 self.forget_orders();
                 if !self.curb_said {
@@ -2098,33 +2121,35 @@ struct MirroredPed {
 }
 
 impl MirroredPed {
-    unsafe fn start(npc: &MirrorNpcSnapshot, now: f64) -> MirroredPed {
-        let mut m = MirroredPed {
-            npc_id: npc.id,
-            model: npc.model,
-            hold: ModelHold::default(),
-            stage: MirrorStage::Failed { until: now + RETRY_MS },
-            trap: HitTrap::new(200),
-            dead_here_since: None,
-            was_dead: false,
-            told_ms: f64::MIN,
-            standing: false,
-            shot_ms: f64::MIN,
-            weapons: WeaponSync::default(),
-            weapon_ms: f64::MIN,
-            held: 0,
-            aim_ms: f64::MIN,
-        };
+    unsafe fn start(npc: &MirrorNpcSnapshot, now: f64) -> Result<MirroredPed, &'static str> {
         // SAFETY: commands and engine lookups on the script thread.
         unsafe {
-            if !rt::can_people() || !asks_model(Native::IsModelValid, npc.model) {
-                return m;
+            if !rt::can_people() {
+                return Err("people creation unavailable");
             }
-            let Some(number) = rt::model_number(npc.model) else { return m };
-            m.hold = ModelHold::ask(npc.model);
-            m.stage = MirrorStage::Loading { number, since: now };
+            if !asks_model(Native::IsModelValid, npc.model) {
+                return Err("model invalid");
+            }
+            let Some(number) = rt::model_number(npc.model) else {
+                return Err("model number not found");
+            };
+            Ok(MirroredPed {
+                npc_id: npc.id,
+                model: npc.model,
+                hold: ModelHold::ask(npc.model),
+                stage: MirrorStage::Loading { number, since: now },
+                trap: HitTrap::new(200),
+                dead_here_since: None,
+                was_dead: false,
+                told_ms: f64::MIN,
+                standing: false,
+                shot_ms: f64::MIN,
+                weapons: WeaponSync::default(),
+                weapon_ms: f64::MIN,
+                held: 0,
+                aim_ms: f64::MIN,
+            })
         }
-        m
     }
 
     unsafe fn remove(&mut self) {
@@ -2284,7 +2309,7 @@ unsafe fn step_host_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, s
                 let m = model(id);
                 if m != 0 { m } else { rt::model_key(record).unwrap_or(0) }
             };
-            if m == 0 {
+            if m == 0 || rt::is_visible(id) == Some(false) || !asks_model(Native::IsModelValid, m) || rt::model_number(m).is_none() {
                 continue;
             }
             let dead = asks(Native::IsEntityDead, id) || asks(Native::IsPedDeadOrDying, id);
@@ -2355,15 +2380,8 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
             if !g.mirrors.is_empty() {
                 clear_mirrors(&mut g.mirrors);
             }
+            g.mirror_diag_last = (0, 0, 0);
             return;
-        }
-        // Thin ambient people while mirroring the host's fight.
-        for n in [
-            Native::SetPedDensityMultiplierThisFrame,
-            Native::SetScenarioPedDensityMultiplierThisFrame,
-            Native::SetAmbientPedDensityMultiplierThisFrame,
-        ] {
-            call(n, Args::new().float(0.0));
         }
 
         let existing: Vec<(u16, u64)> = g.mirrors.iter().map(|m| (m.npc_id, m.model)).collect();
@@ -2372,8 +2390,9 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
         if !traffic_here {
             g.guest_mirror.npcs.retain(|n| n.flags & npc_flag::AMBIENT == 0);
         }
+        let busy = g.mirrors.iter().any(|m| matches!(m.stage, MirrorStage::Loading { .. }));
         let ambient_ready = now - g.ambient_made_ms >= mirror::AMBIENT_EVERY_MS;
-        let (remove_ids, make_idx) = mirror::plan_mirrors(&existing, &g.guest_mirror.npcs, ambient_ready);
+        let (remove_ids, make_idx) = mirror::plan_mirrors(&existing, busy, &g.guest_mirror.npcs, ambient_ready, g.bad_mirror_models.bad());
         if !remove_ids.is_empty() {
             g.mirrors.retain_mut(|m| {
                 if remove_ids.contains(&m.npc_id) {
@@ -2390,7 +2409,14 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
             if npc.flags & npc_flag::AMBIENT != 0 {
                 g.ambient_made_ms = now;
             }
-            g.mirrors.push(MirroredPed::start(&npc, now));
+            match MirroredPed::start(&npc, now) {
+                Ok(m) => g.mirrors.push(m),
+                Err(why) => {
+                    if g.bad_mirror_models.strike(npc.model, 1) {
+                        log!("combat mirror (guest): skipped model {:#x} ({why})", npc.model);
+                    }
+                }
+            }
         }
 
         let local_weapon = g.local.map_or(0, |l| l.weapon);
@@ -2406,10 +2432,22 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
                 MirrorStage::Loading { number, since } => {
                     if m.hold.loaded() && !spawned_this_tick {
                         spawned_this_tick = true;
-                        match rt::make_person(number, npc.position, npc.heading, 0, 0).and_then(|(ped, _)| Some((ped, rt::script_id(ped)?))) {
-                            Some((ped, id)) => {
+                        match rt::make_person(number, npc.position, npc.heading, 0, 0).and_then(|(ped, dress)| Some((ped, dress, rt::script_id(ped)?))) {
+                            Some((ped, dress, id)) => {
                                 call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
                                 rt::set_visible(id, true);
+                                let vis = rt::is_visible(id);
+                                // A MetaPed with no outfit handle has no body mesh to draw: drop and skip its model
+                                // so we never leave invisible ghosts while thinning local pedestrians.
+                                if matches!(dress, DressOutcome::NoOutfitHandle) || (matches!(dress, DressOutcome::NoMetaPedData) && vis == Some(false)) {
+                                    rt::destroy(ped);
+                                    m.hold.release();
+                                    if g.bad_mirror_models.strike(m.model, 1) {
+                                        log!("combat mirror (guest): skipped model {:#x} (dress {dress:?}, vis {vis:?})", m.model);
+                                    }
+                                    drop_ids.push(m.npc_id);
+                                    continue;
+                                }
                                 call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
                                 call(Native::SetPedKeepTask, Args::new().entity(id).flag(true));
                                 let trap_hp = ped_max_health(id).max(200);
@@ -2419,15 +2457,30 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
                                 m.dead_here_since = None;
                                 m.was_dead = false;
                                 m.stage = MirrorStage::Here { ped, id };
+                                if !g.mirror_first_said {
+                                    g.mirror_first_said = true;
+                                    let dist = me_pos.map_or(0.0, |p| walk::far(p, npc.position));
+                                    log!(
+                                        "combat mirror (guest): first mirrored person #{} is here (model {:#x}, dress {dress:?}, vis {vis:?}, dist {dist:.1} m)",
+                                        m.npc_id,
+                                        m.model
+                                    );
+                                }
                             }
                             None => {
                                 m.hold.release();
-                                m.stage = MirrorStage::Failed { until: now + RETRY_MS };
+                                if g.bad_mirror_models.strike(m.model, 1) {
+                                    log!("combat mirror (guest): skipped model {:#x} (could not be created)", m.model);
+                                }
+                                drop_ids.push(m.npc_id);
                             }
                         }
                     } else if now - since > MODEL_WAIT_MS {
                         m.hold.release();
-                        m.stage = MirrorStage::Failed { until: now + RETRY_MS };
+                        if g.bad_mirror_models.strike(m.model, 1) {
+                            log!("combat mirror (guest): skipped model {:#x} (model did not load in time)", m.model);
+                        }
+                        drop_ids.push(m.npc_id);
                     }
                 }
                 MirrorStage::Failed { until } => {
@@ -2559,6 +2612,31 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
                 }
             });
         }
+        // Only thin local pedestrians once mirrored people are actually here and drawn.
+        let live = g.mirrors.iter().filter(|m| matches!(m.stage, MirrorStage::Here { .. })).count();
+        let loading = g.mirrors.iter().filter(|m| matches!(m.stage, MirrorStage::Loading { .. })).count();
+        let skipped = g.bad_mirror_models.bad().len();
+        let density = mirror::ped_density_for(live);
+        if let Some(d) = density {
+            for n in [
+                Native::SetPedDensityMultiplierThisFrame,
+                Native::SetScenarioPedDensityMultiplierThisFrame,
+                Native::SetAmbientPedDensityMultiplierThisFrame,
+            ] {
+                call(n, Args::new().float(d));
+            }
+        }
+        let wanted = g.guest_mirror.npcs.len();
+        let summary = (live, wanted, skipped);
+        if (summary != g.mirror_diag_last && now - g.mirror_diag_ms >= 3_000.0) || now - g.mirror_diag_ms >= 30_000.0 {
+            g.mirror_diag_last = summary;
+            g.mirror_diag_ms = now;
+            let dens_str = match density {
+                Some(d) => format!("{d:.2}"),
+                None => "untouched".into(),
+            };
+            log!("combat mirror (guest): {live}/{wanted} here ({loading} loading, {skipped} skipped model(s)), ped density {dens_str}");
+        }
         for (seq, hit) in g.hit_queue.flush(now) {
             g.hit_ring[hit_slot(seq)] = hit;
             g.hit_seq = seq;
@@ -2589,6 +2667,7 @@ struct TrafficCar {
     kind: VehicleKind,
     car: Car,
     grounded: bool,
+    failed_counted: bool,
 }
 
 /// Moves `vid` the way the host's traffic vehicle `want` moves, by the rules
@@ -2711,22 +2790,12 @@ unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>,
         if !g.traffic_cars.is_empty() {
             clear_traffic(g);
         }
+        g.traffic_diag_last = (0, 0, 0);
         return;
     }
     let Some(b) = b else { return };
     // SAFETY (whole body): commands of the title on its script thread.
     unsafe {
-        // The six density multipliers, every frame (each lasts one frame).
-        for n in [
-            Native::SetPedDensityMultiplierThisFrame,
-            Native::SetScenarioPedDensityMultiplierThisFrame,
-            Native::SetAmbientPedDensityMultiplierThisFrame,
-            Native::SetVehicleDensityMultiplierThisFrame,
-            Native::SetRandomVehicleDensityMultiplierThisFrame,
-            Native::SetParkedVehicleDensityMultiplierThisFrame,
-        ] {
-            call(n, Args::new().float(0.0));
-        }
         let wanted: Vec<TrafficSnapshot> = b.traffic[..usize::from(b.traffic_count).min(MAX_TRAFFIC)].to_vec();
         // A copy the local player got into is theirs now: let go, never made again while listed.
         if let Some(v) = g.local_vehicle
@@ -2739,7 +2808,7 @@ unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>,
         }
         let existing: Vec<(u16, u64)> = g.traffic_cars.iter().map(|t| (t.id, t.model)).collect();
         let busy = g.traffic_cars.iter().any(|t| matches!(t.car, Car::None | Car::Loading { .. } | Car::Asked { .. }));
-        let plan = g.traffic_planner.plan(&existing, busy, &wanted, now);
+        let plan = g.traffic_planner.plan(&existing, busy, &wanted, g.bad_traffic_models.bad(), now);
         if !plan.remove.is_empty() {
             let mut cars = std::mem::take(&mut g.traffic_cars);
             cars.retain_mut(|t| {
@@ -2760,14 +2829,27 @@ unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>,
         }
         if let Some(w) = plan.spawn.and_then(|i| wanted.get(i)) {
             let kind = kind_of(w.model, w.kind, now);
-            g.traffic_cars.push(TrafficCar { id: w.id, model: w.model, kind, car: Car::None, grounded: false });
+            g.traffic_cars.push(TrafficCar { id: w.id, model: w.model, kind, car: Car::None, grounded: false, failed_counted: false });
         }
         let me_at = g.local.map(|l| l.position);
         let on_foot = g.local.is_some_and(|l| l.flags & flag::IN_VEHICLE == 0);
         let entering = g.entering;
+        let mut drop_bad: Vec<u16> = Vec::new();
         for t in &mut g.traffic_cars {
             let Some(w) = wanted.iter().find(|w| w.id == t.id) else { continue };
-            let Some(vid) = t.car.step(&mut Live, t.model, w.position, w.rotation[2], now) else { continue };
+            let Some(vid) = t.car.step(&mut Live, t.model, w.position, w.rotation[2], now) else {
+                if matches!(t.car, Car::Failed { .. }) && !t.failed_counted {
+                    t.failed_counted = true;
+                    if g.bad_traffic_models.strike(t.model, traffic::BAD_AFTER_FAILURES) {
+                        log!("street traffic (guest): skipped vehicle model {:#x} after {} failed spawns", t.model, traffic::BAD_AFTER_FAILURES);
+                        drop_bad.push(t.id);
+                    }
+                } else if !matches!(t.car, Car::Failed { .. }) {
+                    t.failed_counted = false;
+                }
+                continue;
+            };
+            t.failed_counted = false;
             if !t.grounded {
                 t.grounded = true;
                 if vehicle::may_ground(t.kind, t.car.adopted(), vid, g.local_vehicle, entering) {
@@ -2786,6 +2868,41 @@ unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>,
                 Boarding::Apart => {}
             }
             glide(vid, t.kind, w, tune);
+        }
+        if !drop_bad.is_empty() {
+            g.traffic_cars.retain_mut(|t| {
+                if drop_bad.contains(&t.id) {
+                    t.car.drop_in(&mut Live);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        // Only thin local vehicles (never pedestrians: that belongs to step_guest_mirror)
+        // once mirrored street vehicles are actually present.
+        let live = g.traffic_cars.iter().filter(|t| t.car.here().is_some()).count();
+        let loading = g.traffic_cars.iter().filter(|t| matches!(t.car, Car::None | Car::Loading { .. } | Car::Asked { .. })).count();
+        let skipped = g.bad_traffic_models.bad().len();
+        let density = traffic::vehicle_density_for(live);
+        if let Some(d) = density {
+            for n in [
+                Native::SetVehicleDensityMultiplierThisFrame,
+                Native::SetRandomVehicleDensityMultiplierThisFrame,
+                Native::SetParkedVehicleDensityMultiplierThisFrame,
+            ] {
+                call(n, Args::new().float(d));
+            }
+        }
+        let summary = (live, wanted.len(), skipped);
+        if (summary != g.traffic_diag_last && now - g.traffic_diag_ms >= 3_000.0) || now - g.traffic_diag_ms >= 30_000.0 {
+            g.traffic_diag_last = summary;
+            g.traffic_diag_ms = now;
+            let dens_str = match density {
+                Some(d) => format!("{d:.2}"),
+                None => "untouched".into(),
+            };
+            log!("street traffic (guest): {live}/{} here ({loading} loading, {skipped} skipped model(s)), vehicle density {dens_str}", wanted.len());
         }
     }
 }
@@ -2901,6 +3018,10 @@ struct Game {
     host_hit_said: bool,
     guest_mirror: GuestMirror,
     mirrors: Vec<MirroredPed>,
+    bad_mirror_models: ModelStrikes,
+    mirror_first_said: bool,
+    mirror_diag_ms: f64,
+    mirror_diag_last: (usize, usize, usize),
     hit_queue: HitQueue,
     hit_ring: [NpcHitSnapshot; MAX_NPC_HITS],
     hit_seq: u32,
@@ -2921,6 +3042,9 @@ struct Game {
     /// local streets are emptied; when a passer-by was last made.
     traffic_cars: Vec<TrafficCar>,
     traffic_planner: TrafficPlanner,
+    bad_traffic_models: ModelStrikes,
+    traffic_diag_ms: f64,
+    traffic_diag_last: (usize, usize, usize),
     suppress_on: bool,
     ambient_made_ms: f64,
     /// The sky: a guest following the host's; the host's own wind direction as set.
@@ -3001,6 +3125,9 @@ impl Game {
             traffic_said: 0,
             traffic_cars: Vec::new(),
             traffic_planner: TrafficPlanner::default(),
+            bad_traffic_models: ModelStrikes::default(),
+            traffic_diag_ms: f64::MIN,
+            traffic_diag_last: (0, 0, 0),
             suppress_on: false,
             ambient_made_ms: f64::MIN,
             sky: SkyFollow::default(),
@@ -3021,6 +3148,10 @@ impl Game {
             host_hit_said: false,
             guest_mirror: GuestMirror::default(),
             mirrors: Vec::new(),
+            bad_mirror_models: ModelStrikes::default(),
+            mirror_first_said: false,
+            mirror_diag_ms: f64::MIN,
+            mirror_diag_last: (0, 0, 0),
             hit_queue: HitQueue::default(),
             hit_ring: [NpcHitSnapshot::default(); MAX_NPC_HITS],
             hit_seq: 0,
@@ -3832,6 +3963,10 @@ unsafe fn tick_inner() {
                     in_cutscene: story.in_cutscene,
                     player_switching: asks0(Native::IsPlayerSwitchInProgress),
                     unsettled: !world_settled,
+                    moving: l.pose_flags & (pose::CLIMBING | pose::VAULTING) != 0
+                        || l.flags & (flag::JUMPING | flag::IN_AIR) != 0
+                        || asks(Native::IsPedClimbing, me)
+                        || asks(Native::IsPedVaulting, me),
                 });
                 let target_m = protagonist::known_model_for_role(local_role);
                 let fb_outfit = g.fallback_outfit(target_m);

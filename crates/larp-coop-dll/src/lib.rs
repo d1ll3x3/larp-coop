@@ -81,6 +81,8 @@ pub mod env {
     /// `0`: never share or mirror street traffic and passers-by, nor empty the
     /// local streets near the host, whatever the bridge asks (default: on).
     pub const WORLD_TRAFFIC: &str = "LARP_COOP_WORLD_TRAFFIC";
+    /// `0`: never send `TASK_CLIMB` orders to stand-ins (default: on).
+    pub const CLIMB_SYNC: &str = "LARP_COOP_CLIMB_SYNC";
     /// Tuning file (default: `larp-coop-tune.txt` beside the DLL).
     pub const TUNE: &str = "LARP_COOP_TUNE";
     /// Defaults.

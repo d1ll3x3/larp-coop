@@ -2,16 +2,20 @@
 //! the guests' empty streets, as pure logic.
 //!
 //! **Host** ([`HostTraffic`]): every [`TRAFFIC_EVERY_MS`] (5 Hz) while
-//! partners are in the session and the switch is on, the vehicles of the
-//! world's vehicle pool within [`TRAFFIC_RANGE_M`] of the host, never a
-//! player's own (the local player's, a stand-in's, or one a player sits in):
+//! partners are in the session and the switch is on, the road vehicles (on
+//! wheels: never a boat or an aircraft, which cannot be asked for safely
+//! wherever a guest stands) of the world's vehicle pool within
+//! [`TRAFFIC_RANGE_M`] of the host, never a player's own (the local player's,
+//! a stand-in's, or one a player sits in):
 //! the nearest [`MAX_TRAFFIC`], moving ones first ([`MOVING_BONUS_M`]), each
 //! under a number of its own that stays the same while it lives.
 //!
 //! **Guest** ([`TrafficPlanner`]): within 120 m of the host (until 140 m),
-//! its own streets are emptied (the six density multipliers at 0 every
-//! frame, [`suppress`]) and the host's traffic is kept as local vehicles:
-//! one asked for at a time and at most one per [`SPAWN_EVERY_MS`], glided
+//! its own traffic is thinned only once mirrored vehicles are actually there
+//! (the three vehicle density multipliers, [`vehicle_density_for`]; its
+//! people are the people mirror's) and the host's traffic is kept as local
+//! vehicles: one asked for at a time and at most one per [`SPAWN_EVERY_MS`],
+//! never a model that failed twice this session, glided
 //! where the host's are by the vehicle steering of its kind, removed when
 //! the host no longer lists them. A traffic vehicle the local player gets
 //! into is let go of at once ([`TrafficPlanner::release`]): it is the
@@ -40,7 +44,20 @@ pub const MOVING_MS: f32 = 1.0;
 /// A number is kept for a vehicle not seen for this long (ms).
 pub const ID_KEEP_MS: f64 = 10_000.0;
 /// A guest asks for at most one traffic vehicle this often (ms).
-pub const SPAWN_EVERY_MS: f64 = 300.0;
+pub const SPAWN_EVERY_MS: f64 = 500.0;
+/// A traffic model that failed this many times is given up on for the session.
+pub const BAD_AFTER_FAILURES: u8 = 2;
+
+/// How much of its own traffic a guest keeps with `live` mirrored vehicles
+/// actually there: all (`None`, untouched) with none yet; a quarter with one
+/// or two; none from three on.
+pub fn vehicle_density_for(live: usize) -> Option<f32> {
+    match live {
+        0 => None,
+        1 | 2 => Some(0.25),
+        _ => Some(0.0),
+    }
+}
 /// A guest empties its streets within this distance of the host (m) ...
 pub const SUPPRESS_START_M: f32 = 120.0;
 /// ... until it is farther than this.
@@ -116,7 +133,7 @@ impl HostTraffic {
         self.looked_ms = Some(now);
         let mut keep: Vec<(f32, &SeenVehicle)> = seen
             .iter()
-            .filter(|v| !v.players && v.key.1 != 0)
+            .filter(|v| !v.players && v.key.1 != 0 && v.kind.on_wheels())
             .filter_map(|v| {
                 let d = far(v.at, me);
                 if !d.is_finite() || d > TRAFFIC_RANGE_M {
@@ -185,14 +202,19 @@ pub struct TrafficPlan {
 
 impl TrafficPlanner {
     /// `existing`: the mirrors here (number, model); `busy`: one is still
-    /// being asked for (one at a time); `wanted`: the host's list.
-    pub fn plan(&mut self, existing: &[(u16, u64)], busy: bool, wanted: &[TrafficSnapshot], now: f64) -> TrafficPlan {
+    /// being asked for (one at a time); `wanted`: the host's list; `bad`:
+    /// models given up on (never asked for).
+    pub fn plan(&mut self, existing: &[(u16, u64)], busy: bool, wanted: &[TrafficSnapshot], bad: &[u64], now: f64) -> TrafficPlan {
         self.released.retain(|id| wanted.iter().any(|w| w.id == *id));
         let remove = existing.iter().filter(|(id, model)| !wanted.iter().any(|w| w.id == *id && w.model == *model)).map(|(id, _)| *id).collect();
         let ready = !busy && self.spawned_ms.is_none_or(|t| now - t >= SPAWN_EVERY_MS);
         let spawn = if ready {
             wanted.iter().position(|w| {
-                w.id != 0 && w.model != 0 && !self.released.contains(&w.id) && !existing.iter().any(|(id, model)| *id == w.id && *model == w.model)
+                w.id != 0
+                    && w.model != 0
+                    && !bad.contains(&w.model)
+                    && !self.released.contains(&w.id)
+                    && !existing.iter().any(|(id, model)| *id == w.id && *model == w.model)
             })
         } else {
             None
@@ -283,19 +305,19 @@ mod tests {
     fn a_guest_asks_for_one_vehicle_at_a_time_at_most_every_300_ms() {
         let mut p = TrafficPlanner::default();
         let wanted = [listed(1, 10), listed(2, 20), listed(3, 30)];
-        assert_eq!(p.plan(&[], false, &wanted, 0.0).spawn, Some(0));
+        assert_eq!(p.plan(&[], false, &wanted, &[], 0.0).spawn, Some(0));
         // The next one waits for the first to arrive ...
-        assert_eq!(p.plan(&[(1, 10)], true, &wanted, 400.0).spawn, None, "one at a time");
+        assert_eq!(p.plan(&[(1, 10)], true, &wanted, &[], 400.0).spawn, None, "one at a time");
         // ... and for SPAWN_EVERY_MS.
         let mut p = TrafficPlanner::default();
-        p.plan(&[], false, &wanted, 0.0);
-        assert_eq!(p.plan(&[(1, 10)], false, &wanted, SPAWN_EVERY_MS - 1.0).spawn, None);
-        assert_eq!(p.plan(&[(1, 10)], false, &wanted, SPAWN_EVERY_MS).spawn, Some(1));
+        p.plan(&[], false, &wanted, &[], 0.0);
+        assert_eq!(p.plan(&[(1, 10)], false, &wanted, &[], SPAWN_EVERY_MS - 1.0).spawn, None);
+        assert_eq!(p.plan(&[(1, 10)], false, &wanted, &[], SPAWN_EVERY_MS).spawn, Some(1));
         // Unlisted, or another model under a number: removed.
-        let plan = p.plan(&[(1, 10), (2, 99), (7, 70)], false, &wanted, 10_000.0);
+        let plan = p.plan(&[(1, 10), (2, 99), (7, 70)], false, &wanted, &[], 10_000.0);
         assert_eq!(plan.remove, vec![2, 7]);
         // Nothing listed (the switch off on the host, or a stale list): all removed, none made.
-        let plan = p.plan(&[(1, 10), (3, 30)], false, &[], 20_000.0);
+        let plan = p.plan(&[(1, 10), (3, 30)], false, &[], &[], 20_000.0);
         assert_eq!((plan.remove, plan.spawn), (vec![1, 3], None));
     }
 
@@ -303,14 +325,14 @@ mod tests {
     fn a_traffic_vehicle_the_local_player_gets_into_becomes_theirs() {
         let mut p = TrafficPlanner::default();
         let wanted = [listed(1, 10), listed(2, 20)];
-        p.plan(&[], false, &wanted, 0.0);
+        p.plan(&[], false, &wanted, &[], 0.0);
         // The local player got into number 1: let go, and never asked for again while listed.
         p.release(1);
         assert!(p.is_released(1));
-        let plan = p.plan(&[(2, 20)], false, &wanted, 1000.0);
+        let plan = p.plan(&[(2, 20)], false, &wanted, &[], 1000.0);
         assert_eq!(plan.spawn, None, "no copy of the vehicle under the player");
         // Once the host no longer lists it, the number is forgotten.
-        p.plan(&[(2, 20)], false, &[listed(2, 20)], 2000.0);
+        p.plan(&[(2, 20)], false, &[listed(2, 20)], &[], 2000.0);
         assert!(!p.is_released(1));
         p.reset();
         assert_eq!(p, TrafficPlanner::default());
@@ -325,5 +347,39 @@ mod tests {
         assert!(!suppress(true, true, h, Some([141.0, 0.0, 0.0])));
         assert!(!suppress(true, false, h, Some([0.0; 3])), "switch off: the streets fill again");
         assert!(!suppress(true, true, None, Some([0.0; 3])), "no host: the streets fill again");
+    }
+
+    #[test]
+    fn a_guest_keeps_its_own_traffic_until_mirrors_are_actually_there() {
+        assert_eq!(vehicle_density_for(0), None, "nothing mirrored yet (or it failed): the road untouched");
+        assert_eq!(vehicle_density_for(1), Some(0.25));
+        assert_eq!(vehicle_density_for(2), Some(0.25));
+        assert_eq!(vehicle_density_for(3), Some(0.0));
+    }
+
+    #[test]
+    fn only_road_traffic_is_shared_never_boats_or_aircraft() {
+        let mut h = HostTraffic::default();
+        let all = [
+            SeenVehicle { kind: VehicleKind::Boat, ..seen(1, [1.0, 0.0, 0.0], 5.0) },
+            SeenVehicle { kind: VehicleKind::Air, ..seen(2, [2.0, 0.0, 0.0], 5.0) },
+            SeenVehicle { kind: VehicleKind::Bike, ..seen(3, [3.0, 0.0, 0.0], 5.0) },
+            seen(4, [4.0, 0.0, 0.0], 5.0),
+        ];
+        let kinds: Vec<u8> = h.select([0.0; 3], &all, 0.0).iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, vec![VehicleKind::Bike.as_u8(), VehicleKind::Ground.as_u8()]);
+    }
+
+    #[test]
+    fn a_traffic_model_given_up_on_is_never_asked_for_and_spawns_are_500_ms_apart() {
+        let mut p = TrafficPlanner::default();
+        let wanted = [listed(1, 10), listed(2, 20)];
+        assert_eq!(p.plan(&[], false, &wanted, &[10], 0.0).spawn, Some(1), "model 10 given up on: the next");
+        assert_eq!(p.plan(&[(2, 20)], false, &wanted, &[10], SPAWN_EVERY_MS).spawn, None, "nothing else to make");
+        let mut p = TrafficPlanner::default();
+        p.plan(&[], false, &wanted, &[], 0.0);
+        assert_eq!(p.plan(&[(1, 10)], false, &wanted, &[], SPAWN_EVERY_MS - 1.0).spawn, None);
+        assert_eq!(p.plan(&[(1, 10)], false, &wanted, &[], SPAWN_EVERY_MS).spawn, Some(1));
+        const { assert!(SPAWN_EVERY_MS == 500.0 && BAD_AFTER_FAILURES == 2) };
     }
 }

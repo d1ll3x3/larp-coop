@@ -167,6 +167,28 @@ impl StanceTracker {
     }
 }
 
+/// What a stand-in is doing, as the title says, before it is given a jump or
+/// a climb (`TASK_JUMP`, `TASK_CLIMB`): an order on top of a move under way
+/// makes the title take another task from a pool it never gives back in time
+/// (a climb order on a full pool stops the game).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoveGuard {
+    pub dead: bool,
+    /// Sitting in a vehicle.
+    pub seated: bool,
+    pub climbing: bool,
+    pub vaulting: bool,
+    pub jumping: bool,
+    pub falling: bool,
+    pub ragdoll: bool,
+}
+
+/// Whether a stand-in may be given a jump or a climb now: alive, on foot, and
+/// no move under way.
+pub fn may_take_move(g: &MoveGuard) -> bool {
+    !(g.dead || g.seated || g.climbing || g.vaulting || g.jumping || g.falling || g.ragdoll)
+}
+
 /// Whether the stand-in at `stand_in` was left on another level than the
 /// player at `them`: more than [`LEVEL_DZ_M`] above or below, within
 /// [`LEVEL_WITHIN_M`] on the map.
@@ -328,5 +350,21 @@ mod tests {
         assert!(!off_level([0.0, 0.0, 10.0], [7.0, 0.0, 20.0]), "farther off: the walk catches it up");
         assert!(near([0.0; 3], [3.0, 1.0, 0.0]));
         assert!(!near([0.0; 3], [3.0, 2.0, 0.0]));
+    }
+
+    #[test]
+    fn a_jump_or_climb_is_never_ordered_on_top_of_a_move_under_way() {
+        assert!(may_take_move(&MoveGuard::default()));
+        for g in [
+            MoveGuard { dead: true, ..MoveGuard::default() },
+            MoveGuard { seated: true, ..MoveGuard::default() },
+            MoveGuard { climbing: true, ..MoveGuard::default() },
+            MoveGuard { vaulting: true, ..MoveGuard::default() },
+            MoveGuard { jumping: true, ..MoveGuard::default() },
+            MoveGuard { falling: true, ..MoveGuard::default() },
+            MoveGuard { ragdoll: true, ..MoveGuard::default() },
+        ] {
+            assert!(!may_take_move(&g), "{g:?}");
+        }
     }
 }

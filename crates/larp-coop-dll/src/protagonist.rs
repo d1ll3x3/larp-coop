@@ -393,11 +393,14 @@ pub struct SwitchBusy {
     pub player_switching: bool,
     /// The world not settled yet (just loaded, just respawned).
     pub unsettled: bool,
+    /// Climbing, vaulting, jumping or falling (a fence, a ledge): never a
+    /// character switch in the middle of it.
+    pub moving: bool,
 }
 
 /// Whether the switch waits: any of [`SwitchBusy`].
 pub fn switch_busy(b: &SwitchBusy) -> bool {
-    b.in_vehicle || b.dead || b.ragdoll || b.down || b.held || b.faded || b.in_cutscene || b.player_switching || b.unsettled
+    b.in_vehicle || b.dead || b.ragdoll || b.down || b.held || b.faded || b.in_cutscene || b.player_switching || b.unsettled || b.moving
 }
 
 /// Automatically switches the local player ped to match their assigned co-op
@@ -1240,6 +1243,20 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_stays_quiet_while_the_player_climbs_a_fence() {
+        let orig = ME;
+        let mut w = MockSwitch { can: true, loaded: true, accept_swap: true, current: orig, alive: vec![orig], ..MockSwitch::default() };
+        let mut sw = LocalRoleSwitch::default();
+        let climbing = switch_busy(&SwitchBusy { moving: true, ..SwitchBusy::default() });
+        for k in 0..20 {
+            assert_eq!(sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, [0.0; 3], 0.0, climbing, 0, f64::from(k) * 100.0), SwitchEvent::Nothing);
+        }
+        assert_eq!(sw.state(), SwitchState::Idle, "nothing started mid-climb");
+        // Over the fence: the switch goes ahead.
+        assert!(matches!(sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, [0.0; 3], 0.0, false, 0, 2100.0), SwitchEvent::Loading { .. }));
+    }
+
+    #[test]
     fn the_switch_waits_while_dead_faded_in_a_cutscene_or_switching() {
         assert!(!switch_busy(&SwitchBusy::default()));
         let each = [
@@ -1252,6 +1269,7 @@ mod tests {
             SwitchBusy { in_cutscene: true, ..SwitchBusy::default() },
             SwitchBusy { player_switching: true, ..SwitchBusy::default() },
             SwitchBusy { unsettled: true, ..SwitchBusy::default() },
+            SwitchBusy { moving: true, ..SwitchBusy::default() },
         ];
         for b in each {
             assert!(switch_busy(&b), "{b:?}");

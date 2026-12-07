@@ -740,6 +740,28 @@ knows (an unknown one disables nothing); the empty-hands hash (`weapon_unarmed` 
   faded or fading, in a cutscene, during the title's own switch, or before the world settled. Real failures still
   back off 10 s (30 s when the game took control).
 
+### 4. Guest missing mirrored people / empty streets & fence-climb crash hardening (`v0.3.1`)
+- **Empty streets when guest mirrors fail or lag**:
+  - `step_guest_traffic` previously zeroed all six density multipliers (pedestrians + vehicles) unconditionally near
+    the host, and `step_guest_mirror` zeroed all three pedestrian multipliers even when `0` mirrored people were
+    actually present.
+  - Fix: separated pedestrian density (`mirror::ped_density_for`) and vehicle density
+    (`traffic::vehicle_density_for`): untouched (`None`) at `0` live mirrors, `0.25` at `1..=2`, `0.0` from `3` up.
+  - Serialized guest mirrored-ped loading (`busy` gate: one model loading at a time, `AMBIENT_EVERY_MS = 500 ms`,
+    max `8` ambient passers-by), added host pre-filtering (visible + valid + resolvable model) + `8 m` stickiness
+    hysteresis to avoid `CreatePed`/`Destroy` churn, checked `DressOutcome` & visibility (dropping undressed
+    `NoOutfitHandle` ghosts), added session model blacklisting (`ModelStrikes`), and added guest diagnostic logs.
+- **Fence-climb crash hardening & traffic stability**:
+  - Verified exact 1.0.2.1 cell counts & null-checked handlers for `IsPedJumping`, `IsPedClimbing`,
+    `IsPedVaulting`, `IsPedDiving`, `IsPedPerformingMeleeAction`, `TaskJump`, and `TaskClimb` (which traps on task
+    pool exhaustion).
+  - Guarded `TaskJump` and `TaskClimb` (copied climbs + `CurbAssist`, cooldown `2500 ms`, blocked during `step.hold`)
+    with `stance::MoveGuard` / `may_take_move` (never ordered on dead, seated, already climbing/vaulting/jumping/
+    falling/ragdolled stand-ins), added `LARP_COOP_CLIMB_SYNC=0` kill switch, added `SwitchBusy::moving` so
+    `LocalRoleSwitch` stays quiet mid-climb/vault, restricted street traffic mirroring to road vehicles on wheels
+    (`Ground` / `Bike`, excluding boats and aircraft), paced spawns to `500 ms`, and blacklisted failing traffic
+    models after 2 failures.
+
 ## 8. Still to confirm in `larp.exe`
 1. Run 2c live: `p1` visually seeing `p2` as the secondary protagonist on the same floor (`Beside` Z fix + `RoleOverride`
    + `DressOutcome` + `vis=Some(true)`), and `p2` seeing `p1`.
@@ -789,6 +811,11 @@ knows (an unknown one disables nothing); the empty-hands hash (`weapon_unarmed` 
 13. The hotfixes live: getting into a partner's parked or abandoned car never makes it vanish (`their vehicle is
    left to the world`); opening the pause menu keeps the stand-in and blip on the partner's screen, shown
    `(Paused)`; after a death as the borrowed protagonist, the switch back half a second after the hospital fade-in.
+
+14. `v0.3.1` live (2-window local test + remote): guest `combat mirror (guest): first mirrored person ...` and
+   `N/M here (...), ped density ...` show visible mirrored NPCs (and if none spawn, local streets stay populated
+   instead of empty); `street traffic (guest)` mirrors only road vehicles (`Ground`/`Bike`, no boats); climbing
+   fences and curbs as host or guest (including as the borrowed secondary protagonist) runs cleanly with zero crash.
 
 ## 9. Reproduce
 ```

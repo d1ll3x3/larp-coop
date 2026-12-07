@@ -1814,7 +1814,7 @@ mod tests {
         let mut w = world();
         let mut planner = TrafficPlanner::default();
         let listed = [TrafficSnapshot { id: 4, model: 7, ..TrafficSnapshot::default() }];
-        assert_eq!(planner.plan(&[], false, &listed, 0.0).spawn, Some(0));
+        assert_eq!(planner.plan(&[], false, &listed, &[], 0.0).spawn, Some(0));
         let mut copy = Car::None;
         let mut t = 0.0;
         while copy.here().is_none() {
@@ -1823,7 +1823,7 @@ mod tests {
         }
         let vid = copy.here().unwrap();
         // The host stops listing it (it drove off there) just as the local player gets in here.
-        let removal = planner.plan(&[(4, 7)], false, &[], 1000.0);
+        let removal = planner.plan(&[(4, 7)], false, &[], &[], 1000.0);
         assert_eq!(removal.remove, vec![4]);
         let preserve = should_preserve_vehicle(Some(vid), None, Some(vid), Some([0.0; 3]), Some([2.0, 0.0, 0.0]));
         assert!(preserve);
@@ -1832,7 +1832,7 @@ mod tests {
         assert!(w.destroyed.is_empty(), "never destroyed under the player");
         assert_eq!(w.let_go, vec![vid], "left to the world: theirs");
         // Listed again: never made a second time while it is the player's.
-        assert_eq!(planner.plan(&[], false, &listed, 2000.0).spawn, None);
+        assert_eq!(planner.plan(&[], false, &listed, &[], 2000.0).spawn, None);
         // A copy nobody is near is still removed.
         let mut far_copy = Car::None;
         let mut t = 3000.0;

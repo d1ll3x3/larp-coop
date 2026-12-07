@@ -202,6 +202,11 @@ fn worker_main() {
     if world_traffic_off {
         log!("street traffic and passers-by off ({}=0)", env::WORLD_TRAFFIC);
     }
+    let climb_sync_off = std::env::var(env::CLIMB_SYNC).is_ok_and(|v| v.trim() == "0");
+    game::set_climb_sync_off(climb_sync_off);
+    if climb_sync_off {
+        log!("stand-in climb orders off ({}=0)", env::CLIMB_SYNC);
+    }
     if share_cash_off {
         log!("mission cash sharing off ({}=0)", env::SHARE_CASH);
     }

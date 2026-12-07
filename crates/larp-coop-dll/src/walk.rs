@@ -251,7 +251,7 @@ pub const CURB_NEAR_M: f32 = 1.5;
 pub const CURB_DZ_MIN_M: f32 = 0.25;
 pub const CURB_DZ_MAX_M: f32 = 1.2;
 pub const CURB_STALL_SPEED: f32 = 0.4;
-pub const CURB_COOLDOWN_MS: f64 = 1500.0;
+pub const CURB_COOLDOWN_MS: f64 = 2500.0;
 
 /// One climb order for a stand-in stalled at a curb (see [`CURB_NEAR_M`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -262,8 +262,13 @@ pub struct CurbAssist {
 impl CurbAssist {
     /// `here`: the stand-in, `speed` its speed on the map; `target`: where the
     /// player is; `walking`: it is under a walk order (a stand-in left
-    /// standing beside a player on a curb never climbs). Whether to climb now.
-    pub fn step(&mut self, here: Vec3, target: Vec3, speed: f32, walking: bool, now: f64) -> bool {
+    /// standing beside a player on a curb never climbs); `hold`: a copied
+    /// jump or climb still plays (never a second order on top of it).
+    /// Whether to climb now.
+    pub fn step(&mut self, here: Vec3, target: Vec3, speed: f32, walking: bool, hold: bool, now: f64) -> bool {
+        if hold {
+            return false;
+        }
         let flat = (target[0] - here[0]).hypot(target[1] - here[1]);
         let dz = target[2] - here[2];
         let stalled = walking && flat < CURB_NEAR_M && (CURB_DZ_MIN_M..=CURB_DZ_MAX_M).contains(&dz) && speed < CURB_STALL_SPEED;
@@ -637,23 +642,28 @@ mod tests {
         let here = [0.0, 0.0, 10.0];
         let curb = [1.0, 0.3, 10.4];
         let mut c = CurbAssist::default();
-        assert!(c.step(here, curb, 0.1, true, 0.0), "0.4 m up, 1 m away, stalled: climb");
-        assert!(!c.step(here, curb, 0.1, true, CURB_COOLDOWN_MS - 1.0), "cooldown");
-        assert!(c.step(here, curb, 0.1, true, CURB_COOLDOWN_MS), "still stuck after the cooldown: again");
+        assert!(c.step(here, curb, 0.1, true, false, 0.0), "0.4 m up, 1 m away, stalled: climb");
+        assert!(!c.step(here, curb, 0.1, true, false, CURB_COOLDOWN_MS - 1.0), "cooldown");
+        assert!(c.step(here, curb, 0.1, true, false, CURB_COOLDOWN_MS), "still stuck after the cooldown: again");
         // Low wall up to 1.2 m: climbed; anything taller is a wall for StuckWatch.
         let mut c = CurbAssist::default();
-        assert!(c.step(here, [0.5, 0.0, 11.2], 0.0, true, 0.0));
+        assert!(c.step(here, [0.5, 0.0, 11.2], 0.0, true, false, 0.0));
         let mut c = CurbAssist::default();
-        assert!(!c.step(here, [0.5, 0.0, 11.3], 0.0, true, 0.0), "too tall");
+        assert!(!c.step(here, [0.5, 0.0, 11.3], 0.0, true, false, 0.0), "too tall");
         // Flat ground, a small step it walks up by itself, or a drop: never.
-        assert!(!c.step(here, [1.0, 0.0, 10.0], 0.0, true, 0.0), "flat");
-        assert!(!c.step(here, [1.0, 0.0, 10.2], 0.0, true, 0.0), "a step the walk takes");
-        assert!(!c.step(here, [1.0, 0.0, 9.0], 0.0, true, 0.0), "a drop");
+        assert!(!c.step(here, [1.0, 0.0, 10.0], 0.0, true, false, 0.0), "flat");
+        assert!(!c.step(here, [1.0, 0.0, 10.2], 0.0, true, false, 0.0), "a step the walk takes");
+        assert!(!c.step(here, [1.0, 0.0, 9.0], 0.0, true, false, 0.0), "a drop");
         // Still moving (walking up a slope), too far, or not trying to get there: never.
-        assert!(!c.step(here, curb, 0.5, true, 0.0), "moving");
-        assert!(!c.step(here, [1.6, 0.0, 10.4], 0.0, true, 0.0), "too far on the map");
-        assert!(!c.step(here, curb, 0.0, false, 0.0), "standing beside a player on a curb");
+        assert!(!c.step(here, curb, 0.5, true, false, 0.0), "moving");
+        assert!(!c.step(here, [1.6, 0.0, 10.4], 0.0, true, false, 0.0), "too far on the map");
+        assert!(!c.step(here, curb, 0.0, false, false, 0.0), "standing beside a player on a curb");
         c.reset();
-        assert!(c.step(here, curb, 0.0, true, 0.0));
+        assert!(c.step(here, curb, 0.0, true, false, 0.0));
+        // A copied jump or climb still playing: never a curb climb on top of it.
+        let mut c = CurbAssist::default();
+        assert!(!c.step(here, curb, 0.0, true, true, 0.0));
+        assert!(c.step(here, curb, 0.0, true, false, 10.0), "once the hold is over");
+        const { assert!(CURB_COOLDOWN_MS == 2500.0) };
     }
 }
