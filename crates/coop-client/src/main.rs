@@ -45,7 +45,7 @@ struct Cli {
     #[arg(long)]
     log: Option<PathBuf>,
 
-    /// Override feature-flag bitmask (defaults to Phase 1 safe baseline).
+    /// Override feature-flag bitmask (defaults to the alpha.3 set: Phase 1–4 including open world, police AI, mission wingman).
     #[arg(long)]
     features: Option<u32>,
 
@@ -68,7 +68,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Inspect a live `coop-ipc` v20 shared-memory file.
+    /// Inspect a live `coop-ipc` v21 shared-memory file.
     Inspect {
         #[arg(long)]
         ipc: Option<PathBuf>,
@@ -139,7 +139,7 @@ fn main() -> Result<()> {
         log_path: cli.log,
         fake_pos: cli.fake_pos,
         fake_waypoint: cli.fake_waypoint,
-        feature_flags: cli.features.unwrap_or(feature::PHASE1_DEFAULT),
+        feature_flags: cli.features.unwrap_or(feature::DEFAULT),
         interp_delay_ms: cli.interp_delay_ms,
         duration_secs: cli.duration,
     };

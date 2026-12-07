@@ -168,6 +168,7 @@ natives! {
     SetPedIntoVehicle = 0x61e3_f9c2_08a4_f29d @ 0x4bf_8ea0;
     GetPedInVehicleSeat = 0x8f49_ac99_44bf_22dd @ 0x4a8_5110;
     IsPedInAnyVehicle = 0xe2da_35f4_6685_4298 @ 0x4bf_5e90;
+    // (ped: Entity, veh: Entity, flags: i32, target_or_none: Entity, p4: u64, p5: i32): nine cells.
     TaskLeaveVehicle = 0x5b6f_41fd_2c24_319e @ 0x44c_74a0;
     SetVehicleEngineOn = 0x3465_d187_49b3_05eb @ 0x4a9_3160;
     SetVehicleForwardSpeed = 0x60ed_0918_0606_d50b @ 0x4a9_33c0;
@@ -255,6 +256,8 @@ natives! {
     ReviveInjuredPed = 0x7732_6631_7275_327c @ 0x4bd_5680;
     // (pad group, action hash, bool).
     DisableControlAction = 0xf863_0943_0166_4992 @ 0x4bc_94f0;
+    // (pad group): one cell (`0` = gameplay controls; per-frame, auto-restores when not called).
+    DisableAllControlActions = 0xef83_5089_d654_67a5 @ 0x4bc_9550;
     // (entity) -> bool.
     IsEntityOnScreen = 0x2724_87e0_9ec3_ea2a @ 0x3c0_e320;
     // ().
@@ -379,6 +382,128 @@ natives! {
     SetRain = 0xd97c_f029_e6c2_03fa @ 0x3e9_13f0;
     // () -> level.
     GetSnowLevel = 0xbe41_e8f6_e1a2_8d8f @ 0x3e8_7bd0;
+    // Phase 2/3 (build 1.0.2.1; each id found once in the image as its
+    // handler's own id write, cells as the handlers read them).
+    // (ped, amount, bone, source entity, bool, weapon): eight cells; takes the
+    // health off and queues the title's damage event (hit reaction).
+    ApplyDamageToPed = 0x29c0_e72b_968e_a831 @ 0x4bd_88b0;
+    // (ped, *mut i64) -> bool: three cells.
+    GetPedLastDamageBone = 0x4261_5b63_28a6_9f09 @ 0x4bd_cfe0;
+    // (paused, int): two cells; holds in free roam.
+    PauseClock = 0x6d40_c881_b2e5_a6f3 @ 0x3cd_53c0;
+    // (vector, heading radians, int, int, vector, bool): eight cells.
+    NetworkResurrectLocalPlayer = 0x557c_5304_15dc_3b61 @ 0x4c1_5360;
+    // (ped) -> bool.
+    IsPedGettingUp = 0x0d0f_f113_d58b_1e2a @ 0x44c_0660;
+    // (vehicle) -> int.
+    GetVehicleMaxNumberOfPassengers = 0xea19_d1f9_563a_a0e3 @ 0x4a8_4370;
+    // (entity, int): three cells.
+    SetEntityMaxHealth = 0x7a68_274a_e991_8309 @ 0x3c1_4790;
+    // Vehicle fidelity & melee playback (build 1.0.2.1; byte-verified via disassembly).
+    // (vehicle, steer: f32 [-1.0..=1.0]): three cells; visibly turns front wheels.
+    SetVehicleSteerBias = 0x1611_b03c_7b25_51ee @ 0x4a9_4900;
+    // (vehicle, bool): three cells; toggles rear brake lights.
+    SetVehicleBrakeLights = 0x50da_6ad7_e069_1af6 @ 0x4a9_2030;
+    // (vehicle, bool): three cells; toggles emergency siren lights/audio.
+    SetVehicleSiren = 0x1b91_07b9_a2dd_ff65 @ 0x4a9_4780;
+    // (vehicle) -> bool: two cells; whether emergency siren is active.
+    IsVehicleSirenOn = 0x2bd8_340a_7e06_12f6 @ 0x4a8_a7e0;
+    // (*mut MeleeSettings): one cell; plays a real melee attack against target entity.
+    TaskMelee = 0x4c72_e4f5_b7d3_662f @ 0x44c_7610;
+    // (float): one cell; scales AI melee damage (0.0 while connected so relayed impacts own damage).
+    SetAiMeleeWeaponDamageModifier = 0x22be_8dab_99b9_f212 @ 0x4bd_d200;
+    // (): zero cells; restores default AI melee damage modifier.
+    ResetAiMeleeWeaponDamageModifier = 0x2e29_c3c0_b91a_9583 @ 0x4bd_d150;
+    // Phase 4 open-world population, police AI & mission wingman (build 1.0.2.1; byte-verified via disassembly).
+    // (ped) -> u32: two cells; ped's current relationship group hash.
+    GetPedRelationshipGroupHash = 0x9d26_a0fb_8242_2fb7 @ 0x4bc_d6a0;
+    // (ped, bool): three cells; toggles law dispatch for player ped.
+    EnableDispatchLaw2 = 0xb59b_3dec_8efb_b72b @ 0x3e9_2890;
+    // (ped, bool): three cells; toggles police ignore flag on player ped.
+    SetPoliceIgnorePlayer = 0x3cdc_5451_252f_7504 @ 0x3e9_0ff0;
+    // (ped, i32): three cells; configures ped law AI behaviour flags.
+    SetPedLawBehaviour = 0x0e8b_d0b8_7e65_22a1 @ 0x3e9_0cc0;
+    // (driver, target, flags): FIVE cells (not four!).
+    TaskVehicleChase = 0xfc9c_4cac_c3f7_571c @ 0x44c_8f40;
+    // (ped, target, p2, p3, p4, p5): eight cells; pass (ped, target, 0, 16, 0, 0).
+    TaskCombatPed = 0xf845_3b7b_0e99_1b7b @ 0x44c_4990;
+    // (ped, aggressiveness: f32 [0.0..=1.0]): three cells.
+    SetDriverAggressiveness = 0x35ef_b1c3_58ce_09f7 @ 0x4bd_6800;
+    // (entity, idx: i32): THREE cells (not two!); non-zero if entity has a blip.
+    GetBlipFromEntity = 0x4292_902f_92d3_be57 @ 0x44c_c350;
+    // (veh, bool): three cells; keeps siren lights/audio active without driver.
+    SetSirenWithNoDriver = 0x4691_430d_e010_f97c @ 0x4bf_9430;
+    // (veh): two cells; repairs vehicle cleanly before pool reuse.
+    SetVehicleFixed = 0x562e_51a9_867e_ed7d @ 0x4a9_3300;
+    // (veh) -> f32: two cells; reads engine health (0..=1000).
+    GetVehicleEngineHealth = 0xbc4d_df7e_6f24_0053 @ 0x4a8_65d0;
+    // (veh, health: f32): three cells; writes engine health.
+    SetVehicleEngineHealth = 0x74b9_ab10_7423_a466 @ 0x4a9_3100;
+    // 3rd-person Bot spectate/control camera & streaming focus (build 1.0.2.1; byte-verified via disassembly).
+    // (cam_hash: u32 [0x0192_86a9], active: bool) -> Cam (i32, -1 on failure): two cells.
+    CreateCamera = 0x15b9_93b9_a832_0786 @ 0x3cc_fe80;
+    // (cam: i32, active: bool): two cells.
+    SetCamActive = 0x9ec7_ff37_78d6_a435 @ 0x3cd_64a0;
+    // (cam: i32, pos: Vector3, cut_pos: bool): four cells.
+    SetCamCoord = 0x611b_6219_0611_82be @ 0x3cd_6540;
+    // (cam: i32, fov_deg: f32 [clamped 1..130]): two cells.
+    SetCamFov = 0x7726_2bd6_d899_91a6 @ 0x3cd_6640;
+    // (cam: i32, target: Vector3): three cells.
+    PointCamAtCoord = 0xe3c5_bf3d_6b74_c6cb @ 0x3cd_5500;
+    // (render: bool, ease: bool, ease_ms: i32, lock_interp_src: bool, stop_params_mode: bool, options: i32): six cells.
+    RenderScriptCams = 0x1b6b_d1b0_ccd7_ee98 @ 0x3cd_5ee0;
+    // (cam: i32, destroy_globally: bool [ALWAYS true from ridden hooks]): two cells.
+    DestroyCam = 0x2802_aeba_b198_1f49 @ 0x3cd_00e0;
+    // (cam: i32) -> bool: one cell.
+    DoesCamExist = 0x89b0_28fb_eac5_2ba8 @ 0x3cd_0250;
+    // () -> f32 (degrees): zero cells.
+    GetGameplayCamFov = 0x3113_91af_0956_91a5 @ 0x3cd_1ea0;
+    // (entity: Entity): two cells; shifts streaming focus to entity.
+    SetFocusEntity = 0x70b4_2cf6_6aa5_122a @ 0x446_a1c0;
+    // (): zero cells; restores streaming focus to local player ped.
+    ClearFocus = 0x1b6c_1041_7933_5083 @ 0x445_c750;
+    // Boarding, full combat playback, physics velocity & in-game HUD/radar (build 1.0.2.1; byte-verified via disassembly).
+    // (rt_slot: i32 [-1 = main screen], x: f32, y: f32, w: f32, h: f32, heading: f32, r: i32, g: i32, b: i32, a: i32): ten cells.
+    DrawRectRt = 0xc55c_0c33_d58c_ec75 @ 0x3c0_7a00;
+    // (order: i32): one cell.
+    SetScriptGfxDrawOrder = 0xe374_c7eb_3033_87c6 @ 0x3c1_5f20;
+    // (pos: Vector3, r: i32, g: i32, b: i32, range: f32, intensity: f32): seven cells.
+    DrawLightWithRange = 0xf206_d80b_2d26_1fb3 @ 0x3c0_7a90;
+    // (blip: i32, scale: f32) -> bool: two cells.
+    SetBlipScale = 0x84d0_5da8_2c78_bbe9 @ 0x44b_ce30;
+    // (blip: i32, sprite: i32, instant: bool): three cells.
+    SetBlipSprite = 0xf812_ada3_8b08_b2cd @ 0x44c_29c0;
+    // (blip: i32, modifier_hash: u32) -> bool: two cells.
+    BlipAddModifier = 0x40e9_21d0_99d2_c9b5 @ 0x44b_c2f0;
+    // (blip: i32, modifier_hash: u32) -> bool: two cells.
+    BlipRemoveModifier = 0xc287_3e90_4fa6_2842 @ 0x44b_c550;
+    // (pos: Vector3, radius: f32, p2: bool): four cells.
+    SetPausemapCoordsWithRadius = 0xb8d7_38a4_1f77_b3e7 @ 0x44c_3850;
+    // (): zero cells.
+    ClearPausemapCoords = 0xbfd3_57d5_8360_b320 @ 0x44b_d350;
+    // (ped: Entity, veh: Entity, timeout_ms: i32, seat: i32, speed: f32, flags: i32): eight cells.
+    TaskEnterVehicle = 0xb92f_6357_3df1_af55 @ 0x4bf_a020;
+    // (ped: Entity) -> i32: two cells.
+    GetSeatPedIsTryingToEnter = 0x29be_432d_90b3_7a53 @ 0x4bc_e880;
+    // (ped: Entity, target: Entity, firing_pattern: i32, p3: i32, p4: bool): seven cells.
+    TaskForceFireAtEntityWhileAiming = 0xce08_ad99_dbe9_13d0 @ 0x44c_5a50;
+    // (ped: Entity, shoot_rate: i32 [0..=1000]): three cells.
+    SetPedShootRate = 0x66f8_ad23_9eb2_5fdd @ 0x3cd_84d0;
+    // (entity: Entity, p1: i32 [0 = world space]) -> Vector3: three cells.
+    GetEntityVelocity = 0x2730_6b56_b7fa_2d4e @ 0x3c0_aab0;
+    // (entity: Entity, can_be_damaged: bool, rel_group_hash: u32): four cells.
+    SetEntityCanBeDamagedByRelationshipGroup = 0x79b6_1fea_f10e_504e @ 0x3c1_32b0;
+    // (veh: Entity) -> bool: two cells.
+    IsVehicleInBurnout = 0x03f9_f3b7_c0af_d657 @ 0x4a8_a220;
+    // Ped max-health & anti-carjacking door/jack commands (build 1.0.2.1; byte-verified via disassembly).
+    // (ped: Entity, max_health: i32): three cells; unlike SetEntityMaxHealth (no-op on peds), sets ped max health.
+    SetPedMaxHealth = 0xb0cb_e62c_0a09_c873 @ 0x4bd_9830;
+    // (veh: Entity, door_id: i32, lock_status: i32): four cells (`0` = front-left driver door; `2` = locked, `1` = unlocked).
+    SetVehicleIndividualDoorsLocked = 0x6a33_bf09_560e_28ae @ 0x4a9_3910;
+    // (ped: Entity) -> bool: two cells.
+    IsPedJacking = 0xe204_9e25_b51b_006e @ 0x4bd_0e20;
+    // (ped: Entity) -> bool: two cells.
+    IsPedBeingJacked = 0x20e6_76ec_65b6_801d @ 0x4bc_fcc0;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -523,7 +648,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 159);
+        assert_eq!(NATIVES.len(), 217);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

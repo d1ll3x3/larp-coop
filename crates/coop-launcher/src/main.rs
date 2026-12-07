@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bot;
 mod config;
 mod diagnostics;
 mod ipc_watch;
@@ -23,9 +24,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use coop_ipc::AttachState;
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Stroke, Vec2};
+use coop_proto::activity;
+use eframe::egui::{self, Color32, CornerRadius, FontId, Key as EguiKey, Margin, RichText, Stroke, Vec2};
 
-use crate::config::{FeatureToggles, LauncherConfig, Mode, Role, WEATHER_PRESETS};
+use crate::bot::{BotAction, BotController, BotKeyboardInput, BotWeapon, DriveMode, GamepadTarget};
+use crate::config::{FeatureToggles, LauncherConfig, Mode, POP_PROFILES, Role, WEATHER_PRESETS, pop_profile_label};
 use crate::ipc_watch::{IpcMonitor, OverallStatus};
 use crate::mod_files::DllStatus;
 use crate::net::HostAddresses;
@@ -50,17 +53,195 @@ enum LogView {
     Session,
     Game,
     Crash,
+    TestBot,
 }
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("larp-coop v2 Launcher")
-            .with_inner_size([840.0, 720.0])
-            .with_min_inner_size([680.0, 580.0]),
+            .with_inner_size([860.0, 780.0])
+            .with_min_inner_size([460.0, 240.0]),
         ..Default::default()
     };
     eframe::run_native("larp-coop v2 Launcher", options, Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))))
+}
+
+#[derive(Debug, Clone, Default)]
+struct ActivityFinishMemory {
+    last_kind: u8,
+    last_victory: Option<bool>,
+    last_score: u32,
+    last_progress_pct: u8,
+}
+
+impl ActivityFinishMemory {
+    fn observe(&mut self, st: &ipc_watch::LiveStatus) {
+        if st.activity_state == 0 && st.activity_kind == activity::KIND_NONE {
+            *self = ActivityFinishMemory::default();
+            return;
+        }
+        if st.activity_kind != activity::KIND_NONE {
+            self.last_kind = st.activity_kind;
+        }
+        match st.activity_state {
+            3 => {
+                self.last_score = st.activity_score;
+                self.last_progress_pct = st.activity_progress_pct;
+            }
+            4 => {
+                self.last_victory = Some(true);
+                self.last_score = st.activity_score;
+                self.last_progress_pct = 100;
+            }
+            5 => {
+                self.last_victory = Some(false);
+                self.last_score = st.activity_score;
+                self.last_progress_pct = st.activity_progress_pct;
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ActivityGuideSpec {
+    kind: u8,
+    param: u16,
+    title: &'static str,
+    button_label: &'static str,
+    toast_label: &'static str,
+    description: &'static str,
+}
+
+const ACTIVITY_GUIDES: [ActivityGuideSpec; 3] = [
+    ActivityGuideSpec {
+        kind: activity::KIND_WANTED_ESCAPE,
+        param: 3,
+        title: "Wanted Escape",
+        button_label: "Start Wanted Escape",
+        toast_label: "Started Wanted Escape (3★) — evade police line-of-sight!",
+        description: "Triggers a shared party police pursuit. Work together to evade police line-of-sight and clear all stars before time runs out (also shown on the in-game HUD).",
+    },
+    ActivityGuideSpec {
+        kind: activity::KIND_CHECKPOINT_RUN,
+        param: 5,
+        title: "Checkpoint Run",
+        button_label: "Start Checkpoint Run",
+        toast_label: "Started Checkpoint Run — follow the radar blip & 3D street beacon!",
+        description: "Spawns sequential co-op checkpoints marked with a radar blip and a glowing 3D street beacon. Drive or run through every checkpoint before the timer expires.",
+    },
+    ActivityGuideSpec {
+        kind: activity::KIND_HOLDOUT,
+        param: 90,
+        title: "Co-op Holdout",
+        button_label: "Start Holdout",
+        toast_label: "Started Co-op Holdout (90 s) — stay inside the defense zone!",
+        description: "Marks a tactical defense zone around your party (radar circle + glowing 3D beacon). Stay inside the zone together and survive waves until the timer completes.",
+    },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivityScoreboardView {
+    badge: &'static str,
+    badge_color: Color32,
+    activity_name: &'static str,
+    detail: String,
+    timer_mm_ss: String,
+    score: u32,
+    progress_pct: u8,
+    action_callout: String,
+    can_abort: bool,
+}
+
+fn format_activity_mm_ss(timer_sec: u16) -> String {
+    format!("{:02}:{:02}", timer_sec / 60, timer_sec % 60)
+}
+
+fn activity_kind_title(kind: u8) -> &'static str {
+    match kind {
+        activity::KIND_WANTED_ESCAPE => "Wanted Escape",
+        activity::KIND_CHECKPOINT_RUN => "Checkpoint Run",
+        activity::KIND_HOLDOUT => "Co-op Holdout",
+        _ => "Co-op Activity",
+    }
+}
+
+fn is_activity_abortable(activity_state: u8) -> bool {
+    matches!(activity_state, 1..=3)
+}
+
+fn build_activity_scoreboard(st: &ipc_watch::LiveStatus, mem: &ActivityFinishMemory) -> Option<ActivityScoreboardView> {
+    if st.activity_state == 0 && st.activity_kind == activity::KIND_NONE {
+        return None;
+    }
+    let eff_kind = if st.activity_kind != activity::KIND_NONE { st.activity_kind } else { mem.last_kind };
+    let activity_name = activity_kind_title(eff_kind);
+    let (badge, badge_color, can_abort, progress_pct, score) = match st.activity_state {
+        1 | 2 => ("WARMUP", ACCENT_AMBER, true, st.activity_progress_pct.min(100), st.activity_score),
+        3 => ("ACTIVE", ACCENT_BLUE, true, st.activity_progress_pct.min(100), st.activity_score),
+        4 => ("VICTORY!", ACCENT_GREEN, false, 100, st.activity_score),
+        5 => ("FAILED", ACCENT_RED, false, st.activity_progress_pct.min(100), st.activity_score),
+        6 => match mem.last_victory {
+            Some(true) => ("VICTORY!", ACCENT_GREEN, false, 100, mem.last_score),
+            Some(false) => ("FAILED", ACCENT_RED, false, mem.last_progress_pct.min(100), mem.last_score),
+            None => ("WARMUP", ACCENT_AMBER, false, st.activity_progress_pct.min(100), st.activity_score),
+        },
+        _ => ("ACTIVE", ACCENT_BLUE, true, st.activity_progress_pct.min(100), st.activity_score),
+    };
+
+    let action_callout = match badge {
+        "WARMUP" => match eff_kind {
+            activity::KIND_WANTED_ESCAPE => {
+                "What to do right now in-game: Grab a fast vehicle with your party — police pursuit begins when warmup hits 00:00!"
+                    .to_owned()
+            }
+            activity::KIND_CHECKPOINT_RUN => {
+                "What to do right now in-game: Get ready to move — watch your radar for the first checkpoint blip and glowing 3D street beacon!"
+                    .to_owned()
+            }
+            activity::KIND_HOLDOUT => {
+                "What to do right now in-game: Group up with your party — a tactical defense zone and 3D beacon are locking around you!"
+                    .to_owned()
+            }
+            _ => "What to do right now in-game: Regroup with your party — objective starts at 00:00!".to_owned(),
+        },
+        "ACTIVE" => match eff_kind {
+            activity::KIND_WANTED_ESCAPE => {
+                "What to do right now in-game: Evade police line-of-sight together and clear all wanted stars before the timer expires!"
+                    .to_owned()
+            }
+            activity::KIND_CHECKPOINT_RUN => {
+                "What to do right now in-game: Follow the radar blip and drive or run through each glowing 3D street beacon in order!"
+                    .to_owned()
+            }
+            activity::KIND_HOLDOUT => {
+                "What to do right now in-game: Stay inside the radar circle & glowing 3D beacon together and survive waves until 100%!"
+                    .to_owned()
+            }
+            _ => "What to do right now in-game: Follow the in-game HUD objective with your party before time runs out!".to_owned(),
+        },
+        "VICTORY!" => {
+            "What to do right now in-game: Objective complete! Great teamwork — pick another Co-op Activity below whenever ready."
+                .to_owned()
+        }
+        _ => {
+            "What to do right now in-game: Activity ended — regroup with your party in-game and click any Start button below to retry."
+                .to_owned()
+        }
+    };
+
+    let detail = st.activity_label.trim().to_owned();
+    Some(ActivityScoreboardView {
+        badge,
+        badge_color,
+        activity_name,
+        detail,
+        timer_mm_ss: format_activity_mm_ss(st.activity_timer_sec),
+        score,
+        progress_pct,
+        action_callout,
+        can_abort,
+    })
 }
 
 struct LauncherApp {
@@ -90,6 +271,11 @@ struct LauncherApp {
     updater: Updater,
     restarting: bool,
     last_export_zip: Option<String>,
+    bot: BotController,
+    compact_bot_view: bool,
+    dpad_input: BotKeyboardInput,
+    bot_speed_slider: f32,
+    activity_memory: ActivityFinishMemory,
 }
 
 impl LauncherApp {
@@ -113,6 +299,7 @@ impl LauncherApp {
         let dll_status = mod_files::check_dll_status(Path::new(cfg.larp_folder.trim()), bundled_dll.as_deref());
         let ipc_path = config::effective_ipc_path(&cfg);
 
+        let bot = BotController::new(&launcher_dir);
         let mut app = LauncherApp {
             launcher_dir,
             config_path,
@@ -140,6 +327,11 @@ impl LauncherApp {
             updater: Updater::default(),
             restarting: false,
             last_export_zip: None,
+            bot,
+            compact_bot_view: false,
+            dpad_input: BotKeyboardInput::default(),
+            bot_speed_slider: 12.0,
+            activity_memory: ActivityFinishMemory::default(),
         };
         app.refresh_addresses();
         app.refresh_file_logs();
@@ -261,9 +453,40 @@ impl LauncherApp {
     }
 
     fn stop_session(&mut self) {
+        self.bot.stop();
+        bot::clear_ipc_input_mute(self.ipc.path());
         self.procs.stop_all();
         self.procs.clear_error();
         self.set_toast("Stopped.", STATUS_GRAY);
+    }
+
+    fn start_test_bot(&mut self) {
+        let server_addr = match self.cfg.mode {
+            Mode::HostPlay | Mode::DedicatedServer => format!("127.0.0.1:{}", self.cfg.port),
+            Mode::Connect => {
+                let raw = self.cfg.server_address.trim();
+                if raw.is_empty() {
+                    format!("127.0.0.1:{}", self.cfg.port)
+                } else if raw.contains(':') {
+                    raw.to_owned()
+                } else {
+                    format!("{raw}:{}", self.cfg.port)
+                }
+            }
+        };
+        let secret = self.cfg.secret.trim().to_owned();
+        if secret.is_empty() {
+            self.set_toast("Set a shared secret before starting Test Bot.", ACCENT_AMBER);
+            return;
+        }
+        let ipc_path = self.ipc.path().to_path_buf();
+        match self.bot.start(server_addr.clone(), secret, "TestBot".into(), ipc_path) {
+            Ok(()) => {
+                self.procs.append_info(&format!("test bot connecting to {server_addr}"));
+                self.set_toast(format!("Test Bot connecting to {server_addr}"), ACCENT_GREEN);
+            }
+            Err(e) => self.set_toast(e, ACCENT_RED),
+        }
     }
 
     fn launch_larp(&mut self) {
@@ -275,7 +498,8 @@ impl LauncherApp {
         };
         let ipc_path = config::effective_ipc_path(&self.cfg);
         let log_path = mod_files::resolve_game_log(&larp_dir);
-        let env_vars = config::game_env_vars(&self.cfg, &ipc_path, Some(&log_path));
+        let mut env_vars = config::game_env_vars(&self.cfg, &ipc_path, Some(&log_path));
+        env_vars.push(("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS".into(), "1".into()));
         match process::launch_game(&entry, &larp_dir, &env_vars) {
             Ok(()) => {
                 self.procs.append_info(&format!("launched {}", entry.display()));
@@ -413,7 +637,13 @@ impl LauncherApp {
             ui.add_space(4.0);
 
             // Live v2 telemetry bar
-            let max_pool = st.ped_pool_pct.into_iter().chain(st.veh_pool_pct).max().unwrap_or(0);
+            let max_pool = st
+                .ped_pool_pct
+                .into_iter()
+                .chain(st.veh_pool_pct)
+                .chain(st.alloc_frag_pct)
+                .max()
+                .unwrap_or(0);
             let bar_col = if max_pool >= 80 {
                 ACCENT_RED
             } else if st.server_connected {
@@ -422,6 +652,34 @@ impl LauncherApp {
                 TEXT_MUTED
             };
             ui.label(RichText::new(ipc_watch::telemetry_bar_line(&st)).small().strong().color(bar_col));
+            if st.client_live && st.server_connected {
+                let party_col = if st.local_revive != 0 {
+                    ACCENT_RED
+                } else if st.party_wanted > 0 {
+                    ACCENT_AMBER
+                } else {
+                    TEXT_MUTED
+                };
+                ui.label(RichText::new(ipc_watch::party_line(&st)).small().color(party_col));
+                let pop_col = if max_pool >= 75 {
+                    ACCENT_AMBER
+                } else if st.zone_role == 2 {
+                    ACCENT_BLUE
+                } else {
+                    TEXT_MUTED
+                };
+                ui.label(RichText::new(ipc_watch::pop_telemetry_line(&st)).small().color(pop_col));
+                if let Some(act_line) = ipc_watch::activity_line(&st) {
+                    let act_col = match st.activity_state {
+                        1 | 2 => ACCENT_AMBER,
+                        3 => ACCENT_BLUE,
+                        4 => ACCENT_GREEN,
+                        5 => ACCENT_RED,
+                        _ => TEXT_MUTED,
+                    };
+                    ui.label(RichText::new(format!("Activity: {act_line}")).small().strong().color(act_col));
+                }
+            }
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -640,6 +898,20 @@ impl LauncherApp {
                                         }
                                     });
                             });
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Population").small().color(TEXT_MUTED));
+                            ui.add_enabled_ui(!running, |ui| {
+                                egui::ComboBox::from_id_salt("pop_profile_combo")
+                                    .selected_text(self.cfg.pop_profile.name())
+                                    .width(78.0)
+                                    .show_ui(ui, |ui| {
+                                        for p in POP_PROFILES {
+                                            if ui.selectable_value(&mut self.cfg.pop_profile, p, pop_profile_label(p)).changed() {
+                                                self.mark_dirty();
+                                            }
+                                        }
+                                    });
+                            });
                         });
                         ui.end_row();
                     }
@@ -753,7 +1025,7 @@ impl LauncherApp {
 
     fn render_advanced(&mut self, ui: &mut egui::Ui, running: bool) {
         card_frame().show(ui, |ui| {
-            egui::CollapsingHeader::new(RichText::new("Advanced / Phase 1 Subsystem Switches").strong().color(TEXT_PRIMARY))
+            egui::CollapsingHeader::new(RichText::new("Advanced / Subsystem Switches").strong().color(TEXT_PRIMARY))
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.add_space(4.0);
@@ -772,6 +1044,30 @@ impl LauncherApp {
                             ui.end_row();
                             changed |= ui.checkbox(&mut t.dedup_secondary, "Park Duplicate Secondary Protagonist").changed();
                             ui.end_row();
+                            changed |= ui.checkbox(&mut t.vehicles, "Vehicles (shared, network ownership)").changed();
+                            changed |= ui.checkbox(&mut t.combat, "Combat & Impacts").changed();
+                            ui.end_row();
+                            changed |= ui.checkbox(&mut t.revive, "Revive").changed();
+                            changed |= ui.checkbox(&mut t.shared_wanted, "Shared Wanted").changed();
+                            ui.end_row();
+                            changed |= ui.checkbox(&mut t.open_world, "Open World (OneSync Traffic & NPCs)").changed();
+                            changed |= ui.checkbox(&mut t.police_ai, "Police AI (Synced Cruisers & Officers)").changed();
+                            ui.end_row();
+                            changed |= ui.checkbox(&mut t.mission_wingman, "Mission Wingman (Hostile Sync)").changed();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Population Profile").small().color(TEXT_MUTED));
+                                egui::ComboBox::from_id_salt("adv_pop_profile_combo")
+                                    .selected_text(self.cfg.pop_profile.name())
+                                    .width(96.0)
+                                    .show_ui(ui, |ui| {
+                                        for p in POP_PROFILES {
+                                            if ui.selectable_value(&mut self.cfg.pop_profile, p, pop_profile_label(p)).changed() {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.end_row();
                         });
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -785,6 +1081,7 @@ impl LauncherApp {
                             }
                             if ui.button("Reset Defaults").clicked() {
                                 self.cfg.toggles = FeatureToggles::default();
+                                self.cfg.pop_profile = coop_proto::PopProfile::Light;
                                 self.cfg.ipc_path.clear();
                                 changed = true;
                             }
@@ -899,6 +1196,7 @@ impl LauncherApp {
                     (LogView::Session, "Server / Client"),
                     (LogView::Game, "Game Log"),
                     (LogView::Crash, "Crash Log"),
+                    (LogView::TestBot, "Test Bot"),
                 ] {
                     let selected = self.log_view == tab;
                     if ui.selectable_label(selected, RichText::new(label).strong()).clicked() {
@@ -926,11 +1224,12 @@ impl LauncherApp {
                     {
                         self.export_logs(ui.ctx());
                     }
-                    if ui.button("Copy Log").clicked() {
+                    if self.log_view != LogView::TestBot && ui.button("Copy Log").clicked() {
                         let text = match self.log_view {
                             LogView::Session => self.procs.logs_text(),
                             LogView::Game => self.game_log_cache.clone(),
                             LogView::Crash => self.crash_log_cache.clone(),
+                            LogView::TestBot => String::new(),
                         };
                         ui.ctx().copy_text(text);
                         self.set_toast("Copied log to clipboard.", ACCENT_BLUE);
@@ -946,22 +1245,28 @@ impl LauncherApp {
                                 self.refresh_file_logs();
                             }
                         }
+                        LogView::TestBot => {}
                     }
                 });
             });
 
             ui.add_space(6.0);
+            if self.log_view == LogView::TestBot {
+                self.render_test_bot(ui);
+                return;
+            }
             let content = match self.log_view {
                 LogView::Session => {
                     let t = self.procs.logs_text();
                     if t.is_empty() {
-                        format!("Idle. IPC v20 file: {}\nChoose a mode and click Start.\n", self.ipc.path().display())
+                        format!("Idle. IPC v22 file: {}\nChoose a mode and click Start.\n", self.ipc.path().display())
                     } else {
                         t
                     }
                 }
                 LogView::Game => self.game_log_cache.clone(),
                 LogView::Crash => self.crash_log_cache.clone(),
+                LogView::TestBot => String::new(),
             };
 
             egui::Frame::new()
@@ -970,7 +1275,11 @@ impl LauncherApp {
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    let avail = ui.available_height().max(110.0);
+                    let avail = if ui.available_height().is_finite() {
+                        ui.available_height().max(145.0)
+                    } else {
+                        220.0
+                    };
                     egui::ScrollArea::vertical()
                         .id_salt(("log_scroll", self.log_view as u8))
                         .stick_to_bottom(true)
@@ -988,6 +1297,640 @@ impl LauncherApp {
                 });
         });
     }
+
+    fn poll_bot_keyboard(&self, ctx: &egui::Context) {
+        if !self.bot.is_running() || self.log_view != LogView::TestBot {
+            self.bot.set_keyboard(BotKeyboardInput::default());
+            return;
+        }
+        let bot_st = self.bot.status();
+        let driving_bot_car = bot_st.in_vehicle && bot_st.vehicle_owned;
+        let mut kb = self.dpad_input;
+        if !ctx.egui_wants_keyboard_input() {
+            ctx.input(|i| {
+                if i.key_down(EguiKey::W) || i.key_down(EguiKey::ArrowUp) {
+                    kb.forward = (kb.forward + 1.0).clamp(-1.0, 1.0);
+                }
+                if i.key_down(EguiKey::S) || i.key_down(EguiKey::ArrowDown) {
+                    kb.forward = (kb.forward - 1.0).clamp(-1.0, 1.0);
+                }
+                if i.key_down(EguiKey::D) || i.key_down(EguiKey::ArrowRight) {
+                    kb.strafe = (kb.strafe + 1.0).clamp(-1.0, 1.0);
+                }
+                if i.key_down(EguiKey::A) || i.key_down(EguiKey::ArrowLeft) {
+                    kb.strafe = (kb.strafe - 1.0).clamp(-1.0, 1.0);
+                }
+                if i.key_down(EguiKey::Q) {
+                    kb.turn = (kb.turn + 1.0).clamp(-1.0, 1.0);
+                }
+                if i.key_down(EguiKey::E) {
+                    kb.turn = (kb.turn - 1.0).clamp(-1.0, 1.0);
+                }
+                kb.sprint |= i.modifiers.shift;
+                if i.key_pressed(EguiKey::C) {
+                    self.bot.send_action(BotAction::ToggleCrouch);
+                }
+                if driving_bot_car {
+                    kb.handbrake |= i.key_down(EguiKey::Space);
+                } else if i.key_pressed(EguiKey::Space) {
+                    self.bot.send_action(BotAction::TriggerJump);
+                }
+                if i.key_pressed(EguiKey::P) {
+                    self.bot.send_action(BotAction::TogglePause);
+                }
+                // Smart enter/exit, boat deck, weapons, attack & aim (same as the gamepad).
+                if i.key_pressed(EguiKey::F) || i.key_pressed(EguiKey::Enter) {
+                    self.bot.send_action(BotAction::SmartVehicle);
+                }
+                if i.key_pressed(EguiKey::G) {
+                    self.bot.send_action(BotAction::ToggleDeck);
+                }
+                if i.key_pressed(EguiKey::Num1) {
+                    self.bot.send_action(BotAction::SetWeapon(BotWeapon::Unarmed));
+                }
+                if i.key_pressed(EguiKey::Num2) {
+                    self.bot.send_action(BotAction::SetWeapon(BotWeapon::Pistol));
+                }
+                if !driving_bot_car && i.key_pressed(EguiKey::J) {
+                    self.bot.send_action(BotAction::Attack);
+                }
+                kb.aim |= !driving_bot_car && i.key_down(EguiKey::K);
+            });
+        }
+        self.bot.set_keyboard(kb);
+    }
+
+    fn send_activity_cmd(&mut self, action: u8, kind: u8, param: u16, label: &str) {
+        let sent_ipc = self.ipc.status().client_live && self.ipc.submit_activity_cmd(action, kind, param);
+        if !sent_ipc && self.bot.is_running() {
+            self.bot.send_action(BotAction::ActivityCmd { action, kind, param });
+            self.set_toast(format!("{label} (via Test Bot)"), ACCENT_BLUE);
+        } else if sent_ipc {
+            self.set_toast(label, ACCENT_GREEN);
+        } else {
+            self.set_toast("Connect a session first to control co-op activities.", ACCENT_AMBER);
+        }
+    }
+
+    fn render_activity_scoreboard_banner(&mut self, ui: &mut egui::Ui, sb: &ActivityScoreboardView, can_cmd: bool) {
+        egui::Frame::new()
+            .fill(sb.badge_color.linear_multiply(0.11))
+            .stroke(Stroke::new(1.5, sb.badge_color))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    egui::Frame::new()
+                        .fill(sb.badge_color)
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(sb.badge).small().strong().color(Color32::BLACK));
+                        });
+
+                    let header_title = if sb.detail.is_empty() || sb.detail.eq_ignore_ascii_case(sb.activity_name) {
+                        sb.activity_name.to_owned()
+                    } else {
+                        format!("{}  ·  {}", sb.activity_name, sb.detail)
+                    };
+                    ui.label(RichText::new(header_title).strong().color(TEXT_PRIMARY));
+
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Timer {}", sb.timer_mm_ss))
+                            .monospace()
+                            .strong()
+                            .color(sb.badge_color),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Score {}", sb.score))
+                            .monospace()
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let abort_btn = egui::Button::new(
+                            RichText::new("Stop / Abort Activity")
+                                .small()
+                                .strong()
+                                .color(if sb.can_abort && can_cmd { Color32::WHITE } else { TEXT_MUTED }),
+                        )
+                        .fill(if sb.can_abort && can_cmd { ACCENT_RED } else { BG_TERMINAL })
+                        .stroke(Stroke::new(1.0, if sb.can_abort && can_cmd { ACCENT_RED } else { BORDER_SUBTLE }))
+                        .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add_enabled(can_cmd && sb.can_abort, abort_btn)
+                            .on_hover_text("Immediately cancels the current warmup or active co-op activity for the party")
+                            .clicked()
+                        {
+                            self.send_activity_cmd(activity::ACTION_STOP, activity::KIND_NONE, 0, "Stopped co-op activity");
+                        }
+                    });
+                });
+
+                ui.add_space(5.0);
+                let progress = (f32::from(sb.progress_pct) / 100.0).clamp(0.0, 1.0);
+                let bar = egui::ProgressBar::new(progress)
+                    .fill(sb.badge_color)
+                    .text(format!("{}%", sb.progress_pct))
+                    .desired_height(16.0);
+                ui.add(bar);
+
+                ui.add_space(4.0);
+                ui.label(RichText::new(&sb.action_callout).strong().color(TEXT_PRIMARY));
+            });
+    }
+
+    fn render_activities_card(&mut self, ui: &mut egui::Ui) {
+        let st = self.ipc.status().clone();
+        let client_connected = st.client_live && st.server_connected;
+        let bot_st = self.bot.status();
+        let bot_connected = bot_st.running && bot_st.connected;
+        let can_cmd = client_connected || bot_connected;
+        let scoreboard = build_activity_scoreboard(&st, &self.activity_memory);
+
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Co-op Activities").strong().color(TEXT_PRIMARY));
+                ui.label(
+                    RichText::new("Shared party challenges synced across all players & in-game HUD")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if can_cmd {
+                        pill(ui, "Party Ready", ACCENT_GREEN);
+                    } else {
+                        pill(ui, "Connect Session to Start", STATUS_GRAY);
+                    }
+                });
+            });
+
+            if let Some(sb) = &scoreboard {
+                ui.add_space(6.0);
+                self.render_activity_scoreboard_banner(ui, sb, can_cmd);
+            }
+
+            ui.add_space(6.0);
+            for (idx, guide) in ACTIVITY_GUIDES.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(4.0);
+                }
+                let is_this_running = is_activity_abortable(st.activity_state) && st.activity_kind == guide.kind;
+                egui::Frame::new()
+                    .fill(BG_TERMINAL)
+                    .stroke(Stroke::new(1.0, if is_this_running { ACCENT_BLUE } else { BORDER_SUBTLE }))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let btn = egui::Button::new(
+                                RichText::new(guide.button_label)
+                                    .strong()
+                                    .color(if is_this_running { Color32::BLACK } else { TEXT_PRIMARY }),
+                            )
+                            .fill(if is_this_running { ACCENT_BLUE } else { BG_CARD })
+                            .stroke(Stroke::new(1.0, ACCENT_BLUE))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(Vec2::new(168.0, 28.0));
+                            if ui.add_enabled(can_cmd, btn).on_hover_text(guide.description).clicked() {
+                                self.send_activity_cmd(activity::ACTION_START, guide.kind, guide.param, guide.toast_label);
+                            }
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(guide.title).small().strong().color(ACCENT_BLUE));
+                                ui.label(RichText::new(guide.description).small().color(TEXT_MUTED));
+                            });
+                        });
+                    });
+            }
+        });
+    }
+
+    fn render_activity_bar(&mut self, ui: &mut egui::Ui, client_connected: bool, bot_connected: bool) {
+        let can_cmd = client_connected || bot_connected;
+        let act_abortable = is_activity_abortable(self.ipc.status().activity_state);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Activities:").small().strong().color(TEXT_MUTED));
+            for guide in &ACTIVITY_GUIDES {
+                if ui
+                    .add_enabled(can_cmd, egui::Button::new(guide.button_label))
+                    .on_hover_text(guide.description)
+                    .clicked()
+                {
+                    self.send_activity_cmd(activity::ACTION_START, guide.kind, guide.param, guide.toast_label);
+                }
+            }
+            if ui
+                .add_enabled(can_cmd && act_abortable, egui::Button::new("Stop / Abort Activity"))
+                .on_hover_text("Immediately cancels the current warmup or active co-op activity")
+                .clicked()
+            {
+                self.send_activity_cmd(activity::ACTION_STOP, activity::KIND_NONE, 0, "Stopped co-op activity");
+            }
+        });
+    }
+
+    fn render_test_bot(&mut self, ui: &mut egui::Ui) {
+        let st = self.bot.status();
+        self.dpad_input = BotKeyboardInput::default();
+        self.bot_speed_slider = st.cruise_speed_ms;
+
+        // Top control bar: Start/Stop + Exclusive Gamepad Target Toggle + Pop-out Compact View
+        ui.horizontal_wrapped(|ui| {
+            if st.running {
+                let stop_btn = egui::Button::new(RichText::new("Stop Test Bot").strong().color(Color32::WHITE))
+                    .fill(ACCENT_RED)
+                    .corner_radius(CornerRadius::same(6));
+                if ui.add(stop_btn).clicked() {
+                    self.bot.stop();
+                }
+            } else {
+                let start_btn = egui::Button::new(RichText::new("Start Test Bot").strong().color(Color32::BLACK))
+                    .fill(ACCENT_GREEN)
+                    .corner_radius(CornerRadius::same(6));
+                if ui.add(start_btn).clicked() {
+                    self.start_test_bot();
+                }
+            }
+
+            // Prominent Exclusive 1-Gamepad Isolation toggle
+            let is_bot_target = st.gamepad_target == GamepadTarget::Bot;
+            let (gp_lbl, gp_fill, gp_txt) = if is_bot_target {
+                ("Gamepad Target: Bot (Player Muted)", ACCENT_AMBER, Color32::BLACK)
+            } else {
+                ("Gamepad Target: Player", ACCENT_BLUE, Color32::BLACK)
+            };
+            let gp_btn = egui::Button::new(RichText::new(gp_lbl).strong().color(gp_txt))
+                .fill(gp_fill)
+                .corner_radius(CornerRadius::same(6));
+            if ui
+                .add_enabled(st.running, gp_btn)
+                .on_hover_text("Exclusive 1-gamepad toggle: Hold Back/Select + press RB (or LB) on your gamepad anytime")
+                .clicked()
+            {
+                self.bot.send_action(BotAction::SetGamepadTarget(st.gamepad_target.flipped()));
+            }
+
+            // Pop-out Compact View toggle
+            let compact_lbl = if self.compact_bot_view { "Expand Full View" } else { "Pop-out Compact View" };
+            if ui
+                .selectable_label(self.compact_bot_view, RichText::new(compact_lbl).small().strong())
+                .on_hover_text("Hide top setup cards to turn the launcher into a compact remote-control strip beside larp.exe")
+                .clicked()
+            {
+                self.compact_bot_view = !self.compact_bot_view;
+                let target_size = if self.compact_bot_view { Vec2::new(620.0, 310.0) } else { Vec2::new(860.0, 780.0) };
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
+            }
+
+            let badge = if !st.running {
+                ("Offline".to_owned(), STATUS_GRAY)
+            } else if st.connected {
+                let rtt = st.rtt_ms.map_or_else(|| "-".into(), |r| format!("{r} ms"));
+                (format!("#{} ({}) · RTT {rtt}", st.player_id, st.role.name()), ACCENT_GREEN)
+            } else {
+                ("Connecting...".to_owned(), ACCENT_AMBER)
+            };
+            pill(ui, &badge.0, badge.1);
+
+            if st.in_vehicle {
+                let vlbl = if st.vehicle_owned {
+                    format!("Driving Car #{} (Bot)", st.vehicle_net_id)
+                } else {
+                    format!("Passenger Car #{} (You)", st.vehicle_net_id)
+                };
+                pill(ui, &vlbl, if st.vehicle_owned { ACCENT_BLUE } else { ACCENT_GREEN });
+            }
+            if st.on_deck {
+                let deck_kind = if st.deck_is_boat { "Boat" } else { "Vehicle" };
+                pill(ui, &format!("On {deck_kind} #{} Deck", st.deck_vehicle_net_id), ACCENT_GREEN);
+                let step_off_btn = egui::Button::new(RichText::new("Step Off Deck").small().strong().color(Color32::BLACK))
+                    .fill(ACCENT_AMBER)
+                    .corner_radius(CornerRadius::same(5));
+                if ui
+                    .add(step_off_btn)
+                    .on_hover_text("Exit Stand on My Boat Deck mode and return the bot to normal on-foot state")
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::StepOffDeck);
+                }
+            }
+            if st.auto_demo {
+                pill(ui, "Auto-Demo", ACCENT_BLUE);
+            }
+            if st.downed {
+                pill(ui, &format!("Downed · {} {}%", st.revive_state.name(), st.revive_pct), ACCENT_AMBER);
+            }
+            if st.paused {
+                pill(ui, "Paused", ACCENT_AMBER);
+            }
+            if st.sim_open_world {
+                let lbl = if st.sim_pop_hits > 0 {
+                    format!("Sim World: 4c/8p · {} hit(s)", st.sim_pop_hits)
+                } else {
+                    "Sim World: 4c/8p (Owner)".to_owned()
+                };
+                pill(ui, &lbl, ACCENT_GREEN);
+            }
+        });
+
+        // Compact visual telemetry HUD (speed km/h + compass arrow + coordinates + last event)
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(BG_TERMINAL)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let kmh = st.speed_ms * 3.6;
+                    let compass = bot::compass_label(st.heading_deg);
+                    ui.label(
+                        RichText::new(format!("{kmh:5.1} km/h  |  {compass} {:03.0}°", st.heading_deg))
+                            .monospace()
+                            .strong()
+                            .color(if kmh > 0.5 { ACCENT_GREEN } else { TEXT_PRIMARY }),
+                    );
+                    if st.running {
+                        ui.label(
+                            RichText::new(format!(
+                                " |  Bot [{:.1}, {:.1}, {:.1}]  |  Player: {}",
+                                st.pos[0],
+                                st.pos[1],
+                                st.pos[2],
+                                if st.real_player_seen {
+                                    format!("#{} [{:.1}, {:.1}, {:.1}]", st.real_player_id, st.real_player_pos[0], st.real_player_pos[1], st.real_player_pos[2])
+                                } else {
+                                    "waiting...".into()
+                                }
+                            ))
+                            .small()
+                            .monospace()
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                });
+                ui.label(
+                    RichText::new(format!("Hands: {}  |  {}", st.weapon.name(), st.last_event))
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+            });
+        render_bot_controls_cheat_sheet(ui, st.in_vehicle && st.vehicle_owned);
+
+        ui.add_space(6.0);
+        ui.add_enabled_ui(st.running && st.connected, |ui| {
+            // On-screen clickable D-pad + quick movement/stance controls
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("D-Pad:").small().strong().color(TEXT_MUTED));
+                let hold_btn = |ui: &mut egui::Ui, label: &str| {
+                    ui.add(egui::Button::new(RichText::new(label).strong()).min_size(Vec2::new(28.0, 24.0)))
+                        .is_pointer_button_down_on()
+                };
+                if hold_btn(ui, "↑") {
+                    self.dpad_input.forward = 1.0;
+                }
+                if hold_btn(ui, "↓") {
+                    self.dpad_input.forward = -1.0;
+                }
+                if hold_btn(ui, "←") {
+                    self.dpad_input.strafe = -1.0;
+                }
+                if hold_btn(ui, "→") {
+                    self.dpad_input.strafe = 1.0;
+                }
+                if hold_btn(ui, "↺") {
+                    self.dpad_input.turn = 1.0;
+                }
+                if hold_btn(ui, "↻") {
+                    self.dpad_input.turn = -1.0;
+                }
+                ui.separator();
+                if ui.button("Teleport Beside Me").clicked() {
+                    self.bot.send_action(BotAction::TeleportBeside);
+                }
+                if ui.selectable_label(st.following, "Follow Me").clicked() {
+                    self.bot.send_action(BotAction::SetFollow(!st.following));
+                }
+                if ui.selectable_label(st.crouching, "Crouch").clicked() {
+                    self.bot.send_action(BotAction::ToggleCrouch);
+                }
+                if ui.button("Jump").clicked() {
+                    self.bot.send_action(BotAction::TriggerJump);
+                }
+                if ui.selectable_label(st.auto_demo, "Auto-Demo").on_hover_text("Hands-free loop: walk -> jump -> crouch -> spawn car -> drive loop").clicked() {
+                    self.bot.send_action(BotAction::SetAutoDemo(!st.auto_demo));
+                }
+                if ui.selectable_label(st.paused, "Pause").clicked() {
+                    self.bot.send_action(BotAction::TogglePause);
+                }
+                if ui.button("Waypoint").clicked() {
+                    self.bot.send_action(BotAction::PlaceWaypoint);
+                }
+            });
+
+            // Phase 2 Shared Vehicles + Boat Deck + 1-click presets + cruise speed slider
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Vehicles:").small().strong().color(TEXT_MUTED));
+                let pickup_btn = egui::Button::new(RichText::new("Drive to Me").strong().color(Color32::BLACK))
+                    .fill(ACCENT_GREEN)
+                    .corner_radius(CornerRadius::same(5));
+                if ui
+                    .add(pickup_btn)
+                    .on_hover_text("Spawns/drives a shared car smoothly to 4 m beside you and stops with handbrake")
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::DriveToMe);
+                }
+                let can_ride = st.real_player_in_vehicle && st.real_player_vehicle_net_id != 0 && st.vehicle_net_id != st.real_player_vehicle_net_id;
+                if ui
+                    .add_enabled(can_ride, egui::Button::new("Ride With Me (Passenger)"))
+                    .on_hover_text("Seats the bot immediately into the front passenger seat of the vehicle you are driving")
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::RideWithMe);
+                }
+                let deck_btn = egui::Button::new(
+                    RichText::new("Stand on My Boat Deck")
+                        .strong()
+                        .color(if st.on_deck { Color32::BLACK } else { TEXT_PRIMARY }),
+                )
+                .fill(if st.on_deck { ACCENT_GREEN } else { BG_CARD })
+                .stroke(Stroke::new(1.0, if st.on_deck { ACCENT_GREEN } else { ACCENT_BLUE }))
+                .corner_radius(CornerRadius::same(5));
+                if ui
+                    .add(deck_btn)
+                    .on_hover_text(
+                        "Places the bot on foot atop your shared boat/vehicle deck (pflag::ON_DECK, local offset [0.0, -2.2, 1.15]); use WASD/D-Pad to micro-walk on deck",
+                    )
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::StandOnBoatDeck);
+                }
+                if st.on_deck && ui.button("Step Off Deck").on_hover_text("Step off the shared boat/vehicle deck").clicked() {
+                    self.bot.send_action(BotAction::StepOffDeck);
+                }
+                if ui
+                    .button(if st.in_vehicle { "Exit Vehicle (Y/F)" } else { "Enter Nearby Vehicle (Y/F)" })
+                    .on_hover_text(
+                        "Adopts & boards any nearby street/world vehicle or shared vehicle within 15 m (driver if free, passenger if you drive it; spawns one only if none is nearby)",
+                    )
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::SmartVehicle);
+                }
+                if ui.add_enabled(!st.in_vehicle, egui::Button::new("Spawn Car")).clicked() {
+                    self.bot.send_action(BotAction::SpawnVehicle);
+                }
+                let is_straight = st.drive_mode == DriveMode::CruiseStraight;
+                if ui
+                    .add_enabled(st.in_vehicle && st.vehicle_owned, egui::Button::new(if is_straight { "Stop Straight" } else { "Cruise Straight" }))
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::SetCruiseStraight(!is_straight));
+                }
+                let is_circle = st.drive_mode == DriveMode::Circle;
+                if ui
+                    .add_enabled(st.in_vehicle && st.vehicle_owned, egui::Button::new(if is_circle { "Stop Circle" } else { "Drive Circle" }))
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::SetDriveCircle(!is_circle));
+                }
+                if ui.add_enabled(st.in_vehicle, egui::Button::new("Exit Car")).clicked() {
+                    self.bot.send_action(BotAction::ExitVehicle);
+                }
+                if ui.add_enabled(st.in_vehicle, egui::Button::new("Despawn Car")).clicked() {
+                    self.bot.send_action(BotAction::DespawnVehicle);
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Speed {:.0} m/s ({:.0} km/h)", self.bot_speed_slider, self.bot_speed_slider * 3.6)).small().color(TEXT_MUTED));
+                if ui
+                    .add(egui::Slider::new(&mut self.bot_speed_slider, 5.0..=25.0).show_value(false))
+                    .changed()
+                {
+                    self.bot.send_action(BotAction::SetCruiseSpeed(self.bot_speed_slider));
+                }
+            });
+
+            // Phase 3 Combat, Revive & Wanted
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Combat/Party:").small().strong().color(TEXT_MUTED));
+                if ui.button("Punch Me (10)").clicked() {
+                    self.bot.send_action(BotAction::PunchPlayer);
+                }
+                if ui.button("Shoot Me (15)").clicked() {
+                    self.bot.send_action(BotAction::ShootPlayer);
+                }
+                if ui.button("Explosion Near").clicked() {
+                    self.bot.send_action(BotAction::ExplosionNear);
+                }
+                if ui.button(if st.downed { "Stand Up" } else { "Down Bot (Revive)" }).clicked() {
+                    self.bot.send_action(BotAction::SetDowned(!st.downed));
+                }
+                if ui.button("Wanted +1★").clicked() {
+                    self.bot.send_action(BotAction::SetWanted(st.wanted_level.saturating_add(1).min(6)));
+                }
+                if ui.button("Clear Wanted").clicked() {
+                    self.bot.send_action(BotAction::SetWanted(0));
+                }
+            });
+
+            // Phase 4: Simulated Open-World Bubble + Co-op Activities
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Open World:").small().strong().color(TEXT_MUTED));
+                let (sim_lbl, sim_fill, sim_txt) = if st.sim_open_world {
+                    ("Simulate Open World: ON", ACCENT_GREEN, Color32::BLACK)
+                } else {
+                    ("Simulate Open World", BG_CARD, TEXT_PRIMARY)
+                };
+                let sim_btn = egui::Button::new(RichText::new(sim_lbl).strong().color(sim_txt))
+                    .fill(sim_fill)
+                    .stroke(Stroke::new(1.0, if st.sim_open_world { ACCENT_GREEN } else { ACCENT_BLUE }))
+                    .corner_radius(CornerRadius::same(5));
+                if ui
+                    .add(sim_btn)
+                    .on_hover_text("Bot claims Zone Owner and streams 3 moving street cars, 1 siren police cruiser, 4 seated drivers & 4 patrolling NPCs around you for 1-window Phase 4 testing")
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::SetSimulateOpenWorld(!st.sim_open_world));
+                }
+                if st.sim_open_world {
+                    ui.label(
+                        RichText::new(format!("Streaming 4 cars + 8 NPCs · {} impact hit(s) received", st.sim_pop_hits))
+                            .small()
+                            .color(ACCENT_GREEN),
+                    );
+                }
+            });
+            ui.add_space(3.0);
+            let ipc_st = self.ipc.status().clone();
+            let client_ok = ipc_st.client_live && ipc_st.server_connected;
+            if self.compact_bot_view
+                && let Some(sb) = build_activity_scoreboard(&ipc_st, &self.activity_memory)
+            {
+                self.render_activity_scoreboard_banner(ui, &sb, client_ok || (st.running && st.connected));
+                ui.add_space(3.0);
+            }
+            self.render_activity_bar(ui, client_ok, st.running && st.connected);
+
+            // Record & Replay + Simulated Latency + Gamepad Device
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Replay:").small().strong().color(TEXT_MUTED));
+                if st.recording {
+                    if ui.button(format!("Stop & Save ({}f)", st.recorded_frames)).clicked() {
+                        self.bot.send_action(BotAction::StopRecording);
+                    }
+                } else if ui.button("Record My Run").clicked() {
+                    self.bot.send_action(BotAction::StartRecording);
+                }
+                if st.replaying {
+                    if ui.button(format!("Stop Replay ({}/{})", st.replay_progress.0, st.replay_progress.1)).clicked() {
+                        self.bot.send_action(BotAction::StopReplay);
+                    }
+                } else if ui.add_enabled(st.recorded_frames > 0, egui::Button::new(format!("Replay Loop ({}f)", st.recorded_frames))).clicked() {
+                    self.bot.send_action(BotAction::StartReplay);
+                }
+
+                ui.add_space(8.0);
+                ui.label(RichText::new("Sim Ping:").small().strong().color(TEXT_MUTED));
+                for ms in [0u16, 65, 135] {
+                    if ui.selectable_label(st.sim_latency_ms == ms, format!("{ms} ms")).clicked() {
+                        self.bot.send_action(BotAction::SetSimLatencyMs(ms));
+                    }
+                }
+
+                #[cfg(target_os = "linux")]
+                {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Pad:").small().strong().color(TEXT_MUTED));
+                    let cur_lbl = match st.gamepad_index {
+                        None => "Off".to_owned(),
+                        Some(i) => format!("js{i}{}", if st.gamepad_connected { " ✓" } else { "…" }),
+                    };
+                    egui::ComboBox::from_id_salt("bot_gamepad_sel")
+                        .selected_text(cur_lbl)
+                        .width(72.0)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(st.gamepad_index.is_none(), "Off").clicked() {
+                                self.bot.send_action(BotAction::SelectGamepad(None));
+                            }
+                            for idx in 0..4u8 {
+                                if ui.selectable_label(st.gamepad_index == Some(idx), format!("/dev/input/js{idx}")).clicked() {
+                                    self.bot.send_action(BotAction::SelectGamepad(Some(idx)));
+                                }
+                            }
+                        });
+                }
+            });
+        });
+    }
 }
 
 impl eframe::App for LauncherApp {
@@ -997,6 +1940,7 @@ impl eframe::App for LauncherApp {
             let client_running = self.procs.has_label("client");
             let server_running = self.procs.has_label("server");
             self.ipc.poll(client_running, server_running, self.procs.last_error());
+            self.activity_memory.observe(self.ipc.status());
             self.last_ipc_poll = Instant::now();
         }
         if matches!(self.log_view, LogView::Game | LogView::Crash) && self.last_file_log_poll.elapsed() >= Duration::from_secs(1) {
@@ -1006,34 +1950,50 @@ impl eframe::App for LauncherApp {
         if !self.restarting && matches!(self.updater.state(), UpdateState::Restarting { .. }) {
             self.restarting = true;
             self.save_if_dirty(true);
+            self.bot.stop();
             self.procs.stop_all();
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
 
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        let repaint_ms = if self.bot.is_running() && self.log_view == LogView::TestBot { 33 } else { 250 };
+        ui.ctx().request_repaint_after(Duration::from_millis(repaint_ms));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(14)))
+            .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(if self.compact_bot_view { 8 } else { 14 })))
             .show(ui, |ui| {
-                self.render_header(ui);
-                ui.add_space(8.0);
-                self.render_mode_and_session(ui, running);
-                ui.add_space(8.0);
-                self.render_mod_card(ui);
-                if self.cfg.mode != Mode::DedicatedServer {
-                    ui.add_space(8.0);
+                if self.compact_bot_view && self.log_view == LogView::TestBot {
+                    self.render_logs(ui);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("launcher_main_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_header(ui);
+                            ui.add_space(8.0);
+                            self.render_mode_and_session(ui, running);
+                            ui.add_space(8.0);
+                            self.render_mod_card(ui);
+                            if self.cfg.mode != Mode::DedicatedServer {
+                                ui.add_space(8.0);
+                            }
+                            self.render_advanced(ui, running);
+                            ui.add_space(10.0);
+                            self.render_actions(ui, running);
+                            ui.add_space(10.0);
+                            self.render_activities_card(ui);
+                            ui.add_space(10.0);
+                            self.render_logs(ui);
+                        });
                 }
-                self.render_advanced(ui, running);
-                ui.add_space(10.0);
-                self.render_actions(ui, running);
-                ui.add_space(10.0);
-                self.render_logs(ui);
             });
+        self.poll_bot_keyboard(ui.ctx());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_if_dirty(true);
+        self.bot.stop();
+        bot::clear_ipc_input_mute(self.ipc.path());
         self.procs.stop_all();
     }
 }
@@ -1075,4 +2035,132 @@ fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).small().strong().color(color));
         });
+}
+
+/// One cheat-sheet row: what it does, the gamepad button, the keyboard key.
+const BOT_FOOT_CONTROLS: [(&str, &str, &str); 9] = [
+    ("Move / turn", "Left stick / Right stick X", "W A S D / Q E"),
+    ("Sprint", "LB (hold)", "Shift"),
+    ("Jump · Crouch", "A · B", "Space · C"),
+    ("Punch (fists) · Shoot (pistol)", "RT or X", "J"),
+    ("Aim pistol (locks onto you in front)", "LT (hold)", "K (hold)"),
+    ("Fists <-> Pistol", "D-pad left/right or RB", "1 / 2"),
+    ("Enter nearest street/shared vehicle / exit", "Y (tap)", "F or Enter"),
+    ("Stand on / step off boat deck", "Y (hold 0.4 s)", "G"),
+    ("Camera pitch", "Right stick Y", "-"),
+];
+const BOT_DRIVE_CONTROLS: [(&str, &str, &str); 6] = [
+    ("Throttle · Brake/Reverse", "RT · LT", "W · S"),
+    ("Steer", "Left stick", "A / D"),
+    ("Handbrake / drift", "RB", "Space"),
+    ("Boost", "LB", "Shift"),
+    ("Look around the car", "Right stick", "-"),
+    ("Exit (car stays parked & shared)", "Y (tap)", "F or Enter"),
+];
+
+/// Compact gamepad & keyboard cheat-sheet for controlling the Test Bot.
+fn render_bot_controls_cheat_sheet(ui: &mut egui::Ui, driving: bool) {
+    egui::CollapsingHeader::new(RichText::new("Bot Controls (gamepad & keyboard)").small().strong().color(TEXT_MUTED))
+        .id_salt("bot_controls_cheat_sheet")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("Take the Bot: hold Back/Select + press RB (gamepad) or click 'Gamepad Target'. Keyboard works while this tab has focus.")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+            let (title, rows): (&str, &[(&str, &str, &str)]) = if driving {
+                ("Driving", &BOT_DRIVE_CONTROLS)
+            } else {
+                ("On foot", &BOT_FOOT_CONTROLS)
+            };
+            egui::Grid::new("bot_controls_grid").num_columns(3).spacing([14.0, 2.0]).striped(true).show(ui, |ui| {
+                ui.label(RichText::new(title).small().strong().color(ACCENT_BLUE));
+                ui.label(RichText::new("Gamepad").small().strong().color(TEXT_MUTED));
+                ui.label(RichText::new("Keyboard").small().strong().color(TEXT_MUTED));
+                ui.end_row();
+                for (what, pad, key) in rows {
+                    ui.label(RichText::new(*what).small().color(TEXT_PRIMARY));
+                    ui.label(RichText::new(*pad).small().monospace().color(ACCENT_GREEN));
+                    ui.label(RichText::new(*key).small().monospace().color(ACCENT_AMBER));
+                    ui.end_row();
+                }
+            });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc_watch::LiveStatus;
+
+    #[test]
+    fn activity_scoreboard_and_guides_cover_all_phases_and_objectives() {
+        assert_eq!(format_activity_mm_ss(0), "00:00");
+        assert_eq!(format_activity_mm_ss(95), "01:35");
+        assert_eq!(ACTIVITY_GUIDES.len(), 3);
+        assert!(ACTIVITY_GUIDES[0].description.contains("evade police line-of-sight"));
+        assert!(ACTIVITY_GUIDES[1].description.contains("glowing 3D street beacon"));
+        assert!(ACTIVITY_GUIDES[2].description.contains("tactical defense zone"));
+
+        let mut st = LiveStatus::default();
+        let mut mem = ActivityFinishMemory::default();
+        assert!(build_activity_scoreboard(&st, &mem).is_none());
+
+        // Countdown warmup (state = 2) -> WARMUP badge + abortable.
+        st.activity_state = 2;
+        st.activity_kind = activity::KIND_WANTED_ESCAPE;
+        st.activity_timer_sec = 5;
+        mem.observe(&st);
+        let sb_warm = build_activity_scoreboard(&st, &mem).unwrap();
+        assert_eq!(sb_warm.badge, "WARMUP");
+        assert_eq!(sb_warm.activity_name, "Wanted Escape");
+        assert_eq!(sb_warm.timer_mm_ss, "00:05");
+        assert!(sb_warm.can_abort);
+
+        // Active checkpoint run (state = 3) -> ACTIVE badge + MM:SS + progress + action callout.
+        st.activity_state = 3;
+        st.activity_kind = activity::KIND_CHECKPOINT_RUN;
+        st.activity_progress_pct = 66;
+        st.activity_timer_sec = 125;
+        st.activity_score = 450;
+        st.activity_label = "Checkpoint 2/3".into();
+        mem.observe(&st);
+        let sb_act = build_activity_scoreboard(&st, &mem).unwrap();
+        assert_eq!(sb_act.badge, "ACTIVE");
+        assert_eq!(sb_act.timer_mm_ss, "02:05");
+        assert_eq!(sb_act.progress_pct, 66);
+        assert_eq!(sb_act.score, 450);
+        assert!(sb_act.can_abort);
+        assert!(sb_act.action_callout.contains("What to do right now in-game:"));
+
+        // Victory (state = 4) -> VICTORY! badge, retained through Cooldown (state = 6).
+        st.activity_state = 4;
+        st.activity_progress_pct = 100;
+        st.activity_score = 900;
+        mem.observe(&st);
+        let sb_win = build_activity_scoreboard(&st, &mem).unwrap();
+        assert_eq!(sb_win.badge, "VICTORY!");
+        assert!(!sb_win.can_abort);
+
+        st.activity_state = 6;
+        st.activity_kind = activity::KIND_NONE;
+        st.activity_score = 0;
+        st.activity_timer_sec = 8;
+        mem.observe(&st);
+        let sb_cool = build_activity_scoreboard(&st, &mem).unwrap();
+        assert_eq!(sb_cool.badge, "VICTORY!");
+        assert_eq!(sb_cool.activity_name, "Checkpoint Run");
+        assert_eq!(sb_cool.score, 900);
+        assert_eq!(sb_cool.timer_mm_ss, "00:08");
+
+        // Failed (state = 5) -> FAILED badge.
+        st.activity_state = 5;
+        st.activity_kind = activity::KIND_HOLDOUT;
+        st.activity_progress_pct = 42;
+        mem.observe(&st);
+        let sb_fail = build_activity_scoreboard(&st, &mem).unwrap();
+        assert_eq!(sb_fail.badge, "FAILED");
+        assert_eq!(sb_fail.activity_name, "Co-op Holdout");
+    }
 }

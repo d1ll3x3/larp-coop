@@ -1,12 +1,16 @@
 //! The Win32 side: `DllMain`, VEH crash logger initialization, worker thread,
-//! title image search, script-thread ride, and v20 IPC publishing.
+//! title image search, script-thread ride, and v21 IPC publishing.
 
 #[macro_use]
 pub mod log;
+pub mod fight;
 pub mod game;
+pub mod hud;
 pub mod mem;
 pub mod ride;
 pub mod rt;
+pub mod vehicles;
+pub mod world;
 #[cfg(test)]
 mod tests;
 
@@ -35,9 +39,14 @@ static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 static STATUS: Mutex<Option<LocalSnapshot>> = Mutex::new(None);
 /// When the script thread last read the player (ms of [`clock_ms`]).
 pub static SAMPLED_MS: AtomicU64 = AtomicU64::new(0);
-/// Live pool fill percentages (255 = unknown).
+/// Live pool fill & Phase 4 telemetry atomics (255 = unknown).
 static PED_POOL_PCT: AtomicU8 = AtomicU8::new(POOL_PCT_UNKNOWN);
 static VEH_POOL_PCT: AtomicU8 = AtomicU8::new(POOL_PCT_UNKNOWN);
+static ALLOC_FRAG_PCT: AtomicU8 = AtomicU8::new(POOL_PCT_UNKNOWN);
+static ALLOC_LIST_OK: AtomicU8 = AtomicU8::new(1);
+static WORLD_POP_PEDS_LIVE: AtomicU8 = AtomicU8::new(0);
+static WORLD_POP_VEHS_LIVE: AtomicU8 = AtomicU8::new(0);
+static POP_POOL_HITS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
 /// Ms since the DLL started.
 pub fn clock_ms() -> f64 {
@@ -48,6 +57,15 @@ pub fn clock_ms() -> f64 {
 pub fn set_pool_pcts(ped_pct: u8, veh_pct: u8) {
     PED_POOL_PCT.store(ped_pct, Ordering::Relaxed);
     VEH_POOL_PCT.store(veh_pct, Ordering::Relaxed);
+}
+
+/// Records latest streaming allocator fragmentation & Phase 4 live world counts.
+pub fn set_phase4_telemetry(alloc_frag_pct: u8, alloc_list_ok: bool, peds_live: u8, vehs_live: u8, pool_hits: u16) {
+    ALLOC_FRAG_PCT.store(alloc_frag_pct, Ordering::Relaxed);
+    ALLOC_LIST_OK.store(u8::from(alloc_list_ok), Ordering::Relaxed);
+    WORLD_POP_PEDS_LIVE.store(peds_live, Ordering::Relaxed);
+    WORLD_POP_VEHS_LIVE.store(vehs_live, Ordering::Relaxed);
+    POP_POOL_HITS.store(pool_hits, Ordering::Relaxed);
 }
 
 /// The entry point: keeps the handle, turns off thread notifications,
@@ -109,6 +127,11 @@ fn publish_locked(slot: &mut Option<LocalSnapshot>, edit: impl FnOnce(&mut Local
         hdr.attach_state.store(ATTACH.load(Ordering::Acquire), Ordering::Release);
         hdr.ped_pool_pct.store(PED_POOL_PCT.load(Ordering::Relaxed), Ordering::Relaxed);
         hdr.veh_pool_pct.store(VEH_POOL_PCT.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.alloc_frag_pct.store(ALLOC_FRAG_PCT.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.alloc_list_ok.store(ALLOC_LIST_OK.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.world_pop_peds_live.store(WORLD_POP_PEDS_LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.world_pop_vehs_live.store(WORLD_POP_VEHS_LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.pop_pool_hits.store(POP_POOL_HITS.load(Ordering::Relaxed), Ordering::Relaxed);
         hdr.veh_guard_armed.store(u8::from(crash::is_armed()), Ordering::Release);
         hdr.game_heartbeat.store(hb, Ordering::Release);
     }
@@ -179,7 +202,7 @@ fn worker_main() {
     crash::push(clock_ms() as u32, crash::phase::INIT, u64::from(veh_armed), dll_base as u64);
 
     log!(
-        "larp_coop.dll {} (v2 Phase 1) loaded in pid {} (module {:#x}, size {:#x}); VEH crash guard: {} ({}); target: title binary 1.0.2.1 (BLAKE3 {}, stamp {:#x}, size {:#x})",
+        "larp_coop.dll {} (v2 Phase 1-3) loaded in pid {} (module {:#x}, size {:#x}); VEH crash guard: {} ({}); target: title binary 1.0.2.1 (BLAKE3 {}, stamp {:#x}, size {:#x})",
         env!("CARGO_PKG_VERSION"),
         std::process::id(),
         dll_base,
@@ -202,7 +225,7 @@ fn worker_main() {
         match forced {
             Some(true) => "always (LARP_COOP_SPAWN=1)",
             Some(false) => "never, telemetry only (LARP_COOP_SPAWN=0)",
-            None => "controlled by coop-client feature flags (Phase 1 default: ON)",
+            None => "controlled by coop-client feature flags (default: ON)",
         }
     );
     let dedup_off = std::env::var(env::DEDUP_SECONDARY).is_ok_and(|v| v.trim() == "0");
@@ -334,10 +357,16 @@ fn worker_main() {
         if last_said.elapsed() >= Duration::from_secs(60) {
             last_said = Instant::now();
             let ticks = ride::ticks();
-            log!("alive: {} ticks on the script thread in the last minute, {} stand-ins", ticks - last_ticks, game::stand_ins());
+            log!(
+                "alive: {} ticks on the script thread in the last minute, {} stand-ins, {} shared vehicles here",
+                ticks - last_ticks,
+                game::stand_ins(),
+                game::shared_vehicles()
+            );
             last_ticks = ticks;
         }
         if ride::stopped() {
+            game::clear_mute_state_on_stop();
             set_state(AttachState::Stopped, "the work on the script thread stopped after an error; the game goes on");
             log!("the work on the script thread stopped after an error; the game goes on without it");
             loop {

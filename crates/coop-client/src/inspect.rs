@@ -1,11 +1,19 @@
-//! `coop-client inspect` — reads `coop-ipc` v20 shared memory as JSON or text.
+//! `coop-client inspect` — reads `coop-ipc` v22 shared memory as JSON or text.
 
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use coop_ipc::{Ipc, get_str};
-use coop_proto::{Protagonist, pflag};
+use coop_proto::{Protagonist, ReviveKind, VehicleKind, pflag};
+
+fn revive_name(b: u8) -> &'static str {
+    ReviveKind::from_u8(b).map_or("?", ReviveKind::name)
+}
+
+fn kind_name(b: u8) -> &'static str {
+    VehicleKind::from_u8(b).map_or("?", VehicleKind::name)
+}
 
 fn role_name(b: u8) -> &'static str {
     Protagonist::from_u8(b).map_or("?", Protagonist::name)
@@ -39,6 +47,7 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
         let h = ipc.header();
         let loc = ipc.read_local();
         let cli = ipc.read_client();
+        let pop_rem = ipc.read_pop_remote();
         let g2c_len = ipc.game_to_client().len();
         let c2g_len = ipc.client_to_game().len();
         let g2c_drop = ipc.game_to_client().dropped();
@@ -54,7 +63,7 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                         .map(|r| {
                             let wp = r.waypoint.get().map_or_else(|| "null".into(), vec3_json);
                             format!(
-                                "{{\"id\":{},\"name\":{},\"role\":{},\"pos\":{},\"heading\":{:.3},\"health_pct\":{},\"paused\":{},\"outfit_hash\":\"{:#x}\",\"outfit_items\":{},\"waypoint\":{}}}",
+                                "{{\"id\":{},\"name\":{},\"role\":{},\"pos\":{},\"heading\":{:.3},\"health_pct\":{},\"paused\":{},\"outfit_hash\":\"{:#x}\",\"outfit_items\":{},\"waypoint\":{},\"in_vehicle\":{},\"vehicle_net_id\":{},\"seat\":{},\"ragdoll\":{},\"revive\":{},\"revive_pct\":{}}}",
                                 r.player_id,
                                 escape_json(&get_str(&r.name)),
                                 escape_json(role_name(r.role)),
@@ -65,6 +74,12 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                                 r.outfit.hash,
                                 r.outfit.count,
                                 wp,
+                                r.flags & pflag::IN_VEHICLE != 0,
+                                r.vehicle_net_id,
+                                r.seat,
+                                r.flags & pflag::RAGDOLL != 0,
+                                escape_json(revive_name(r.revive)),
+                                r.revive_pct,
                             )
                         })
                         .collect()
@@ -89,11 +104,51 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                 },
             );
 
+            let vehicles_json: Vec<String> = cli
+                .as_ref()
+                .map(|c| {
+                    c.vehicles
+                        .iter()
+                        .filter(|v| v.active != 0)
+                        .map(|v| {
+                            format!(
+                                "{{\"net_id\":{},\"owner_id\":{},\"tag\":{},\"model\":\"{:#x}\",\"kind\":{},\"pos\":{},\"rot\":{},\"vel\":{},\"flags\":{},\"age_ms\":{}}}",
+                                v.net_id,
+                                v.owner_id,
+                                v.tag,
+                                v.model,
+                                escape_json(kind_name(v.kind)),
+                                vec3_json(v.pos),
+                                vec3_json(v.rot),
+                                vec3_json(v.vel),
+                                v.flags,
+                                if v.age_ms == u32::MAX { -1 } else { i64::from(v.age_ms) },
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let party_json = cli.as_ref().map_or_else(
+                || "null".into(),
+                |c| {
+                    format!(
+                        "{{\"local_revive\":{},\"local_revive_pct\":{},\"local_reviver\":{},\"party_wanted\":{},\"wanted_epoch\":{},\"vehicle_count\":{}}}",
+                        escape_json(revive_name(c.party.local_revive)),
+                        c.party.local_revive_pct,
+                        c.party.local_reviver,
+                        c.party.party_wanted,
+                        c.party.wanted_epoch,
+                        c.party.vehicle_count,
+                    )
+                },
+            );
+
             let local_json = loc.as_ref().map_or_else(
                 || "null".into(),
                 |l| {
                     format!(
-                        "{{\"valid\":{},\"pos\":{},\"heading\":{:.3},\"stand_ins\":{},\"natives_found\":{},\"natives_total\":{},\"paused\":{},\"last_error\":{}}}",
+                        "{{\"valid\":{},\"pos\":{},\"heading\":{:.3},\"stand_ins\":{},\"natives_found\":{},\"natives_total\":{},\"paused\":{},\"vehicle_net_id\":{},\"seat\":{},\"owned_vehicles\":{},\"wanted_level\":{},\"wanted_epoch\":{},\"last_error\":{}}}",
                         l.valid != 0,
                         vec3_json(l.pos),
                         l.heading,
@@ -101,14 +156,42 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                         l.natives_found,
                         l.natives_total,
                         l.flags & pflag::PAUSED != 0,
+                        l.vehicle_net_id,
+                        l.seat,
+                        l.owned.iter().filter(|o| o.active != 0).count(),
+                        l.wanted_level,
+                        l.wanted_epoch,
                         escape_json(&get_str(&l.last_error)),
+                    )
+                },
+            );
+
+            let pop_json = pop_rem.as_ref().map_or_else(
+                || "null".into(),
+                |p| {
+                    format!(
+                        "{{\"cell\":[{},{}],\"owner_id\":{},\"profile\":{},\"solo\":{},\"is_owner\":{},\"peds\":{},\"vehs\":{},\"activity\":{{\"state\":{},\"kind\":{},\"progress_pct\":{},\"timer_sec\":{},\"score\":{},\"label\":{}}}}}",
+                        p.zone.cell_x,
+                        p.zone.cell_y,
+                        p.zone.owner_id,
+                        p.zone.profile,
+                        p.zone.solo != 0,
+                        p.zone.is_owner != 0,
+                        p.zone.ped_count,
+                        p.zone.veh_count,
+                        p.activity.state,
+                        p.activity.kind,
+                        p.activity.progress_pct,
+                        p.activity.timer_sec,
+                        p.activity.score,
+                        escape_json(&get_str(&p.activity.label)),
                     )
                 },
             );
 
             let magic = String::from_utf8_lossy(&h.magic).trim_end_matches('\0').to_owned();
             println!(
-                "{{\"magic\":{},\"version\":{},\"struct_size\":{},\"feature_flags\":{},\"game_heartbeat\":{},\"client_heartbeat\":{},\"server_connected\":{},\"local_player_id\":{},\"assigned_role\":{},\"remote_count\":{},\"rtt_ms\":{},\"interp_delay_ms\":{},\"server_tick\":{},\"ped_pool_pct\":{},\"veh_pool_pct\":{},\"veh_guard_armed\":{},\"attach_state\":{},\"queues\":{{\"g2c_len\":{},\"c2g_len\":{},\"g2c_dropped\":{},\"c2g_dropped\":{}}},\"local\":{},\"world\":{},\"remotes\":[{}]}}",
+                "{{\"magic\":{},\"version\":{},\"struct_size\":{},\"feature_flags\":{},\"game_heartbeat\":{},\"client_heartbeat\":{},\"server_connected\":{},\"local_player_id\":{},\"assigned_role\":{},\"remote_count\":{},\"rtt_ms\":{},\"interp_delay_ms\":{},\"server_tick\":{},\"ped_pool_pct\":{},\"veh_pool_pct\":{},\"alloc_frag_pct\":{},\"veh_guard_armed\":{},\"attach_state\":{},\"vehicle_count\":{},\"local_revive\":{},\"revive_pct\":{},\"party_wanted\":{},\"pop_profile\":{},\"zone_role\":{},\"world_pop_peds_live\":{},\"world_pop_vehs_live\":{},\"queues\":{{\"g2c_len\":{},\"c2g_len\":{},\"g2c_dropped\":{},\"c2g_dropped\":{}}},\"local\":{},\"world\":{},\"party\":{},\"pop\":{},\"remotes\":[{}],\"vehicles\":[{}]}}",
                 escape_json(&magic),
                 h.version,
                 h.struct_size,
@@ -124,15 +207,27 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                 h.server_tick,
                 h.ped_pool_pct,
                 h.veh_pool_pct,
+                h.alloc_frag_pct,
                 h.veh_guard_armed,
                 escape_json(&format!("{:?}", h.attach_state)),
+                h.vehicle_count,
+                escape_json(revive_name(h.local_revive)),
+                h.revive_pct,
+                h.party_wanted,
+                h.pop_profile,
+                h.zone_role,
+                h.world_pop_peds_live,
+                h.world_pop_vehs_live,
                 g2c_len,
                 c2g_len,
                 g2c_drop,
                 c2g_drop,
                 local_json,
                 world_json,
+                party_json,
+                pop_json,
                 remotes_json.join(","),
+                vehicles_json.join(","),
             );
         } else {
             println!(
@@ -161,15 +256,37 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                         c.world.clock_hour, c.world.clock_min, c.world.clock_sec, c.world.weather_hash, c.world.wind_speed, c.world.rain
                     );
                 }
+                println!(
+                    "   party: revive={} ({}%) wanted={} (epoch {}) vehicles={}",
+                    revive_name(c.party.local_revive),
+                    c.party.local_revive_pct,
+                    c.party.party_wanted,
+                    c.party.wanted_epoch,
+                    c.party.vehicle_count
+                );
                 for r in c.remotes.iter().filter(|r| r.active != 0) {
                     println!(
-                        "   remote #{} {} [{}] pos={:.1?} hp={}% paused={}",
+                        "   remote #{} {} [{}] pos={:.1?} hp={}% paused={} vehicle={} seat={} revive={}",
                         r.player_id,
                         get_str(&r.name),
                         role_name(r.role),
                         r.pos,
                         r.health_pct(),
-                        r.flags & pflag::PAUSED != 0
+                        r.flags & pflag::PAUSED != 0,
+                        r.vehicle_net_id,
+                        r.seat,
+                        revive_name(r.revive)
+                    );
+                }
+                for v in c.vehicles.iter().filter(|v| v.active != 0) {
+                    println!(
+                        "   vehicle #{} owner #{} {} model={:#x} pos={:.1?} age={}ms",
+                        v.net_id,
+                        v.owner_id,
+                        kind_name(v.kind),
+                        v.model,
+                        v.pos,
+                        if v.age_ms == u32::MAX { -1 } else { i64::from(v.age_ms) }
                     );
                 }
             }

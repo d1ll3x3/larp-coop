@@ -1,10 +1,10 @@
-//! Non-blocking reader for the `coop-ipc` v20 shared file, turning atomic
+//! Non-blocking reader for the `coop-ipc` v22 shared file, turning atomic
 //! header values and seqlock snapshots into clean UI telemetry.
 
 use std::path::{Path, PathBuf};
 
 use coop_ipc::{AttachState, Ipc, Liveness, POOL_PCT_UNKNOWN, get_str};
-use coop_proto::{Protagonist, pflag};
+use coop_proto::{Protagonist, ReviveKind, activity, pflag};
 
 const LIVE_WINDOW_MS: u64 = 2500;
 
@@ -76,6 +76,35 @@ pub struct LiveStatus {
     pub local_paused: bool,
     pub last_error: String,
     pub remotes: Vec<RemotePeer>,
+    /// Shared vehicles known to `coop-client` (Phase 2).
+    pub vehicles: u8,
+    /// The local player's revive state (0 alive, 1 downed, 2 reviving, 3 dead).
+    pub local_revive: u8,
+    /// Revive progress of the local player, or of the teammate they revive.
+    pub revive_pct: u8,
+    /// Whether a teammate is being revived by the local player.
+    pub reviving_other: bool,
+    /// The authoritative party wanted level (0..=6).
+    pub party_wanted: u8,
+    /// Phase 4: streaming allocator fragmentation probe (`0..=100`, `None` if unavailable).
+    pub alloc_frag_pct: Option<u8>,
+    pub alloc_list_ok: bool,
+    /// Phase 4: active population profile (`0=Off, 1=Light, 2=Medium, 3=Heavy`).
+    pub pop_profile: u8,
+    /// Phase 4: zone role (`0=Solo, 1=Owner, 2=Mirror`).
+    pub zone_role: u8,
+    /// Phase 4: live mirrored/owned world peds and vehicles.
+    pub world_pop_peds_live: u8,
+    pub world_pop_vehs_live: u8,
+    /// Phase 4: cumulative object-pool recycle hits.
+    pub pop_pool_hits: u16,
+    /// Phase 4: active co-op activity status.
+    pub activity_state: u8,
+    pub activity_kind: u8,
+    pub activity_progress_pct: u8,
+    pub activity_timer_sec: u16,
+    pub activity_score: u32,
+    pub activity_label: String,
 }
 
 impl Default for LiveStatus {
@@ -102,6 +131,24 @@ impl Default for LiveStatus {
             local_paused: false,
             last_error: String::new(),
             remotes: Vec::new(),
+            vehicles: 0,
+            local_revive: 0,
+            revive_pct: 0,
+            reviving_other: false,
+            party_wanted: 0,
+            alloc_frag_pct: None,
+            alloc_list_ok: false,
+            pop_profile: 0,
+            zone_role: 0,
+            world_pop_peds_live: 0,
+            world_pop_vehs_live: 0,
+            pop_pool_hits: 0,
+            activity_state: 0,
+            activity_kind: 0,
+            activity_progress_pct: 0,
+            activity_timer_sec: 0,
+            activity_score: 0,
+            activity_label: String::new(),
         }
     }
 }
@@ -143,6 +190,21 @@ impl IpcMonitor {
         &self.status
     }
 
+    /// Sends a Phase 4 co-op activity command to `coop-client` through the atomic IPC header mailbox.
+    pub fn submit_activity_cmd(&mut self, action: u8, kind: u8, param: u16) -> bool {
+        if self.ipc.is_none()
+            && let Ok(mapped) = Ipc::open_existing(&self.path)
+        {
+            self.ipc = Some(mapped);
+        }
+        if let Some(ipc) = &self.ipc {
+            ipc.submit_activity_cmd(action, kind, param);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn poll(&mut self, client_running: bool, server_running: bool, proc_error: Option<&str>) {
         if self.ipc.is_none()
             && let Ok(mapped) = Ipc::open_existing(&self.path)
@@ -162,7 +224,22 @@ impl IpcMonitor {
                 st.rtt_ms = h.rtt_ms;
                 st.interp_delay_ms = h.interp_delay_ms;
                 st.server_tick = h.server_tick;
+                st.vehicles = h.vehicle_count;
+                st.local_revive = h.local_revive;
+                st.revive_pct = h.revive_pct.min(100);
+                st.party_wanted = h.party_wanted.min(coop_proto::MAX_WANTED);
+                st.pop_profile = h.pop_profile;
+                st.zone_role = h.zone_role;
+                st.activity_state = h.activity_state;
+                st.activity_kind = h.activity_kind;
+                st.activity_progress_pct = h.activity_progress_pct.min(100);
+                st.activity_timer_sec = h.activity_timer_sec;
+                st.activity_score = h.activity_score;
+                if let Some(pr) = ipc.read_pop_remote() {
+                    st.activity_label = get_str(&pr.activity.label);
+                }
                 if let Some(cs) = ipc.read_client() {
+                    st.reviving_other = cs.remotes.iter().any(|r| r.active != 0 && r.revive == ReviveKind::Reviving as u8 && r.reviver == h.local_player_id);
                     let count = usize::from(h.remote_count).min(cs.remotes.len());
                     for slot in cs.remotes.iter().take(count).filter(|r| r.active != 0) {
                         st.remotes.push(RemotePeer {
@@ -182,6 +259,11 @@ impl IpcMonitor {
                 st.attach_state = h.attach_state;
                 st.ped_pool_pct = (h.ped_pool_pct != POOL_PCT_UNKNOWN).then(|| h.ped_pool_pct.min(100));
                 st.veh_pool_pct = (h.veh_pool_pct != POOL_PCT_UNKNOWN).then(|| h.veh_pool_pct.min(100));
+                st.alloc_frag_pct = (h.alloc_frag_pct != POOL_PCT_UNKNOWN).then(|| h.alloc_frag_pct.min(100));
+                st.alloc_list_ok = h.alloc_list_ok;
+                st.world_pop_peds_live = h.world_pop_peds_live;
+                st.world_pop_vehs_live = h.world_pop_vehs_live;
+                st.pop_pool_hits = h.pop_pool_hits;
                 st.veh_guard_armed = h.veh_guard_armed;
                 if let Some(loc) = ipc.read_local() {
                     st.natives_found = loc.natives_found;
@@ -197,6 +279,66 @@ impl IpcMonitor {
         st.overall = classify_status(&st, client_running, server_running, proc_error);
         self.status = st;
     }
+}
+
+/// The Phase 2/3 line: `Vehicles: N shared · Revive: ... · Wanted ★★★`.
+pub fn party_line(st: &LiveStatus) -> String {
+    let revive = match ReviveKind::from_u8(st.local_revive).unwrap_or_default() {
+        ReviveKind::Alive if st.reviving_other => format!("Reviving teammate {}%", st.revive_pct),
+        ReviveKind::Alive => "Alive".to_owned(),
+        ReviveKind::Downed => "Downed".to_owned(),
+        ReviveKind::Reviving => format!("Being revived {}%", st.revive_pct),
+        ReviveKind::Dead => "Dead (respawning)".to_owned(),
+    };
+    let stars = if st.party_wanted == 0 { "none".to_owned() } else { "\u{2605}".repeat(usize::from(st.party_wanted)) };
+    format!("Vehicles: {} shared · Revive: {revive} · Wanted {stars}", st.vehicles)
+}
+
+/// Phase 4 open-world & allocator telemetry line:
+/// `Pop: N peds · M cars (Owner/Mirror/Solo) | Pools P%/V% · Alloc F%`.
+pub fn pop_telemetry_line(st: &LiveStatus) -> String {
+    let fmt_pct = |p: Option<u8>| p.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
+    let role = match st.zone_role {
+        1 => "Owner",
+        2 => "Mirror",
+        _ => "Solo",
+    };
+    let mut line = format!(
+        "Pop: {} peds · {} cars ({role}) | Pools {}/{} · Alloc {}",
+        st.world_pop_peds_live,
+        st.world_pop_vehs_live,
+        fmt_pct(st.ped_pool_pct),
+        fmt_pct(st.veh_pool_pct),
+        fmt_pct(st.alloc_frag_pct),
+    );
+    if st.pop_pool_hits > 0 {
+        line.push_str(&format!(" · Pool hits {}", st.pop_pool_hits));
+    }
+    line
+}
+
+/// Formats the current co-op activity status, or `None` when idle.
+pub fn activity_line(st: &LiveStatus) -> Option<String> {
+    if st.activity_state == 0 && st.activity_kind == activity::KIND_NONE {
+        return None;
+    }
+    let kind_name = match st.activity_kind {
+        activity::KIND_WANTED_ESCAPE => "Wanted Escape",
+        activity::KIND_CHECKPOINT_RUN => "Checkpoint Run",
+        activity::KIND_HOLDOUT => "Holdout",
+        _ => "Activity",
+    };
+    let state_name = match st.activity_state {
+        1 => "Active",
+        2 => "Completed",
+        3 => "Failed",
+        _ => "Idle",
+    };
+    let detail = if st.activity_label.is_empty() { kind_name } else { st.activity_label.as_str() };
+    Some(format!(
+        "{detail} [{state_name}] · {}% · {}s · Score {}",
+        st.activity_progress_pct, st.activity_timer_sec, st.activity_score
+    ))
 }
 
 /// Live telemetry bar string matching the v2 header spec:
@@ -288,6 +430,36 @@ mod tests {
         assert_eq!(
             telemetry_bar_line(&st),
             "Connected · RTT 24 ms · Primary · 2 player(s) online · Pools 38%/21% · Crash Guard: Armed"
+        );
+        assert_eq!(party_line(&st), "Vehicles: 0 shared · Revive: Alive · Wanted none");
+        st.vehicles = 2;
+        st.party_wanted = 3;
+        st.local_revive = ReviveKind::Reviving as u8;
+        st.revive_pct = 40;
+        assert_eq!(party_line(&st), "Vehicles: 2 shared · Revive: Being revived 40% · Wanted \u{2605}\u{2605}\u{2605}");
+        st.local_revive = 0;
+        st.reviving_other = true;
+        st.revive_pct = 70;
+        assert!(party_line(&st).contains("Reviving teammate 70%"));
+
+        st.zone_role = 2;
+        st.world_pop_peds_live = 8;
+        st.world_pop_vehs_live = 4;
+        st.alloc_frag_pct = Some(14);
+        assert_eq!(
+            pop_telemetry_line(&st),
+            "Pop: 8 peds · 4 cars (Mirror) | Pools 38%/21% · Alloc 14%"
+        );
+        assert!(activity_line(&st).is_none());
+        st.activity_state = 1;
+        st.activity_kind = activity::KIND_CHECKPOINT_RUN;
+        st.activity_progress_pct = 40;
+        st.activity_timer_sec = 95;
+        st.activity_score = 400;
+        st.activity_label = "Checkpoint 2/5".into();
+        assert_eq!(
+            activity_line(&st).as_deref(),
+            Some("Checkpoint 2/5 [Active] · 40% · 95s · Score 400")
         );
     }
 }

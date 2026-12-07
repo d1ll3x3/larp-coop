@@ -31,7 +31,7 @@ fn the_dll_loads_starts_its_worker_and_keeps_looking_without_touching_anything()
     assert!(!module.is_null(), "LoadLibraryW failed");
     assert!(started.elapsed() < Duration::from_millis(500), "DllMain returned at once");
 
-    // The worker maps the v20 IPC file, arms VEH crash guard, and keeps searching with a moving heartbeat.
+    // The worker maps the v22 IPC file, arms VEH crash guard, and keeps searching with a moving heartbeat.
     let deadline = Instant::now() + Duration::from_secs(10);
     let (mut first, mut later) = (None, None);
     while Instant::now() < deadline {

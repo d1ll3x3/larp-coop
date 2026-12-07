@@ -5,7 +5,7 @@
 //! dependencies):
 //! - `summary.txt`: launcher version, OS/arch, DLL status, sanitized config
 //!   (`secret` is ALWAYS redacted).
-//! - `ipc-status.txt`: live v20 IPC telemetry bar + full status snapshot.
+//! - `ipc-status.txt`: live v22 IPC telemetry bar + full status snapshot.
 //! - `session.log`: captured `coop-server` + `coop-client` launcher console output.
 //! - `server.log`: dedicated `coop-server` log file (when present).
 //! - `client.log`: `coop-client` log file (when present).

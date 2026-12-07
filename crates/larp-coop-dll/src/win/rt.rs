@@ -11,8 +11,9 @@ use coop_ipc::{MAX_OUTFIT_ITEMS, OutfitItemSnapshot, OutfitSnapshot};
 use super::mem::{read, readable};
 use crate::crash;
 use crate::layout::{
-    self, ENTITY_ID, ENTITY_MODEL, ENTITY_NUMBER, METAPED_ITEMS_CHUNKS, METAPED_ITEMS_COUNT, METAPED_LAYER_TYPES, METAPED_LAYERS,
-    MODEL_KEY, MODEL_NUMBER, Matrix, NO_MODEL, OutfitHandle, PED_POOL, PedRecord, Pool, SCRIPT_LOCK, SITES, Site, VEHICLE_POOL, Zeroes,
+    self, ENTITY_ID, ENTITY_KIND, ENTITY_MODEL, ENTITY_NUMBER, KIND_VEHICLE, METAPED_ITEMS_CHUNKS, METAPED_ITEMS_COUNT, METAPED_LAYER_TYPES,
+    METAPED_LAYERS, MODEL_KEY, MODEL_NUMBER, Matrix, NO_MODEL, OutfitHandle, PED_POOL, PedRecord, Pool, SCRIPT_LOCK, SITES, Site, VEHICLE_POOL,
+    VehicleAsk, Zeroes,
 };
 use crate::native::{self, Args, CELLS, Context, Entity, Handler, NATIVES, Native};
 use crate::outfit;
@@ -813,10 +814,205 @@ pub unsafe fn script_now() -> Option<u32> {
 }
 
 /// The model key of an entity's model record.
-#[allow(dead_code)]
 pub fn model_key(entity: usize) -> Option<u64> {
     let model: usize = read(entity + ENTITY_MODEL)?;
     read::<u64>(model + MODEL_KEY).filter(|k| *k != 0)
+}
+
+// ---- vehicles ----
+
+/// Whether proxies can be asked for in this build (the request site, the
+/// lock, destroy, script ids and a sane vehicle pool).
+pub fn can_vehicles() -> bool {
+    layout::VEHICLES.iter().all(|s| site(*s)) && CAN_ID.load(Ordering::Relaxed) && VEHICLE_POOL + 8 <= SIZE.load(Ordering::Relaxed)
+}
+
+/// The vehicle type field of the model of the vehicle record `entity`, when
+/// that model is a vehicle's (`[model_info + 0x1DC]`).
+pub fn vehicle_type_of_record(entity: usize) -> Option<u32> {
+    let model: usize = read(entity + ENTITY_MODEL)?;
+    let kind: u8 = read(model + layout::MODEL_KIND_OFFSET)?;
+    if kind & layout::MODEL_KIND_MASK != layout::MODEL_KIND_VEHICLE {
+        return None;
+    }
+    read::<u32>(model + layout::VEHICLE_TYPE_OFFSET)
+}
+
+/// How vehicles of `model` move: the title's own `IS_THIS_MODEL_A_*`
+/// commands first, else the vehicle type of one of that model in the world.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn vehicle_kind_of_model(model: u64) -> Option<coop_proto::VehicleKind> {
+    use coop_proto::VehicleKind;
+    if model == 0 {
+        return None;
+    }
+    let questions = [
+        (Native::IsThisModelABoat, VehicleKind::Boat),
+        (Native::IsThisModelAHeli, VehicleKind::Air),
+        (Native::IsThisModelAPlane, VehicleKind::Air),
+        (Native::IsThisModelABike, VehicleKind::Bike),
+        (Native::IsThisModelABicycle, VehicleKind::Bike),
+        (Native::IsThisModelAQuadbike, VehicleKind::Ground),
+        (Native::IsThisModelACar, VehicleKind::Ground),
+    ];
+    for (n, kind) in questions {
+        // SAFETY: as this function's; each takes the 64-bit model key alone.
+        if unsafe { call(n, Args::new().cell(model)) }.is_some_and(|r| r[0] as u8 != 0) {
+            return Some(kind);
+        }
+    }
+    let mut found = None;
+    // SAFETY: as this function's.
+    unsafe {
+        each_vehicle(|record| {
+            if found.is_none() && model_key(record) == Some(model) {
+                found = vehicle_type_of_record(record);
+            }
+        });
+    }
+    found.and_then(VehicleKind::from_vehicle_type)
+}
+
+/// Asks the title for a vehicle of `model` at `pos` facing `heading`
+/// (radians); whether it took the request (status 5). The vehicle appears
+/// in the pool a moment later.
+///
+/// # Safety
+/// On the script thread; [`can_vehicles`]; the model is loaded.
+pub unsafe fn ask_vehicle(model: u64, pos: [f32; 3], heading: f32) -> bool {
+    if !can_vehicles() {
+        return false;
+    }
+    let mut ask: VehicleAsk = layout::vehicle_ask(model, pos, heading);
+    ask.parts = ask.parts_inline.as_ptr();
+    let callbacks = [0u8; 0x60];
+    let mut status = 0i32;
+    crash::push(super::clock_ms() as u32, crash::phase::ENGINE_CALL, SITES[Site::VehicleRequest as usize].1 as u64, model);
+    // SAFETY: the title's own request, begun as known, called as its own
+    // callers do, under the script lock; the callbacks are empty.
+    unsafe {
+        locked(|| {
+            at::<unsafe extern "system" fn(*const VehicleAsk, *const [u8; 0x60], *mut i32) -> u32>(Site::VehicleRequest)(&ask, &callbacks, &mut status)
+        });
+    }
+    status == 5
+}
+
+/// Every vehicle of the world (records), from the title's vehicle pool.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn each_vehicle(mut each: impl FnMut(usize)) {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if VEHICLE_POOL + 8 > size {
+        return;
+    }
+    let Some(pool) = read::<usize>(base + VEHICLE_POOL) else { return };
+    let Some(pool) = read::<Pool>(pool) else { return };
+    if !pool.sane_for_vehicles() || !readable(pool.slots, 4 * pool.capacity as usize) {
+        return;
+    }
+    for i in 0..pool.capacity as usize {
+        let Some(state) = read::<u32>(pool.slots + 4 * i) else { continue };
+        if !pool.in_use(state) {
+            continue;
+        }
+        let record = pool.storage + i * pool.stride as usize;
+        if read::<u8>(record + ENTITY_KIND) == Some(KIND_VEHICLE) {
+            each(record);
+        }
+    }
+}
+
+/// Live `(steering, brake)` inputs read safely from Vehicle ECS Component `0x0C`
+/// (`steering` in `[-1.0, 1.0]`, `brake` in `[0.0, 1.0]`), falling back to `(0.0, 0.0)`
+/// if any pointer or bounds check fails.
+pub fn vehicle_controls(veh_ptr: usize) -> (f32, f32) {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if veh_ptr < 0x1_0000
+        || layout::ECS_COMP_META + 8 > size
+        || layout::ECS_IDX_TABLE + 8 > size
+        || layout::ECS_ROW_WIDTH + 4 > size
+    {
+        return (0.0, 0.0);
+    }
+    let Some(entity_num) = read::<u32>(veh_ptr + ENTITY_NUMBER) else {
+        return (0.0, 0.0);
+    };
+    if entity_num & layout::ECS_VEH_ARCHETYPE_MASK != layout::ECS_VEH_ARCHETYPE {
+        return (0.0, 0.0);
+    }
+    let slot = (entity_num & layout::ECS_SLOT_MASK) as usize;
+    let Some(row_width) = read::<u32>(base + layout::ECS_ROW_WIDTH).map(|w| w as usize) else {
+        return (0.0, 0.0);
+    };
+    if !(layout::ECS_COMP_VEH_CONTROL + 1..=0x400).contains(&row_width) {
+        return (0.0, 0.0);
+    }
+    let Some(idx_table) = read::<usize>(base + layout::ECS_IDX_TABLE).filter(|p| *p >= 0x1_0000) else {
+        return (0.0, 0.0);
+    };
+    let Some(idx_off) = slot.checked_mul(row_width).and_then(|v| v.checked_add(layout::ECS_COMP_VEH_CONTROL)).and_then(|v| v.checked_mul(2)) else {
+        return (0.0, 0.0);
+    };
+    let Some(comp_idx) = read::<u16>(idx_table.wrapping_add(idx_off)).filter(|&i| i != 0xffff) else {
+        return (0.0, 0.0);
+    };
+    let Some(comp_meta) = read::<usize>(base + layout::ECS_COMP_META).filter(|p| *p >= 0x1_0000) else {
+        return (0.0, 0.0);
+    };
+    let Some(pool_base) = read::<usize>(comp_meta + 0xc0).filter(|p| *p >= 0x1_0000) else {
+        return (0.0, 0.0);
+    };
+    let Some(pool_stride) = read::<usize>(comp_meta + 0xc8).filter(|s| (0x28..=0x4000).contains(s)) else {
+        return (0.0, 0.0);
+    };
+    let comp_ptr = pool_base.wrapping_add((comp_idx as usize).wrapping_mul(pool_stride));
+    let Some(prop_count) = read::<u32>(comp_ptr + 0x1c).filter(|&n| n <= 64) else {
+        return (0.0, 0.0);
+    };
+    let Some(prop_ptr) = read::<usize>(comp_ptr + 0x20).filter(|p| *p >= 0x1_0000) else {
+        return (0.0, 0.0);
+    };
+    let mut steer = 0.0f32;
+    let mut brake = 0.0f32;
+    for i in 0..prop_count as usize {
+        let entry = prop_ptr.wrapping_add(i * 16);
+        let Some(flags) = read::<u32>(entry + 0x0c) else { break };
+        if flags != 0 {
+            continue;
+        }
+        let Some(key) = read::<u32>(entry + 0x04) else { break };
+        let Some(val) = read::<f32>(entry + 0x08) else { break };
+        if !val.is_finite() {
+            continue;
+        }
+        if key == layout::VEH_PROP_STEERING {
+            steer = val.clamp(-1.0, 1.0);
+        } else if key == layout::VEH_PROP_BRAKE {
+            brake = val.clamp(0.0, 1.0);
+        }
+    }
+    (steer, brake)
+}
+
+/// Finds the vehicle pool record backing script handle `id`.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn vehicle_record_of(id: Entity) -> Option<usize> {
+    let mut found = None;
+    // SAFETY: as this function's.
+    unsafe {
+        each_vehicle(|r| {
+            if found.is_none() && script_id(r) == Some(id) {
+                found = Some(r);
+            }
+        });
+    }
+    found
 }
 
 /// Live `(used, capacity)` of the title's vehicle pool (`VEHICLE_POOL`).
@@ -845,4 +1041,105 @@ pub unsafe fn ped_pool_fill() -> Option<(u32, u32)> {
     let ptr = read::<usize>(base + PED_POOL)?;
     let pool = read::<Pool>(ptr)?;
     pool.sane_for_peds().then_some((pool.used, pool.capacity))
+}
+
+/// Every person of the world (records), from the title's person pool (`PED_POOL`).
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn each_ped(mut each: impl FnMut(usize)) {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if PED_POOL + 8 > size {
+        return;
+    }
+    let Some(pool) = read::<usize>(base + PED_POOL) else { return };
+    let Some(pool) = read::<Pool>(pool) else { return };
+    if !pool.sane_for_peds() || !readable(pool.slots, 4 * pool.capacity as usize) {
+        return;
+    }
+    for i in 0..pool.capacity as usize {
+        let Some(state) = read::<u32>(pool.slots + 4 * i) else { continue };
+        if !pool.in_use(state) {
+            continue;
+        }
+        let record = pool.storage + i * pool.stride as usize;
+        if read::<u8>(record + ENTITY_KIND) == Some(layout::KIND_PED) {
+            each(record);
+        }
+    }
+}
+
+/// Read-only streaming range allocator fragmentation probe (build 1.0.2.1).
+///
+/// Never blocks on engine locks and guards every pointer with `readable()`.
+/// Returns `(frag_pct: 0..=100, list_ok)`, falling back safely to `(0, true)`
+/// if the globals are unreadable.
+pub fn alloc_frag_probe() -> (u8, bool) {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if layout::ALLOC_SENTINEL + 2 > size {
+        return (0, true);
+    }
+    let Some(nodes) = read::<usize>(base + layout::ALLOC_NODES).filter(|p| *p >= 0x1_0000) else {
+        return (0, true);
+    };
+    let Some(count) = read::<u32>(base + layout::ALLOC_COUNT).filter(|&c| (4..=65_536).contains(&c)) else {
+        return (0, true);
+    };
+    let Some(boundary) = read::<u16>(base + layout::ALLOC_BOUNDARY) else {
+        return (0, true);
+    };
+    let Some(head) = read::<u16>(base + layout::ALLOC_HEAD) else {
+        return (0, true);
+    };
+    let Some(sentinel) = read::<u16>(base + layout::ALLOC_SENTINEL) else {
+        return (0, true);
+    };
+    let count_usize = count as usize;
+    let boundary_usize = usize::from(boundary);
+    if boundary_usize + 2 >= count_usize || usize::from(head) >= count_usize || usize::from(sentinel) >= count_usize {
+        return (0, true);
+    }
+    let bytes_needed = count_usize.saturating_mul(layout::ALLOC_NODE_STRIDE);
+    if !readable(nodes, bytes_needed) {
+        return (0, true);
+    }
+
+    // Count occupied free-range nodes in `[boundary .. count)`.
+    let free_range_cap = count_usize.saturating_sub(boundary_usize).saturating_sub(2);
+    if free_range_cap == 0 {
+        return (0, true);
+    }
+    let mut free_range_used = 0usize;
+    for i in boundary_usize..count_usize {
+        if i == usize::from(head) || i == usize::from(sentinel) {
+            continue;
+        }
+        let node = nodes + i * layout::ALLOC_NODE_STRIDE;
+        if read::<u32>(node + 0x0c).is_some_and(|sz| sz > 0) {
+            free_range_used += 1;
+        }
+    }
+
+    // Bounded walk of the free list `head -> sentinel` to detect cycles without hanging.
+    let mut cur = head;
+    let mut list_ok = false;
+    let max_steps = count_usize.min(4096);
+    for _ in 0..=max_steps {
+        if cur == sentinel {
+            list_ok = true;
+            break;
+        }
+        if usize::from(cur) >= count_usize {
+            break;
+        }
+        let node = nodes + usize::from(cur) * layout::ALLOC_NODE_STRIDE;
+        let Some(next) = read::<u16>(node + 0x04) else { break };
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+
+    let pct = ((free_range_used * 100) / free_range_cap).min(100) as u8;
+    (pct, list_ok)
 }

@@ -1,0 +1,2006 @@
+//! Phase 2 shared vehicles, as pure logic (the title is reached through
+//! [`CarWorld`] and driven by `win/game.rs`).
+//!
+//! Every shared vehicle has one network owner (`coop-server` decides):
+//!
+//! - **Owner** (`owner_id == local_player_id`): the engine simulates it for
+//!   real; its state is published at 30 Hz. Nothing here touches it.
+//! - **Proxy** (anyone else's): an empty vehicle of that model right there is
+//!   adopted first ([`adoptable`]), else one is asked for ([`Car`]); a new one
+//!   waits frozen behind the [`CollisionGate`] until the ground under it is
+//!   loaded (3 s at most), then is put on its wheels once (wheeled kinds
+//!   only). It is then steered towards the owner's interpolated state:
+//!   - by velocity ([`steer`]): the owner's velocity plus a capped pull;
+//!     on the ground its vertical speed is its own (never pushed into the
+//!     road; a downward floor stops a spike jamming the wheels through it),
+//!     and it stands on its handbrake when the owner's stands;
+//!   - pitch and roll are left to the suspension on its wheels; only the
+//!     heading is eased ([`rotation_plan`]), unless it is airborne, a boat
+//!     or an aircraft, or off by more than [`TILT_SNAP_RAD`] (a jump, a
+//!     rollover), when the whole rotation is set;
+//!   - moving proxies keep full solid hull/body collisions for nearby players
+//!     walking up to cars or standing on boat decks/roofs; single-frame
+//!     `SET_ENTITY_NO_COLLISION_ENTITY(..., true)` is used ONLY while the local
+//!     player is actively executing the door-entry animation into a non-boat
+//!     vehicle from ground level ([`boarding`]);
+//!   - if the ground under it unloads (far from the camera) it is frozen and
+//!     glided by coordinates ([`glide_pos`]), never left to fall through;
+//!   - never frozen, warped far, or taken away while the local player sits
+//!     in it or gets into it.
+//! - **Handoff**: the local player in the driver seat of a proxy asks for
+//!   control ([`ControlAsk`]); when ownership arrives the same vehicle simply
+//!   stops being steered (unfrozen) and is published: never recreated.
+//!
+//! Adapted from earlier GPL-3.0-or-later co-op implementations (the capped
+//! glide, ground handling and collision gate of their vehicle steering) and
+//! `sixm` (GPL-3.0-or-later): the stop for someone ahead and the
+//! suspension-friendly rotation rule.
+
+use coop_proto::VehicleKind;
+
+use crate::native::Entity;
+use crate::walk::{Vec3, far};
+
+/// How long a model may take to load, and a vehicle to appear (ms).
+pub const MODEL_WAIT_MS: f64 = 15_000.0;
+pub const CAR_WAIT_MS: f64 = 8_000.0;
+/// How long after a failure the next try is (ms).
+pub const RETRY_MS: f64 = 5_000.0;
+/// A proxy is realized only this near the local player (m): the title does
+/// not stream a vehicle in much farther.
+pub const SPAWN_RANGE_M: f32 = 110.0;
+/// A proxy farther than this from the local player is taken away again (m).
+pub const DESPAWN_RANGE_M: f32 = 170.0;
+/// The new vehicle is looked for this near where it was asked for (m).
+pub const FIND_WITHIN_M: f32 = 25.0;
+/// An empty vehicle of the model this near is adopted instead of a new one (m).
+pub const ADOPT_WITHIN_M: f32 = 12.0;
+pub const ADOPT_WITHIN_WIDE_M: f32 = 24.0;
+/// Static collision wait before a new proxy is unfrozen anyway (ms).
+pub const COLLISION_TIMEOUT_MS: f64 = 3_000.0;
+/// Glide share per tick while frozen for collision, and the gap snapped instead (m).
+pub const GLIDE_INTERP_ALPHA: f32 = 0.35;
+pub const GLIDE_SNAP_M: f32 = 15.0;
+/// Default tick step (seconds, 60 Hz) used by fixed-tick callers.
+pub const DEFAULT_DT_S: f32 = 1.0 / 60.0;
+/// Base pull towards the owner's position (m/s per metre off) inside normal tracking (`0..4 m`).
+pub const CAR_PULL: f32 = 2.0;
+/// Upper positional velocity gain (1/s, ~0.35 s convergence) in the progressive elastic catch-up band.
+pub const CAR_ELASTIC_PULL_MAX: f32 = 3.25;
+/// Outer edge of normal tracking (m); beyond this (`4..55 m`) progressive elastic catch-up ramps in.
+pub const ELASTIC_TRACK_M: f32 = 4.0;
+/// Distance span (m) over which elastic catch-up ramps smoothly to its full gain and speed ceiling.
+pub const ELASTIC_SPAN_M: f32 = 14.0;
+/// Horizontal error below this (m) applies zero position pull so micro-jitter never oscillates.
+pub const CAR_POS_DEADBAND_M: f32 = 0.25;
+/// Planar error window (m) where grounded moving wheeled proxies roll organically with gentle velocity blend.
+pub const WHEELED_ORGANIC_ERR_M: f32 = 0.30;
+/// Planar error threshold (m) where full horizontal spring and damping authority is reached (`0.30..1.50 m` ramp).
+pub const WHEELED_AUTHORITY_ERR_M: f32 = 1.50;
+/// Gentle continuous-time horizontal velocity blend rate (1/s) inside [`WHEELED_ORGANIC_ERR_M`].
+pub const WHEELED_ORGANIC_VEL_RATE: f32 = 7.5;
+/// Exponential smoothing share for horizontal velocity transitions at 60 Hz (`0..=1`).
+pub const VEL_DAMP_ALPHA: f32 = 0.38;
+/// Continuous-time rate (1/s) corresponding to [`VEL_DAMP_ALPHA`] at 60 Hz (`1 - exp(-k/60) ≈ 0.38`).
+pub const VEL_DAMP_RATE: f32 = 28.7;
+/// Base catch-up delta speed ceiling inside normal tracking (`0..4 m`, m/s): no slingshot.
+pub const CAR_CATCH_UP_MS: f32 = 16.0;
+/// Progressive elastic catch-up delta speed ceiling across `4..55 m` (m/s).
+pub const CAR_ELASTIC_CATCH_UP_MS: f32 = 28.0;
+/// Vertical height window (m) where live grounded suspension velocity is preserved 100% untouched.
+pub const SUSPENSION_FREE_DZ_M: f32 = 0.45;
+/// Vertical height window (m) over which gentle vertical correction blends in (`0.45..1.50 m`).
+pub const SUSPENSION_BLEND_DZ_M: f32 = 1.50;
+/// Vertical target speed ceiling (m/s) for pure grounded suspension Z preservation.
+pub const SUSPENSION_FREE_VZ_MS: f32 = 1.8;
+/// Vertical height window (m) where boat hull wave buoyancy (`cur_vel[2]`) bobs freely untouched.
+pub const BOAT_WAVE_FREE_DZ_M: f32 = 0.85;
+/// Vertical height window (m) over which gentle boat vertical pull blends in (`0.85..2.20 m`).
+pub const BOAT_WAVE_BLEND_DZ_M: f32 = 2.20;
+/// Vertical target speed ceiling (m/s) for pure boat wave buoyancy Z preservation.
+pub const BOAT_WAVE_FREE_VZ_MS: f32 = 2.2;
+pub const BOAT_WAVE_VZ_MIN: f32 = -4.5;
+pub const BOAT_WAVE_VZ_MAX: f32 = 6.0;
+/// Maximum distance (m) and planar speed (m/s) for adopting an ambient NPC-driven street
+/// vehicle (parked or moving city traffic up to ~54 km/h) for ground vehicles and bikes.
+pub const ADOPT_NPC_WITHIN_M: f32 = 8.0;
+pub const ADOPT_NPC_MAX_SPEED_MS: f32 = 15.0;
+/// Maximum distance (m) within which an unbound vehicle the local player enters or sits in binds in place.
+pub const LOCAL_BIND_WITHIN_M: f32 = 8.0;
+/// Heuristic height tolerance (m) treating a level wheeled proxy as grounded over curbs/bumps.
+pub const GROUNDED_DZ_MAX_M: f32 = 0.85;
+/// Heuristic pitch/roll ceiling (radians, 16 degrees) for grounded wheel contact over bumps.
+pub const GROUNDED_TILT_MAX_RAD: f32 = 16.0 * std::f32::consts::PI / 180.0;
+/// On the ground and within this of the owner's height (m) vertical correction stays bounded.
+pub const CAR_GROUND_DZ_M: f32 = 4.5;
+/// Downward vertical speed floor on wheels (m/s), when the owner is not clearly lower.
+pub const GROUND_VZ_MIN: f32 = -2.0;
+pub const GROUND_VZ_DZ_FLOOR: f32 = -0.5;
+/// Vertical pull share and bound off the ground, and for boats and aircraft.
+pub const CAR_PULL_Z: f32 = 0.5;
+pub const CAR_VZ_MAX: f32 = 12.0;
+pub const BOAT_PULL_Z: f32 = 0.5;
+pub const AIR_PULL_Z: f32 = 1.0;
+pub const AIR_VZ_MAX: f32 = 25.0;
+/// Below this owner speed (m/s) and within [`PARKED_GAP_M`], a wheeled proxy stands on its handbrake.
+pub const PARKED_SPEED_MS: f32 = 0.35;
+pub const PARKED_GAP_M: f32 = 0.75;
+/// Pitch or roll off by more than this (18 degrees): airborne or rollover snaps full 3D rotation.
+pub const TILT_SNAP_RAD: f32 = 18.0 * std::f32::consts::PI / 180.0;
+/// The heading is eased this share of the way each 60 Hz tick, when off by more than [`YAW_DEADBAND_RAD`].
+pub const YAW_EASE: f32 = 0.22;
+/// Rolling grounded heading deadband (4.5 degrees) letting front wheels & tires turn the chassis naturally.
+pub const YAW_DEADBAND_RAD: f32 = 4.5 * std::f32::consts::PI / 180.0;
+/// Tighter heading deadband (1.2 degrees) while actively drifting so slip angle stays visibly held.
+pub const DRIFT_YAW_DEADBAND_RAD: f32 = 1.2 * std::f32::consts::PI / 180.0;
+/// Exponential yaw blend rates (1/s) for normal tracking and active powerslides/drifts.
+pub const YAW_BLEND_RATE_BASE: f32 = 4.5;
+pub const YAW_BLEND_RATE_FAST: f32 = 11.5;
+pub const YAW_BLEND_RATE_DRIFT: f32 = 13.5;
+/// Fast low-pass smoothing rate (1/s) for front-wheel `SET_VEHICLE_STEER_BIAS`.
+pub const STEER_SMOOTH_RATE: f32 = 18.0;
+/// Minimum horizontal speed (m/s) to evaluate tire slip angle.
+pub const SLIP_MIN_SPEED_MS: f32 = 2.0;
+/// Minimum horizontal speed (m/s) and slip angle bounds (radians) defining an active forward drift.
+pub const DRIFT_MIN_SPEED_MS: f32 = 4.5;
+pub const DRIFT_SLIP_MIN_RAD: f32 = 8.0 * std::f32::consts::PI / 180.0;
+pub const DRIFT_SLIP_FULL_RAD: f32 = 22.0 * std::f32::consts::PI / 180.0;
+pub const DRIFT_SLIP_MAX_RAD: f32 = 125.0 * std::f32::consts::PI / 180.0;
+/// Boats and aircraft ease their whole rotation by these shares.
+pub const BOAT_EASE: f32 = 0.20;
+pub const AIR_EASE: f32 = 0.30;
+/// Stationary/slow warp threshold (m), high-speed warp ceiling (m), and passenger ceiling (m).
+pub const CAR_WARP_M: f32 = 24.0;
+pub const CAR_WARP_HIGH_SPEED_M: f32 = 55.0;
+pub const CAR_WARP_FULL_SPEED_MS: f32 = 25.0;
+pub const PASSENGER_WARP_M: f32 = 60.0;
+/// Continuous divergence duration (ms, `>= 380 ms`) required before executing a hard warp.
+pub const WARP_HYSTERESIS_MS: f64 = 400.0;
+/// Instantaneous cross-map teleport threshold (m) bypassing hysteresis.
+pub const WARP_INSTANT_M: f32 = 85.0;
+/// Vertical gap (m) below which wheeled proxies compare horizontal XY distance
+/// only for warp decisions, so road slopes/hills never cause false snap warps.
+pub const WHEELED_WARP_DZ_M: f32 = 12.0;
+/// Someone on foot within this of a proxy's lane stops it (m), within this height (m).
+pub const LANE_HALF_M: f32 = 2.0;
+pub const LANE_DZ_M: f32 = 3.0;
+/// The lane starts past the bonnet (m) and reaches `speed * LOOKAHEAD_S`, clamped (m).
+pub const BONNET_M: f32 = 3.5;
+pub const LOOKAHEAD_S: f32 = 0.8;
+pub const LOOKAHEAD_MIN_M: f32 = 2.0;
+pub const LOOKAHEAD_MAX_M: f32 = 12.0;
+/// Vertical offset above vehicle origin (m) considered standing on deck or roof:
+/// collision with the vehicle is NEVER disabled above this height.
+pub const DECK_HEIGHT_OFFSET_M: f32 = 0.35;
+/// A vehicle the local player stands this near is never taken out of the world (m).
+pub const PRESERVE_NEAR_M: f32 = 6.0;
+/// Control is asked for again this often while the local player drives a proxy (ms).
+pub const CONTROL_RETRY_MS: f64 = 500.0;
+/// A registration is sent again after this long without an answer (ms).
+pub const REGISTER_RETRY_MS: f64 = 3_000.0;
+/// How often a stand-in's seat is checked (ms).
+pub const SEAT_CHECK_MS: f64 = 200.0;
+/// A stand-in farther than this from its vehicle is moved beside it before seating (m).
+pub const SEAT_TELEPORT_M: f32 = 5.0;
+
+/// Boats and aircraft lag farther behind a report at speed.
+pub fn wide(kind: VehicleKind) -> bool {
+    matches!(kind, VehicleKind::Boat | VehicleKind::Air)
+}
+
+pub fn adopt_within(kind: VehicleKind) -> f32 {
+    if wide(kind) { ADOPT_WITHIN_WIDE_M } else { ADOPT_WITHIN_M }
+}
+
+/// An ejected ambient driver is placed this far beside the driver door (m).
+pub const NPC_EJECT_BESIDE_M: f32 = 2.2;
+
+/// The spot `beside_m` out from the driver door (the left side) of a vehicle at `at`
+/// with yaw `yaw` (radians; forward is `(-sin, cos)`), a little above its origin.
+pub fn driver_door_point(at: Vec3, yaw: f32, beside_m: f32) -> Vec3 {
+    [at[0] - beside_m * yaw.cos(), at[1] - beside_m * yaw.sin(), at[2] + 0.5]
+}
+
+/// How far from the owner's report an NPC-driven vehicle is still the same one (m):
+/// [`ADOPT_NPC_WITHIN_M`] on the road, the wider [`ADOPT_WITHIN_M`] for boats and aircraft.
+pub fn adopt_npc_within(kind: VehicleKind) -> f32 {
+    if wide(kind) { ADOPT_WITHIN_M } else { ADOPT_NPC_WITHIN_M.min(adopt_within(kind)) }
+}
+
+/// Owner or proxy, from the registry's word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Owner,
+    Proxy,
+}
+
+pub fn role(owner_id: u8, local_id: u8) -> Role {
+    if owner_id != 0 && owner_id == local_id { Role::Owner } else { Role::Proxy }
+}
+
+/// What steering asks of a proxy this tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Steer {
+    pub velocity: Vec3,
+    /// Stand on the handbrake (the owner's stands).
+    pub handbrake: bool,
+}
+
+/// Quantizes steering angle (`-1.0..=1.0`, positive = left) to wire `i8`.
+pub fn quantize_steer(steer: f32) -> i8 {
+    if !steer.is_finite() {
+        return 0;
+    }
+    (steer.clamp(-1.0, 1.0) * 127.0).round() as i8
+}
+
+/// Dequantizes wire `steer_i8` back to `[-1.0, 1.0]` for `SET_VEHICLE_STEER_BIAS`.
+pub fn dequantize_steer(steer_i8: i8) -> f32 {
+    (f32::from(steer_i8) / 127.0).clamp(-1.0, 1.0)
+}
+
+/// Quantizes angular yaw rate (rad/s) to wire `i16` milliradians/s.
+pub fn quantize_yaw_rate(rad_s: f32) -> i16 {
+    if !rad_s.is_finite() {
+        return 0;
+    }
+    (rad_s * 1000.0).round().clamp(-32_000.0, 32_000.0) as i16
+}
+
+/// Smooth progressive positional velocity gain (`1/s`) and catch-up delta speed
+/// ceiling (`m/s`) for horizontal tracking error `gap` (m):
+/// - `0 .. CAR_POS_DEADBAND_M`: zero pull (suppresses micro-jitter oscillation),
+/// - `CAR_POS_DEADBAND_M .. ELASTIC_TRACK_M` (`0.25..4 m`): normal tracking,
+/// - `ELASTIC_TRACK_M .. 55 m` (`4..55 m`): smoothstep elastic catch-up ramping
+///   gain (`2.0 -> 2.85 /s`, ~0.35-0.55 s glide) and delta cap (`16 -> 28 m/s`).
+pub fn elastic_pull_and_cap(gap: f32) -> (f32, f32) {
+    if !gap.is_finite() || gap <= CAR_POS_DEADBAND_M {
+        return (0.0, CAR_CATCH_UP_MS);
+    }
+    let eff = gap - CAR_POS_DEADBAND_M;
+    if gap <= ELASTIC_TRACK_M {
+        let n = (eff / (ELASTIC_TRACK_M - CAR_POS_DEADBAND_M)).clamp(0.0, 1.0);
+        let raw_gain = 1.60 + (CAR_PULL - 1.60) * n;
+        ((eff / gap) * raw_gain, CAR_CATCH_UP_MS)
+    } else {
+        let t = ((gap - ELASTIC_TRACK_M) / ELASTIC_SPAN_M).clamp(0.0, 1.0);
+        let u = t * t * (3.0 - 2.0 * t);
+        let raw_gain = CAR_PULL + (CAR_ELASTIC_PULL_MAX - CAR_PULL) * u;
+        let cap = CAR_CATCH_UP_MS + (CAR_ELASTIC_CATCH_UP_MS - CAR_CATCH_UP_MS) * u;
+        ((eff / gap) * raw_gain, cap)
+    }
+}
+
+/// Whether a wheeled vehicle (`Ground` / `Bike`: cars, quads, motorcycles,
+/// bicycles) should be treated as grounded so suspension and body roll work freely.
+///
+/// Remains `true` even if a single wheel briefly unloads over a curb or during
+/// hard cornering lean, provided height difference (`< 0.85 m`), target pitch/roll
+/// (`< 16 deg`), and vertical speed are consistent with ground contact.
+pub fn is_wheeled_grounded(
+    kind: VehicleKind,
+    all_wheels_down: bool,
+    here_z: f32,
+    want_z: f32,
+    want_rot: Vec3,
+    want_vz: f32,
+) -> bool {
+    if !kind.on_wheels() {
+        return false;
+    }
+    if all_wheels_down {
+        return true;
+    }
+    let dz = (want_z - here_z).abs();
+    let level = want_rot[0].is_finite()
+        && want_rot[1].is_finite()
+        && want_rot[0].abs() < GROUNDED_TILT_MAX_RAD
+        && want_rot[1].abs() < GROUNDED_TILT_MAX_RAD;
+    dz < GROUNDED_DZ_MAX_M && level && want_vz.is_finite() && want_vz.abs() < 2.5
+}
+
+/// The velocity that takes a proxy at `here` (moving at `current`) to
+/// `want_pos` while it moves as `want_vel` says, by the rules of `kind`
+/// (assuming a 60 Hz default tick; use [`steer_with_dt`] for exact frame `dt_s`).
+pub fn steer(kind: VehicleKind, want_pos: Vec3, want_vel: Vec3, here: Vec3, current: Vec3, on_ground: bool) -> Steer {
+    steer_with_dt(kind, want_pos, want_vel, here, current, on_ground, DEFAULT_DT_S)
+}
+
+/// Frame-rate-independent velocity steering with physics-first micro-dynamics:
+/// - Grounded moving wheeled vehicles (`target_speed > 1.0 m/s`) roll organically
+///   with gentle velocity blending inside `0.30 m` planar error, smoothly ramping
+///   to full spring and velocity authority across `0.30..1.50 m` and progressive
+///   elastic catch-up across `4..55 m`.
+/// - Grounded wheeled vehicles preserve live suspension Z velocity inside `0.45 m`
+///   (`0.45..1.50 m` blend), and boats preserve live wave buoyancy Z velocity
+///   inside `0.85 m` (`0.85..2.20 m` blend).
+pub fn steer_with_dt(
+    kind: VehicleKind,
+    want_pos: Vec3,
+    want_vel: Vec3,
+    here: Vec3,
+    current: Vec3,
+    on_ground: bool,
+    dt_s: f32,
+) -> Steer {
+    let dz = want_pos[2] - here[2];
+    let ex = want_pos[0] - here[0];
+    let ey = want_pos[1] - here[1];
+    let gap = ex.hypot(ey);
+    let dt = if dt_s.is_finite() { dt_s.clamp(0.001, 0.15) } else { DEFAULT_DT_S };
+    let damp_alpha = if (dt - DEFAULT_DT_S).abs() < 1e-6 {
+        VEL_DAMP_ALPHA
+    } else {
+        (1.0 - (-VEL_DAMP_RATE * dt).exp()).clamp(0.05, 1.0)
+    };
+    let flat = |vx: f32, vy: f32, organic_wheeled: bool| {
+        let want_speed = vx.hypot(vy);
+        let (pull_raw, delta_cap) = elastic_pull_and_cap(gap);
+        let (pull_scale, alpha_xy) = if organic_wheeled && want_speed > 1.0 {
+            let t_auth = ((gap - WHEELED_ORGANIC_ERR_M) / (WHEELED_AUTHORITY_ERR_M - WHEELED_ORGANIC_ERR_M)).clamp(0.0, 1.0);
+            let authority = t_auth * t_auth * (3.0 - 2.0 * t_auth);
+            let organic_alpha = (1.0 - (-WHEELED_ORGANIC_VEL_RATE * dt).exp()).clamp(0.02, 1.0);
+            (pull_raw * authority, organic_alpha + (damp_alpha - organic_alpha) * authority)
+        } else if !kind.on_wheels() && want_speed > 1.0 {
+            let t_auth = ((gap - WHEELED_ORGANIC_ERR_M) / (WHEELED_AUTHORITY_ERR_M - WHEELED_ORGANIC_ERR_M)).clamp(0.0, 1.0);
+            let authority = t_auth * t_auth * (3.0 - 2.0 * t_auth);
+            let fluid_alpha = (1.0 - (-10.5 * dt).exp()).clamp(0.03, 1.0);
+            (pull_raw * (0.25 + 0.75 * authority), fluid_alpha + (damp_alpha - fluid_alpha) * authority)
+        } else {
+            (pull_raw, damp_alpha)
+        };
+        let mut dvx = ex * pull_scale;
+        let mut dvy = ey * pull_scale;
+        let dspeed = dvx.hypot(dvy);
+        if dspeed > delta_cap && dspeed > 1e-6 {
+            let scale = delta_cap / dspeed;
+            dvx *= scale;
+            dvy *= scale;
+        }
+        let mut tx = vx + dvx;
+        let mut ty = vy + dvy;
+        // Prevent slamming into reverse gear if a fast-moving proxy momentarily
+        // overshot ahead of the target trajectory: ease off throttle smoothly instead.
+        if want_speed > 2.5 && gap < 25.0 {
+            let (ux, uy) = (vx / want_speed, vy / want_speed);
+            let fwd_proj = tx * ux + ty * uy;
+            let min_fwd = 0.20 * want_speed;
+            if fwd_proj < min_fwd {
+                tx += (min_fwd - fwd_proj) * ux;
+                ty += (min_fwd - fwd_proj) * uy;
+            }
+        }
+        let total_cap = want_speed + delta_cap;
+        let speed = tx.hypot(ty);
+        if speed > total_cap && speed > 1e-6 {
+            tx *= total_cap / speed;
+            ty *= total_cap / speed;
+        }
+        if current[0].is_finite() && current[1].is_finite() {
+            (current[0] + (tx - current[0]) * alpha_xy, current[1] + (ty - current[1]) * alpha_xy)
+        } else {
+            (tx, ty)
+        }
+    };
+    match kind {
+        VehicleKind::Ground | VehicleKind::Bike => {
+            let own_vz = if current[2].is_finite() { current[2] } else { 0.0 };
+            if want_vel[0].hypot(want_vel[1]) < PARKED_SPEED_MS && gap < PARKED_GAP_M && dz.abs() < SUSPENSION_BLEND_DZ_M {
+                return Steer { velocity: [0.0, 0.0, own_vz.max(GROUND_VZ_MIN)], handbrake: true };
+            }
+            let (x, y) = flat(want_vel[0], want_vel[1], on_ground);
+            let z = if on_ground && dz.abs() < CAR_GROUND_DZ_M {
+                let live_vz = if dz >= GROUND_VZ_DZ_FLOOR { own_vz.max(GROUND_VZ_MIN) } else { own_vz };
+                if dz.abs() < SUSPENSION_FREE_DZ_M && want_vel[2].abs() < SUSPENSION_FREE_VZ_MS {
+                    // Pure suspension & gravity freedom over bumps, curbs, and road camber.
+                    live_vz
+                } else {
+                    // Gentle progressive vertical blend across 0.45..1.50 m (or steep hill climb/descent).
+                    let t_dz = ((dz.abs() - SUSPENSION_FREE_DZ_M) / (SUSPENSION_BLEND_DZ_M - SUSPENSION_FREE_DZ_M)).clamp(0.0, 1.0);
+                    let w_dz = t_dz * t_dz * (3.0 - 2.0 * t_dz);
+                    let t_vz = ((want_vel[2].abs() - SUSPENSION_FREE_VZ_MS) / 2.2).clamp(0.0, 1.0);
+                    let w = w_dz.max(t_vz * 0.55);
+                    let mut pull_vz = (want_vel[2] + dz * CAR_PULL * CAR_PULL_Z).clamp(-CAR_VZ_MAX, CAR_VZ_MAX);
+                    if dz >= GROUND_VZ_DZ_FLOOR {
+                        pull_vz = pull_vz.max(GROUND_VZ_MIN);
+                    }
+                    live_vz + (pull_vz - live_vz) * w
+                }
+            } else {
+                (want_vel[2] + dz * CAR_PULL * CAR_PULL_Z).clamp(-CAR_VZ_MAX, CAR_VZ_MAX)
+            };
+            Steer { velocity: [x, y, z], handbrake: false }
+        }
+        VehicleKind::Boat => {
+            let (x, y) = flat(want_vel[0], want_vel[1], false);
+            let pull_vz = (want_vel[2] + dz * CAR_PULL * BOAT_PULL_Z).clamp(-CAR_VZ_MAX, CAR_VZ_MAX);
+            let z = if current[2].is_finite() {
+                let live_vz = current[2].clamp(BOAT_WAVE_VZ_MIN, BOAT_WAVE_VZ_MAX);
+                if dz.abs() < BOAT_WAVE_FREE_DZ_M && want_vel[2].abs() < BOAT_WAVE_FREE_VZ_MS {
+                    // Preserve natural wave buoyancy bobbing inside 0.85 m.
+                    live_vz
+                } else if dz.abs() < BOAT_WAVE_BLEND_DZ_M {
+                    let t_dz = ((dz.abs() - BOAT_WAVE_FREE_DZ_M) / (BOAT_WAVE_BLEND_DZ_M - BOAT_WAVE_FREE_DZ_M)).clamp(0.0, 1.0);
+                    let w_dz = t_dz * t_dz * (3.0 - 2.0 * t_dz);
+                    let t_vz = ((want_vel[2].abs() - BOAT_WAVE_FREE_VZ_MS) / 3.0).clamp(0.0, 1.0);
+                    let w = w_dz.max(t_vz * 0.60);
+                    live_vz + (pull_vz - live_vz) * w
+                } else {
+                    pull_vz
+                }
+            } else {
+                pull_vz
+            };
+            Steer { velocity: [x, y, z], handbrake: false }
+        }
+        VehicleKind::Air => {
+            let (x, y) = flat(want_vel[0], want_vel[1], false);
+            let pull_vz = (want_vel[2] + dz * CAR_PULL * AIR_PULL_Z).clamp(-AIR_VZ_MAX, AIR_VZ_MAX);
+            let z = if current[2].is_finite() && dz.abs() < 1.5 && want_vel[0].hypot(want_vel[1]) > 1.0 {
+                let w = ((dz.abs() - 0.30) / 1.20).clamp(0.0, 1.0);
+                let alpha_z = damp_alpha + (1.0 - damp_alpha) * w;
+                current[2] + (pull_vz - current[2]) * alpha_z
+            } else {
+                pull_vz
+            };
+            Steer { velocity: [x, y, z], handbrake: false }
+        }
+    }
+}
+
+/// The signed shortest turn from `a` to `b` (radians, `-pi..pi`).
+pub fn turn(a: f32, b: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (b - a + 3.0 * PI).rem_euclid(TAU) - PI
+}
+
+/// Signed horizontal slip angle (radians, `-pi..pi`) between `vel` and chassis
+/// `heading` (`0` = North `+Y`, counter-clockwise).
+///
+/// Positive when the chassis nose points left (CCW) of the velocity vector
+/// (rear tail sliding right); returns `0.0` below [`SLIP_MIN_SPEED_MS`].
+pub fn slip_angle(vel: Vec3, heading: f32) -> f32 {
+    if !vel[0].is_finite() || !vel[1].is_finite() || !heading.is_finite() {
+        return 0.0;
+    }
+    let speed = vel[0].hypot(vel[1]);
+    if speed < SLIP_MIN_SPEED_MS {
+        return 0.0;
+    }
+    let (sh, ch) = heading.sin_cos();
+    let v_right = vel[0] * ch + vel[1] * sh;
+    let v_fwd = -vel[0] * sh + vel[1] * ch;
+    v_right.atan2(v_fwd)
+}
+
+/// Continuous drift intensity (`0.0..=1.0`) from slip angle and angular yaw rate.
+/// Excludes straight reverse driving (`|slip| >= DRIFT_SLIP_MAX_RAD`).
+pub fn drift_factor(vel: Vec3, heading: f32, yaw_rate_rad_s: f32) -> f32 {
+    let speed = vel[0].hypot(vel[1]);
+    if !speed.is_finite() || speed < DRIFT_MIN_SPEED_MS {
+        return 0.0;
+    }
+    let abs_slip = slip_angle(vel, heading).abs();
+    let by_slip = if abs_slip < DRIFT_SLIP_MAX_RAD {
+        ((abs_slip - DRIFT_SLIP_MIN_RAD) / (DRIFT_SLIP_FULL_RAD - DRIFT_SLIP_MIN_RAD)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let by_yaw = if yaw_rate_rad_s.is_finite() && abs_slip < DRIFT_SLIP_MAX_RAD {
+        ((yaw_rate_rad_s.abs() - 0.55) / 0.85).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    by_slip.max(by_yaw * 0.75)
+}
+
+/// Computes low-pass smoothed front-wheel steering bias (`[-1.0, 1.0]`, positive = left)
+/// for `SET_VEHICLE_STEER_BIAS`, combining the owner's `steer_i8` with drift
+/// counter-steer and gentle cross-track lane feedback so wheels turn fluidly
+/// and steer the chassis naturally inside the heading deadband.
+#[allow(clippy::too_many_arguments)]
+pub fn smooth_steer_bias(
+    prev_bias: f32,
+    steer_i8: i8,
+    here: Vec3,
+    cur_heading: f32,
+    want_pos: Vec3,
+    want_vel: Vec3,
+    want_heading: f32,
+    yaw_rate_rad_s: f32,
+    dt_s: f32,
+) -> f32 {
+    let owner_steer = dequantize_steer(steer_i8);
+    let speed = want_vel[0].hypot(want_vel[1]);
+    let slip = slip_angle(want_vel, want_heading);
+    let drift = drift_factor(want_vel, want_heading, yaw_rate_rad_s);
+
+    let mut target = owner_steer;
+    if drift > 0.0 && slip.abs() < DRIFT_SLIP_MAX_RAD {
+        // Positive slip = nose left of travel (tail sliding right) -> counter-steer right (negative).
+        let counter = (-slip * 0.90).clamp(-1.0, 1.0);
+        if owner_steer.abs() < 0.08 {
+            target = counter * (0.85 * drift);
+        } else if owner_steer.signum() == counter.signum() && owner_steer.abs() >= counter.abs() {
+            target = owner_steer;
+        } else {
+            let blend = 0.40 * drift;
+            target = owner_steer * (1.0 - blend) + counter * blend;
+        }
+    } else if owner_steer.abs() < 0.05 && speed > 2.0 && yaw_rate_rad_s.is_finite() {
+        target = (yaw_rate_rad_s * 0.22).clamp(-0.60, 0.60);
+    }
+
+    // Gentle cross-track & small-angle heading steering when rolling forward so the
+    // tire solver naturally guides the chassis within the 4.5-degree yaw deadband.
+    if speed > 1.5 && cur_heading.is_finite() && here.iter().all(|c| c.is_finite()) && want_pos.iter().all(|c| c.is_finite()) {
+        let (sh, ch) = cur_heading.sin_cos();
+        let v_fwd = -want_vel[0] * sh + want_vel[1] * ch;
+        if v_fwd > 1.0 {
+            let err_right = (want_pos[0] - here[0]) * ch + (want_pos[1] - here[1]) * sh;
+            let dh = turn(cur_heading, want_heading);
+            let feedback = (-err_right * 0.08 + dh * (1.0 - drift) * 0.35).clamp(-0.28, 0.28);
+            target = (target + feedback).clamp(-1.0, 1.0);
+        }
+    }
+
+    let dt = if dt_s.is_finite() { dt_s.clamp(0.001, 0.15) } else { DEFAULT_DT_S };
+    let alpha = (1.0 - (-STEER_SMOOTH_RATE * dt).exp()).clamp(0.05, 1.0);
+    let base = if prev_bias.is_finite() { prev_bias } else { target };
+    (base + (target.clamp(-1.0, 1.0) - base) * alpha).clamp(-1.0, 1.0)
+}
+
+/// What to set of a proxy's rotation this tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RotationPlan {
+    /// Leave it (on its wheels and already facing the right way).
+    Nothing,
+    /// `SET_ENTITY_HEADING` only (radians `0..2pi`): pitch and roll stay the suspension's.
+    Heading(f32),
+    /// `SET_ENTITY_ROTATION` (pitch, roll, heading).
+    Full(Vec3),
+}
+
+/// The suspension-friendly rotation rule: on its wheels and roughly level
+/// with the owner's, only the heading is eased (outside [`YAW_DEADBAND_RAD`]);
+/// airborne, a boat, an aircraft, or a pitch or roll off by more than
+/// [`TILT_SNAP_RAD`] (a jump, a rollover): the whole rotation.
+pub fn rotation_plan(kind: VehicleKind, airborne: bool, current: Vec3, want: Vec3) -> RotationPlan {
+    if !current.iter().all(|c| c.is_finite()) {
+        return RotationPlan::Full(want);
+    }
+    let (dp, dr, dh) = (turn(current[0], want[0]), turn(current[1], want[1]), turn(current[2], want[2]));
+    match kind {
+        VehicleKind::Boat | VehicleKind::Air => {
+            let ease = if kind == VehicleKind::Boat { BOAT_EASE } else { AIR_EASE };
+            let h = (current[2] + dh * ease).rem_euclid(std::f32::consts::TAU);
+            RotationPlan::Full([current[0] + dp * ease, current[1] + dr * ease, h])
+        }
+        VehicleKind::Ground | VehicleKind::Bike => {
+            if airborne || dp.abs() > TILT_SNAP_RAD || dr.abs() > TILT_SNAP_RAD {
+                RotationPlan::Full(want)
+            } else if dh.abs() > YAW_DEADBAND_RAD {
+                RotationPlan::Heading((current[2] + dh * YAW_EASE).rem_euclid(std::f32::consts::TAU))
+            } else {
+                RotationPlan::Nothing
+            }
+        }
+    }
+}
+
+/// Frame-rate-independent, drift-aware rotation rule for grounded wheeled vehicles:
+/// - Leaves `pitch` and `roll` 100% free to suspension physics unless airborne or
+///   tilted past [`TILT_SNAP_RAD`] (`18 deg`).
+/// - Skips `SET_ENTITY_HEADING` completely inside the `4.5 deg` rolling deadband so
+///   tires and steering turn the chassis and lean the suspension naturally.
+/// - Beyond the deadband (or during active drifts, where deadband tightens to `1.2 deg`),
+///   blends heading smoothly via `1.0 - (-k * dt_s).exp()` so yaw never steps in ticks.
+pub fn rotation_plan_with_dynamics(
+    kind: VehicleKind,
+    airborne: bool,
+    current: Vec3,
+    want: Vec3,
+    want_vel: Vec3,
+    yaw_rate_rad_s: f32,
+    dt_s: f32,
+) -> RotationPlan {
+    if !current.iter().all(|c| c.is_finite()) {
+        return RotationPlan::Full(want);
+    }
+    let dt = if dt_s.is_finite() { dt_s.clamp(0.001, 0.15) } else { DEFAULT_DT_S };
+    let (dp, dr, dh) = (turn(current[0], want[0]), turn(current[1], want[1]), turn(current[2], want[2]));
+    match kind {
+        VehicleKind::Boat | VehicleKind::Air => {
+            let rate = if kind == VehicleKind::Boat { 13.4 } else { 21.4 };
+            let ease = (1.0 - (-rate * dt).exp()).clamp(0.02, 1.0);
+            let h = (current[2] + dh * ease).rem_euclid(std::f32::consts::TAU);
+            RotationPlan::Full([current[0] + dp * ease, current[1] + dr * ease, h])
+        }
+        VehicleKind::Ground | VehicleKind::Bike => {
+            if airborne || dp.abs() > TILT_SNAP_RAD || dr.abs() > TILT_SNAP_RAD {
+                return RotationPlan::Full(want);
+            }
+            let drift = drift_factor(want_vel, want[2], yaw_rate_rad_s);
+            let deadband = YAW_DEADBAND_RAD + (DRIFT_YAW_DEADBAND_RAD - YAW_DEADBAND_RAD) * drift;
+            if dh.abs() <= deadband {
+                return RotationPlan::Nothing;
+            }
+            let excess = ((dh.abs() - deadband) / (15.0 * std::f32::consts::PI / 180.0)).clamp(0.0, 1.0);
+            let k_track = YAW_BLEND_RATE_BASE + (YAW_BLEND_RATE_FAST - YAW_BLEND_RATE_BASE) * excess;
+            let k = k_track + (YAW_BLEND_RATE_DRIFT - k_track).max(0.0) * drift;
+            let alpha = (1.0 - (-k * dt).exp()).clamp(0.0, 1.0);
+            // Soft deadband-edge ramp eliminates any step when crossing 4.5 degrees,
+            // while active drifts and large errors blend full `dh * alpha`.
+            let dh_eff = dh - dh.signum() * deadband * (1.0 - drift) * (1.0 - excess);
+            let h = (current[2] + dh_eff * alpha).rem_euclid(std::f32::consts::TAU);
+            RotationPlan::Heading(h)
+        }
+    }
+}
+
+/// Smooth coordinate glide from `here` towards `want` while frozen for collision streaming.
+pub fn glide_pos(here: Vec3, want: Vec3) -> Vec3 {
+    if !here.iter().all(|c| c.is_finite()) || far(here, want) > GLIDE_SNAP_M {
+        return want;
+    }
+    let a = GLIDE_INTERP_ALPHA;
+    [here[0] + (want[0] - here[0]) * a, here[1] + (want[1] - here[1]) * a, here[2] + (want[2] - here[2]) * a]
+}
+
+/// How far off a proxy may be when stationary before it is put in place.
+pub fn warp_limit(local_inside: bool) -> f32 {
+    if local_inside { PASSENGER_WARP_M } else { CAR_WARP_M }
+}
+
+/// Speed-aware warp threshold: minimum `24.0 m` when stationary/slow, scaling
+/// smoothly up to `55.0 m` at high speed (`25+ m/s`), and [`PASSENGER_WARP_M`]
+/// while the local player rides inside.
+pub fn warp_limit_for_speed(local_inside: bool, speed: f32) -> f32 {
+    if local_inside {
+        PASSENGER_WARP_M
+    } else {
+        let s = if speed.is_finite() { speed.max(0.0) } else { 0.0 };
+        let t = (s / CAR_WARP_FULL_SPEED_MS).clamp(0.0, 1.0);
+        let u = t * (2.0 - t);
+        CAR_WARP_M + (CAR_WARP_HIGH_SPEED_M - CAR_WARP_M) * u
+    }
+}
+
+/// Sustained-divergence hysteresis guard preventing transient cornering or
+/// jitter spikes from triggering jarring hard-teleport warps.
+///
+/// Requires `gap > limit` continuously for at least [`WARP_HYSTERESIS_MS`]
+/// (`400 ms`), unless `gap > WARP_INSTANT_M` (`85 m` cross-map teleport).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WarpWatch {
+    diverged_since: Option<f64>,
+}
+
+impl WarpWatch {
+    pub fn reset(&mut self) {
+        self.diverged_since = None;
+    }
+
+    pub fn should_warp(&mut self, gap: f32, limit: f32, now_ms: f64) -> bool {
+        if !gap.is_finite() || !limit.is_finite() {
+            self.diverged_since = None;
+            return true;
+        }
+        let instant_ceiling = WARP_INSTANT_M.max(limit);
+        if gap > instant_ceiling {
+            self.diverged_since = None;
+            return true;
+        }
+        if gap > limit {
+            let since = *self.diverged_since.get_or_insert(now_ms);
+            if now_ms - since >= WARP_HYSTERESIS_MS {
+                self.diverged_since = None;
+                return true;
+            }
+            false
+        } else {
+            self.diverged_since = None;
+            false
+        }
+    }
+}
+
+/// Position error (m) compared against [`warp_limit_for_speed`].
+///
+/// Wheeled vehicles (`Ground`, `Bike`) measure horizontal XY distance whenever
+/// the height gap is within [`WHEELED_WARP_DZ_M`], so road hills and gentle
+/// elevation differences never trigger a snap warp.
+pub fn warp_error(kind: VehicleKind, here: Vec3, want: Vec3) -> f32 {
+    if kind.on_wheels() && (here[2] - want[2]).abs() < WHEELED_WARP_DZ_M {
+        (here[0] - want[0]).hypot(here[1] - want[1])
+    } else {
+        far(here, want)
+    }
+}
+
+/// Someone on foot (`on_foot`: positions) within [`LANE_HALF_M`] of `at` (and [`LANE_DZ_M`] in height).
+pub fn someone_at(at: Vec3, radius: f32, on_foot: &[Vec3]) -> bool {
+    on_foot.iter().any(|c| (c[0] - at[0]).hypot(c[1] - at[1]) <= radius && (c[2] - at[2]).abs() < LANE_DZ_M)
+}
+
+/// Whether someone on foot stands in the way of a vehicle at `at` about to
+/// be pushed at `push` (the push, not its velocity now: that is zero while it
+/// stands for someone): in its lane from past the bonnet to where it gets in
+/// the next [`LOOKAHEAD_S`].
+pub fn someone_ahead(push: Vec3, at: Vec3, on_foot: &[Vec3]) -> bool {
+    let speed = push[0].hypot(push[1]);
+    if speed < 0.5 || on_foot.is_empty() {
+        return false;
+    }
+    let (dx, dy) = (push[0] / speed, push[1] / speed);
+    let reach = (speed * LOOKAHEAD_S).clamp(LOOKAHEAD_MIN_M, LOOKAHEAD_MAX_M);
+    let steps = (reach / 2.0).ceil() as i32;
+    (0..=steps).any(|i| {
+        let d = BONNET_M + reach * i as f32 / steps as f32;
+        someone_at([at[0] + dx * d, at[1] + dy * d, at[2]], LANE_HALF_M, on_foot)
+    })
+}
+
+/// What a proxy does about the local player's entry animation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boarding {
+    /// Full solid collision and normal steering (never disabled merely for standing near).
+    Solid,
+    /// Local player is actively getting into this vehicle (`IS_PED_GETTING_INTO_A_VEHICLE`
+    /// && `GET_VEHICLE_PED_IS_ENTERING == vid`): hold the proxy still.
+    /// `disable_collision` is `true` ONLY for non-`Boat` vehicles when the local player
+    /// is not standing on deck or roof (`local_pos.z <= veh_pos.z + DECK_HEIGHT_OFFSET_M`).
+    Entering { disable_collision: bool },
+}
+
+pub fn boarding(kind: VehicleKind, entering: bool, local_pos: Option<Vec3>, veh_pos: Vec3) -> Boarding {
+    if !entering {
+        return Boarding::Solid;
+    }
+    let on_deck_or_roof = local_pos.is_some_and(|p| p[2] > veh_pos[2] + DECK_HEIGHT_OFFSET_M);
+    Boarding::Entering { disable_collision: kind != VehicleKind::Boat && !on_deck_or_roof }
+}
+
+/// Whether vehicle `vid` must stay in the world: the local player sits in it,
+/// is getting into it, or stands within [`PRESERVE_NEAR_M`] of it.
+pub fn should_preserve_vehicle(vid: Entity, local_vehicle: Option<Entity>, entering: Option<Entity>, apart: Option<f32>) -> bool {
+    local_vehicle == Some(vid) || entering == Some(vid) || apart.is_some_and(|d| d < PRESERVE_NEAR_M)
+}
+
+/// Whether a freshly had proxy may be put on its wheels once
+/// (`SET_VEHICLE_ON_GROUND_PROPERLY`): wheeled, made here (never adopted),
+/// and never one the local player sits in or gets into.
+pub fn may_ground(kind: VehicleKind, adopted: bool, local_inside: bool) -> bool {
+    kind.on_wheels() && !adopted && !local_inside
+}
+
+/// How a proxy moves under the collision gate this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollisionMode {
+    /// Just made: frozen while the ground under it streams in.
+    SpawnHold,
+    /// The ground under it unloaded: frozen and glided by coordinates.
+    RuntimeHold,
+    /// Ground loaded: physics on, steering as usual.
+    Drive,
+}
+
+/// What [`CollisionGate::step`] asks for this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollisionStep {
+    /// First tick for this entity: `SET_ENTITY_LOAD_COLLISION_FLAG(vid, true)`.
+    pub set_load_flag: bool,
+    /// `REQUEST_COLLISION_AT_COORD(target)` this tick.
+    pub request_collision: bool,
+    /// `FREEZE_ENTITY_POSITION(vid, ..)` when `Some`.
+    pub set_frozen: Option<bool>,
+    /// The spawn wait just ended: put a wheeled proxy on its wheels once.
+    pub ground_now: bool,
+    pub mode: CollisionMode,
+}
+
+/// The zero-clipping collision gate of one proxy.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CollisionGate {
+    entity: Option<Entity>,
+    ready: bool,
+    frozen: bool,
+    load_flag_set: bool,
+    wait_since: Option<f64>,
+}
+
+impl CollisionGate {
+    /// Pre-settled gate for an adopted street vehicle whose surrounding ground
+    /// collision is already loaded: enters [`CollisionMode::Drive`] immediately
+    /// without freezing or re-grounding the car while still arming
+    /// `SET_ENTITY_LOAD_COLLISION_FLAG` on its first tick.
+    pub fn adopted_settled(vid: Entity) -> CollisionGate {
+        CollisionGate {
+            entity: Some(vid),
+            ready: true,
+            frozen: false,
+            load_flag_set: false,
+            wait_since: None,
+        }
+    }
+
+    /// `loaded`: `HAS_COLLISION_LOADED_AROUND_ENTITY(vid)`; `allow_freeze`:
+    /// false while the local player sits in or gets into it.
+    pub fn step(&mut self, vid: Entity, loaded: bool, allow_freeze: bool, now: f64) -> CollisionStep {
+        let fresh = self.entity != Some(vid);
+        if fresh {
+            *self = CollisionGate { entity: Some(vid), ..CollisionGate::default() };
+        }
+        let set_load_flag = !self.load_flag_set;
+        self.load_flag_set = true;
+        if !allow_freeze {
+            self.ready = true;
+            self.wait_since = None;
+            let set_frozen = self.frozen.then_some(false);
+            self.frozen = false;
+            return CollisionStep { set_load_flag, request_collision: set_load_flag || !loaded, set_frozen, ground_now: false, mode: CollisionMode::Drive };
+        }
+        if !self.ready {
+            let since = *self.wait_since.get_or_insert(now);
+            if loaded || now - since >= COLLISION_TIMEOUT_MS {
+                self.ready = true;
+                self.wait_since = None;
+                let set_frozen = self.frozen.then_some(false);
+                self.frozen = false;
+                return CollisionStep { set_load_flag, request_collision: set_load_flag || !loaded, set_frozen, ground_now: true, mode: CollisionMode::Drive };
+            }
+            let set_frozen = (!self.frozen).then_some(true);
+            self.frozen = true;
+            return CollisionStep { set_load_flag, request_collision: true, set_frozen, ground_now: false, mode: CollisionMode::SpawnHold };
+        }
+        if !loaded {
+            let set_frozen = (!self.frozen).then_some(true);
+            self.frozen = true;
+            return CollisionStep { set_load_flag, request_collision: true, set_frozen, ground_now: false, mode: CollisionMode::RuntimeHold };
+        }
+        let set_frozen = self.frozen.then_some(false);
+        self.frozen = false;
+        CollisionStep { set_load_flag, request_collision: false, set_frozen, ground_now: false, mode: CollisionMode::Drive }
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+}
+
+/// Asks for control while the local player drives a proxy: at once, then
+/// every [`CONTROL_RETRY_MS`] until ownership arrives.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ControlAsk {
+    asked: Option<(u32, f64)>,
+}
+
+impl ControlAsk {
+    /// `driving_proxy`: the net id of the proxy the local player drives now.
+    pub fn due(&mut self, driving_proxy: Option<u32>, now: f64) -> Option<u32> {
+        let Some(net_id) = driving_proxy else {
+            self.asked = None;
+            return None;
+        };
+        match self.asked {
+            Some((id, at)) if id == net_id && now - at < CONTROL_RETRY_MS => None,
+            _ => {
+                self.asked = Some((net_id, now));
+                Some(net_id)
+            }
+        }
+    }
+}
+
+/// Tags for vehicles the local player drives that have no network id yet.
+/// A tag carries the local player's id in its top byte, so the server's
+/// echo of another client's registration never matches one of ours.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Registrar {
+    next_tag: u32,
+    /// (tag, the vehicle here, its model, when sent).
+    pending: Vec<(u32, Entity, u64, f64)>,
+}
+
+impl Registrar {
+    /// The tag to register `vid` (of `model`) with now, if one is due (never
+    /// more often than [`REGISTER_RETRY_MS`] for the same vehicle).
+    pub fn due(&mut self, local_id: u8, vid: Entity, model: u64, now: f64) -> Option<u32> {
+        self.pending.retain(|p| now - p.3 < 4.0 * REGISTER_RETRY_MS);
+        if let Some(p) = self.pending.iter_mut().find(|p| p.1 == vid) {
+            if now - p.3 < REGISTER_RETRY_MS {
+                return None;
+            }
+            p.3 = now;
+            return Some(p.0);
+        }
+        self.next_tag = (self.next_tag.wrapping_add(1) & 0x00ff_ffff).max(1);
+        let tag = (u32::from(local_id) << 24) | self.next_tag;
+        self.pending.push((tag, vid, model, now));
+        Some(tag)
+    }
+
+    /// The vehicle registered with `tag` (once).
+    pub fn take(&mut self, tag: u32) -> Option<(Entity, u64)> {
+        let i = self.pending.iter().position(|p| p.0 == tag && tag != 0)?;
+        let p = self.pending.remove(i);
+        Some((p.1, p.2))
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+}
+
+/// What [`Car`] needs of the title.
+pub trait CarWorld {
+    fn model_valid(&mut self, model: u64) -> bool;
+    /// Whether the model may be requested now (global cap, pool room).
+    fn request_model(&mut self, model: u64) -> bool;
+    fn model_loaded(&mut self, model: u64) -> bool;
+    fn release_model(&mut self, model: u64);
+    /// The world's vehicles (their records).
+    fn vehicles(&mut self) -> Vec<usize>;
+    /// Asks for a vehicle; whether the title took the request.
+    fn ask_vehicle(&mut self, model: u64, at: Vec3, heading: f32) -> bool;
+    fn vehicle_model(&mut self, record: usize) -> Option<u64>;
+    fn script_id(&mut self, record: usize) -> Option<Entity>;
+    fn coords(&mut self, id: Entity) -> Option<Vec3>;
+    fn exists(&mut self, id: Entity) -> bool;
+    /// A proxy now: nothing may carry it off.
+    fn keep(&mut self, id: Entity);
+    /// The world's again: unfrozen, no handbrake left on.
+    fn let_go(&mut self, id: Entity);
+    fn destroy(&mut self, record: usize, id: Entity);
+}
+
+/// A proxy's vehicle here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Car {
+    None,
+    Loading { model: u64, since: f64 },
+    Asked { model: u64, since: f64, at: Vec3, before: Vec<usize> },
+    /// `adopted`: a vehicle of the world taken over (never destroyed, only let go).
+    Here { model: u64, entity: usize, id: Entity, adopted: bool },
+    /// `late`: where a request that timed out was made: if its vehicle shows
+    /// up after all, it is taken, not left behind as a duplicate.
+    Failed { model: u64, until: f64, late: Option<(Vec3, Vec<usize>)> },
+}
+
+impl Car {
+    pub fn model(&self) -> Option<u64> {
+        match *self {
+            Car::None => None,
+            Car::Loading { model, .. } | Car::Asked { model, .. } | Car::Here { model, .. } | Car::Failed { model, .. } => Some(model),
+        }
+    }
+
+    pub fn here(&self) -> Option<Entity> {
+        match *self {
+            Car::Here { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn adopted(&self) -> bool {
+        matches!(self, Car::Here { adopted: true, .. })
+    }
+
+    /// One step towards having a vehicle of `model` at `at`; the vehicle once here.
+    pub fn step(&mut self, w: &mut impl CarWorld, model: u64, at: Vec3, heading: f32, now: f64) -> Option<Entity> {
+        if self.model().is_some_and(|m| m != model) {
+            self.drop_in(w);
+        }
+        match self {
+            Car::None => {
+                if model == 0 || !w.model_valid(model) {
+                    *self = Car::Failed { model, until: now + 6.0 * RETRY_MS, late: None };
+                    return None;
+                }
+                if w.request_model(model) {
+                    *self = Car::Loading { model, since: now };
+                }
+                None
+            }
+            Car::Loading { since, .. } => {
+                let since = *since;
+                if w.model_loaded(model) {
+                    let before = w.vehicles();
+                    let at = [at[0], at[1], at[2] + 0.3];
+                    *self = if w.ask_vehicle(model, at, heading) {
+                        Car::Asked { model, since: now, at, before }
+                    } else {
+                        w.release_model(model);
+                        Car::Failed { model, until: now + RETRY_MS, late: None }
+                    };
+                } else if now - since > MODEL_WAIT_MS {
+                    w.release_model(model);
+                    *self = Car::Failed { model, until: now + RETRY_MS, late: None };
+                }
+                None
+            }
+            Car::Asked { since, at, before, .. } => {
+                let (since, at) = (*since, *at);
+                if let Some((entity, id)) = new_vehicle(w, model, at, before) {
+                    w.keep(id);
+                    // The live vehicle holds its own streaming reference.
+                    w.release_model(model);
+                    *self = Car::Here { model, entity, id, adopted: false };
+                    return Some(id);
+                } else if now - since > CAR_WAIT_MS {
+                    w.release_model(model);
+                    let before = std::mem::take(before);
+                    *self = Car::Failed { model, until: now + RETRY_MS, late: Some((at, before)) };
+                }
+                None
+            }
+            Car::Here { id, .. } => {
+                let id = *id;
+                if !w.exists(id) {
+                    *self = Car::None;
+                    return None;
+                }
+                Some(id)
+            }
+            Car::Failed { until, late, .. } => {
+                if let Some((at, before)) = late
+                    && let Some((entity, id)) = new_vehicle(w, model, *at, before)
+                {
+                    w.keep(id);
+                    *self = Car::Here { model, entity, id, adopted: false };
+                    return Some(id);
+                }
+                if now >= *until {
+                    *self = Car::None;
+                }
+                None
+            }
+        }
+    }
+
+    /// Takes `id` (an empty vehicle of `model` already in the world) as the proxy.
+    pub fn adopt(&mut self, w: &mut impl CarWorld, model: u64, record: usize, id: Entity) {
+        if self.here() == Some(id) {
+            return;
+        }
+        self.drop_in(w);
+        w.keep(id);
+        *self = Car::Here { model, entity: record, id, adopted: true };
+    }
+
+    /// Done with it: let go to the world when `preserve`, else [`Car::drop_in`].
+    pub fn release(&mut self, w: &mut impl CarWorld, preserve: bool) {
+        if preserve { self.detach(w) } else { self.drop_in(w) }
+    }
+
+    /// Lets go of the vehicle without taking it out of the world.
+    pub fn detach(&mut self, w: &mut impl CarWorld) {
+        match *self {
+            Car::Here { id, .. } => {
+                if w.exists(id) {
+                    w.let_go(id);
+                }
+                *self = Car::None;
+            }
+            _ => self.drop_in(w),
+        }
+    }
+
+    /// Takes the vehicle out of the world (an adopted one is only let go).
+    pub fn drop_in(&mut self, w: &mut impl CarWorld) {
+        match *self {
+            Car::Here { entity, id, adopted, .. } => {
+                if w.exists(id) {
+                    if adopted {
+                        w.let_go(id);
+                    } else {
+                        w.destroy(entity, id);
+                    }
+                }
+            }
+            Car::Loading { model, .. } | Car::Asked { model, .. } => w.release_model(model),
+            Car::None | Car::Failed { .. } => {}
+        }
+        *self = Car::None;
+    }
+}
+
+/// A vehicle of `model` near `at` that was not among `before`.
+fn new_vehicle(w: &mut impl CarWorld, model: u64, at: Vec3, before: &[usize]) -> Option<(usize, Entity)> {
+    for v in w.vehicles() {
+        if before.contains(&v) || w.vehicle_model(v) != Some(model) {
+            continue;
+        }
+        if let Some(id) = w.script_id(v)
+            && w.coords(id).is_some_and(|c| far(c, at) < FIND_WITHIN_M)
+        {
+            return Some((v, id));
+        }
+    }
+    None
+}
+
+/// Whether an unbound street vehicle (`net_id == 0`, `model != 0`) that the
+/// local player is actively entering (`trying_seat` from
+/// `GET_SEAT_PED_IS_TRYING_TO_ENTER`) should be pre-registered immediately on
+/// the first door-grab frame.
+pub fn should_preregister_entering(net_id: u32, model: u64, trying_seat: i32) -> bool {
+    net_id == 0 && model != 0 && trying_seat == i32::from(DRIVER_SEAT_INDEX)
+}
+
+/// Whether an unbound vehicle entity the local player sits in or is actively
+/// entering matches an incoming shared vehicle slot closely enough to bind in
+/// place without spawning a duplicate proxy.
+pub fn matches_local_bind(net_id: u32, local_model: u64, local_pos: Vec3, slot_model: u64, slot_pos: Vec3) -> bool {
+    net_id == 0
+        && local_model != 0
+        && local_model == slot_model
+        && local_pos.iter().all(|c| c.is_finite())
+        && slot_pos.iter().all(|c| c.is_finite())
+        && far(local_pos, slot_pos) < LOCAL_BIND_WITHIN_M
+}
+
+/// A vehicle of the world near a proxy's place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Nearby {
+    pub record: usize,
+    pub id: Entity,
+    pub model: u64,
+    pub at: Vec3,
+    /// Nobody at the wheel, and not bound to another shared vehicle.
+    pub free: bool,
+    /// Unbound to any shared vehicle and not used/entered by the local player.
+    pub unbound: bool,
+    /// Non-player ambient NPC driver currently in `DRIVER_SEAT`, if any.
+    pub npc_driver: Option<Entity>,
+    /// Current horizontal XY speed (m/s) when `npc_driver` is `Some`.
+    pub planar_speed: f32,
+}
+
+impl Nearby {
+    pub const fn empty(record: usize, id: Entity, model: u64, at: Vec3, free: bool) -> Nearby {
+        Nearby {
+            record,
+            id,
+            model,
+            at,
+            free,
+            unbound: free,
+            npc_driver: None,
+            planar_speed: 0.0,
+        }
+    }
+
+    pub const fn with_npc(record: usize, id: Entity, model: u64, at: Vec3, unbound: bool, driver: Entity, planar_speed: f32) -> Nearby {
+        Nearby {
+            record,
+            id,
+            model,
+            at,
+            free: false,
+            unbound,
+            npc_driver: Some(driver),
+            planar_speed,
+        }
+    }
+}
+
+/// Selects a world vehicle of `model` near `at` to adopt in place:
+/// 1. Prefers the nearest empty unbound vehicle within [`adopt_within`] of `at`.
+/// 2. Falls back to the nearest parked or moving (`< 15 m/s`) unbound ambient
+///    NPC-driven vehicle within [`adopt_npc_within`] (`8 m` on the road) of `at` so
+///    street carjacks/entries adopt the existing car instead of duplicating it.
+pub fn adoptable(near: &[Nearby], model: u64, at: Vec3, kind: VehicleKind) -> Option<Nearby> {
+    let empty = near
+        .iter()
+        .filter(|n| n.free && n.model == model && far(n.at, at) < adopt_within(kind))
+        .min_by(|a, b| far(a.at, at).total_cmp(&far(b.at, at)))
+        .copied();
+    if empty.is_some() {
+        return empty;
+    }
+    near.iter()
+        .filter(|n| {
+            n.unbound
+                && n.npc_driver.is_some()
+                && n.model == model
+                && n.planar_speed.is_finite()
+                && n.planar_speed < ADOPT_NPC_MAX_SPEED_MS
+                && far(n.at, at) <= adopt_npc_within(kind)
+        })
+        .min_by(|a, b| far(a.at, at).total_cmp(&far(b.at, at)))
+        .copied()
+}
+
+/// What to do about a stand-in that should sit in a seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatFix {
+    Fine,
+    /// Seat it again (`teleport`: beside the vehicle first).
+    Reseat { teleport: bool },
+    /// The local player or another stand-in sits there.
+    Blocked,
+}
+
+/// `occupant`: who the game says sits in the seat; `me`: the stand-in;
+/// `protected`: the local player and the other stand-ins; `apart`: the
+/// stand-in's distance to the vehicle.
+pub fn seat_fix(occupant: Option<Entity>, me: Entity, protected: &[Entity], apart: Option<f32>) -> SeatFix {
+    let teleport = apart.is_none_or(|d| d > SEAT_TELEPORT_M);
+    match occupant {
+        Some(o) if o == me => SeatFix::Fine,
+        Some(o) if protected.contains(&o) => SeatFix::Blocked,
+        _ => SeatFix::Reseat { teleport },
+    }
+}
+
+/// The driver seat as the title numbers seats.
+pub const DRIVER_SEAT_INDEX: i8 = -1;
+/// Passenger seats searched at most (beyond any real vehicle).
+pub const MAX_PASSENGER_SEATS: i32 = 8;
+/// After redirecting the local player to a free seat (or cancelling an entry),
+/// the same fix is not ordered again for this long (ms): the new task is taking.
+pub const ENTER_FIX_DEBOUNCE_MS: f64 = 1_200.0;
+
+/// Who sits in one seat, as the anti-carjack logic sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatHolder {
+    Empty,
+    /// The ped being placed itself.
+    Itself,
+    /// The local player or a teammate's stand-in (never pulled out).
+    Teammate,
+    /// Anyone else (a story NPC, traffic).
+    Other,
+}
+
+/// The seat a teammate's stand-in takes: its player's reported seat, or, when
+/// that seat holds the local player (or another teammate), the first free
+/// passenger seat; `None` when none is free (it waits on foot). Never a jack.
+pub fn stand_in_seat(wanted: i8, holder: impl Fn(i8) -> SeatHolder, max_passengers: i32) -> Option<i8> {
+    if holder(wanted) != SeatHolder::Teammate {
+        return Some(wanted);
+    }
+    (0..max_passengers.clamp(0, MAX_PASSENGER_SEATS))
+        .map(|s| s as i8)
+        .find(|s| matches!(holder(*s), SeatHolder::Empty | SeatHolder::Itself))
+}
+
+/// What to do about the local player's vehicle entry this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnterFix {
+    Nothing,
+    /// Re-order the entry to this free passenger seat (normal entry flags, no jack).
+    Redirect { seat: i8 },
+    /// No free passenger seat: cancel the entry (never pull a teammate out).
+    Cancel,
+}
+
+/// Zero friendly carjacking: the local player pressing Enter at a vehicle a
+/// teammate drives (or sits in at the targeted seat) is sent to the first free
+/// passenger seat instead, or the entry is cancelled.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EnterGuard {
+    last: Option<(Entity, EnterFix, f64)>,
+}
+
+impl EnterGuard {
+    /// `entering`: the vehicle the local player is getting into (`None` when not);
+    /// `trying_seat`: `GET_SEAT_PED_IS_TRYING_TO_ENTER` (anything below `-1` counts as the driver's);
+    /// `holder`: who sits in a seat now; `claimed`: a teammate's own report claims that seat.
+    pub fn step(
+        &mut self,
+        entering: Option<Entity>,
+        trying_seat: i32,
+        holder: impl Fn(i8) -> SeatHolder,
+        claimed: impl Fn(i8) -> bool,
+        max_passengers: i32,
+        now: f64,
+    ) -> EnterFix {
+        let Some(vid) = entering else {
+            self.last = None;
+            return EnterFix::Nothing;
+        };
+        let seat = if trying_seat <= i32::from(DRIVER_SEAT_INDEX) { DRIVER_SEAT_INDEX } else { trying_seat.min(i32::from(i8::MAX)) as i8 };
+        let teammate_there = |s: i8| holder(s) == SeatHolder::Teammate || claimed(s);
+        if !teammate_there(seat) {
+            return EnterFix::Nothing;
+        }
+        let fix = (0..max_passengers.clamp(0, MAX_PASSENGER_SEATS))
+            .map(|s| s as i8)
+            .find(|s| holder(*s) == SeatHolder::Empty && !claimed(*s))
+            .map_or(EnterFix::Cancel, |seat| EnterFix::Redirect { seat });
+        if let Some((v, f, at)) = self.last
+            && v == vid
+            && f == fix
+            && now - at < ENTER_FIX_DEBOUNCE_MS
+        {
+            return EnterFix::Nothing;
+        }
+        self.last = Some((vid, fix, now));
+        fix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steering_follows_the_owner_without_slingshot_or_sinking() {
+        // On the road, on its wheels: smooth exponential damping toward owner vel + progressive pull,
+        // converging cleanly to owner speed + elastic delta cap without single-frame velocity bangs.
+        let (_, cap_10m) = elastic_pull_and_cap(10.0);
+        let mut vel = [0.0, 0.0, -0.3];
+        let s0 = steer(VehicleKind::Ground, [10.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 0.0, 0.0], vel, true);
+        assert!(!s0.handbrake);
+        let expected_first = (5.0 + cap_10m) * VEL_DAMP_ALPHA;
+        assert!((s0.velocity[0] - expected_first).abs() < 1e-3, "damped first tick: {:?}", s0.velocity);
+        // Vertical speed is its own on the road, floored so a spike never jams it through.
+        assert_eq!(s0.velocity[2], -0.3);
+        for _ in 0..30 {
+            let s = steer(VehicleKind::Ground, [10.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 0.0, 0.0], vel, true);
+            vel = s.velocity;
+        }
+        assert!((vel[0] - (5.0 + cap_10m)).abs() < 1e-2, "converges to owner speed + catch-up: {vel:?}");
+        let s = steer(VehicleKind::Ground, [1.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, -9.0], true);
+        assert_eq!(s.velocity[2], GROUND_VZ_MIN);
+        // Inside the micro-jitter deadband (< CAR_POS_DEADBAND_M), no extra pull is added.
+        let s_dead = steer(VehicleKind::Ground, [0.15, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], true);
+        assert!((s_dead.velocity[0] - 10.0).abs() < 1e-4, "deadband suppresses jitter pull: {:?}", s_dead.velocity);
+        // The owner stands: the proxy stands on its handbrake.
+        let s = steer(VehicleKind::Bike, [0.3, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.0, 0.0], [2.0, 0.0, 0.0], true);
+        assert!(s.handbrake);
+        assert_eq!((s.velocity[0], s.velocity[1]), (0.0, 0.0));
+        // Off the ground (a jump), the height is pulled.
+        let s = steer(VehicleKind::Ground, [0.0, 0.0, 5.0], [0.0, 3.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], false);
+        assert!(s.velocity[2] > 0.0);
+        // A boat keeps to its own height pull; an aircraft follows all three axes.
+        let s = steer(VehicleKind::Air, [0.0, 0.0, 100.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0; 3], false);
+        assert_eq!(s.velocity[2], AIR_VZ_MAX);
+    }
+
+    #[test]
+    fn steer_yaw_quantization_and_speed_scaled_warp_limits_behave_smoothly() {
+        assert_eq!(quantize_steer(1.0), 127);
+        assert_eq!(quantize_steer(-1.0), -127);
+        assert_eq!(quantize_steer(0.0), 0);
+        assert!((dequantize_steer(quantize_steer(0.5)) - 0.5).abs() < 0.01);
+        assert!((dequantize_steer(quantize_steer(-0.75)) + 0.75).abs() < 0.01);
+        assert_eq!(quantize_yaw_rate(1.5), 1500);
+        assert_eq!(quantize_yaw_rate(-2.25), -2250);
+        assert_eq!(quantize_yaw_rate(f32::NAN), 0);
+        // Warp limit relaxes at highway speed and when local player is riding inside.
+        assert!(warp_limit_for_speed(false, 0.0) <= CAR_WARP_M);
+        assert!(warp_limit_for_speed(false, 40.0) > warp_limit_for_speed(false, 0.0));
+        assert!(warp_limit_for_speed(true, 10.0) >= PASSENGER_WARP_M);
+    }
+
+    #[test]
+    fn pitch_and_roll_stay_with_the_suspension_on_wheels() {
+        // Small tilt differences on the road: only the heading eases.
+        match rotation_plan(VehicleKind::Ground, false, [0.05, -0.05, 1.0], [0.0, 0.0, 1.4]) {
+            RotationPlan::Heading(h) => assert!((h - (1.0 + 0.4 * YAW_EASE)).abs() < 1e-4, "{h}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(rotation_plan(VehicleKind::Ground, false, [0.0, 0.0, 1.0], [0.1, 0.1, 1.01]), RotationPlan::Nothing);
+        // A rollover (roll off by > 15 degrees) or a jump: the whole rotation.
+        assert_eq!(rotation_plan(VehicleKind::Ground, false, [0.0, 0.0, 1.0], [0.0, 0.5, 1.0]), RotationPlan::Full([0.0, 0.5, 1.0]));
+        assert_eq!(rotation_plan(VehicleKind::Bike, true, [0.0, 0.0, 1.0], [0.1, 0.0, 1.0]), RotationPlan::Full([0.1, 0.0, 1.0]));
+        // Heading crosses north the short way.
+        match rotation_plan(VehicleKind::Ground, false, [0.0, 0.0, 6.2], [0.0, 0.0, 0.2]) {
+            RotationPlan::Heading(h) => assert!(!(0.3..6.1).contains(&h), "{h}"),
+            other => panic!("{other:?}"),
+        }
+        // A boat eases all three.
+        assert!(matches!(rotation_plan(VehicleKind::Boat, false, [0.0; 3], [0.2, 0.2, 1.0]), RotationPlan::Full(_)));
+    }
+
+    #[test]
+    fn a_proxy_stops_for_someone_ahead_but_not_beside_or_behind() {
+        let at = [0.0, 0.0, 0.0];
+        let push = [0.0, 10.0, 0.0];
+        assert!(someone_ahead(push, at, &[[0.5, 7.0, 0.0]]), "in the lane ahead");
+        assert!(!someone_ahead(push, at, &[[5.0, 7.0, 0.0]]), "beside the lane");
+        assert!(!someone_ahead(push, at, &[[0.0, -6.0, 0.0]]), "behind");
+        assert!(!someone_ahead(push, at, &[[0.0, 7.0, 8.0]]), "on a bridge above");
+        assert!(!someone_ahead([0.1, 0.1, 0.0], at, &[[0.0, 4.0, 0.0]]), "standing still");
+        assert!(!someone_ahead(push, at, &[]));
+        // Faster reaches farther (but at most LOOKAHEAD_MAX_M past the bonnet).
+        assert!(someone_ahead([0.0, 15.0, 0.0], at, &[[0.0, 14.0, 0.0]]));
+        assert!(!someone_ahead([0.0, 15.0, 0.0], at, &[[0.0, BONNET_M + LOOKAHEAD_MAX_M + 3.0, 0.0]]));
+    }
+
+    #[test]
+    fn the_collision_gate_holds_new_proxies_and_never_freezes_under_the_player() {
+        let mut g = CollisionGate::default();
+        let v = [1, 1];
+        let s = g.step(v, false, true, 0.0);
+        assert!(s.set_load_flag && s.request_collision);
+        assert_eq!((s.set_frozen, s.mode), (Some(true), CollisionMode::SpawnHold));
+        let s = g.step(v, false, true, 1_000.0);
+        assert_eq!((s.set_frozen, s.mode), (None, CollisionMode::SpawnHold));
+        // The ground loaded: unfrozen and grounded once.
+        let s = g.step(v, true, true, 1_500.0);
+        assert_eq!((s.set_frozen, s.ground_now, s.mode), (Some(false), true, CollisionMode::Drive));
+        let s = g.step(v, true, true, 1_600.0);
+        assert!(!s.ground_now && s.set_frozen.is_none());
+        // The ground unloads at runtime: frozen and glided.
+        let s = g.step(v, false, true, 2_000.0);
+        assert_eq!((s.set_frozen, s.mode), (Some(true), CollisionMode::RuntimeHold));
+        // The local player gets in: unfrozen at once, steered (never frozen under them).
+        let s = g.step(v, false, false, 2_100.0);
+        assert_eq!((s.set_frozen, s.mode), (Some(false), CollisionMode::Drive));
+        // Timeout: a new proxy whose ground never loads is let go after 3 s.
+        let mut g = CollisionGate::default();
+        g.step([2, 2], false, true, 0.0);
+        let s = g.step([2, 2], false, true, COLLISION_TIMEOUT_MS);
+        assert!(s.ground_now && s.set_frozen == Some(false));
+        assert!(may_ground(VehicleKind::Ground, false, false));
+        assert!(!may_ground(VehicleKind::Boat, false, false), "only wheeled kinds are grounded");
+        assert!(!may_ground(VehicleKind::Ground, true, false), "never an adopted one");
+        assert!(!may_ground(VehicleKind::Bike, false, true), "never under the player");
+    }
+
+    #[test]
+    fn handoff_registration_and_boarding_rules() {
+        let mut ask = ControlAsk::default();
+        assert_eq!(ask.due(Some(7), 0.0), Some(7));
+        assert_eq!(ask.due(Some(7), 100.0), None);
+        assert_eq!(ask.due(Some(7), CONTROL_RETRY_MS + 1.0), Some(7));
+        assert_eq!(ask.due(None, 900.0), None);
+        assert_eq!(ask.due(Some(7), 950.0), Some(7), "asked at once after getting back in");
+        let mut r = Registrar::default();
+        let t = r.due(2, [5, 5], 0xabc, 0.0).unwrap();
+        assert_eq!(t >> 24, 2, "the local player's id in the top byte");
+        assert_eq!(r.due(2, [5, 5], 0xabc, 100.0), None);
+        assert_eq!(r.due(2, [5, 5], 0xabc, REGISTER_RETRY_MS + 1.0), Some(t), "the same tag again");
+        assert_eq!(r.take((1 << 24) | (t & 0x00ff_ffff)), None, "another player's echo never matches");
+        assert_eq!(r.take(t), Some(([5, 5], 0xabc)));
+        assert_eq!(r.take(t), None);
+        assert_eq!(role(2, 2), Role::Owner);
+        assert_eq!(role(1, 2), Role::Proxy);
+        assert_eq!(role(0, 0), Role::Proxy);
+        // Solid collisions: standing near a car/boat NEVER disables collision!
+        assert_eq!(boarding(VehicleKind::Ground, false, Some([1.0, 0.0, 5.0]), [0.0, 0.0, 5.0]), Boarding::Solid);
+        assert_eq!(boarding(VehicleKind::Boat, false, Some([1.0, 0.0, 5.8]), [0.0, 0.0, 5.0]), Boarding::Solid);
+        // Entering a boat NEVER disables collision (keeps hull & deck 100% solid).
+        assert_eq!(
+            boarding(VehicleKind::Boat, true, Some([1.0, 0.0, 5.0]), [0.0, 0.0, 5.0]),
+            Boarding::Entering { disable_collision: false }
+        );
+        // Standing on a car roof / truck bed (> veh.z + 0.35 m) NEVER disables collision.
+        assert_eq!(
+            boarding(VehicleKind::Ground, true, Some([0.0, 0.0, 5.5]), [0.0, 0.0, 5.0]),
+            Boarding::Entering { disable_collision: false }
+        );
+        // Actively opening a car door at ground level disables collision for this frame only.
+        assert_eq!(
+            boarding(VehicleKind::Ground, true, Some([1.5, 0.0, 5.2]), [0.0, 0.0, 5.0]),
+            Boarding::Entering { disable_collision: true }
+        );
+        assert!(should_preserve_vehicle([1, 1], Some([1, 1]), None, None));
+        assert!(should_preserve_vehicle([1, 1], None, Some([1, 1]), None));
+        assert!(should_preserve_vehicle([1, 1], None, None, Some(2.0)));
+        assert!(!should_preserve_vehicle([1, 1], Some([2, 2]), None, Some(30.0)));
+        assert_eq!(warp_limit(true), PASSENGER_WARP_M);
+        assert!(warp_limit(false) >= 18.0);
+        // Wheeled vehicles use XY distance on road hills (never warping over a 3 m slope).
+        let hill_err = warp_error(VehicleKind::Ground, [0.0, 0.0, 10.0], [3.0, 4.0, 13.5]);
+        assert!((hill_err - 5.0).abs() < 1e-4, "wheeled hill error should be XY only: {hill_err}");
+        // Huge vertical gap (> WHEELED_WARP_DZ_M) still counts in 3D so cliff/roof teleports snap.
+        assert!(warp_error(VehicleKind::Ground, [0.0, 0.0, 0.0], [0.0, 0.0, 30.0]) > warp_limit(false));
+        // Aircraft always compare full 3D distance.
+        assert!((warp_error(VehicleKind::Air, [0.0, 0.0, 0.0], [3.0, 4.0, 12.0]) - 13.0).abs() < 1e-4);
+        assert_eq!(glide_pos([0.0; 3], [10.0, 0.0, 0.0]), [3.5, 0.0, 0.0]);
+        assert_eq!(glide_pos([0.0; 3], [100.0, 0.0, 0.0]), [100.0, 0.0, 0.0]);
+        assert_eq!(seat_fix(Some([3, 3]), [3, 3], &[], Some(1.0)), SeatFix::Fine);
+        assert_eq!(seat_fix(Some([9, 9]), [3, 3], &[[9, 9]], Some(1.0)), SeatFix::Blocked);
+        assert_eq!(seat_fix(None, [3, 3], &[], Some(10.0)), SeatFix::Reseat { teleport: true });
+    }
+
+    /// A pretend world: vehicles appear a tick after they are asked for.
+    #[derive(Default)]
+    struct World {
+        vehicles: Vec<(usize, u64, Vec3, bool)>,
+        asked: Vec<(u64, Vec3)>,
+        loaded: bool,
+        requests: u32,
+        releases: u32,
+        destroyed: Vec<usize>,
+        let_go: Vec<Entity>,
+    }
+
+    impl CarWorld for World {
+        fn model_valid(&mut self, model: u64) -> bool {
+            model != 0xbad
+        }
+        fn request_model(&mut self, _: u64) -> bool {
+            self.requests += 1;
+            true
+        }
+        fn model_loaded(&mut self, _: u64) -> bool {
+            self.loaded
+        }
+        fn release_model(&mut self, _: u64) {
+            self.releases += 1;
+        }
+        fn vehicles(&mut self) -> Vec<usize> {
+            let new = std::mem::take(&mut self.asked);
+            for (i, (model, at)) in new.into_iter().enumerate() {
+                self.vehicles.push((0x1000 + i + self.vehicles.len(), model, at, true));
+            }
+            self.vehicles.iter().filter(|v| v.3).map(|v| v.0).collect()
+        }
+        fn ask_vehicle(&mut self, model: u64, at: Vec3, _: f32) -> bool {
+            self.asked.push((model, at));
+            true
+        }
+        fn vehicle_model(&mut self, record: usize) -> Option<u64> {
+            self.vehicles.iter().find(|v| v.0 == record).map(|v| v.1)
+        }
+        fn script_id(&mut self, record: usize) -> Option<Entity> {
+            Some([record as u64, 1])
+        }
+        fn coords(&mut self, id: Entity) -> Option<Vec3> {
+            self.vehicles.iter().find(|v| v.0 as u64 == id[0]).map(|v| v.2)
+        }
+        fn exists(&mut self, id: Entity) -> bool {
+            self.vehicles.iter().any(|v| v.0 as u64 == id[0] && v.3)
+        }
+        fn keep(&mut self, _: Entity) {}
+        fn let_go(&mut self, id: Entity) {
+            self.let_go.push(id);
+        }
+        fn destroy(&mut self, record: usize, _: Entity) {
+            self.destroyed.push(record);
+            if let Some(v) = self.vehicles.iter_mut().find(|v| v.0 == record) {
+                v.3 = false;
+            }
+        }
+    }
+
+    #[test]
+    fn a_proxy_is_asked_for_found_and_never_left_behind() {
+        let mut w = World { vehicles: vec![(0x10, 0xca5, [0.0; 3], true)], ..World::default() };
+        let mut car = Car::None;
+        assert_eq!(car.step(&mut w, 0xca5, [50.0, 0.0, 0.0], 0.0, 0.0), None);
+        assert!(matches!(car, Car::Loading { .. }));
+        w.loaded = true;
+        assert_eq!(car.step(&mut w, 0xca5, [50.0, 0.0, 0.0], 0.0, 10.0), None);
+        assert!(matches!(car, Car::Asked { .. }));
+        // The new one (not the old one of the same model at the origin) is taken.
+        let id = car.step(&mut w, 0xca5, [50.0, 0.0, 0.0], 0.0, 20.0).expect("found");
+        assert_ne!(id[0], 0x10);
+        assert_eq!(w.releases, 1, "model released once the vehicle exists");
+        // Taken away: a made one is destroyed, an adopted one only let go.
+        car.drop_in(&mut w);
+        assert_eq!(w.destroyed.len(), 1);
+        car.adopt(&mut w, 0xca5, 0x10, [0x10, 1]);
+        assert!(car.adopted());
+        car.release(&mut w, false);
+        assert_eq!(w.destroyed.len(), 1, "an adopted vehicle is never destroyed");
+        assert_eq!(w.let_go, vec![[0x10, 1]]);
+        // A model the title does not know waits before trying again.
+        let mut bad = Car::None;
+        bad.step(&mut w, 0xbad, [0.0; 3], 0.0, 0.0);
+        assert!(matches!(bad, Car::Failed { .. }));
+        // Adoption picks the nearest free one of the model within reach.
+        let near = [
+            Nearby::empty(1, [1, 1], 0xca5, [5.0, 0.0, 0.0], true),
+            Nearby::empty(2, [2, 2], 0xca5, [2.0, 0.0, 0.0], false),
+            Nearby::empty(3, [3, 3], 0xca5, [3.0, 0.0, 0.0], true),
+            Nearby::empty(4, [4, 4], 0xb1e, [1.0, 0.0, 0.0], true),
+        ];
+        assert_eq!(adoptable(&near, 0xca5, [0.0; 3], VehicleKind::Ground).map(|n| n.record), Some(3));
+        assert_eq!(adoptable(&near, 0xca5, [40.0, 0.0, 0.0], VehicleKind::Ground), None);
+    }
+
+    #[test]
+    fn sustained_hysteresis_anti_warp_and_progressive_elastic_catch_up_at_13_to_30m() {
+        // 1. Speed-scaled warp threshold: 24.0 m stationary -> 55.0 m at 25+ m/s.
+        assert!((warp_limit_for_speed(false, 0.0) - 24.0).abs() < 1e-4);
+        let mid_limit = warp_limit_for_speed(false, 12.5);
+        assert!(mid_limit > 40.0 && mid_limit < 55.0, "12.5 m/s limit: {mid_limit}");
+        assert!((warp_limit_for_speed(false, 25.0) - 55.0).abs() < 1e-4);
+        assert!((warp_limit_for_speed(false, 40.0) - 55.0).abs() < 1e-4);
+
+        // 2. 13.3 m and 28.0 m cornering spikes NEVER trigger a hard warp while driving!
+        let mut watch = WarpWatch::default();
+        let drive_limit = warp_limit_for_speed(false, 20.0);
+        for step in 0..60 {
+            assert!(!watch.should_warp(13.3, drive_limit, f64::from(step) * 16.0));
+            assert!(!watch.should_warp(28.0, drive_limit, f64::from(step) * 16.0));
+        }
+
+        // 3. Even above the stationary 24 m limit (e.g. 27 m spike), hysteresis suppresses
+        // warping for < 380 ms, resets cleanly once elastic catch-up pulls inside the limit,
+        // and only triggers when divergence persists continuously >= WARP_HYSTERESIS_MS.
+        let slow_limit = warp_limit_for_speed(false, 0.0);
+        assert!(!watch.should_warp(27.0, slow_limit, 1000.0));
+        assert!(!watch.should_warp(27.0, slow_limit, 1250.0), "250 ms < hysteresis");
+        assert!(!watch.should_warp(22.0, slow_limit, 1300.0), "recovered inside 24 m");
+        // Fresh spike at 2000 ms must wait a full hysteresis window again.
+        assert!(!watch.should_warp(29.0, slow_limit, 2000.0));
+        assert!(!watch.should_warp(29.0, slow_limit, 2370.0), "370 ms still suppressed");
+        assert!(watch.should_warp(29.0, slow_limit, 2405.0), ">= 400 ms sustained divergence warps");
+
+        // 4. Instantaneous > 85 m cross-map teleport warps on the very first tick.
+        assert!(watch.should_warp(90.0, drive_limit, 3000.0));
+
+        // 5. Closed-loop simulation: a car moving at 20 m/s with a 13.3 m gap glides smoothly
+        // back within normal tracking (< 4 m) in ~0.55 s without ever exceeding warp threshold
+        // or slamming into reverse on overshoot.
+        let dt = 1.0 / 60.0f32;
+        let mut target_pos = [13.3f32, 0.0, 0.0];
+        let target_vel = [20.0f32, 0.0, 0.0];
+        let mut proxy_pos = [0.0f32, 0.0, 0.0];
+        let mut proxy_vel = [20.0f32, 0.0, 0.0];
+        for _ in 0..36 {
+            let s = steer_with_dt(VehicleKind::Ground, target_pos, target_vel, proxy_pos, proxy_vel, true, dt);
+            proxy_vel = s.velocity;
+            proxy_pos[0] += proxy_vel[0] * dt;
+            target_pos[0] += target_vel[0] * dt;
+        }
+        let rem_gap = (target_pos[0] - proxy_pos[0]).abs();
+        assert!(rem_gap < 4.0, "13.3 m gap caught up into < 4 m tracking within 0.60 s: rem={rem_gap}");
+
+        // Forward-overshoot anti-reverse guard: proxy 6 m AHEAD of a 20 m/s car slows down
+        // smoothly (velocity stays positive) instead of flying backward in reverse gear.
+        let s_ahead = steer_with_dt(
+            VehicleKind::Ground,
+            [0.0, 0.0, 0.0],
+            [0.0, 20.0, 0.0],
+            [0.0, 6.0, 0.0],
+            [0.0, 20.0, 0.0],
+            true,
+            dt,
+        );
+        assert!(s_ahead.velocity[1] >= 3.5, "never slams into reverse while driving forward: {:?}", s_ahead.velocity);
+    }
+
+    #[test]
+    fn grounded_suspension_z_velocity_is_preserved_and_blends_smoothly_beyond_45cm() {
+        // Heuristic ground contact stays true when one wheel briefly unloads over a curb
+        // (|dz| < 0.85 m and pitch/roll < 16 deg), but turns false on a real ramp launch.
+        assert!(is_wheeled_grounded(VehicleKind::Ground, false, 10.0, 10.35, [0.05, -0.08, 1.0], 0.4));
+        assert!(!is_wheeled_grounded(VehicleKind::Ground, false, 10.0, 11.4, [0.35, 0.0, 1.0], 3.5));
+
+        // When grounded with |dz| < 0.45 m and |want_vel[2]| < 1.8 m/s, live cur_vel[2]
+        // (suspension compression +0.65 m/s or rebound -0.85 m/s) is preserved 100% untouched.
+        let s_comp = steer_with_dt(
+            VehicleKind::Ground,
+            [0.0, 5.0, 10.30],
+            [0.0, 15.0, 0.4],
+            [0.0, 4.8, 10.0],
+            [0.0, 15.0, 0.65],
+            true,
+            1.0 / 60.0,
+        );
+        assert!((s_comp.velocity[2] - 0.65).abs() < 1e-6, "compression Z vel preserved: {}", s_comp.velocity[2]);
+
+        let s_reb = steer_with_dt(
+            VehicleKind::Ground,
+            [0.0, 5.0, 9.72],
+            [0.0, 15.0, -0.5],
+            [0.0, 4.8, 10.0],
+            [0.0, 15.0, -0.85],
+            true,
+            1.0 / 60.0,
+        );
+        assert!((s_reb.velocity[2] + 0.85).abs() < 1e-6, "rebound Z vel preserved: {}", s_reb.velocity[2]);
+
+        // As |dz| grows from 0.45 m to 1.50 m, vertical correction blends smoothly monotonically.
+        let vz_at = |dz: f32| {
+            steer_with_dt(
+                VehicleKind::Ground,
+                [0.0, 0.0, 10.0 + dz],
+                [0.0, 12.0, 0.2],
+                [0.0, 0.0, 10.0],
+                [0.0, 12.0, 0.0],
+                true,
+                1.0 / 60.0,
+            )
+            .velocity[2]
+        };
+        let v04 = vz_at(0.40);
+        let v08 = vz_at(0.80);
+        let v12 = vz_at(1.20);
+        let v15 = vz_at(1.50);
+        assert_eq!(v04, 0.0);
+        assert!(v08 > 0.0 && v12 > v08 && v15 > v12, "progressive Z blend: {v04}, {v08}, {v12}, {v15}");
+    }
+
+    #[test]
+    fn drift_slip_angle_counter_steer_and_dt_independent_heading_smoothing() {
+        // Car travelling North (+Y at 16 m/s) with chassis pitched into a 30-degree left drift
+        // (nose pointed +0.52 rad CCW / West of North -> tail kicked out to the right).
+        let vel = [0.0f32, 16.0, 0.0];
+        let drift_heading = 0.52f32;
+        let slip = slip_angle(vel, drift_heading);
+        assert!((slip - 0.52).abs() < 1e-3, "slip angle matches 30 deg tail-right slide: {slip}");
+        assert!(drift_factor(vel, drift_heading, 0.9) > 0.95, "recognized as full drift");
+
+        // Straight reverse driving (chassis North 0.0, velocity South -8 m/s) has |slip| = pi
+        // and must NOT be misclassified as a forward drift.
+        assert_eq!(drift_factor([0.0, -8.0, 0.0], 0.0, 0.0), 0.0);
+
+        // Front wheels counter-steer smoothly right (negative) into a tail-right drift,
+        // and low-pass filter avoids single-tick jumps.
+        let b1 = smooth_steer_bias(0.0, 0, [0.0; 3], 0.45, [0.0; 3], vel, drift_heading, 0.9, 1.0 / 60.0);
+        let b2 = smooth_steer_bias(b1, 0, [0.0; 3], 0.48, [0.0; 3], vel, drift_heading, 0.9, 1.0 / 60.0);
+        assert!(b1 < -0.05 && b2 < b1, "front wheels smoothly counter-steer right into drift: {b1} -> {b2}");
+
+        // Normal rolling (velocity aligned with 1.06 rad heading) within < 4.5 deg (0.06 rad = 3.4 deg)
+        // and 12 deg body roll (0.21 rad < 18 deg): returns RotationPlan::Nothing so SetEntityHeading
+        // is NOT hammered and suspension body roll stays free!
+        let aligned_vel = [-18.0 * 1.06f32.sin(), 18.0 * 1.06f32.cos(), 0.0];
+        let r_small = rotation_plan_with_dynamics(
+            VehicleKind::Ground,
+            false,
+            [0.04, 0.21, 1.00],
+            [0.0, 0.0, 1.06],
+            aligned_vel,
+            0.05,
+            1.0 / 60.0,
+        );
+        assert_eq!(r_small, RotationPlan::Nothing);
+
+        // Active drift with a 3 deg (0.052 rad) yaw delta DOES blend heading smoothly (because
+        // drift deadband tightens to 1.2 deg), while STILL leaving pitch/roll untouched (`Heading`).
+        let r_drift = rotation_plan_with_dynamics(
+            VehicleKind::Ground,
+            false,
+            [0.05, -0.22, 0.468],
+            [0.0, 0.0, drift_heading],
+            vel,
+            0.9,
+            1.0 / 60.0,
+        );
+        match r_drift {
+            RotationPlan::Heading(h) => assert!(h > 0.468 && h < drift_heading, "smooth drift yaw step: {h}"),
+            other => panic!("expected Heading during grounded drift, got {other:?}"),
+        }
+
+        // Frame-rate independence: two 120 Hz steps (dt = 1/120) match one 60 Hz step (dt = 1/60) closely.
+        let step_60 = match rotation_plan_with_dynamics(
+            VehicleKind::Ground,
+            false,
+            [0.0, 0.0, 0.20],
+            [0.0, 0.0, drift_heading],
+            vel,
+            0.9,
+            1.0 / 60.0,
+        ) {
+            RotationPlan::Heading(h) => h,
+            other => panic!("{other:?}"),
+        };
+        let mut h_120 = 0.20f32;
+        for _ in 0..2 {
+            if let RotationPlan::Heading(h) = rotation_plan_with_dynamics(
+                VehicleKind::Ground,
+                false,
+                [0.0, 0.0, h_120],
+                [0.0, 0.0, drift_heading],
+                vel,
+                0.9,
+                1.0 / 120.0,
+            ) {
+                h_120 = h;
+            }
+        }
+        assert!((step_60 - h_120).abs() < 1e-3, "dt-independent exponential yaw: 60Hz={step_60} vs 2x120Hz={h_120}");
+    }
+    #[test]
+    fn the_local_player_is_sent_to_a_free_passenger_seat_never_jacking_a_teammate() {
+        let car: Entity = [42, 1];
+        let mut g = EnterGuard::default();
+        // A teammate drives; passenger 0 free: redirected there (once, debounced).
+        let holder = |s: i8| if s == -1 { SeatHolder::Teammate } else { SeatHolder::Empty };
+        assert_eq!(g.step(Some(car), -1, holder, |_| false, 3, 0.0), EnterFix::Redirect { seat: 0 });
+        assert_eq!(g.step(Some(car), -1, holder, |_| false, 3, 100.0), EnterFix::Nothing, "the new task is taking");
+        // Now trying passenger 0: nothing to fix.
+        assert_eq!(g.step(Some(car), 0, holder, |_| false, 3, 200.0), EnterFix::Nothing);
+        // "Any seat" (-2) counts as the driver's.
+        let mut g = EnterGuard::default();
+        assert_eq!(g.step(Some(car), -2, holder, |_| false, 3, 0.0), EnterFix::Redirect { seat: 0 });
+        // Passenger 0 taken by a teammate, 1 by a stranger, 2 free.
+        let holder = |s: i8| match s {
+            -1 | 0 => SeatHolder::Teammate,
+            1 => SeatHolder::Other,
+            _ => SeatHolder::Empty,
+        };
+        let mut g = EnterGuard::default();
+        assert_eq!(g.step(Some(car), 0, holder, |_| false, 3, 0.0), EnterFix::Redirect { seat: 2 });
+        // A teammate's own report claims passenger 2 (its stand-in is still walking up).
+        let mut g = EnterGuard::default();
+        assert_eq!(g.step(Some(car), -1, holder, |s| s == 2, 3, 0.0), EnterFix::Cancel);
+        // A one-seat vehicle a teammate rides: cancelled, never a jack.
+        let mut g = EnterGuard::default();
+        assert_eq!(g.step(Some(car), -1, |s: i8| if s == -1 { SeatHolder::Teammate } else { SeatHolder::Empty }, |_| false, 0, 0.0), EnterFix::Cancel);
+        assert_eq!(g.step(Some(car), -1, |s: i8| if s == -1 { SeatHolder::Teammate } else { SeatHolder::Empty }, |_| false, 0, 50.0), EnterFix::Nothing);
+        // A stranger drives (a story NPC): the title's own rules.
+        let mut g = EnterGuard::default();
+        assert_eq!(g.step(Some(car), -1, |s: i8| if s == -1 { SeatHolder::Other } else { SeatHolder::Empty }, |_| false, 3, 0.0), EnterFix::Nothing);
+        // A teammate claims the driver seat by report alone (its stand-in not seated yet).
+        let mut g = EnterGuard::default();
+        assert_eq!(g.step(Some(car), -1, |_| SeatHolder::Empty, |s| s == -1, 3, 0.0), EnterFix::Redirect { seat: 0 });
+        // Not entering: forgotten.
+        assert_eq!(g.step(None, -1, holder, |_| false, 3, 10.0), EnterFix::Nothing);
+    }
+
+    #[test]
+    fn a_stand_in_never_takes_the_local_players_seat() {
+        // Its player reports the driver seat, but the local player drives here: passenger 0.
+        let holder = |s: i8| match s {
+            -1 => SeatHolder::Teammate,
+            _ => SeatHolder::Empty,
+        };
+        assert_eq!(stand_in_seat(-1, holder, 3), Some(0));
+        // Already in its fallback seat: kept.
+        let holder = |s: i8| match s {
+            -1 => SeatHolder::Teammate,
+            0 => SeatHolder::Itself,
+            _ => SeatHolder::Empty,
+        };
+        assert_eq!(stand_in_seat(-1, holder, 3), Some(0));
+        // Free or a stranger's seat: as reported (the seat fix decides about strangers).
+        assert_eq!(stand_in_seat(1, |_| SeatHolder::Empty, 3), Some(1));
+        assert_eq!(stand_in_seat(1, |_| SeatHolder::Other, 3), Some(1));
+        // Nowhere free: waits on foot.
+        assert_eq!(stand_in_seat(-1, |_| SeatHolder::Teammate, 1), None);
+    }
+
+    #[test]
+    fn early_entering_preregistration_npc_street_adoption_and_settled_collision_gate() {
+        // 1. Early entering pre-registration triggers on first door-grab frame of an unshared
+        // driver seat across all vehicle classes, never on passenger seats or already-shared ids.
+        assert!(should_preregister_entering(0, 0xca5, -1));
+        assert!(!should_preregister_entering(7, 0xca5, -1), "already shared");
+        assert!(!should_preregister_entering(0, 0, -1), "invalid model");
+        assert!(!should_preregister_entering(0, 0xca5, 0), "passenger entry");
+
+        // Door-grab binding matches unbound local ride/entering entity within 8.0 m.
+        assert!(matches_local_bind(0, 0xbe1, [10.0, 20.0, 1.0], 0xbe1, [12.5, 19.0, 1.2]));
+        assert!(!matches_local_bind(3, 0xbe1, [10.0, 20.0, 1.0], 0xbe1, [10.5, 20.0, 1.0]));
+        assert!(!matches_local_bind(0, 0xbe1, [10.0, 20.0, 1.0], 0xca5, [10.5, 20.0, 1.0]));
+        assert!(!matches_local_bind(0, 0xbe1, [10.0, 20.0, 1.0], 0xbe1, [25.0, 20.0, 1.0]));
+
+        // 2. Street-car adoption prefers empty unbound vehicles first, then adopts a parked or
+        // moving (< 15 m/s) unbound ambient NPC vehicle within 8 m, rejecting fast/far/bound ones.
+        let npc: Entity = [99, 1];
+        let with_empty = [
+            Nearby::with_npc(10, [10, 1], 0xca5, [1.5, 0.0, 0.0], true, npc, 0.5),
+            Nearby::empty(11, [11, 1], 0xca5, [6.0, 0.0, 0.0], true),
+        ];
+        let pick_empty = adoptable(&with_empty, 0xca5, [0.0; 3], VehicleKind::Ground).expect("empty preferred");
+        assert_eq!(pick_empty.record, 11);
+        assert_eq!(pick_empty.npc_driver, None);
+
+        let npc_only = [
+            Nearby::with_npc(20, [20, 1], 0xca5, [2.8, 0.0, 0.0], true, npc, 16.0), // too fast (>= 15 m/s)
+            Nearby::with_npc(21, [21, 1], 0xca5, [9.0, 0.0, 0.0], true, npc, 0.0),  // too far (> 8 m)
+            Nearby::with_npc(22, [22, 1], 0xca5, [1.2, 0.0, 0.0], false, npc, 0.0), // bound/local
+            Nearby::with_npc(23, [23, 1], 0xca5, [2.4, 0.0, 0.0], true, npc, 1.2),  // eligible slow street car!
+        ];
+        let pick_npc = adoptable(&npc_only, 0xca5, [0.0; 3], VehicleKind::Ground).expect("slow NPC street car adopted");
+        assert_eq!(pick_npc.record, 23);
+        assert_eq!(pick_npc.npc_driver, Some(npc));
+        // The ejected driver lands 2.2 m out from the driver (left) door.
+        let door = driver_door_point([10.0, 20.0, 1.0], 0.0, NPC_EJECT_BESIDE_M);
+        assert!((door[0] - 7.8).abs() < 1e-4 && (door[1] - 20.0).abs() < 1e-4 && (door[2] - 1.5).abs() < 1e-4);
+        let door_east = driver_door_point([0.0; 3], -std::f32::consts::FRAC_PI_2, NPC_EJECT_BESIDE_M);
+        assert!(door_east[0].abs() < 1e-4 && (door_east[1] - 2.2).abs() < 1e-4, "facing east, the left door faces north");
+        // Moving city traffic (12 m/s, ~43 km/h) 6.5 m from the owner's report is still adopted.
+        let traffic = [Nearby::with_npc(30, [30, 1], 0xca5, [6.5, 0.0, 0.0], true, npc, 12.0)];
+        assert_eq!(adoptable(&traffic, 0xca5, [0.0; 3], VehicleKind::Ground).map(|n| n.record), Some(30));
+        assert_eq!(adopt_npc_within(VehicleKind::Ground), 8.0);
+        assert!(adopt_npc_within(VehicleKind::Boat) > adopt_npc_within(VehicleKind::Ground));
+
+        // 3. Settled CollisionGate on an adopted street car with loaded collision enters Drive
+        // immediately without ever freezing or re-grounding, while arming set_load_flag once.
+        let vid: Entity = [23, 1];
+        let mut gate = CollisionGate::adopted_settled(vid);
+        let s0 = gate.step(vid, true, true, 100.0);
+        assert_eq!(
+            s0,
+            CollisionStep {
+                set_load_flag: true,
+                request_collision: false,
+                set_frozen: None,
+                ground_now: false,
+                mode: CollisionMode::Drive,
+            }
+        );
+        let s1 = gate.step(vid, true, true, 116.0);
+        assert!(!s1.set_load_flag && s1.set_frozen.is_none() && s1.mode == CollisionMode::Drive);
+        // If ground later streams out far away, RuntimeHold still protects it from falling through.
+        let s2 = gate.step(vid, false, true, 500.0);
+        assert_eq!((s2.set_frozen, s2.mode), (Some(true), CollisionMode::RuntimeHold));
+    }
+
+    #[test]
+    fn wheeled_organic_velocity_blend_and_boat_wave_buoyancy_z_preservation() {
+        // 1. Grounded moving wheeled vehicle within < 0.30 m planar error blends horizontal
+        // velocity gently (~11.8% at 60 Hz) instead of hard-snapping, while ramping smoothly
+        // up to full spring & damping authority across 0.30..1.50 m so error never accumulates.
+        let dt = 1.0 / 60.0f32;
+        let cur_vel = [0.0f32, 16.0, -0.2];
+        let want_vel = [0.0f32, 18.0, 0.0];
+        let s_close = steer_with_dt(
+            VehicleKind::Ground,
+            [0.0, 0.15, 0.0],
+            want_vel,
+            [0.0, 0.0, 0.0],
+            cur_vel,
+            true,
+            dt,
+        );
+        let delta_close = s_close.velocity[1] - cur_vel[1];
+        // Gentle organic lerp (~0.235 m/s step on a 2 m/s diff, well below 0.38 * 2.0 = 0.76 m/s snap).
+        assert!(delta_close > 0.15 && delta_close < 0.35, "gentle organic XY blend at 0.15 m: {delta_close}");
+
+        let s_mid = steer_with_dt(
+            VehicleKind::Ground,
+            [0.0, 0.90, 0.0],
+            want_vel,
+            [0.0, 0.0, 0.0],
+            cur_vel,
+            true,
+            dt,
+        );
+        let s_full = steer_with_dt(
+            VehicleKind::Ground,
+            [0.0, 1.60, 0.0],
+            want_vel,
+            [0.0, 0.0, 0.0],
+            cur_vel,
+            true,
+            dt,
+        );
+        assert!(
+            s_mid.velocity[1] > s_close.velocity[1] && s_full.velocity[1] > s_mid.velocity[1],
+            "smooth authority ramp 0.15m -> 0.90m -> 1.60m: {} < {} < {}",
+            s_close.velocity[1],
+            s_mid.velocity[1],
+            s_full.velocity[1]
+        );
+
+        // 2. Boat wave buoyancy Z preservation: when |z_err| < 0.85 m, live cur_vel[2]
+        // (wave crest rise +1.15 m/s or trough drop -0.95 m/s) is preserved untouched,
+        // and blends smoothly across 0.85..2.20 m.
+        let b_rise = steer_with_dt(
+            VehicleKind::Boat,
+            [0.0, 10.0, 0.55],
+            [0.0, 14.0, 0.2],
+            [0.0, 9.8, 0.0],
+            [0.0, 14.0, 1.15],
+            true,
+            dt,
+        );
+        assert!((b_rise.velocity[2] - 1.15).abs() < 1e-6, "boat wave rise preserved: {}", b_rise.velocity[2]);
+
+        let b_drop = steer_with_dt(
+            VehicleKind::Boat,
+            [0.0, 10.0, -0.70],
+            [0.0, 14.0, -0.3],
+            [0.0, 9.8, 0.0],
+            [0.0, 14.0, -0.95],
+            true,
+            dt,
+        );
+        assert!((b_drop.velocity[2] + 0.95).abs() < 1e-6, "boat wave trough preserved: {}", b_drop.velocity[2]);
+
+        let b_blend = steer_with_dt(
+            VehicleKind::Boat,
+            [0.0, 10.0, 1.50],
+            [0.0, 14.0, 0.5],
+            [0.0, 10.0, 0.0],
+            [0.0, 14.0, 0.0],
+            true,
+            dt,
+        );
+        assert!(b_blend.velocity[2] > 0.4, "boat vertical correction blends in past 0.85 m: {}", b_blend.velocity[2]);
+    }
+
+}

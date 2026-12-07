@@ -16,6 +16,12 @@ larp-coop is distributed under the GNU General Public License v3.0 or later (see
   `economy.rs`) follow patterns of earlier community co-op implementations for another open-world title, published
   under GPL-3.0-or-later. The Rust code here is this project's own port of those patterns, distributed under the
   same license.
+- The Phase 2/3 replication model of `2.0.0-alpha.2` (one owner per shared entity, impacts sent to the owner and
+  applied with the title's own damage event, the clone's health buffer and impact hold, the ragdoll flag, a stop
+  for someone in a proxy vehicle's lane, heading-only rotation on the ground with a full rotation past 15 degrees,
+  the paused clock set to the server's every second) and the argument layouts of `APPLY_DAMAGE_TO_PED`,
+  `PAUSE_CLOCK` and `NETWORK_RESURRECT_LOCAL_PLAYER` follow the `sixm` mod for `larp`, published under
+  GPL-3.0-or-later. The Rust code here is this project's own port; it does not depend on that project's crates.
 - The script command names, ids and argument layouts in `crates/larp-coop-dll/src/native.rs` come from a
   community-maintained native database for build 1.0.2.1, published under CC BY 4.0.
 - `test-chaos.sh` drives an external, MIT-licensed network chaos relay (`coop-anything/tools/chaos`); it is not

@@ -1,6 +1,6 @@
 [package]
 name = "coop-client"
-description = "Symmetric co-op client bridge connecting larp_coop.dll (coop-ipc v20) to coop-server over dual-channel BLAKE3 UDP."
+description = "Symmetric co-op client bridge connecting larp_coop.dll (coop-ipc v21) to coop-server over dual-channel BLAKE3 UDP."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

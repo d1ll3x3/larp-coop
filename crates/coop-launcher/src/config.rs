@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use coop_ipc::feature;
+use coop_proto::PopProfile;
 
 pub const CONFIG_FILE_NAME: &str = "larp-coop-launcher.ini";
 pub const DEFAULT_PORT: u16 = coop_proto::DEFAULT_PORT;
@@ -77,7 +78,28 @@ impl Role {
     }
 }
 
-/// Phase 1 subsystem toggles mapped directly to `coop_ipc::feature` flags.
+pub const POP_PROFILES: [PopProfile; 4] = [PopProfile::Off, PopProfile::Light, PopProfile::Medium, PopProfile::Heavy];
+
+pub fn pop_profile_label(p: PopProfile) -> &'static str {
+    match p {
+        PopProfile::Off => "Off (Disabled)",
+        PopProfile::Light => "Light (6 cars / 12 peds)",
+        PopProfile::Medium => "Medium (12 cars / 24 peds)",
+        PopProfile::Heavy => "Heavy (20 cars / 36 peds)",
+    }
+}
+
+pub fn parse_pop_profile(s: &str) -> Option<PopProfile> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" | "0" | "none" => Some(PopProfile::Off),
+        "light" | "1" | "low" => Some(PopProfile::Light),
+        "medium" | "2" | "med" => Some(PopProfile::Medium),
+        "heavy" | "3" | "high" => Some(PopProfile::Heavy),
+        _ => None,
+    }
+}
+
+/// Subsystem toggles mapped directly to `coop_ipc::feature` flags (Phase 1–4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeatureToggles {
     pub players: bool,
@@ -87,6 +109,20 @@ pub struct FeatureToggles {
     pub clock_weather: bool,
     pub role_switch: bool,
     pub dedup_secondary: bool,
+    /// Phase 2: shared vehicles with network ownership.
+    pub vehicles: bool,
+    /// Phase 3: impacts, ragdoll hold, weapon/aim/gunfire/explosion visuals.
+    pub combat: bool,
+    /// Phase 3: server-authoritative revive & clean respawn.
+    pub revive: bool,
+    /// Phase 3: unified party wanted level.
+    pub shared_wanted: bool,
+    /// Phase 4: zone-owned open-world traffic & pedestrians.
+    pub open_world: bool,
+    /// Phase 4: synced police cruisers & officers with local cop suppression.
+    pub police_ai: bool,
+    /// Phase 4: mirrored mission hostiles & damage forwarding.
+    pub mission_wingman: bool,
 }
 
 impl Default for FeatureToggles {
@@ -99,12 +135,24 @@ impl Default for FeatureToggles {
             clock_weather: true,
             role_switch: true,
             dedup_secondary: true,
+            vehicles: true,
+            combat: true,
+            revive: true,
+            shared_wanted: true,
+            open_world: true,
+            police_ai: true,
+            mission_wingman: true,
         }
     }
 }
 
 impl FeatureToggles {
+    #[cfg(test)]
     pub fn to_feature_flags(self) -> u32 {
+        self.to_feature_flags_for(PopProfile::Light)
+    }
+
+    pub fn to_feature_flags_for(self, profile: PopProfile) -> u32 {
         let mut mask = 0u32;
         if self.players {
             mask |= feature::PLAYERS;
@@ -127,6 +175,29 @@ impl FeatureToggles {
         if self.dedup_secondary {
             mask |= feature::DEDUP_SECONDARY;
         }
+        if self.vehicles {
+            mask |= feature::VEHICLES;
+        }
+        if self.combat {
+            mask |= feature::COMBAT;
+        }
+        if self.revive {
+            mask |= feature::REVIVE;
+        }
+        if self.shared_wanted {
+            mask |= feature::SHARED_WANTED;
+        }
+        if profile != PopProfile::Off {
+            if self.open_world {
+                mask |= feature::OPEN_WORLD;
+            }
+            if self.police_ai {
+                mask |= feature::POLICE_AI;
+            }
+            if self.mission_wingman {
+                mask |= feature::MISSION_WINGMAN;
+            }
+        }
         mask
     }
 }
@@ -144,6 +215,7 @@ pub struct LauncherConfig {
     pub max_players: u8,
     pub clock_start: String,
     pub weather: String,
+    pub pop_profile: PopProfile,
     pub larp_folder: String,
     pub ipc_path: String,
     pub toggles: FeatureToggles,
@@ -161,6 +233,7 @@ impl Default for LauncherConfig {
             max_players: 4,
             clock_start: "12:00".into(),
             weather: "clear".into(),
+            pop_profile: PopProfile::Light,
             larp_folder: String::new(),
             ipc_path: String::new(),
             toggles: FeatureToggles::default(),
@@ -203,6 +276,7 @@ impl LauncherConfig {
              max_players={}\n\
              clock_start={}\n\
              weather={}\n\
+             pop_profile={}\n\
              larp_folder={}\n\
              ipc_path={}\n\
              players={}\n\
@@ -211,7 +285,14 @@ impl LauncherConfig {
              waypoints={}\n\
              clock_weather={}\n\
              role_switch={}\n\
-             dedup_secondary={}\n",
+             dedup_secondary={}\n\
+             vehicles={}\n\
+             combat={}\n\
+             revive={}\n\
+             shared_wanted={}\n\
+             open_world={}\n\
+             police_ai={}\n\
+             mission_wingman={}\n",
             self.mode.as_str(),
             clean(&self.player_name),
             clean(&self.secret),
@@ -221,6 +302,7 @@ impl LauncherConfig {
             self.max_players.clamp(1, 4),
             clean(&self.clock_start),
             clean(&self.weather),
+            self.pop_profile.name(),
             clean(&self.larp_folder),
             clean(&self.ipc_path),
             b(self.toggles.players),
@@ -230,6 +312,13 @@ impl LauncherConfig {
             b(self.toggles.clock_weather),
             b(self.toggles.role_switch),
             b(self.toggles.dedup_secondary),
+            b(self.toggles.vehicles),
+            b(self.toggles.combat),
+            b(self.toggles.revive),
+            b(self.toggles.shared_wanted),
+            b(self.toggles.open_world),
+            b(self.toggles.police_ai),
+            b(self.toggles.mission_wingman),
         )
     }
 
@@ -278,6 +367,11 @@ impl LauncherConfig {
                 }
                 "clock_start" if !val.is_empty() => cfg.clock_start = val.to_owned(),
                 "weather" if !val.is_empty() => cfg.weather = val.to_owned(),
+                "pop_profile" => {
+                    if let Some(p) = parse_pop_profile(val) {
+                        cfg.pop_profile = p;
+                    }
+                }
                 "larp_folder" => cfg.larp_folder = val.to_owned(),
                 "ipc_path" => cfg.ipc_path = val.to_owned(),
                 "players" => {
@@ -313,6 +407,41 @@ impl LauncherConfig {
                 "dedup_secondary" => {
                     if let Some(v) = parse_bool(val) {
                         cfg.toggles.dedup_secondary = v;
+                    }
+                }
+                "vehicles" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.toggles.vehicles = v;
+                    }
+                }
+                "combat" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.toggles.combat = v;
+                    }
+                }
+                "revive" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.toggles.revive = v;
+                    }
+                }
+                "shared_wanted" | "wanted" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.toggles.shared_wanted = v;
+                    }
+                }
+                "open_world" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.toggles.open_world = v;
+                    }
+                }
+                "police_ai" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.toggles.police_ai = v;
+                    }
+                }
+                "mission_wingman" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.toggles.mission_wingman = v;
                     }
                 }
                 _ => {}
@@ -434,6 +563,8 @@ pub fn build_server_args(cfg: &LauncherConfig, server_log: Option<&Path>) -> Res
         if cfg.clock_start.trim().is_empty() { "12:00".into() } else { cfg.clock_start.trim().to_owned() },
         "--weather".into(),
         if cfg.weather.trim().is_empty() { "clear".into() } else { cfg.weather.trim().to_owned() },
+        "--pop-profile".into(),
+        cfg.pop_profile.name().into(),
     ];
     if let Some(log) = server_log {
         args.push("--log".into());
@@ -478,7 +609,7 @@ pub fn build_client_args(
         "--ipc".into(),
         ipc_path.to_string_lossy().into_owned(),
         "--features".into(),
-        cfg.toggles.to_feature_flags().to_string(),
+        cfg.toggles.to_feature_flags_for(cfg.pop_profile).to_string(),
     ];
     if let Some(log) = client_log {
         args.push("--log".into());
@@ -524,6 +655,7 @@ mod tests {
             max_players: 3,
             clock_start: "18:30".into(),
             weather: "rain".into(),
+            pop_profile: PopProfile::Medium,
             larp_folder: "/opt/larp".into(),
             ipc_path: "/tmp/custom-v2.ipc".into(),
             toggles: FeatureToggles {
@@ -534,6 +666,13 @@ mod tests {
                 clock_weather: false,
                 role_switch: false,
                 dedup_secondary: true,
+                vehicles: false,
+                combat: true,
+                revive: false,
+                shared_wanted: true,
+                open_world: true,
+                police_ai: false,
+                mission_wingman: true,
             },
         };
         let ini = cfg.to_ini();
@@ -548,6 +687,24 @@ mod tests {
         assert!(!p.toggles.clock_weather);
         assert!(!p.toggles.role_switch);
         assert!(p.toggles.players);
+        assert_eq!(p.pop_profile, PopProfile::Light);
+        // A Phase 1 config file gets the alpha.3 defaults.
+        assert!(p.toggles.vehicles && p.toggles.combat && p.toggles.revive && p.toggles.shared_wanted);
+        assert!(p.toggles.open_world && p.toggles.police_ai && p.toggles.mission_wingman);
+        assert_eq!(FeatureToggles::default().to_feature_flags(), feature::DEFAULT);
+        assert_eq!(FeatureToggles::default().to_feature_flags_for(PopProfile::Off) & feature::PHASE4, 0);
+        let off = FeatureToggles {
+            vehicles: false,
+            combat: false,
+            revive: false,
+            shared_wanted: false,
+            open_world: false,
+            police_ai: false,
+            mission_wingman: false,
+            ..FeatureToggles::default()
+        };
+        assert_eq!(off.to_feature_flags(), feature::PHASE1_DEFAULT);
+        assert_eq!(off.to_feature_flags() & feature::WORLD_TRAFFIC, 0);
     }
 
     #[test]
@@ -565,11 +722,13 @@ mod tests {
         let srv = build_server_args(&cfg, Some(Path::new("/tmp/server.log"))).unwrap();
         assert!(srv.contains(&"0.0.0.0:27060".into()));
         assert!(srv.contains(&"--clock-start".into()));
+        assert!(srv.contains(&"--pop-profile".into()));
+        assert!(srv.contains(&"light".into()));
         assert!(srv.contains(&"/tmp/server.log".into()));
 
         let cli = build_client_args(&cfg, Path::new("/tmp/v2.ipc"), Some("127.0.0.1:27060"), Some(Path::new("/tmp/client.log"))).unwrap();
         assert!(cli.contains(&"127.0.0.1:27060".into()));
-        assert!(cli.contains(&feature::PHASE1_DEFAULT.to_string()));
+        assert!(cli.contains(&feature::DEFAULT.to_string()));
         assert!(cli.contains(&"/tmp/client.log".into()));
     }
 

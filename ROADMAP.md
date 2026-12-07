@@ -6,7 +6,21 @@ Every technical reference below is tied to build `1.0.2.1` of the target title b
 
 ---
 
-## Priority 1 — Missions and Story Coordination (Top Priority)
+## v2 client–server status (`2.0.0-alpha.2`)
+
+- **Phase 0/1** (alpha.1): VEH crash guard, dedicated `coop-server`, `coop-client` ↔ `larp_coop.dll` over IPC, players,
+  outfits, blips, waypoints, clock/weather, role switch, companion dedup.
+- **Phase 2** (alpha.2, tests only): shared vehicles with canonical network ids and one owner each (`VehicleRegistry`),
+  atomic ownership transfer, migration, zero-duplication registration, owner-streamed 30 Hz `VehicleState`, jitter
+  buffered proxies behind a collision gate with suspension-friendly steering, a stop for anyone ahead, boarding guard
+  and a seamless driver handoff.
+- **Phase 3** (alpha.2, tests only): validated `Impact`s applied with the title's own damage event, ragdoll flag and
+  impact hold, weapon/aim/gunfire/explosion visuals at zero damage, a server-authoritative 4-state revive with clean
+  respawn, the party wanted level, and the paused server clock.
+- **Phase 4** (ambient traffic and pedestrians): OFF.
+- Next: a live 2-player session to tune proxy steering and confirm the items in `NOTES.md` § 0 "Unknown until a live run".
+
+ — Missions and Story Coordination (Top Priority)
 
 Story missions run inside each player's own script VM. True mission sync therefore has three distinct layers, delivered in order from safest/highest-value to deepest:
 

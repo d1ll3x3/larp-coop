@@ -1,19 +1,21 @@
-//! Adaptive jitter-buffer interpolation for remote players.
+//! Adaptive jitter-buffer interpolation for remote players and shared vehicles.
 //!
 //! Each remote player's 30 Hz [`PlayerState`] samples enter a [`Track`] of
 //! [`SAMPLES`] entries. Playback happens at `now - skew - delay`, where `skew`
 //! tracks the clock offset from the fastest packets and `delay` adapts smoothly
-//! between [`ADAPTIVE_MIN_MS`] (100 ms) and [`ADAPTIVE_MAX_MS`] (260 ms) to
-//! absorb jitter without unnecessary lag.
+//! between [`ADAPTIVE_MIN_MS`] (50 ms) and [`ADAPTIVE_MAX_MS`] (240 ms) to
+//! absorb jitter with minimal delay. On adaptive streams, a gentle bounded
+//! horizontal velocity lead (at most [`MAX_LEAD_MS`], zeroed on stop) trims
+//! residual buffering lag without rubberbanding.
 
 use std::collections::VecDeque;
 
-use crate::{PlayerState, pflag};
+use crate::{PlayerState, VehicleState, pflag};
 
 /// Samples kept per remote player.
 pub const SAMPLES: usize = 32;
-/// Default playback delay (ms), calibrated for transatlantic links.
-pub const DEFAULT_DELAY_MS: f64 = 150.0;
+/// Initial adaptive playback delay (ms), settling down quickly on clean links.
+pub const DEFAULT_DELAY_MS: f64 = 75.0;
 /// Longest dead-reckoning past the newest state (ms).
 pub const COAST_MS: f64 = 250.0;
 /// Jump distance threshold above which we snap instead of sliding (m).
@@ -21,17 +23,21 @@ pub const SNAP_M: f32 = 25.0;
 /// Silence threshold after which a track is considered stale (ms).
 pub const STALE_MS: f64 = 4500.0;
 
-pub const ADAPTIVE_MIN_MS: f64 = 90.0;
-pub const ADAPTIVE_MAX_MS: f64 = 260.0;
+pub const ADAPTIVE_MIN_MS: f64 = 50.0;
+pub const ADAPTIVE_MAX_MS: f64 = 240.0;
 pub const SEND_INTERVAL_MS: f64 = 33.3;
-pub const LOSS_MARGIN_MS: f64 = 55.0;
+pub const LOSS_MARGIN_MS: f64 = 17.0;
 pub const TAIL_FACTOR: f64 = 1.5;
 pub const LATENESS_SAMPLES: usize = 40;
 pub const FASTEST_WINDOW_MS: f64 = 2500.0;
 pub const FAST_PERCENTILE: f64 = 0.1;
-pub const SLEW_UP_MS_PER_S: f64 = 30.0;
-pub const SLEW_DOWN_MS_PER_S: f64 = 10.0;
+pub const SLEW_UP_MS_PER_S: f64 = 45.0;
+pub const SLEW_DOWN_MS_PER_S: f64 = 20.0;
 pub const ADAPT_AFTER: usize = 10;
+/// Maximum horizontal velocity lead applied on adaptive on-foot streams (ms).
+pub const MAX_LEAD_MS: f64 = 60.0;
+/// Speed below which velocity lead is disabled so stops stay crisp (m/s).
+pub const LEAD_STOP_SPEED_MS: f32 = 0.35;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DelayMode {
@@ -42,6 +48,26 @@ pub enum DelayMode {
 pub fn adaptive_target(p90_lateness_ms: f64) -> f64 {
     let p90 = p90_lateness_ms.max(0.0);
     (p90 * (1.0 + TAIL_FACTOR) + SEND_INTERVAL_MS + LOSS_MARGIN_MS).clamp(ADAPTIVE_MIN_MS, ADAPTIVE_MAX_MS)
+}
+
+/// Applies a gentle bounded horizontal velocity lead (`<= MAX_LEAD_MS`) on
+/// adaptive on-foot streams, disabled when stopped, paused, dead, or reversing.
+pub fn apply_bounded_lead(a: &PlayerState, b: &PlayerState, s: &mut PlayerState, delay_ms: f64) {
+    if s.has(pflag::PAUSED) || s.has(pflag::DEAD) || s.has(pflag::ON_DECK) {
+        return;
+    }
+    let speed = s.vel[0].hypot(s.vel[1]);
+    let end_speed = b.vel[0].hypot(b.vel[1]);
+    if speed < LEAD_STOP_SPEED_MS || end_speed < LEAD_STOP_SPEED_MS {
+        return;
+    }
+    // Cancel lead on direction reversal to avoid overshoot/rubberbanding.
+    if a.vel[0] * b.vel[0] + a.vel[1] * b.vel[1] < 0.0 {
+        return;
+    }
+    let lead_s = ((delay_ms * 0.45).clamp(0.0, MAX_LEAD_MS) / 1000.0) as f32;
+    s.pos[0] += s.vel[0] * lead_s;
+    s.pos[1] += s.vel[1] * lead_s;
 }
 
 fn percentile(values: &VecDeque<f64>, p: f64) -> f64 {
@@ -66,6 +92,14 @@ pub fn mix_angle(a: f32, b: f32, t: f32) -> f32 {
     (a + turn * t).rem_euclid(TAU)
 }
 
+/// Shortest-arc angular interpolation in radians, normalized to `-pi..pi`
+/// (pitch and roll, which sit around zero).
+pub fn mix_signed_angle(a: f32, b: f32, t: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let turn = (b - a + 3.0 * PI).rem_euclid(TAU) - PI;
+    (a + turn * t + PI).rem_euclid(TAU) - PI
+}
+
 fn step(p: [f32; 3], v: [f32; 3], seconds: f32) -> [f32; 3] {
     [p[0] + v[0] * seconds, p[1] + v[1] * seconds, p[2] + v[2] * seconds]
 }
@@ -84,7 +118,10 @@ pub enum Shown {
 }
 
 pub fn is_boundary(a: &PlayerState, b: &PlayerState) -> bool {
-    a.has(pflag::IN_VEHICLE) != b.has(pflag::IN_VEHICLE) || a.model_key != b.model_key
+    a.has(pflag::IN_VEHICLE) != b.has(pflag::IN_VEHICLE)
+        || a.has(pflag::ON_DECK) != b.has(pflag::ON_DECK)
+        || (a.has(pflag::ON_DECK) && a.vehicle_net_id != b.vehicle_net_id)
+        || a.model_key != b.model_key
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +287,318 @@ impl Track {
         if a.has(pflag::AIM) && b.has(pflag::AIM) {
             s.aim_at = mix3(a.aim_at, b.aim_at, t);
         }
+        if a.has(pflag::ON_DECK) && b.has(pflag::ON_DECK) && a.vehicle_net_id == b.vehicle_net_id {
+            s.deck_offset = mix3(a.deck_offset, b.deck_offset, t);
+        }
+        if self.mode == DelayMode::Adaptive {
+            apply_bounded_lead(&a, &b, &mut s, self.delay_ms);
+        }
+        Some((s, Shown::Between))
+    }
+}
+
+/// Longest dead-reckoning past the newest vehicle state (ms).
+pub const VEHICLE_COAST_MS: f64 = 180.0;
+/// Alias for the maximum vehicle extrapolation window past the newest packet (ms).
+pub const MAX_EXTRAPOLATE_MS: f64 = VEHICLE_COAST_MS;
+/// Default adaptive playback delay for shared vehicles (ms).
+pub const VEHICLE_DELAY_MS: f64 = 60.0;
+/// Low-latency floor for adaptive shared vehicle interpolation (ms).
+pub const VEHICLE_ADAPTIVE_MIN_MS: f64 = 55.0;
+/// Upper ceiling for adaptive shared vehicle interpolation (ms).
+pub const VEHICLE_ADAPTIVE_MAX_MS: f64 = 180.0;
+/// Samples kept per shared vehicle.
+pub const VEHICLE_SAMPLES: usize = 24;
+/// Gentle exponential angular-rate damping (1/s) during short vehicle extrapolation.
+pub const EXTRAPOLATE_YAW_DAMP_RATE: f32 = 1.2;
+/// Safety ceiling on angular yaw rate (rad/s) used during vehicle extrapolation.
+pub const MAX_EXTRAPOLATE_YAW_RAD_S: f32 = 6.0;
+
+/// Evaluates cubic Hermite position and velocity between `(a, b)` when their
+/// timestamps and endpoint velocities form a coherent driving trajectory,
+/// falling back to linear blending on discontinuities or stationary states.
+pub fn hermite_vehicle_kinematics(a: &VehicleState, b: &VehicleState, span_ms: u32, t: f32) -> ([f32; 3], [f32; 3]) {
+    let linear = (mix3(a.pos, b.pos, t), mix3(a.vel, b.vel, t));
+    if !(8..=400).contains(&span_ms)
+        || a.pos.iter().chain(&b.pos).chain(&a.vel).chain(&b.vel).any(|c| !c.is_finite())
+    {
+        return linear;
+    }
+    let span_s = span_ms as f32 / 1000.0;
+    let chord = distance(a.pos, b.pos);
+    let speed_a = (a.vel[0] * a.vel[0] + a.vel[1] * a.vel[1] + a.vel[2] * a.vel[2]).sqrt();
+    let speed_b = (b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1] + b.vel[2] * b.vel[2]).sqrt();
+    let avg_speed = 0.5 * (speed_a + speed_b);
+    let expected = avg_speed * span_s;
+    let dot_v = a.vel[0] * b.vel[0] + a.vel[1] * b.vel[1] + a.vel[2] * b.vel[2];
+    let coherent = chord >= 0.02
+        && expected >= 0.02
+        && chord >= expected * 0.35
+        && chord <= expected * 2.2 + 0.5
+        && dot_v >= -0.25 * speed_a * speed_b;
+    if !coherent {
+        return linear;
+    }
+
+    let chord_xy = (b.pos[0] - a.pos[0]).hypot(b.pos[1] - a.pos[1]);
+    let dz_abs = (b.pos[2] - a.pos[2]).abs();
+    let max_xy = (1.6 * chord_xy).max(1.6 * chord * 0.25);
+    let max_z = 1.6 * dz_abs;
+    let clamp_xy = |vx: f32, vy: f32| {
+        let (mx, my) = (vx * span_s, vy * span_s);
+        let len = mx.hypot(my);
+        if len > max_xy && len > 1e-6 {
+            let s = max_xy / len;
+            (mx * s, my * s)
+        } else {
+            (mx, my)
+        }
+    };
+    let (m0x, m0y) = clamp_xy(a.vel[0], a.vel[1]);
+    let (m1x, m1y) = clamp_xy(b.vel[0], b.vel[1]);
+    let m0 = [m0x, m0y, (a.vel[2] * span_s).clamp(-max_z, max_z)];
+    let m1 = [m1x, m1y, (b.vel[2] * span_s).clamp(-max_z, max_z)];
+
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+
+    let dh00 = 6.0 * t2 - 6.0 * t;
+    let dh10 = 3.0 * t2 - 4.0 * t + 1.0;
+    let dh01 = -6.0 * t2 + 6.0 * t;
+    let dh11 = 3.0 * t2 - 2.0 * t;
+    let inv_span = 1.0 / span_s;
+
+    let mut pos = [0.0f32; 3];
+    let mut vel = [0.0f32; 3];
+    for i in 0..3 {
+        pos[i] = h00 * a.pos[i] + h10 * m0[i] + h01 * b.pos[i] + h11 * m1[i];
+        vel[i] = (dh00 * a.pos[i] + dh10 * m0[i] + dh01 * b.pos[i] + dh11 * m1[i]) * inv_span;
+    }
+    // When vertical displacement is negligible compared to reported transient Z bounce
+    // (e.g. tire bump or wave bobbing on level ground/water), avoid derivative sign-flip.
+    let expected_dz = 0.5 * (a.vel[2].abs() + b.vel[2].abs()) * span_s;
+    if dz_abs < expected_dz * 0.35 {
+        vel[2] = mix(a.vel[2], b.vel[2], t);
+    }
+    (pos, vel)
+}
+
+/// Extrapolates a vehicle forward by `dt` seconds along a damped circular arc
+/// using its angular `yaw_rate` (`yaw_rate_mrad / 1000.0` rad/s, counter-clockwise),
+/// rotating horizontal velocity and advancing heading smoothly instead of
+/// coasting on a straight tangent.
+pub fn extrapolate_vehicle_arc(s: &mut VehicleState, dt: f32) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    let raw_rate = f32::from(s.yaw_rate_mrad) / 1000.0;
+    let yaw_rate = if raw_rate.is_finite() {
+        raw_rate.clamp(-MAX_EXTRAPOLATE_YAW_RAD_S, MAX_EXTRAPOLATE_YAW_RAD_S)
+    } else {
+        0.0
+    };
+    let k = EXTRAPOLATE_YAW_DAMP_RATE;
+    let decay = (-k * dt).exp();
+    let eff_dt = if k * dt > 1e-4 { (1.0 - decay) / k } else { dt * (1.0 - 0.5 * k * dt) };
+    let vz_decay = (-1.5 * dt).exp();
+    if yaw_rate.abs() > 1e-3 {
+        let theta = yaw_rate * eff_dt;
+        let half = 0.5 * theta;
+        let sinc = if half.abs() > 1e-4 { half.sin() / half } else { 1.0 - half * half / 6.0 };
+        let (sh, ch) = half.sin_cos();
+        let rx = s.vel[0] * ch - s.vel[1] * sh;
+        let ry = s.vel[0] * sh + s.vel[1] * ch;
+        s.pos[0] += rx * dt * sinc;
+        s.pos[1] += ry * dt * sinc;
+        s.pos[2] += s.vel[2] * 0.5 * (1.0 + vz_decay) * dt;
+        s.vel[2] *= vz_decay;
+        let (st, ct) = theta.sin_cos();
+        let nvx = s.vel[0] * ct - s.vel[1] * st;
+        let nvy = s.vel[0] * st + s.vel[1] * ct;
+        s.vel[0] = nvx;
+        s.vel[1] = nvy;
+        s.rot[2] = (s.rot[2] + theta).rem_euclid(std::f32::consts::TAU);
+        s.yaw_rate_mrad = (f32::from(s.yaw_rate_mrad) * decay).round().clamp(-32_000.0, 32_000.0) as i16;
+    } else {
+        s.pos[0] += s.vel[0] * dt;
+        s.pos[1] += s.vel[1] * dt;
+        s.pos[2] += s.vel[2] * 0.5 * (1.0 + vz_decay) * dt;
+        s.vel[2] *= vz_decay;
+    }
+}
+
+pub fn vehicle_adaptive_target(p90_lateness_ms: f64) -> f64 {
+    let p90 = p90_lateness_ms.max(0.0);
+    (p90 * (1.0 + TAIL_FACTOR) + SEND_INTERVAL_MS + 22.0).clamp(VEHICLE_ADAPTIVE_MIN_MS, VEHICLE_ADAPTIVE_MAX_MS)
+}
+
+/// Jitter buffer for one shared vehicle's [`VehicleState`] stream (owner ->
+/// server -> here). Owner changes restart it: a new owner's clock is a new
+/// time base.
+#[derive(Debug, Clone)]
+pub struct VehicleTrack {
+    samples: VecDeque<VehicleState>,
+    skew: f64,
+    heard_ms: f64,
+    delay_ms: f64,
+    mode: DelayMode,
+    recent: VecDeque<(f64, f64)>,
+    lateness: VecDeque<f64>,
+    adapted_ms: f64,
+}
+
+impl Default for VehicleTrack {
+    fn default() -> VehicleTrack {
+        VehicleTrack::adaptive()
+    }
+}
+
+impl VehicleTrack {
+    pub fn new(delay_ms: f64) -> VehicleTrack {
+        VehicleTrack::with_mode(DelayMode::Fixed(delay_ms))
+    }
+
+    pub fn adaptive() -> VehicleTrack {
+        VehicleTrack::with_mode(DelayMode::Adaptive)
+    }
+
+    pub fn with_mode(mode: DelayMode) -> VehicleTrack {
+        let delay_ms = match mode {
+            DelayMode::Fixed(ms) => ms.clamp(0.0, 2000.0),
+            DelayMode::Adaptive => VEHICLE_DELAY_MS,
+        };
+        VehicleTrack {
+            samples: VecDeque::with_capacity(VEHICLE_SAMPLES),
+            skew: 0.0,
+            heard_ms: f64::MIN,
+            delay_ms,
+            mode,
+            recent: VecDeque::with_capacity(64),
+            lateness: VecDeque::with_capacity(LATENESS_SAMPLES),
+            adapted_ms: f64::MIN,
+        }
+    }
+
+    pub fn delay_ms(&self) -> f64 {
+        self.delay_ms
+    }
+
+    pub fn heard_ms(&self) -> f64 {
+        self.heard_ms
+    }
+
+    pub fn newest(&self) -> Option<&VehicleState> {
+        self.samples.back()
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.recent.clear();
+        self.lateness.clear();
+        self.heard_ms = f64::MIN;
+        self.adapted_ms = f64::MIN;
+    }
+
+    fn measure(&mut self, raw: f64, now_ms: f64) {
+        self.recent.push_back((now_ms, raw));
+        while self.recent.len() > 1 && self.recent.front().is_some_and(|(t, _)| now_ms - t > FASTEST_WINDOW_MS) {
+            self.recent.pop_front();
+        }
+        let mut raws: Vec<f64> = self.recent.iter().map(|(_, r)| *r).collect();
+        raws.sort_by(f64::total_cmp);
+        let fastest = raws[((raws.len() - 1) as f64 * FAST_PERCENTILE).floor() as usize];
+        if self.lateness.len() == LATENESS_SAMPLES {
+            self.lateness.pop_front();
+        }
+        self.lateness.push_back((raw - fastest).max(0.0));
+        if self.mode != DelayMode::Adaptive {
+            return;
+        }
+        let dt_s = if self.adapted_ms == f64::MIN { 0.0 } else { ((now_ms - self.adapted_ms) / 1000.0).clamp(0.0, 1.0) };
+        self.adapted_ms = now_ms;
+        if self.lateness.len() >= ADAPT_AFTER {
+            let target = vehicle_adaptive_target(percentile(&self.lateness, 0.9));
+            let delta = (target - self.delay_ms).clamp(-SLEW_DOWN_MS_PER_S * dt_s, SLEW_UP_MS_PER_S * dt_s);
+            self.delay_ms = (self.delay_ms + delta).clamp(VEHICLE_ADAPTIVE_MIN_MS, VEHICLE_ADAPTIVE_MAX_MS);
+        }
+    }
+
+    pub fn push(&mut self, state: VehicleState, now_ms: f64) {
+        let skew = now_ms - f64::from(state.time_ms);
+        let restarted = self.samples.back().is_some_and(|last| {
+            last.owner_id != state.owner_id || (state.time_ms < last.time_ms && last.time_ms - state.time_ms >= 10_000)
+        });
+        if restarted {
+            self.recent.clear();
+            self.lateness.clear();
+            self.adapted_ms = f64::MIN;
+        }
+        self.measure(skew, now_ms);
+        match self.samples.back() {
+            Some(last) if last.owner_id != state.owner_id => {
+                self.samples.clear();
+                self.skew = skew;
+            }
+            Some(last) if state.time_ms <= last.time_ms => {
+                if last.time_ms - state.time_ms < 10_000 {
+                    // Late or duplicate: refresh liveness (and flags on frozen timer).
+                    if state.time_ms == last.time_ms
+                        && let Some(back) = self.samples.back_mut()
+                    {
+                        back.flags = state.flags;
+                    }
+                    self.heard_ms = now_ms;
+                    return;
+                }
+                // The owner's clock restarted.
+                self.samples.clear();
+                self.skew = skew;
+            }
+            Some(_) => self.skew = skew.min(self.skew + 0.2),
+            None => self.skew = skew,
+        }
+        if self.samples.len() == VEHICLE_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(state);
+        self.heard_ms = now_ms;
+    }
+
+    /// The vehicle as it should be shown at `now_ms` (`None` once stale).
+    pub fn sample(&self, now_ms: f64) -> Option<(VehicleState, Shown)> {
+        if now_ms - self.heard_ms > STALE_MS {
+            return None;
+        }
+        let newest = *self.samples.back()?;
+        let when = now_ms - self.skew - self.delay_ms;
+        if when >= f64::from(newest.time_ms) {
+            let ms = (when - f64::from(newest.time_ms)).min(MAX_EXTRAPOLATE_MS);
+            let mut s = newest;
+            extrapolate_vehicle_arc(&mut s, (ms / 1000.0) as f32);
+            return Some((s, Shown::Coasting(ms as u32)));
+        }
+        let after = self.samples.iter().position(|s| f64::from(s.time_ms) > when).unwrap_or(self.samples.len() - 1);
+        if after == 0 {
+            return Some((self.samples[0], Shown::Oldest));
+        }
+        let (a, b) = (self.samples[after - 1], self.samples[after]);
+        if distance(a.pos, b.pos) > SNAP_M * 2.0 {
+            return Some((b, Shown::Snapped));
+        }
+        let span_ms = b.time_ms.saturating_sub(a.time_ms);
+        let span = f64::from(span_ms).max(1.0);
+        let t = ((when - f64::from(a.time_ms)) / span).clamp(0.0, 1.0) as f32;
+        let mut s = if t < 0.5 { a } else { b };
+        let (pos, vel) = hermite_vehicle_kinematics(&a, &b, span_ms, t);
+        s.pos = pos;
+        s.vel = vel;
+        s.rot = [mix_signed_angle(a.rot[0], b.rot[0], t), mix_signed_angle(a.rot[1], b.rot[1], t), mix_angle(a.rot[2], b.rot[2], t)];
+        s.steer_i8 = mix(f32::from(a.steer_i8), f32::from(b.steer_i8), t).round().clamp(-127.0, 127.0) as i8;
+        s.yaw_rate_mrad = mix(f32::from(a.yaw_rate_mrad), f32::from(b.yaw_rate_mrad), t).round().clamp(-32_000.0, 32_000.0) as i16;
         Some((s, Shown::Between))
     }
 }
@@ -257,6 +606,42 @@ impl Track {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vstate(owner: u8, t: u32, x: f32, vx: f32, heading: f32) -> VehicleState {
+        VehicleState { net_id: 1, owner_id: owner, time_ms: t, pos: [x, 0.0, 0.0], vel: [vx, 0.0, 0.0], rot: [0.0, 0.0, heading], ..VehicleState::default() }
+    }
+
+    #[test]
+    fn vehicle_track_interpolates_wraps_heading_and_restarts_on_owner_change() {
+        let mut tr = VehicleTrack::new(100.0);
+        tr.push(vstate(1, 1000, 0.0, 20.0, 6.2), 1050.0);
+        tr.push(vstate(1, 1100, 2.0, 20.0, 0.1), 1150.0);
+        let (s, how) = tr.sample(1200.0).unwrap();
+        assert_eq!(how, Shown::Between);
+        assert!((s.pos[0] - 1.0).abs() < 1e-3);
+        // 6.2 -> 0.1 rad crosses north the short way, never sweeping the long way round.
+        let h = s.rot[2];
+        assert!(!(0.2..6.1).contains(&h), "heading {h}");
+        // Coasting extrapolates along the owner's velocity, at most VEHICLE_COAST_MS.
+        let (s, how) = tr.sample(1400.0).unwrap();
+        assert!(matches!(how, Shown::Coasting(_)));
+        assert!(s.pos[0] > 2.0 && s.pos[0] <= 2.0 + 20.0 * (VEHICLE_COAST_MS as f32 / 1000.0) + 1e-3);
+        // A new owner restarts the time base (no mixing two clocks).
+        tr.push(vstate(2, 50, 3.0, 0.0, 0.0), 1450.0);
+        let (s, _) = tr.sample(1500.0).unwrap();
+        assert_eq!(s.owner_id, 2);
+        assert_eq!(s.pos[0], 3.0);
+        // Silence makes it stale.
+        assert!(tr.sample(1450.0 + STALE_MS + 1.0).is_none());
+    }
+
+    #[test]
+    fn signed_angles_mix_around_zero() {
+        let m = mix_signed_angle(-0.1, 0.1, 0.5);
+        assert!(m.abs() < 1e-6);
+        let m = mix_signed_angle(3.1, -3.1, 0.5);
+        assert!(m.abs() > 3.0, "{m}");
+    }
 
     fn state(t: u32, x: f32, vx: f32) -> PlayerState {
         PlayerState { time_ms: t, pos: [x, 0.0, 0.0], vel: [vx, 0.0, 0.0], ..PlayerState::default() }
@@ -291,5 +676,180 @@ mod tests {
         let (s, _) = tr.sample(3500.0).unwrap();
         assert!(s.has(pflag::PAUSED));
         assert_eq!(s.pos, [10.0, 2.0, 1.0], "paused player does not coast away");
+    }
+
+    #[test]
+    fn low_latency_adaptive_track_and_vehicle_track_settle_near_floor_with_bounded_lead() {
+        let mut tr = Track::adaptive();
+        let mut vtr = VehicleTrack::adaptive();
+        // Feed 60 clean 30 Hz packets (2 seconds, zero jitter).
+        for i in 0..60u32 {
+            let t = i * 33;
+            let x = i as f32 * 0.15;
+            tr.push(state(t, x, 4.5), f64::from(t) + 20.0);
+            vtr.push(vstate(1, t, x * 2.0, 9.0, 0.0), f64::from(t) + 20.0);
+        }
+        assert!(tr.delay_ms() >= ADAPTIVE_MIN_MS && tr.delay_ms() <= 55.0, "on-foot delay {}", tr.delay_ms());
+        assert!(vtr.delay_ms() >= VEHICLE_ADAPTIVE_MIN_MS && vtr.delay_ms() <= 65.0, "vehicle delay {}", vtr.delay_ms());
+
+        // Bounded velocity lead advances moving player smoothly (<= MAX_LEAD_MS) and zeroes on stop.
+        let a = state(1000, 0.0, 5.0);
+        let b_move = state(1100, 0.5, 5.0);
+        let mut s_move = state(1050, 0.25, 5.0);
+        apply_bounded_lead(&a, &b_move, &mut s_move, 200.0);
+        assert!(s_move.pos[0] > 0.25 && s_move.pos[0] <= 0.25 + 5.0 * (MAX_LEAD_MS as f32 / 1000.0) + 1e-4);
+
+        let b_stop = state(1100, 0.5, 0.0);
+        let mut s_stop = state(1050, 0.25, 2.5);
+        apply_bounded_lead(&a, &b_stop, &mut s_stop, 100.0);
+        assert_eq!(s_stop.pos[0], 0.25, "lead cancels cleanly when stopping");
+    }
+
+    #[test]
+    fn centripetal_arc_extrapolation_curves_smoothly_and_interpolates_steer_and_yaw_rate() {
+        // Car driving north (+Y) at 10 m/s turning left (CCW) at omega = +1.0 rad/s (R = 10 m).
+        let mut tr = VehicleTrack::new(50.0);
+        let mut s0 = vstate(1, 1000, 0.0, 0.0, 0.0);
+        s0.vel = [0.0, 10.0, 0.0];
+        s0.steer_i8 = 40;
+        s0.yaw_rate_mrad = 800;
+        let mut s1 = vstate(1, 1100, -0.5, 0.0, 0.1);
+        s1.pos = [-0.5, 1.0, 0.0];
+        s1.vel = [-1.0, 9.95, 0.0];
+        s1.steer_i8 = 100;
+        s1.yaw_rate_mrad = 1000;
+        tr.push(s0, 1050.0);
+        tr.push(s1, 1150.0);
+
+        // Midpoint interpolation blends steer_i8 and yaw_rate_mrad.
+        let (mid, how) = tr.sample(1150.0).unwrap();
+        assert_eq!(how, Shown::Between);
+        assert!((mid.steer_i8 - 70).abs() <= 1, "interpolated steer_i8: {}", mid.steer_i8);
+        assert!((mid.yaw_rate_mrad - 900).abs() <= 2, "interpolated yaw_rate_mrad: {}", mid.yaw_rate_mrad);
+
+        // Coasting 150 ms ahead curves inward (-X) and advances yaw by omega * dt.
+        let (coast, how) = tr.sample(1350.0).unwrap();
+        assert!(matches!(how, Shown::Coasting(_)));
+        assert!(coast.rot[2] > s1.rot[2] + 0.1, "heading turns along arc: {}", coast.rot[2]);
+        assert!(coast.pos[0] < s1.pos[0] - 0.2, "position bends inward on circular arc: {:?}", coast.pos);
+        // Pure linear extrapolation would leave velocity unchanged; arc rotates velocity too.
+        assert!(coast.vel[0] < s1.vel[0] - 1.0, "velocity rotates with heading: {:?}", coast.vel);
+    }
+
+    #[test]
+    fn cubic_hermite_corner_spline_hugs_circular_arc_and_falls_back_on_wall_impact() {
+        // Vehicle rounding a circular corner of radius R = 20 m at V = 30 m/s (omega = 1.5 rad/s)
+        // across a 200 ms jitter gap (angle from -0.15 rad to +0.15 rad around +X apex).
+        let r = 20.0f32;
+        let v = 30.0f32;
+        let alpha = 0.15f32;
+        let (sa, ca) = alpha.sin_cos();
+        let a = VehicleState {
+            net_id: 7,
+            owner_id: 1,
+            time_ms: 1000,
+            pos: [r * ca, -r * sa, 0.0],
+            vel: [v * sa, v * ca, 0.0],
+            rot: [0.0, 0.0, alpha],
+            yaw_rate_mrad: 1500,
+            ..VehicleState::default()
+        };
+        let b = VehicleState {
+            net_id: 7,
+            owner_id: 1,
+            time_ms: 1200,
+            pos: [r * ca, r * sa, 0.0],
+            vel: [-v * sa, v * ca, 0.0],
+            rot: [0.0, 0.0, std::f32::consts::TAU - alpha],
+            yaw_rate_mrad: 1500,
+            ..VehicleState::default()
+        };
+
+        let mut tr = VehicleTrack::new(100.0);
+        tr.push(a, 1050.0);
+        tr.push(b, 1250.0);
+
+        // Sample exactly at midpoint (when = 1100 ms -> now_ms = 1250 ms).
+        let (mid, how) = tr.sample(1250.0).unwrap();
+        assert_eq!(how, Shown::Between);
+        // Linear chord would cut inside to x = R * cos(0.15) = 19.775 m (22.5 cm error).
+        // Cubic Hermite hugs the true circle apex x = 20.0 m within < 2 mm!
+        let chord_x = r * ca;
+        assert!(mid.pos[0] > chord_x + 0.20, "Hermite curves outward past chord ({chord_x}): {:?}", mid.pos);
+        assert!((mid.pos[0] - r).abs() < 0.005, "Hermite matches true circle radius {r}: {:?}", mid.pos);
+        let mid_speed = mid.vel[0].hypot(mid.vel[1]);
+        assert!((mid_speed - v).abs() < 0.05, "Hermite preserves cornering speed {v}: {mid_speed}");
+
+        // Incoherent wall impact (30 m/s slamming into a wall with near-zero displacement)
+        // safely falls back to linear interpolation without overshooting past the wall.
+        let wall_a = VehicleState { time_ms: 2000, pos: [10.0, 0.0, 0.0], vel: [35.0, 0.0, 0.0], ..a };
+        let wall_b = VehicleState { time_ms: 2200, pos: [10.01, 0.0, 0.0], vel: [0.0, 0.0, 0.0], ..b };
+        let (wpos, _) = hermite_vehicle_kinematics(&wall_a, &wall_b, 200, 0.5);
+        assert!(wpos[0] >= 10.0 && wpos[0] <= 10.01, "no overshoot past wall impact: {wpos:?}");
+    }
+
+    #[test]
+    fn damped_curvilinear_extrapolation_tracks_high_speed_corner_without_tangent_runaway() {
+        // Car at (R, 0) moving +Y at V = 25 m/s in a tight R = 25 m left turn (omega = 1.0 rad/s).
+        let r = 25.0f32;
+        let v = 25.0f32;
+        let omega = 1.0f32;
+        let dt = 0.16f32;
+        let mut arc = VehicleState {
+            net_id: 3,
+            owner_id: 1,
+            time_ms: 5000,
+            pos: [r, 0.0, 1.0],
+            vel: [0.0, v, 0.0],
+            rot: [0.0, 0.0, 0.0],
+            yaw_rate_mrad: (omega * 1000.0) as i16,
+            ..VehicleState::default()
+        };
+        let mut tangent = arc;
+        tangent.yaw_rate_mrad = 0;
+
+        extrapolate_vehicle_arc(&mut arc, dt);
+        extrapolate_vehicle_arc(&mut tangent, dt);
+
+        // True circular position after dt = 0.16 s: (R * cos(theta), R * sin(theta)).
+        let true_theta = omega * dt;
+        let true_pos = [r * true_theta.cos(), r * true_theta.sin(), 1.0];
+        let arc_err = distance(arc.pos, true_pos);
+        let tangent_err = distance(tangent.pos, true_pos);
+        assert!(arc_err < 0.06, "curvilinear extrapolation stays within 6 cm of circle: {arc_err}");
+        assert!(tangent_err > 0.30, "straight tangent diverges >5x more: {tangent_err}");
+        // Horizontal speed magnitude is preserved while velocity direction rotates left (-X)
+        // and yaw_rate gently damps.
+        assert!((arc.vel[0].hypot(arc.vel[1]) - v).abs() < 1e-3);
+        assert!(arc.vel[0] < -3.0, "velocity rotated into turn: {:?}", arc.vel);
+        assert!(arc.yaw_rate_mrad > 0 && arc.yaw_rate_mrad < 1000, "gentle yaw damping: {}", arc.yaw_rate_mrad);
+    }
+
+    #[test]
+    fn hermite_vertical_tangent_guard_prevents_level_road_or_wave_z_wiggle() {
+        // Moving forward on level ground/water (dz = 0) while transient suspension/wave
+        // bounce reports upward velocity at both samples: Z must stay flat without S-wiggle
+        // or midpoint velocity sign-flip.
+        let a = VehicleState {
+            net_id: 9,
+            owner_id: 1,
+            time_ms: 1000,
+            pos: [0.0, 0.0, 5.0],
+            vel: [0.0, 20.0, 1.8],
+            ..VehicleState::default()
+        };
+        let b = VehicleState {
+            net_id: 9,
+            owner_id: 1,
+            time_ms: 1100,
+            pos: [0.0, 2.0, 5.0],
+            vel: [0.0, 20.0, 1.8],
+            ..VehicleState::default()
+        };
+        for &t in &[0.25f32, 0.50, 0.75] {
+            let (p, v) = hermite_vehicle_kinematics(&a, &b, 100, t);
+            assert!((p[2] - 5.0).abs() < 1e-5, "level Z never wiggles at t={t}: {p:?}");
+            assert!(v[2] > 0.0, "Z velocity never sign-flips at t={t}: {v:?}");
+        }
     }
 }

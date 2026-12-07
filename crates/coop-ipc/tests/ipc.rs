@@ -1,4 +1,4 @@
-//! Integration & multi-threaded stress tests for `coop-ipc` v20 seqlocks and SPSC queues.
+//! Integration & multi-threaded stress tests for `coop-ipc` v21 seqlocks and SPSC queues.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,11 +6,12 @@ use std::sync::atomic::Ordering;
 use std::thread;
 
 use coop_ipc::{
-    AttachState, ClientState, EventKind, FILE_SIZE, Ipc, IpcEvent, LocalSnapshot, Opened, QUEUE_CAP, VERSION, feature, get_str,
+    ActivityState, AttachState, ClientState, EventKind, FILE_SIZE, Ipc, IpcEvent, LocalPopSnapshot, LocalSnapshot, Opened, OwnedVehicle, PopPedSlot,
+    PopVehSlot, QUEUE_CAP, RemotePopSnapshot, VERSION, VehicleSlot, ZoneControlState, feature, get_str, put_str,
 };
 
 fn temp_ipc(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("coop-ipc-v20");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("coop-ipc-v21");
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{name}-{}.bin", std::process::id()));
     let _ = std::fs::remove_file(&p);
@@ -28,7 +29,7 @@ fn creates_attaches_and_roundtrips_header_seqlocks_and_events() {
     let h = b.header();
     assert_eq!(h.version, VERSION);
     assert_eq!(h.struct_size, FILE_SIZE as u32);
-    assert_eq!(h.feature_flags, feature::PHASE1_DEFAULT);
+    assert_eq!(h.feature_flags, feature::DEFAULT);
 
     // Header atomics cross between handles.
     a.header_raw().attach_state.store(AttachState::Attached as u8, Ordering::Release);
@@ -50,8 +51,75 @@ fn creates_attaches_and_roundtrips_header_seqlocks_and_events() {
     cli.world.clock_hour = 15;
     cli.remotes[0].active = 1;
     cli.remotes[0].player_id = 2;
+    cli.remotes[0].vehicle_net_id = 7;
+    cli.remotes[0].seat = -1;
+    cli.remotes[0].revive = 2;
+    cli.remotes[0].revive_pct = 60;
+    cli.party.party_wanted = 3;
+    cli.party.wanted_epoch = 4;
+    cli.vehicles[7] = VehicleSlot { active: 1, kind: 2, owner_id: 2, net_id: 7, model: 0xabc, tag: 11, pos: [1.0, 2.0, 3.0], rot: [0.1, -0.1, 3.0], ..VehicleSlot::default() };
     b.write_client(&cli);
     assert_eq!(a.read_client(), Some(cli));
+
+    // Owned vehicles published by the game side round-trip whole.
+    let mut loc2 = loc;
+    loc2.vehicle_net_id = 7;
+    loc2.seat = -1;
+    loc2.wanted_level = 2;
+    loc2.wanted_epoch = 4;
+    loc2.owned[3] = OwnedVehicle { net_id: 7, active: 1, kind: 1, flags: 0b1101, time_ms: 99, pos: [5.0, 6.0, 7.0], ..OwnedVehicle::default() };
+    a.write_local(&loc2);
+    assert_eq!(b.read_local(), Some(loc2));
+
+    // Phase 2/3/4 telemetry atomics in the header.
+    a.header_raw().vehicle_count.store(3, Ordering::Relaxed);
+    a.header_raw().party_wanted.store(5, Ordering::Relaxed);
+    a.header_raw().local_revive.store(1, Ordering::Relaxed);
+    a.header_raw().revive_pct.store(42, Ordering::Relaxed);
+    a.header_raw().alloc_frag_pct.store(27, Ordering::Relaxed);
+    a.header_raw().alloc_list_ok.store(1, Ordering::Relaxed);
+    a.header_raw().pop_profile.store(2, Ordering::Relaxed);
+    a.header_raw().zone_role.store(2, Ordering::Relaxed);
+    a.header_raw().world_pop_peds_live.store(11, Ordering::Relaxed);
+    a.header_raw().world_pop_vehs_live.store(5, Ordering::Relaxed);
+    a.header_raw().pop_pool_hits.store(19, Ordering::Relaxed);
+    let h = b.header();
+    assert_eq!((h.vehicle_count, h.party_wanted, h.local_revive, h.revive_pct), (3, 5, 1, 42));
+    assert_eq!((h.alloc_frag_pct, h.alloc_list_ok, h.pop_profile, h.zone_role), (27, true, 2, 2));
+    assert_eq!((h.world_pop_peds_live, h.world_pop_vehs_live, h.pop_pool_hits), (11, 5, 19));
+
+    // Phase 4 seqlock population regions + activity mailbox.
+    let mut pop_loc = LocalPopSnapshot { ped_count: 1, veh_count: 1, ..LocalPopSnapshot::default() };
+    pop_loc.peds[0] = PopPedSlot { active: 1, kind: 1, seat: -1, net_id: 7, veh_net_id: 3, model_hash: 0x1234, pos: [1.0, 2.0, 3.0], ..PopPedSlot::default() };
+    pop_loc.vehs[0] = PopVehSlot { active: 1, kind: 1, veh_kind: 0, steer_i8: -30, net_id: 3, model_hash: 0x5678, pos: [1.0, 2.0, 3.0], ..PopVehSlot::default() };
+    a.write_pop_local(&pop_loc);
+    assert_eq!(b.read_pop_local(), Some(pop_loc));
+
+    let mut pop_rem = RemotePopSnapshot {
+        zone: ZoneControlState { cell_x: -2, cell_y: 5, owner_id: 1, profile: 1, solo: 0, is_owner: 0, ped_count: 1, veh_count: 1, _pad: [0; 6] },
+        activity: ActivityState { state: 3, kind: 2, progress_pct: 50, timer_sec: 18, score: 500, target_pos: [10.0, 20.0, 3.0], ..ActivityState::default() },
+        ..RemotePopSnapshot::default()
+    };
+    put_str(&mut pop_rem.activity.label, "Checkpoint 2/3");
+    pop_rem.peds[0] = pop_loc.peds[0];
+    pop_rem.vehs[0] = pop_loc.vehs[0];
+    b.write_pop_remote(&pop_rem);
+    assert_eq!(a.read_pop_remote(), Some(pop_rem));
+
+    assert_eq!(a.poll_activity_cmd(0), None);
+    b.submit_activity_cmd(1, 3, 42);
+    assert_eq!(a.poll_activity_cmd(0), Some((1, 1, 3, 42)));
+    assert_eq!(a.poll_activity_cmd(1), None);
+
+    // Test Bot camera orbit through the header (no IPC version bump, same 22,016 B file).
+    assert_eq!(a.bot_cam_orbit(), (0.0, 0.0));
+    b.set_bot_cam_orbit(-1.25, 0.3);
+    let (yaw, pitch) = a.bot_cam_orbit();
+    assert!((yaw + 1.25).abs() < 1e-3 && (pitch - 0.3).abs() < 1e-3);
+    b.set_bot_cam_orbit(9.0, -9.0);
+    let (yaw, pitch) = a.bot_cam_orbit();
+    assert!((yaw - std::f32::consts::PI).abs() < 1e-3 && (pitch + coop_ipc::BOT_CAM_PITCH_MAX).abs() < 1e-3, "clamped");
+    b.set_bot_cam_orbit(0.0, 0.0);
 
     // SPSC events both ways.
     // SAFETY: single producer/consumer in test.
@@ -66,6 +134,18 @@ fn creates_attaches_and_roundtrips_header_seqlocks_and_events() {
         assert_eq!(ev2.event_kind(), EventKind::PlayerJoined);
         assert_eq!((ev2.player_id, ev2.role, get_str(&ev2.name)), (2, 2, "Partner".to_owned()));
     }
+
+    // Live local-input mute + dead-man heartbeat across handles.
+    assert_eq!(a.mute_local_input_raw(), (false, 0));
+    b.set_mute_local_input(true);
+    let (m1, hb1) = a.mute_local_input_raw();
+    assert!(m1 && hb1 == 1);
+    b.set_mute_local_input(true);
+    let (m2, hb2) = a.mute_local_input_raw();
+    assert!(m2 && hb2 == 2);
+    b.set_mute_local_input(false);
+    let (m3, hb3) = a.mute_local_input_raw();
+    assert!(!m3 && hb3 == 2);
 
     let _ = std::fs::remove_file(path);
 }

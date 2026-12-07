@@ -1,0 +1,812 @@
+//! Phase 3 party state on the game's side, as pure logic.
+//!
+//! - [`ClockHold`]: the drift-free server clock. While connected the title's
+//!   own clock is stopped (`PAUSE_CLOCK(true, 0)`, which holds in free roam)
+//!   and set to the server's `WorldTick` once a second; it runs again
+//!   (`PAUSE_CLOCK(false, 0)`) on disconnect.
+//! - [`LocalRevive`]: what the local game does about the server's revive
+//!   state: a finished revive or a bleed-out brings the local player back
+//!   (`NETWORK_RESURRECT_LOCAL_PLAYER`, verified to work in free roam), tried
+//!   again every [`RESURRECT_RETRY_MS`] while still dead; the game's own
+//!   respawn is never fought. The role switch's 500 ms post-respawn restore
+//!   then puts the assigned protagonist back.
+//! - [`WantedSync`]: applies the authoritative party wanted level once per
+//!   party epoch (raise up to it; clear only when the party cleared) and
+//!   tells which epoch was applied, for the next report.
+
+use coop_proto::ReviveKind;
+
+use crate::combat::joaat;
+use crate::native::Entity;
+use crate::walk::Vec3;
+
+/// Hidden raw-health cushion kept under the visible bar while co-op revive is
+/// live: the local ped's most health is raised by this much, a visible `0`
+/// is raw [`HEALTH_RESERVE`], and the title's own death (raw `0`) needs a
+/// single hit worth more than the whole cushion.
+pub const HEALTH_RESERVE: i32 = 120;
+/// Raw health held every tick while co-op Downed (visible `0`; never the title's death).
+pub const DOWNED_HEALTH_FLOOR: i32 = HEALTH_RESERVE;
+/// The largest most-health accepted as a real reading (anything above is a bad read).
+pub const MAX_SANE_HEALTH: i32 = 5_000;
+/// Visible health after a teammate's revive: this percentage of the visible most.
+pub const REVIVED_HEALTH_PCT: i32 = 100;
+/// Visible health after bleeding out or a lost session: this percentage of the visible most.
+pub const RECOVERED_HEALTH_PCT: i32 = 50;
+/// The crouch held while Downed is ordered again this often (ms)...
+pub const DOWN_DUCK_EVERY_MS: f64 = 1_500.0;
+/// ...each order lasting this long (ms).
+pub const DOWN_DUCK_MS: i32 = 2_000;
+/// Downed this long without the server ever acknowledging it: back up anyway (ms).
+pub const DOWNED_ORPHAN_MS: f64 = 60_000.0;
+/// A title death while a teammate could help is undone this soon (ms): long
+/// before the title's own wasted screen and hospital respawn (~7.6 s).
+pub const CATCH_DEATH_MS: f64 = 300.0;
+
+/// Controls disabled (pad group 0) while Downed: no moving, shooting, entering
+/// or switching weapons; the camera stays free so the player can watch the rescue.
+pub const DOWNED_CONTROLS: [u32; 18] = [
+    joaat("input_attack"),
+    joaat("input_attack2"),
+    joaat("input_aim"),
+    joaat("input_move_lr"),
+    joaat("input_move_ud"),
+    joaat("input_move_left_only"),
+    joaat("input_move_right_only"),
+    joaat("input_move_up_only"),
+    joaat("input_move_down_only"),
+    joaat("input_jump"),
+    joaat("input_sprint"),
+    joaat("input_enter"),
+    joaat("input_melee_attack"),
+    joaat("input_select_weapon"),
+    joaat("input_cover"),
+    joaat("input_reload"),
+    joaat("input_veh_accelerate"),
+    joaat("input_veh_exit"),
+];
+
+/// What [`HealthReserve::step`] asks of the title this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveAction {
+    /// Raise `ped`'s most health to `base + HEALTH_RESERVE` and its health by the cushion.
+    Apply { ped: Entity, base: i32 },
+    /// Give `ped` back its most health `base` and take the cushion off its health.
+    Release { ped: Entity, base: i32 },
+}
+
+/// The hidden health cushion on the local ped (see [`HEALTH_RESERVE`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HealthReserve {
+    on: Option<(Entity, i32)>,
+    confirmed: bool,
+    rejected: bool,
+}
+
+impl HealthReserve {
+    /// `(ped, visible most health)` the cushion currently sits on (when accepted by the title).
+    pub fn applied(&self) -> Option<(Entity, i32)> {
+        (!self.rejected).then_some(self.on).flatten()
+    }
+
+    /// The raw Downed floor on `me`, when the cushion sits on it.
+    pub fn floor(&self, me: Entity) -> Option<i32> {
+        self.applied().filter(|(p, _)| *p == me).map(|_| DOWNED_HEALTH_FLOOR)
+    }
+
+    /// The visible `(health, most)` of `me` from its raw reading.
+    pub fn visible(&self, me: Entity, raw: i32, max: i32) -> (i32, i32) {
+        match self.applied() {
+            Some((p, base)) if p == me => ((raw - HEALTH_RESERVE).clamp(0, base), base),
+            _ => (raw.max(0), max.max(0)),
+        }
+    }
+
+    /// Takes over a cushion the caller set itself (after a resurrect).
+    pub fn adopt(&mut self, ped: Entity, base: i32) {
+        self.on = Some((ped, base));
+        self.confirmed = false;
+        self.rejected = false;
+    }
+
+    /// Forgets the cushion without touching the title (the ped is gone).
+    pub fn forget(&mut self) {
+        self.on = None;
+        self.confirmed = false;
+        self.rejected = false;
+    }
+
+    /// `want`: co-op revive is live with a teammate around; `me`: the local
+    /// ped, `raw`/`max` its health and most health, `dead`: the title says so.
+    pub fn step(&mut self, want: bool, me: Entity, raw: i32, max: i32, dead: bool) -> Option<ReserveAction> {
+        if let Some((ped, base)) = self.on {
+            if ped != me || !want {
+                let was_rejected = self.rejected;
+                self.forget();
+                return (!was_rejected).then_some(ReserveAction::Release { ped, base });
+            }
+            if !dead && max >= base + HEALTH_RESERVE && max <= MAX_SANE_HEALTH {
+                self.confirmed = true;
+                self.rejected = false;
+                return None;
+            }
+            if !dead && max > 0 && max <= MAX_SANE_HEALTH && max < base + HEALTH_RESERVE {
+                if self.confirmed {
+                    // The title (a mission, a respawn) put the most health back after accepting the cushion: re-apply once.
+                    self.on = Some((me, max));
+                    self.confirmed = false;
+                    self.rejected = false;
+                    return Some(ReserveAction::Apply { ped: me, base: max });
+                }
+                // The title clamped or rejected raising max health on the tick right after Apply:
+                // latch cleanly instead of spin-looping Apply/heal/log at 30 Hz.
+                self.rejected = true;
+            }
+            return None;
+        }
+        if !want || dead || raw <= 0 || max <= 0 || max > MAX_SANE_HEALTH {
+            return None;
+        }
+        self.on = Some((me, max));
+        self.confirmed = false;
+        self.rejected = false;
+        Some(ReserveAction::Apply { ped: me, base: max })
+    }
+}
+
+/// Raw health to set when applying the cushion to a ped at `raw` of `base`.
+pub fn reserve_applied_health(raw: i32, base: i32) -> i32 {
+    (raw.max(1) + HEALTH_RESERVE).min(base + HEALTH_RESERVE)
+}
+
+/// Raw health to set when taking the cushion off a ped at `raw` of visible `base`.
+pub fn reserve_released_health(raw: i32, base: i32) -> i32 {
+    (raw - HEALTH_RESERVE).clamp(1, base.max(1))
+}
+
+/// Raw health for a visible percentage of the visible most, with the cushion on.
+pub fn raw_for_visible_pct(base: i32, pct: i32, cushioned: bool) -> i32 {
+    let visible = (base.max(1) * pct.clamp(1, 100) / 100).max(1);
+    if cushioned { visible + HEALTH_RESERVE } else { visible }
+}
+
+/// What the local game says this tick, for [`LocalDowned::step`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownedInput {
+    /// Co-op revive is live (world settled, connected, the server's REVIVE feature).
+    pub enabled: bool,
+    /// Remote teammates in the session.
+    pub partners: usize,
+    /// The raw Downed floor ([`HealthReserve::floor`]), when the cushion is on.
+    pub floor: Option<i32>,
+    /// Raw health now.
+    pub raw: i32,
+    /// The title says the ped is dead (killed through the hold).
+    pub dead: bool,
+    /// The server's revive state of the local player.
+    pub server: ReviveKind,
+    pub now: f64,
+}
+
+/// How a Downed player gets back up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GetUp {
+    /// Visible health percentage to stand up with.
+    pub health_pct: i32,
+    /// A teammate's revive (arms the post-revive shield).
+    pub revived: bool,
+    pub why: &'static str,
+}
+
+/// What to do this tick about being Downed (several may be set).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DownedStep {
+    /// Just went down: invincible, crouched, the DEAD flag published.
+    pub go_down: bool,
+    /// Down: clamp health to the floor and disable [`DOWNED_CONTROLS`] this tick.
+    pub hold: bool,
+    /// Down: crouch again ([`DOWN_DUCK_MS`]).
+    pub duck: bool,
+    /// Up again.
+    pub get_up: Option<GetUp>,
+    /// Why, for the log (only on a change).
+    pub why: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DownPhase {
+    Up,
+    Down { since: f64, ducked: f64, acked: bool, dead_seen: Option<f64> },
+}
+
+/// The local co-op Downed state: entered before the title's own death (the
+/// health floor), so its wasted screen and hospital respawn never run while
+/// a teammate can help; left in place by the server's word (a revive, or a
+/// bleed-out), never by a fade, a teleport or a hospital.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalDowned {
+    phase: DownPhase,
+}
+
+impl Default for LocalDowned {
+    fn default() -> LocalDowned {
+        LocalDowned { phase: DownPhase::Up }
+    }
+}
+
+impl LocalDowned {
+    pub fn is_down(&self) -> bool {
+        matches!(self.phase, DownPhase::Down { .. })
+    }
+
+    /// Forgets being down without any action (the ped changed or the session ended hard).
+    pub fn reset(&mut self) {
+        self.phase = DownPhase::Up;
+    }
+
+    pub fn step(&mut self, i: &DownedInput) -> DownedStep {
+        let mut out = DownedStep::default();
+        match self.phase {
+            DownPhase::Up => {
+                let low = i.floor.is_some_and(|f| i.raw <= f);
+                if i.enabled && i.partners > 0 && low && !i.dead {
+                    self.phase = DownPhase::Down { since: i.now, ducked: i.now, acked: false, dead_seen: None };
+                    out.go_down = true;
+                    out.hold = true;
+                    out.duck = true;
+                    out.why = Some("health reached the co-op floor: Downed (waiting for a teammate)");
+                }
+            }
+            DownPhase::Down { since, ducked, acked, dead_seen } => {
+                let up = |health_pct: i32, revived: bool, why: &'static str| GetUp { health_pct, revived, why };
+                if i.dead {
+                    // Killed through the hold (a script): the death fallback takes over.
+                    self.phase = DownPhase::Up;
+                    out.why = Some("the title killed the Downed player: death fallback takes over");
+                    return out;
+                }
+                let acked = acked || matches!(i.server, ReviveKind::Downed | ReviveKind::Reviving);
+                let dead_seen = if i.server == ReviveKind::Dead && acked { Some(dead_seen.unwrap_or(i.now)) } else { None };
+                let get_up = if !i.enabled {
+                    Some(up(RECOVERED_HEALTH_PCT, false, "co-op revive went offline: back up in place"))
+                } else if i.partners == 0 {
+                    Some(up(RECOVERED_HEALTH_PCT, false, "every teammate left: back up in place"))
+                } else if acked && i.server == ReviveKind::Alive {
+                    Some(up(REVIVED_HEALTH_PCT, true, "revived by a teammate: up in place"))
+                } else if dead_seen.is_some_and(|t| i.now - t >= RESPAWN_DELAY_MS) {
+                    Some(up(RECOVERED_HEALTH_PCT, false, "bled out: back up in place (no hospital)"))
+                } else if i.now - since >= DOWNED_ORPHAN_MS {
+                    Some(up(RECOVERED_HEALTH_PCT, false, "no revive state from the server: back up in place"))
+                } else {
+                    None
+                };
+                if let Some(g) = get_up {
+                    self.phase = DownPhase::Up;
+                    out.get_up = Some(g);
+                    out.why = Some(g.why);
+                    return out;
+                }
+                out.hold = true;
+                let ducked = if i.now - ducked >= DOWN_DUCK_EVERY_MS {
+                    out.duck = true;
+                    i.now
+                } else {
+                    ducked
+                };
+                self.phase = DownPhase::Down { since, ducked, acked, dead_seen };
+            }
+        }
+        out
+    }
+}
+
+/// The title's clock is set to the server's this often while held (ms).
+pub const CLOCK_SET_MS: f64 = 1_000.0;
+/// A bleed-out brings the player back this long after the server said so (ms).
+pub const RESPAWN_DELAY_MS: f64 = 500.0;
+/// A resurrect that did not take during an engine death-transition frame is retried quickly (ms).
+pub const RESURRECT_RETRY_MS: f64 = 1_200.0;
+/// Small vertical clearance above ground when placing a resurrected player (m).
+pub const RESURRECT_Z_OFFSET_M: f32 = 0.12;
+/// Temporary invincibility window after resurrection so lingering hazards cannot re-kill on frame 1 (ms).
+pub const POST_REVIVE_SHIELD_MS: f64 = 2_500.0;
+/// Dead this long with no word from the server (ms): back anyway, never stuck.
+pub const ORPHAN_DEAD_MS: f64 = 60_000.0;
+/// The highest level `RAISE_PLAYER_WANTED_LEVEL` takes at once.
+pub const MAX_RAISE: u8 = 5;
+
+/// What to do with the title's clock this tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClockAction {
+    /// `PAUSE_CLOCK(paused, 0)` when `Some`.
+    pub pause: Option<bool>,
+    /// `SET_CLOCK_TIME(h, m, s, false)` when `Some`.
+    pub set: Option<(u8, u8, u8)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClockHold {
+    paused: bool,
+    set_ms: Option<f64>,
+}
+
+impl ClockHold {
+    /// `server`: the server clock when held (connected, clock sync on, world valid).
+    pub fn step(&mut self, server: Option<(u8, u8, u8)>, now: f64) -> ClockAction {
+        match server {
+            Some(t) => {
+                let pause = (!self.paused).then_some(true);
+                self.paused = true;
+                let due = pause.is_some() || self.set_ms.is_none_or(|at| now - at >= CLOCK_SET_MS);
+                if due {
+                    self.set_ms = Some(now);
+                }
+                ClockAction { pause, set: due.then_some(t) }
+            }
+            None => {
+                let pause = self.paused.then_some(false);
+                *self = ClockHold::default();
+                ClockAction { pause, set: None }
+            }
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        self.paused
+    }
+}
+
+/// Bring the local player back at `at` facing `heading` (radians).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Resurrect {
+    pub at: Vec3,
+    pub heading: f32,
+    pub why: &'static str,
+    /// Brought back straight into co-op Downed (health at the floor, no shield).
+    pub downed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalRevive {
+    server: ReviveKind,
+    server_since: f64,
+    dead_since: Option<f64>,
+    died_at: Option<(Vec3, f32)>,
+    tried_ms: Option<f64>,
+    shield_until_ms: Option<f64>,
+    shield_applied: bool,
+}
+
+impl Default for LocalRevive {
+    fn default() -> LocalRevive {
+        LocalRevive {
+            server: ReviveKind::Alive,
+            server_since: 0.0,
+            dead_since: None,
+            died_at: None,
+            tried_ms: None,
+            shield_until_ms: None,
+            shield_applied: false,
+        }
+    }
+}
+
+impl LocalRevive {
+    /// Whether the 2.5 s post-revive invincibility shield is currently active at `now`.
+    pub fn shield_active(&self, now: f64) -> bool {
+        self.shield_until_ms.is_some_and(|until| now < until)
+    }
+
+    /// Remaining post-revive shield time (ms) at `now`.
+    pub fn shield_remaining_ms(&self, now: f64) -> f64 {
+        self.shield_until_ms.map_or(0.0, |until| (until - now).max(0.0))
+    }
+
+    /// Polls for shield edge transitions (`Some(true)` to enable invincibility,
+    /// `Some(false)` when the 2.5 s shield expires and invincibility must be cleared).
+    pub fn poll_shield(&mut self, now: f64) -> Option<bool> {
+        let want = self.shield_active(now);
+        if !want {
+            self.shield_until_ms = None;
+        }
+        if want != self.shield_applied {
+            self.shield_applied = want;
+            Some(want)
+        } else {
+            None
+        }
+    }
+
+    /// Arms the post-revive shield now (a teammate stood the Downed player up in place).
+    pub fn arm_shield(&mut self, now: f64) {
+        self.shield_until_ms = Some(now + POST_REVIVE_SHIELD_MS);
+        self.shield_applied = false;
+    }
+
+    /// Resets revive state when revive handling is disabled (e.g. cutscene or disconnect),
+    /// returning `true` if an active post-revive shield must be cleared on the ped.
+    pub fn disable(&mut self) -> bool {
+        let had_shield = self.shield_applied || self.shield_until_ms.is_some();
+        *self = LocalRevive::default();
+        had_shield
+    }
+
+    /// `server`: the server's revive state of the local player; `dead`: the
+    /// title says the local ped is dead; `here`: where it is and its heading.
+    pub fn step(&mut self, server: ReviveKind, dead: bool, here: Option<(Vec3, f32)>, now: f64) -> Option<Resurrect> {
+        self.step_with(server, dead, here, false, now)
+    }
+
+    /// As [`LocalRevive::step`]; `catch_death`: a teammate could help, so a
+    /// title death is undone within [`CATCH_DEATH_MS`] straight into co-op
+    /// Downed (long before the title's own wasted screen and hospital).
+    pub fn step_with(&mut self, server: ReviveKind, dead: bool, here: Option<(Vec3, f32)>, catch_death: bool, now: f64) -> Option<Resurrect> {
+        let before = self.server;
+        if server != self.server {
+            self.server = server;
+            self.server_since = now;
+        }
+        if !dead {
+            self.dead_since = None;
+            self.died_at = None;
+            self.tried_ms = None;
+            return None;
+        }
+        let since = *self.dead_since.get_or_insert(now);
+        if self.died_at.is_none() {
+            self.died_at = here;
+        }
+        if self.tried_ms.is_some_and(|t| now - t < RESURRECT_RETRY_MS) {
+            return None;
+        }
+        let caught = catch_death && now - since >= CATCH_DEATH_MS;
+        let revived = server == ReviveKind::Alive && (matches!(before, ReviveKind::Downed | ReviveKind::Reviving) || self.tried_ms.is_some());
+        let bled_out = server == ReviveKind::Dead && now - self.server_since >= RESPAWN_DELAY_MS;
+        let orphaned = now - since >= ORPHAN_DEAD_MS;
+        let why = if caught {
+            "caught a lethal hit: back where they fell, Downed"
+        } else if revived {
+            "revived by a teammate"
+        } else if bled_out {
+            "bled out: clean respawn"
+        } else if orphaned {
+            "no revive state from the server"
+        } else {
+            return None;
+        };
+        self.tried_ms = Some(now);
+        if !caught {
+            self.shield_until_ms = Some(now + POST_REVIVE_SHIELD_MS);
+            self.shield_applied = false;
+        }
+        // Revived: right where they lie; a respawn or a caught death: where they died.
+        let (at, heading) = if revived && !caught { here.or(self.died_at) } else { self.died_at.or(here) }?;
+        Some(Resurrect { at: [at[0], at[1], at[2] + RESURRECT_Z_OFFSET_M], heading, why, downed: caught })
+    }
+}
+
+/// What to do with the local wanted level for a new party epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WantedAction {
+    /// `RAISE_PLAYER_WANTED_LEVEL(ped, level)`.
+    Raise(u8),
+    /// `CLEAR_PLAYER_WANTED_LEVEL(ped)`.
+    Clear,
+    /// Lower to a non-zero level: clear, then raise to it.
+    Lower(u8),
+}
+
+/// Post-clear grace window (ms) during which local wanted level stays cleared
+/// even if the engine takes a few frames to finish zeroing `GET_PLAYER_WANTED_LEVEL`.
+pub const WANTED_CLEAR_GRACE_MS: f64 = 1_500.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WantedSync {
+    applied: u16,
+    party: Option<u8>,
+    clear_until_ms: f64,
+}
+
+impl WantedSync {
+    /// The party epoch last applied (0: none yet), sent with each report.
+    pub fn applied_epoch(&self) -> u16 {
+        self.applied
+    }
+
+    /// Whether a recent party clear is still settling (keep reporting `0` and
+    /// re-clear if the engine has not dropped local stars yet).
+    pub fn in_clear_grace(&self, now: f64) -> bool {
+        now < self.clear_until_ms
+    }
+
+    pub fn reset(&mut self) {
+        *self = WantedSync::default();
+    }
+
+    /// `party`/`epoch`: the server's word; `local`: the title's level now.
+    pub fn step(&mut self, party: u8, epoch: u16, local: u8) -> Option<WantedAction> {
+        self.step_at(party, epoch, local, 0.0)
+    }
+
+    /// Time-aware step that also arms the post-clear grace window on clear.
+    pub fn step_at(&mut self, party: u8, epoch: u16, local: u8, now: f64) -> Option<WantedAction> {
+        if epoch == 0 || epoch == self.applied {
+            return None;
+        }
+        self.applied = epoch;
+        let before = self.party.replace(party);
+        if party > local {
+            self.clear_until_ms = 0.0;
+            return Some(WantedAction::Raise(party.min(MAX_RAISE)));
+        }
+        if party == 0 && (before.is_some_and(|b| b > 0) || epoch > 1) {
+            self.clear_until_ms = now + WANTED_CLEAR_GRACE_MS;
+            if local > 0 {
+                return Some(WantedAction::Clear);
+            }
+            return None;
+        }
+        let lowered = before.is_some_and(|b| party < b);
+        if party < local && lowered {
+            return Some(WantedAction::Lower(party.min(MAX_RAISE)));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_is_paused_set_every_second_and_released() {
+        let mut c = ClockHold::default();
+        assert_eq!(c.step(None, 0.0), ClockAction::default(), "never touched when not held");
+        assert_eq!(c.step(Some((14, 30, 0)), 0.0), ClockAction { pause: Some(true), set: Some((14, 30, 0)) });
+        assert_eq!(c.step(Some((14, 30, 1)), 500.0), ClockAction::default());
+        assert_eq!(c.step(Some((14, 30, 2)), 1_000.0), ClockAction { pause: None, set: Some((14, 30, 2)) });
+        assert!(c.held());
+        assert_eq!(c.step(None, 1_100.0), ClockAction { pause: Some(false), set: None }, "disconnect: the clock runs again");
+        assert_eq!(c.step(None, 1_200.0), ClockAction::default());
+        assert!(!c.held());
+    }
+
+    #[test]
+    fn a_revive_or_a_bleed_out_brings_the_player_back_once_per_try() {
+        let here = Some(([1.0, 2.0, 3.0], 0.5));
+        let mut r = LocalRevive::default();
+        assert_eq!(r.step(ReviveKind::Alive, false, here, 0.0), None);
+        // Dies: the server says Downed, then a teammate revives.
+        assert_eq!(r.step(ReviveKind::Alive, true, here, 100.0), None);
+        assert_eq!(r.step(ReviveKind::Downed, true, here, 200.0), None);
+        assert_eq!(r.step(ReviveKind::Reviving, true, here, 1_000.0), None);
+        let back = r.step(ReviveKind::Alive, true, Some(([5.0, 5.0, 5.0], 1.0)), 5_000.0).expect("revived");
+        assert_eq!((back.at, back.heading), ([5.0, 5.0, 5.0 + RESURRECT_Z_OFFSET_M], 1.0));
+        // Still dead during a death-transition frame: retries cleanly at 1,200 ms instead of waiting 5 s.
+        assert_eq!(r.step(ReviveKind::Alive, true, here, 6_100.0), None);
+        assert_eq!(RESURRECT_RETRY_MS, 1_200.0);
+        assert!(r.step(ReviveKind::Alive, true, here, 5_000.0 + RESURRECT_RETRY_MS).is_some(), "tried again at 1.2 s");
+        assert_eq!(r.step(ReviveKind::Alive, false, here, 6_500.0), None);
+
+        // Bleeds out: back where they died, RESPAWN_DELAY_MS after the server says Dead.
+        let mut r = LocalRevive::default();
+        r.step(ReviveKind::Downed, true, Some(([9.0, 9.0, 9.0], 2.0)), 0.0);
+        assert_eq!(r.step(ReviveKind::Dead, true, Some(([0.0; 3], 0.0)), 45_000.0), None);
+        let back = r.step(ReviveKind::Dead, true, Some(([0.0; 3], 0.0)), 45_000.0 + RESPAWN_DELAY_MS).expect("respawn");
+        assert_eq!(back.at, [9.0, 9.0, 9.0 + RESURRECT_Z_OFFSET_M]);
+
+        // The game respawned them itself: nothing to do.
+        let mut r = LocalRevive::default();
+        r.step(ReviveKind::Downed, true, here, 0.0);
+        assert_eq!(r.step(ReviveKind::Downed, false, here, 3_000.0), None);
+        assert_eq!(r.step(ReviveKind::Alive, false, here, 3_100.0), None);
+
+        // No word from the server at all: never stuck dead.
+        let mut r = LocalRevive::default();
+        assert_eq!(r.step(ReviveKind::Alive, true, here, 0.0), None);
+        assert!(r.step(ReviveKind::Alive, true, here, ORPHAN_DEAD_MS).is_some());
+    }
+
+    #[test]
+    fn post_revive_shield_arms_holds_for_two_and_a_half_seconds_and_always_clears() {
+        let here = Some(([4.0, 5.0, 6.0], 1.5));
+        let mut r = LocalRevive::default();
+        assert!(!r.shield_active(0.0));
+        assert_eq!(r.poll_shield(0.0), None);
+
+        // Resurrected at t = 2,000 ms: arms 2,500 ms shield.
+        r.step(ReviveKind::Downed, true, here, 1_000.0);
+        assert!(r.step(ReviveKind::Alive, true, here, 2_000.0).is_some());
+        assert!(r.shield_active(2_000.0));
+        assert_eq!(r.shield_remaining_ms(2_000.0), POST_REVIVE_SHIELD_MS);
+        assert_eq!(r.poll_shield(2_000.0), Some(true));
+        // Alive on subsequent ticks while shield holds: stays active without duplicate edges.
+        assert_eq!(r.step(ReviveKind::Alive, false, here, 2_100.0), None);
+        assert!(r.shield_active(4_499.0));
+        assert_eq!(r.poll_shield(3_000.0), None);
+
+        // Expires automatically at t = 2,000 + 2,500 = 4,500 ms.
+        assert!(!r.shield_active(2_000.0 + POST_REVIVE_SHIELD_MS));
+        assert_eq!(r.poll_shield(2_000.0 + POST_REVIVE_SHIELD_MS), Some(false));
+        assert_eq!(r.poll_shield(5_000.0), None);
+        assert!(!r.disable(), "already expired: no pending shield cleanup");
+
+        // Disabling mid-shield guarantees an explicit cleanup signal so invincibility never leaks.
+        let mut r2 = LocalRevive::default();
+        r2.step(ReviveKind::Downed, true, here, 100.0);
+        assert!(r2.step(ReviveKind::Alive, true, here, 500.0).is_some());
+        assert_eq!(r2.poll_shield(500.0), Some(true));
+        assert!(r2.disable(), "active shield must report cleanup required on disable");
+        assert!(!r2.shield_active(600.0));
+        assert!(!r2.disable());
+    }
+
+    #[test]
+    fn the_party_wanted_level_is_applied_once_per_epoch() {
+        let mut w = WantedSync::default();
+        assert_eq!(w.step(0, 0, 2), None, "no word yet");
+        // Joining while clean: a party at 0 never clears our own level.
+        assert_eq!(w.step(0, 1, 2), None);
+        assert_eq!(w.applied_epoch(), 1);
+        // The party is raised: so are we (capped at what one raise takes).
+        assert_eq!(w.step(3, 2, 0), Some(WantedAction::Raise(3)));
+        assert_eq!(w.step(3, 2, 0), None, "once per epoch");
+        assert_eq!(w.step(6, 3, 3), Some(WantedAction::Raise(MAX_RAISE)));
+        // The party went down (from 6 to 4) while we are higher: lowered with it.
+        assert_eq!(w.step(4, 4, 6), Some(WantedAction::Lower(4)));
+        // The party cleared: so do we.
+        assert_eq!(w.step(0, 5, 2), Some(WantedAction::Clear));
+        assert_eq!(w.step(0, 6, 0), None);
+        w.reset();
+        assert_eq!(w.applied_epoch(), 0);
+    }
+
+    #[test]
+    fn explicit_clear_wanted_clears_local_stars_and_arms_grace_window() {
+        let mut w = WantedSync::default();
+        // Server jumps straight to epoch 5, level 0 (explicit Clear Wanted): local 3 stars MUST clear!
+        assert_eq!(w.step_at(0, 5, 3, 1_000.0), Some(WantedAction::Clear));
+        assert_eq!(w.applied_epoch(), 5);
+        assert!(w.in_clear_grace(1_500.0));
+        assert!(!w.in_clear_grace(1_000.0 + WANTED_CLEAR_GRACE_MS + 1.0));
+        // A later raise clears the grace window immediately.
+        assert_eq!(w.step_at(2, 6, 0, 1_200.0), Some(WantedAction::Raise(2)));
+        assert!(!w.in_clear_grace(1_250.0));
+    }
+
+    const ME: Entity = [7, 1];
+    const OTHER: Entity = [9, 2];
+
+    fn downed_in(raw: i32, server: ReviveKind, now: f64) -> DownedInput {
+        DownedInput { enabled: true, partners: 1, floor: Some(DOWNED_HEALTH_FLOOR), raw, dead: false, server, now }
+    }
+
+    #[test]
+    fn the_health_reserve_cushions_the_visible_bar_and_always_comes_off() {
+        let mut r = HealthReserve::default();
+        assert_eq!(r.step(false, ME, 200, 200, false), None, "solo: no cushion");
+        assert_eq!(r.step(true, ME, 0, 200, true), None, "never applied to a dead ped");
+        assert_eq!(r.step(true, ME, 150, 200, false), Some(ReserveAction::Apply { ped: ME, base: 200 }));
+        assert_eq!(reserve_applied_health(150, 200), 270);
+        assert_eq!(reserve_applied_health(200, 200), 200 + HEALTH_RESERVE);
+        assert_eq!(r.floor(ME), Some(DOWNED_HEALTH_FLOOR));
+        assert_eq!(r.floor(OTHER), None);
+        // Visible health maps floor..max onto 0..base.
+        assert_eq!(r.visible(ME, 270, 320), (150, 200));
+        assert_eq!(r.visible(ME, 60, 320), (0, 200), "below the floor still reads 0, never negative");
+        assert_eq!(r.visible(OTHER, 90, 100), (90, 100));
+        assert_eq!(r.step(true, ME, 270, 320, false), None, "steady");
+        // The title reset the most health (a mission start): cushion again on top.
+        assert_eq!(r.step(true, ME, 180, 180, false), Some(ReserveAction::Apply { ped: ME, base: 180 }));
+        // Character switch: the old ped gets its most back, the new one is cushioned next tick.
+        assert_eq!(r.step(true, OTHER, 200, 200, false), Some(ReserveAction::Release { ped: ME, base: 180 }));
+        assert_eq!(r.applied(), None);
+        assert_eq!(r.step(true, OTHER, 200, 200, false), Some(ReserveAction::Apply { ped: OTHER, base: 200 }));
+        assert_eq!(r.step(true, OTHER, 320, 320, false), None, "confirmed cushion");
+        assert_eq!(r.step(false, OTHER, 320, 320, false), Some(ReserveAction::Release { ped: OTHER, base: 200 }));
+        assert_eq!(reserve_released_health(320, 200), 200);
+        assert_eq!(reserve_released_health(100, 200), 1, "released never kills");
+        assert_eq!(raw_for_visible_pct(200, 100, true), 200 + HEALTH_RESERVE);
+        assert_eq!(raw_for_visible_pct(200, 50, false), 100);
+    }
+
+    #[test]
+    fn health_reserve_never_spin_loops_when_title_clamps_max_health() {
+        let mut r = HealthReserve::default();
+        assert_eq!(r.step(true, ME, 200, 200, false), Some(ReserveAction::Apply { ped: ME, base: 200 }));
+        // If a script clamps max at 200 on the very next tick, latch rejected without re-emitting Apply!
+        assert_eq!(r.step(true, ME, 200, 200, false), None);
+        assert_eq!(r.step(true, ME, 190, 200, false), None);
+        assert_eq!(r.floor(ME), None);
+        assert_eq!(r.visible(ME, 190, 200), (190, 200));
+        // Releasing a rejected cushion does not subtract 120 HP from an uncushioned ped.
+        assert_eq!(r.step(false, ME, 190, 200, false), None);
+    }
+
+    #[test]
+    fn downed_at_the_floor_is_revived_in_place_by_the_servers_word_only() {
+        let mut d = LocalDowned::default();
+        assert_eq!(d.step(&downed_in(200, ReviveKind::Alive, 0.0)), DownedStep::default());
+        // A lethal hit lands on the cushion: Downed instead of the title's death.
+        let s = d.step(&downed_in(DOWNED_HEALTH_FLOOR - 40, ReviveKind::Alive, 100.0));
+        assert!(s.go_down && s.hold && s.duck && d.is_down());
+        // The server has not heard yet: a stale Alive never stands them up.
+        let s = d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Alive, 150.0));
+        assert!(s.hold && s.get_up.is_none());
+        // Downed, then a teammate kneels: still held, crouch refreshed.
+        assert!(d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Downed, 300.0)).get_up.is_none());
+        let s = d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Reviving, 100.0 + DOWN_DUCK_EVERY_MS));
+        assert!(s.hold && s.duck);
+        // 100 %: the server says Alive -> up in place, full health, shield.
+        let s = d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Alive, 5_000.0));
+        let up = s.get_up.expect("revived");
+        assert!(up.revived && up.health_pct == REVIVED_HEALTH_PCT && !d.is_down());
+    }
+
+    #[test]
+    fn downed_bleeds_out_in_place_and_never_hangs() {
+        let mut d = LocalDowned::default();
+        d.step(&downed_in(10, ReviveKind::Alive, 0.0));
+        d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Downed, 100.0));
+        assert!(d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Dead, 45_100.0)).get_up.is_none());
+        let up = d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Dead, 45_100.0 + RESPAWN_DELAY_MS)).get_up.expect("bled out");
+        assert!(!up.revived && up.health_pct == RECOVERED_HEALTH_PCT);
+
+        // A stale Dead from before going down never stands them straight back up.
+        let mut d = LocalDowned::default();
+        d.step(&downed_in(10, ReviveKind::Dead, 0.0));
+        assert!(d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Dead, 2_000.0)).get_up.is_none());
+
+        // The server never answers: up anyway.
+        let mut d = LocalDowned::default();
+        d.step(&downed_in(10, ReviveKind::Alive, 0.0));
+        assert!(d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Alive, DOWNED_ORPHAN_MS)).get_up.is_some());
+
+        // Session lost or every teammate gone while down: up at once.
+        let mut d = LocalDowned::default();
+        d.step(&downed_in(10, ReviveKind::Alive, 0.0));
+        let mut i = downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Downed, 50.0);
+        i.enabled = false;
+        assert!(d.step(&i).get_up.is_some());
+        let mut d = LocalDowned::default();
+        d.step(&downed_in(10, ReviveKind::Alive, 0.0));
+        let mut i = downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Downed, 50.0);
+        i.partners = 0;
+        assert!(d.step(&i).get_up.is_some());
+
+        // Solo, or no cushion: never Downed (the title's own rules).
+        let mut d = LocalDowned::default();
+        let mut i = downed_in(10, ReviveKind::Alive, 0.0);
+        i.partners = 0;
+        assert!(!d.step(&i).go_down);
+        let mut i = downed_in(10, ReviveKind::Alive, 0.0);
+        i.floor = None;
+        assert!(!d.step(&i).go_down);
+    }
+
+    #[test]
+    fn a_title_death_with_a_teammate_around_is_caught_within_400_ms_into_downed() {
+        let here = Some(([3.0, 4.0, 5.0], 0.25));
+        let mut r = LocalRevive::default();
+        // Even in the death camera (no gameplay cam, fading): the catch is not gated on cutscenes.
+        assert_eq!(r.step_with(ReviveKind::Alive, true, here, true, 1_000.0), None);
+        let back = r.step_with(ReviveKind::Alive, true, here, true, 1_000.0 + CATCH_DEATH_MS).expect("caught");
+        assert!(back.downed && CATCH_DEATH_MS <= 400.0);
+        assert_eq!(back.at, [3.0, 4.0, 5.0 + RESURRECT_Z_OFFSET_M]);
+        assert!(!r.shield_active(1_400.0), "Downed is invincible itself; no shield edge");
+        // Did not take on this frame: tried again quickly, still into Downed.
+        assert_eq!(r.step_with(ReviveKind::Downed, true, here, true, 1_500.0), None);
+        assert!(r.step_with(ReviveKind::Downed, true, here, true, 1_300.0 + RESURRECT_RETRY_MS).is_some_and(|b| b.downed));
+        // Without a teammate the old rules hold (the server's word).
+        let mut r = LocalRevive::default();
+        assert_eq!(r.step_with(ReviveKind::Alive, true, here, false, 1_000.0 + CATCH_DEATH_MS), None);
+    }
+
+    #[test]
+    fn downed_controls_keep_the_camera_free() {
+        assert!(!DOWNED_CONTROLS.contains(&joaat("input_look_lr")));
+        assert!(!DOWNED_CONTROLS.contains(&joaat("input_look_ud")));
+        assert!(DOWNED_CONTROLS.contains(&joaat("input_move_ud")) && DOWNED_CONTROLS.contains(&joaat("input_attack")));
+    }
+
+}

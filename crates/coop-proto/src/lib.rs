@@ -1,14 +1,20 @@
-//! `coop-proto` v2 — Dual-channel wire protocol over BLAKE3-sealed UDP.
+//! `coop-proto` v2.2 — Dual-channel wire protocol over BLAKE3-sealed UDP.
 //!
 //! - **Unreliable fast lane (30 Hz)**: [`UnreliableMsg::PlayerState`],
-//!   [`UnreliableMsg::WorldTick`], [`UnreliableMsg::RelAck`], and reserved
-//!   Phase 2 [`UnreliableMsg::VehicleUpdate`].
+//!   [`UnreliableMsg::WorldTick`], [`UnreliableMsg::RelAck`], Phase 2
+//!   [`UnreliableMsg::VehicleState`] snapshots, and Phase 4 world population
+//!   streams ([`UnreliableMsg::PopPedBatch`], [`UnreliableMsg::PopVehBatch`]).
 //! - **Reliable ACK lane** (`rel_seq`, `ack`, `ack_bits`, retransmitted every
-//!   150 ms up to 20 times): [`ReliableMsg::Hello`], [`ReliableMsg::Welcome`],
-//!   [`ReliableMsg::Refuse`], [`ReliableMsg::PlayerJoined`],
-//!   [`ReliableMsg::PlayerLeft`], [`ReliableMsg::Appearance`],
-//!   [`ReliableMsg::Waypoint`], [`ReliableMsg::Ping`], [`ReliableMsg::Pong`],
-//!   [`ReliableMsg::Goodbye`], and reserved Phase 2 vehicle lifecycle messages.
+//!   150 ms up to 20 times): session (`Hello`, `Welcome`, `Refuse`,
+//!   `PlayerJoined`, `PlayerLeft`, `Ping`, `Pong`, `Goodbye`), appearance and
+//!   waypoints, Phase 2 vehicle lifecycle & atomic network ownership
+//!   (`VehicleRegister`, `VehicleSpawned`, `VehicleRequestControl`,
+//!   `VehicleOwnerChanged`, `VehicleDespawn`), Phase 3 combat (`Impact`,
+//!   `Explosion`), server-authoritative revive (`ReviveState`), unified party
+//!   wanted level (`WantedReport`, `WantedLevel`), and Phase 4 OneSync cell
+//!   authority, population despawns/impacts, co-op activities, and client
+//!   health reports (`ZoneAssignment`, `PopDespawn`, `PopEntityImpact`,
+//!   `ActivityCmd`, `ActivityStatus`, `ClientHealthReport`).
 //!
 //! Every sealed datagram is guaranteed `<= MAX_DATAGRAM` (`1100` bytes).
 //! Pure Rust, zero `unsafe`.
@@ -22,22 +28,42 @@ use std::fmt;
 pub use reliable::{ACK_FLUSH_MS, MAX_RETRIES, OutboundReliable, RELIABLE_HEADER_BYTES, RETRANSMIT_MS, ReliableChannel};
 pub use seal::{HEADER as SEAL_HEADER, Key, OpenError, ReplayGuard, TAG as SEAL_TAG, new_run};
 
-/// Wire protocol version (`v2.0`).
-pub const VERSION: u8 = 20;
+/// Wire protocol version (`v2.2` — Phase 4 Open-World OneSync & Activities).
+pub const VERSION: u8 = 22;
 /// Maximum sealed UDP datagram size (bytes) to avoid IP fragmentation.
 pub const MAX_DATAGRAM: usize = 1100;
 /// Maximum concurrent players supported by a `coop-server` instance.
 pub const MAX_PLAYERS: usize = 4;
 /// Maximum UTF-8 bytes in a player display name.
 pub const MAX_NAME_BYTES: usize = 32;
+/// Maximum UTF-8 bytes in an [`ReliableMsg::ActivityStatus`] label.
+pub const MAX_ACTIVITY_LABEL_BYTES: usize = 64;
 /// Maximum clothing/appearance items per chunk (64 * 8 = 512 B, well under MTU).
 pub const MAX_OUTFIT_ITEMS: usize = 64;
+/// Maximum Phase 4 world peds per `PopPedBatch` datagram (sealed `<= 1050 B`).
+pub const MAX_POP_PED_BATCH: usize = 18;
+/// Maximum Phase 4 world vehicles per `PopVehBatch` datagram (sealed `<= 1050 B`).
+pub const MAX_POP_VEH_BATCH: usize = 18;
+/// Maximum ped or vehicle IDs per `PopDespawn` message (sealed `<= 600 B`).
+pub const MAX_POP_DESPAWN_IDS: usize = 128;
 /// Coordinate validity clamp (metres from origin).
 pub const MAX_COORD: f32 = 20_000.0;
 /// Default authoritative server tick rate (Hz).
 pub const DEFAULT_TICK_HZ: u8 = 30;
 /// Default UDP port.
 pub const DEFAULT_PORT: u16 = 27060;
+/// Maximum shared vehicles tracked by one `coop-server` registry.
+pub const MAX_VEHICLES: usize = 16;
+/// Seat index of a vehicle's driver (`0..` are passengers).
+pub const DRIVER_SEAT: i8 = -1;
+/// Sentinel seat index carried with [`pflag::ON_DECK`] when standing on a shared vehicle's deck/roof.
+pub const DECK_SEAT: i8 = 15;
+/// Highest seat index carried on the wire.
+pub const MAX_SEAT: i8 = 15;
+/// Highest wanted level the title reports (`GET_PLAYER_WANTED_LEVEL`).
+pub const MAX_WANTED: u8 = 6;
+/// Largest damage one [`Impact`] may carry.
+pub const MAX_IMPACT_DAMAGE: u16 = 1000;
 
 /// Player state flag bitmask carried on every [`PlayerState`].
 pub mod pflag {
@@ -51,9 +77,330 @@ pub mod pflag {
     pub const JUMPING: u16 = 1 << 7;
     pub const FALLING: u16 = 1 << 8;
     pub const SWIMMING: u16 = 1 << 9;
-    /// Reserved for Phase 2 vehicles.
+    /// Seated in a vehicle: [`super::PlayerState::vehicle_net_id`] and
+    /// [`super::PlayerState::seat`] are on the wire.
     pub const IN_VEHICLE: u16 = 1 << 10;
-    pub const KNOWN: u16 = 0x07ff;
+    /// Ragdolled (a knockdown, a fall): clones stop steering while it plays.
+    pub const RAGDOLL: u16 = 1 << 11;
+    /// Performing a hand-to-hand melee swing: stand-ins play `TASK_MELEE`.
+    pub const MELEE: u16 = 1 << 12;
+    /// Standing on foot atop a shared vehicle's deck/roof (not seated):
+    /// [`super::PlayerState::vehicle_net_id`], [`super::PlayerState::seat`] (`DECK_SEAT`),
+    /// and [`super::PlayerState::deck_offset`] are on the wire.
+    pub const ON_DECK: u16 = 1 << 13;
+    pub const KNOWN: u16 = 0x3fff;
+}
+
+/// Shared vehicle flag bitmask carried on every [`VehicleState`] and [`PopVehState`].
+pub mod vflag {
+    pub const HANDBRAKE: u16 = 1 << 0;
+    pub const SIRENS: u16 = 1 << 1;
+    pub const ENGINE_ON: u16 = 1 << 2;
+    pub const ON_WHEELS: u16 = 1 << 3;
+    pub const BRAKE_LIGHTS: u16 = 1 << 4;
+    /// Story mission vehicle owned by the mission host (`VehicleRequestControl` refused).
+    pub const MISSION_LOCKED: u16 = 1 << 5;
+    /// Emergency / police pursuit unit (Tier-0 priority).
+    pub const POLICE_UNIT: u16 = 1 << 6;
+    pub const KNOWN: u16 = 0x007f;
+}
+
+/// Phase 4 mirrored world ped flags carried on [`PopPedState`].
+pub mod pop_pflag {
+    pub const DEAD: u16 = 1 << 0;
+    pub const COMBAT: u16 = 1 << 1;
+    pub const FLEEING: u16 = 1 << 2;
+    pub const RAGDOLL: u16 = 1 << 3;
+    pub const IN_VEH: u16 = 1 << 4;
+    /// Friendly story-mission NPC (guest impacts are discarded server-side).
+    pub const MISSION_FRIENDLY: u16 = 1 << 5;
+    pub const KNOWN: u16 = 0x003f;
+}
+
+/// Action and activity-kind codes carried by [`ReliableMsg::ActivityCmd`] and [`ReliableMsg::ActivityStatus`].
+pub mod activity {
+    pub const ACTION_START: u8 = 1;
+    pub const ACTION_STOP: u8 = 2;
+    pub const ACTION_VOTE: u8 = 3;
+    pub const ACTION_STATUS: u8 = 4;
+    /// Test Bot solo-verification helper: claim (`param=1`) or release (`param=0`) simulated cell ownership.
+    pub const ACTION_CLAIM_SIM_OWNER: u8 = 10;
+
+    pub const KIND_NONE: u8 = 0;
+    pub const KIND_WANTED_ESCAPE: u8 = 1;
+    pub const KIND_CHECKPOINT_RUN: u8 = 2;
+    pub const KIND_HOLDOUT: u8 = 3;
+}
+
+/// Open-world population sync budget profile (`Off`, `Light`, `Medium`, `Heavy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PopProfile {
+    Off = 0,
+    #[default]
+    Light = 1,
+    Medium = 2,
+    Heavy = 3,
+}
+
+impl PopProfile {
+    pub fn from_u8(b: u8) -> Option<PopProfile> {
+        match b {
+            0 => Some(PopProfile::Off),
+            1 => Some(PopProfile::Light),
+            2 => Some(PopProfile::Medium),
+            3 => Some(PopProfile::Heavy),
+            _ => None,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<PopProfile> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "none" => Some(PopProfile::Off),
+            "light" | "1" | "low" => Some(PopProfile::Light),
+            "medium" | "2" | "med" => Some(PopProfile::Medium),
+            "heavy" | "3" | "high" => Some(PopProfile::Heavy),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PopProfile::Off => "off",
+            PopProfile::Light => "light",
+            PopProfile::Medium => "medium",
+            PopProfile::Heavy => "heavy",
+        }
+    }
+
+    /// Maximum `(vehicles, peds)` mirrored per healthy recipient.
+    pub fn caps(self) -> (usize, usize) {
+        match self {
+            PopProfile::Off => (0, 0),
+            PopProfile::Light => (6, 12),
+            PopProfile::Medium => (12, 24),
+            PopProfile::Heavy => (20, 36),
+        }
+    }
+}
+
+/// Classification of one Phase 4 replicated world pedestrian.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PopPedKind {
+    #[default]
+    Ambient = 0,
+    Police = 1,
+    MissionHostile = 2,
+    Combat = 3,
+}
+
+impl PopPedKind {
+    pub fn from_u8(b: u8) -> Option<PopPedKind> {
+        match b {
+            0 => Some(PopPedKind::Ambient),
+            1 => Some(PopPedKind::Police),
+            2 => Some(PopPedKind::MissionHostile),
+            3 => Some(PopPedKind::Combat),
+            _ => None,
+        }
+    }
+}
+
+/// Classification of one Phase 4 replicated world vehicle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PopVehKind {
+    #[default]
+    Ambient = 0,
+    Police = 1,
+    MissionLocked = 2,
+}
+
+impl PopVehKind {
+    pub fn from_u8(b: u8) -> Option<PopVehKind> {
+        match b {
+            0 => Some(PopVehKind::Ambient),
+            1 => Some(PopVehKind::Police),
+            2 => Some(PopVehKind::MissionLocked),
+            _ => None,
+        }
+    }
+}
+
+/// Compact Phase 4 world pedestrian state (`model_hash` set on keyframes, `0` on deltas).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PopPedState {
+    pub net_id: u16,
+    pub kind: PopPedKind,
+    pub model_hash: u64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub heading: f32,
+    pub health: u16,
+    pub weapon: u32,
+    pub flags: u16,
+    pub veh_net_id: u16,
+    pub seat: i8,
+}
+
+/// Compact Phase 4 world vehicle state (`model_hash` set on keyframes, `0` on deltas).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PopVehState {
+    pub net_id: u16,
+    pub kind: PopVehKind,
+    pub veh_kind: VehicleKind,
+    pub model_hash: u64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub rot: [f32; 3],
+    pub steer_i8: i8,
+    pub flags: u16,
+}
+
+/// How a vehicle moves (and so how its proxy is steered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum VehicleKind {
+    /// Four or more wheels on the ground (cars, vans, trucks, quads).
+    #[default]
+    Ground = 0,
+    /// Two wheels (motorcycles, bicycles).
+    Bike = 1,
+    /// A hull on water.
+    Boat = 2,
+    /// Helicopters and planes.
+    Air = 3,
+}
+
+impl VehicleKind {
+    pub fn from_u8(b: u8) -> Option<VehicleKind> {
+        match b {
+            0 => Some(VehicleKind::Ground),
+            1 => Some(VehicleKind::Bike),
+            2 => Some(VehicleKind::Boat),
+            3 => Some(VehicleKind::Air),
+            _ => None,
+        }
+    }
+
+    /// The model record's vehicle type field (`[model_info + 0x1DC]`, as the
+    /// title's `IS_THIS_MODEL_A_*` commands read it): 0 car and 2 quad on the
+    /// ground, 7..=8 two wheels, 9..=11 water, 1 plane and 5 helicopter in
+    /// the air; anything else (trains, unknown) is `None`.
+    pub fn from_vehicle_type(t: u32) -> Option<VehicleKind> {
+        match t {
+            0 | 2 => Some(VehicleKind::Ground),
+            7 | 8 => Some(VehicleKind::Bike),
+            9..=11 => Some(VehicleKind::Boat),
+            1 | 5 => Some(VehicleKind::Air),
+            _ => None,
+        }
+    }
+
+    /// Wheeled: the ground holds it (suspension owns pitch, roll and height).
+    pub fn on_wheels(self) -> bool {
+        matches!(self, VehicleKind::Ground | VehicleKind::Bike)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VehicleKind::Ground => "ground",
+            VehicleKind::Bike => "bike",
+            VehicleKind::Boat => "boat",
+            VehicleKind::Air => "air",
+        }
+    }
+}
+
+/// What hit a player's clone (and so how far away the attacker may be).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ImpactKind {
+    Melee = 1,
+    Bullet = 2,
+    Vehicle = 3,
+    Explosion = 4,
+}
+
+impl ImpactKind {
+    pub fn from_u8(b: u8) -> Option<ImpactKind> {
+        match b {
+            1 => Some(ImpactKind::Melee),
+            2 => Some(ImpactKind::Bullet),
+            3 => Some(ImpactKind::Vehicle),
+            4 => Some(ImpactKind::Explosion),
+            _ => None,
+        }
+    }
+
+    /// The farthest an attacker may stand from its target (m).
+    pub fn reach_m(self) -> f32 {
+        match self {
+            ImpactKind::Melee => 12.0,
+            ImpactKind::Vehicle => 40.0,
+            ImpactKind::Bullet | ImpactKind::Explosion => 300.0,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ImpactKind::Melee => "melee",
+            ImpactKind::Bullet => "bullet",
+            ImpactKind::Vehicle => "vehicle",
+            ImpactKind::Explosion => "explosion",
+        }
+    }
+}
+
+/// A hit the attacker's game saw on the target's clone, carried reliably to
+/// the target's own game (which applies it with `APPLY_DAMAGE_TO_PED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Impact {
+    pub target_id: u8,
+    /// Filled by `coop-server` (the sender's slot); ignored from clients.
+    pub attacker_id: u8,
+    pub kind: ImpactKind,
+    pub damage: u16,
+    pub weapon: u32,
+    /// The bone the title says was hit (`-1` unknown).
+    pub bone: i32,
+    pub at: [f32; 3],
+}
+
+/// Server-authoritative revive state of one player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ReviveKind {
+    #[default]
+    Alive = 0,
+    /// Down and waiting for a teammate (bleeding out).
+    Downed = 1,
+    /// A teammate kneels beside them; progress climbs while they stay.
+    Reviving = 2,
+    /// Bled out: respawns cleanly.
+    Dead = 3,
+}
+
+impl ReviveKind {
+    pub fn from_u8(b: u8) -> Option<ReviveKind> {
+        match b {
+            0 => Some(ReviveKind::Alive),
+            1 => Some(ReviveKind::Downed),
+            2 => Some(ReviveKind::Reviving),
+            3 => Some(ReviveKind::Dead),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ReviveKind::Alive => "alive",
+            ReviveKind::Downed => "downed",
+            ReviveKind::Reviving => "reviving",
+            ReviveKind::Dead => "dead",
+        }
+    }
 }
 
 /// Protagonist role assigned deterministically by `coop-server`.
@@ -209,7 +556,15 @@ pub struct PlayerState {
     pub move_speed: f32,
     pub model_key: u64,
     pub outfit_hash: u32,
+    /// Wrapping count of shots fired (clones show each new one, at zero damage).
+    pub shots: u8,
     pub aim_at: [f32; 3],
+    /// The shared vehicle the player sits in (`pflag::IN_VEHICLE`) or stands on (`pflag::ON_DECK`); 0 = none.
+    pub vehicle_net_id: u32,
+    /// Their seat ([`DRIVER_SEAT`], `0..`, or [`DECK_SEAT`] with [`pflag::ON_DECK`]).
+    pub seat: i8,
+    /// Vehicle-local offset `[right, forward, up]` in metres while [`pflag::ON_DECK`] (`!IN_VEHICLE`).
+    pub deck_offset: [f32; 3],
 }
 
 impl PlayerState {
@@ -239,6 +594,31 @@ pub struct WorldTick {
     pub snow: f32,
 }
 
+/// Unreliable 30 Hz kinematic snapshot of one shared vehicle, streamed by its
+/// current owner and relayed by `coop-server` to everyone else.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VehicleState {
+    pub net_id: u32,
+    pub owner_id: u8,
+    pub seq: u32,
+    pub time_ms: u32,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    /// `[pitch, roll, heading]` in radians (heading 0 north, counter-clockwise).
+    pub rot: [f32; 3],
+    pub flags: u16,
+    /// Quantized front-wheel steering bias (`-127..=127` -> `-1.0..=1.0`, positive = left).
+    pub steer_i8: i8,
+    /// Angular yaw rate in milliradians/second (for centripetal-arc extrapolation).
+    pub yaw_rate_mrad: i16,
+}
+
+impl VehicleState {
+    pub fn has(&self, bit: u16) -> bool {
+        self.flags & bit != 0
+    }
+}
+
 /// Unreliable fast-lane messages (30 Hz / low-latency).
 #[derive(Debug, Clone, PartialEq)]
 pub enum UnreliableMsg {
@@ -246,15 +626,21 @@ pub enum UnreliableMsg {
     WorldTick(WorldTick),
     /// Standalone reliable-channel ACK flush when no outbound reliable message is pending.
     RelAck { ack: u32, ack_bits: u32 },
-    /// Reserved for Phase 2 vehicle kinematic updates.
-    VehicleUpdate {
-        net_id: u32,
-        owner_id: u8,
-        seq: u32,
-        pos: [f32; 3],
-        vel: [f32; 3],
-        rot: [f32; 3],
-        flags: u16,
+    /// Phase 2 shared vehicle snapshot (owner -> server -> everyone else).
+    VehicleState(VehicleState),
+    /// Phase 4 mirrored world pedestrians batch (MTU-capped `<= 1050 B` sealed).
+    PopPedBatch {
+        cell_x: i16,
+        cell_y: i16,
+        seq: u16,
+        entities: Vec<PopPedState>,
+    },
+    /// Phase 4 mirrored world vehicles batch (MTU-capped `<= 1050 B` sealed).
+    PopVehBatch {
+        cell_x: i16,
+        cell_y: i16,
+        seq: u16,
+        entities: Vec<PopVehState>,
     },
 }
 
@@ -310,24 +696,109 @@ pub enum ReliableMsg {
     Goodbye {
         player_id: u8,
     },
-    /// Reserved for Phase 2 authoritative vehicle spawning.
-    VehicleSpawn {
-        net_id: u32,
-        owner_id: u8,
-        model_key: u64,
-        kind: u8,
+    /// Client -> server: a vehicle this client drives has no network id yet.
+    /// `tag` is the client's own handle, echoed back in [`ReliableMsg::VehicleSpawned`].
+    VehicleRegister {
+        tag: u32,
+        model: u64,
+        kind: VehicleKind,
         pos: [f32; 3],
         heading: f32,
     },
-    /// Reserved for Phase 2 atomic vehicle ownership transfer.
-    VehicleOwnerTransfer {
+    /// Server -> everyone: a shared vehicle exists with canonical `net_id`.
+    VehicleSpawned {
         net_id: u32,
-        new_owner_id: u8,
+        owner_id: u8,
+        tag: u32,
+        model: u64,
+        kind: VehicleKind,
+        pos: [f32; 3],
+        heading: f32,
+    },
+    /// Client -> server: take network ownership (e.g. sat in the driver seat).
+    VehicleRequestControl {
+        net_id: u32,
         seat: i8,
     },
-    /// Reserved for Phase 2 vehicle despawn.
+    /// Server -> everyone: atomic ownership transfer (never two owners).
+    VehicleOwnerChanged {
+        net_id: u32,
+        new_owner_id: u8,
+    },
+    /// Client (owner) -> server, and server -> everyone: the vehicle is gone.
     VehicleDespawn {
         net_id: u32,
+    },
+    /// Attacker -> server -> the target's owner.
+    Impact(Impact),
+    /// Server -> everyone: the authoritative revive state of `player_id`.
+    ReviveState {
+        player_id: u8,
+        state: ReviveKind,
+        reviver_id: u8,
+        progress_pct: u8,
+    },
+    /// Client -> server: the local wanted level, and the party epoch it last applied.
+    WantedReport {
+        level: u8,
+        epoch: u16,
+    },
+    /// Server -> everyone: the authoritative party wanted level.
+    WantedLevel {
+        level: u8,
+        epoch: u16,
+    },
+    /// An explosion the sender's player caused, shown everywhere else with
+    /// zero damage (the damage itself travels as `Impact`s).
+    Explosion {
+        player_id: u8,
+        exp_type: i32,
+        at: [f32; 3],
+    },
+    /// Phase 4 server -> client: authoritative OneSync cell ownership & profile.
+    ZoneAssignment {
+        cell_x: i16,
+        cell_y: i16,
+        owner_id: u8,
+        profile: PopProfile,
+        solo: bool,
+    },
+    /// Phase 4 server -> client (or sim-owner -> server): remove mirrored world entities.
+    PopDespawn {
+        peds: Vec<u16>,
+        vehicles: Vec<u16>,
+    },
+    /// Phase 4 non-owner -> server -> entity owner: hit on a mirrored world ped/vehicle.
+    PopEntityImpact {
+        is_vehicle: bool,
+        net_id: u16,
+        damage: u16,
+        weapon: u32,
+        bone: i32,
+        at: [f32; 3],
+    },
+    /// Phase 4 client/launcher -> server: start, stop, or vote on a co-op activity.
+    ActivityCmd {
+        action: u8,
+        kind: u8,
+        param: u16,
+    },
+    /// Phase 4 server -> all clients: authoritative co-op activity HUD & objective status.
+    ActivityStatus {
+        state: u8,
+        kind: u8,
+        progress_pct: u8,
+        timer_sec: u16,
+        score: u32,
+        target_pos: [f32; 3],
+        label: String,
+    },
+    /// Phase 4 client -> server (1 Hz): pool occupancy, allocator fragmentation, and FPS health.
+    ClientHealthReport {
+        ped_pool_pct: u8,
+        veh_pool_pct: u8,
+        alloc_frag_pct: u8,
+        fps_ok: bool,
     },
 }
 
@@ -343,7 +814,9 @@ pub mod kind {
     pub const PLAYER_STATE: u8 = 1;
     pub const WORLD_TICK: u8 = 2;
     pub const REL_ACK: u8 = 3;
-    pub const VEHICLE_UPDATE: u8 = 4;
+    pub const VEHICLE_STATE: u8 = 4;
+    pub const POP_PED_BATCH: u8 = 5;
+    pub const POP_VEH_BATCH: u8 = 6;
 
     pub const HELLO: u8 = 16;
     pub const WELCOME: u8 = 17;
@@ -356,9 +829,24 @@ pub mod kind {
     pub const PONG: u8 = 24;
     pub const GOODBYE: u8 = 25;
 
-    pub const VEHICLE_SPAWN: u8 = 32;
-    pub const VEHICLE_OWNER_TRANSFER: u8 = 33;
-    pub const VEHICLE_DESPAWN: u8 = 34;
+    pub const VEHICLE_REGISTER: u8 = 32;
+    pub const VEHICLE_SPAWNED: u8 = 33;
+    pub const VEHICLE_REQUEST_CONTROL: u8 = 34;
+    pub const VEHICLE_OWNER_CHANGED: u8 = 35;
+    pub const VEHICLE_DESPAWN: u8 = 36;
+
+    pub const IMPACT: u8 = 40;
+    pub const REVIVE_STATE: u8 = 41;
+    pub const WANTED_REPORT: u8 = 42;
+    pub const WANTED_LEVEL: u8 = 43;
+    pub const EXPLOSION: u8 = 44;
+
+    pub const ZONE_ASSIGNMENT: u8 = 48;
+    pub const POP_DESPAWN: u8 = 49;
+    pub const POP_ENTITY_IMPACT: u8 = 50;
+    pub const ACTIVITY_CMD: u8 = 51;
+    pub const ACTIVITY_STATUS: u8 = 52;
+    pub const CLIENT_HEALTH_REPORT: u8 = 53;
 
     pub fn is_reliable(k: u8) -> bool {
         k >= 16
@@ -371,7 +859,9 @@ impl UnreliableMsg {
             UnreliableMsg::PlayerState(_) => kind::PLAYER_STATE,
             UnreliableMsg::WorldTick(_) => kind::WORLD_TICK,
             UnreliableMsg::RelAck { .. } => kind::REL_ACK,
-            UnreliableMsg::VehicleUpdate { .. } => kind::VEHICLE_UPDATE,
+            UnreliableMsg::VehicleState(_) => kind::VEHICLE_STATE,
+            UnreliableMsg::PopPedBatch { .. } => kind::POP_PED_BATCH,
+            UnreliableMsg::PopVehBatch { .. } => kind::POP_VEH_BATCH,
         }
     }
 }
@@ -389,9 +879,22 @@ impl ReliableMsg {
             ReliableMsg::Ping { .. } => kind::PING,
             ReliableMsg::Pong { .. } => kind::PONG,
             ReliableMsg::Goodbye { .. } => kind::GOODBYE,
-            ReliableMsg::VehicleSpawn { .. } => kind::VEHICLE_SPAWN,
-            ReliableMsg::VehicleOwnerTransfer { .. } => kind::VEHICLE_OWNER_TRANSFER,
+            ReliableMsg::VehicleRegister { .. } => kind::VEHICLE_REGISTER,
+            ReliableMsg::VehicleSpawned { .. } => kind::VEHICLE_SPAWNED,
+            ReliableMsg::VehicleRequestControl { .. } => kind::VEHICLE_REQUEST_CONTROL,
+            ReliableMsg::VehicleOwnerChanged { .. } => kind::VEHICLE_OWNER_CHANGED,
             ReliableMsg::VehicleDespawn { .. } => kind::VEHICLE_DESPAWN,
+            ReliableMsg::Impact(_) => kind::IMPACT,
+            ReliableMsg::ReviveState { .. } => kind::REVIVE_STATE,
+            ReliableMsg::WantedReport { .. } => kind::WANTED_REPORT,
+            ReliableMsg::WantedLevel { .. } => kind::WANTED_LEVEL,
+            ReliableMsg::Explosion { .. } => kind::EXPLOSION,
+            ReliableMsg::ZoneAssignment { .. } => kind::ZONE_ASSIGNMENT,
+            ReliableMsg::PopDespawn { .. } => kind::POP_DESPAWN,
+            ReliableMsg::PopEntityImpact { .. } => kind::POP_ENTITY_IMPACT,
+            ReliableMsg::ActivityCmd { .. } => kind::ACTIVITY_CMD,
+            ReliableMsg::ActivityStatus { .. } => kind::ACTIVITY_STATUS,
+            ReliableMsg::ClientHealthReport { .. } => kind::CLIENT_HEALTH_REPORT,
         }
     }
 }
@@ -432,6 +935,12 @@ impl Writer {
     fn i8(&mut self, v: i8) {
         self.0.push(v as u8);
     }
+    fn i16(&mut self, v: i16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
     fn u16(&mut self, v: u16) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
@@ -450,7 +959,10 @@ impl Writer {
         self.f32(v[2]);
     }
     fn str_u8(&mut self, s: &str) {
-        let mut cut = s.len().min(MAX_NAME_BYTES);
+        self.str_u8_cap(s, MAX_NAME_BYTES);
+    }
+    fn str_u8_cap(&mut self, s: &str, max_bytes: usize) {
+        let mut cut = s.len().min(max_bytes).min(u8::MAX as usize);
         while cut > 0 && !s.is_char_boundary(cut) {
             cut -= 1;
         }
@@ -490,8 +1002,24 @@ impl<'a> Reader<'a> {
     fn u16(&mut self) -> Result<u16, DecodeError> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2")))
     }
+    fn i16(&mut self) -> Result<i16, DecodeError> {
+        Ok(i16::from_le_bytes(self.take(2)?.try_into().expect("2")))
+    }
     fn u32(&mut self) -> Result<u32, DecodeError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4")))
+    }
+    fn i32(&mut self) -> Result<i32, DecodeError> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().expect("4")))
+    }
+    fn seat(&mut self) -> Result<i8, DecodeError> {
+        let s = self.i8()?;
+        if !(DRIVER_SEAT..=MAX_SEAT).contains(&s) {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(s)
+    }
+    fn vehicle_kind(&mut self) -> Result<VehicleKind, DecodeError> {
+        VehicleKind::from_u8(self.u8()?).ok_or(DecodeError::InvalidValue)
     }
     fn u64(&mut self) -> Result<u64, DecodeError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8")))
@@ -514,8 +1042,11 @@ impl<'a> Reader<'a> {
         Ok([self.f32()?, self.f32()?, self.f32()?])
     }
     fn str_u8(&mut self) -> Result<String, DecodeError> {
+        self.str_u8_cap(MAX_NAME_BYTES)
+    }
+    fn str_u8_cap(&mut self, max_bytes: usize) -> Result<String, DecodeError> {
         let len = usize::from(self.u8()?);
-        if len > MAX_NAME_BYTES {
+        if len > max_bytes {
             return Err(DecodeError::InvalidValue);
         }
         let s = std::str::from_utf8(self.take(len)?).map_err(|_| DecodeError::InvalidValue)?;
@@ -545,8 +1076,19 @@ pub fn encode_unreliable(msg: &UnreliableMsg) -> Vec<u8> {
             w.f32(s.move_speed);
             w.u64(s.model_key);
             w.u32(s.outfit_hash);
+            w.u8(s.shots);
             if flags & pflag::AIM != 0 {
                 w.vec3(s.aim_at);
+            }
+            if flags & (pflag::IN_VEHICLE | pflag::ON_DECK) != 0 {
+                w.u32(s.vehicle_net_id);
+                w.i8(s.seat.clamp(DRIVER_SEAT, MAX_SEAT));
+            }
+            if flags & pflag::ON_DECK != 0 && flags & pflag::IN_VEHICLE == 0 {
+                for c in s.deck_offset {
+                    let mm = if c.is_finite() { (c * 1000.0).round().clamp(-32_000.0, 32_000.0) as i16 } else { 0 };
+                    w.i16(mm);
+                }
             }
         }
         UnreliableMsg::WorldTick(t) => {
@@ -564,14 +1106,61 @@ pub fn encode_unreliable(msg: &UnreliableMsg) -> Vec<u8> {
             w.u32(*ack);
             w.u32(*ack_bits);
         }
-        UnreliableMsg::VehicleUpdate { net_id, owner_id, seq, pos, vel, rot, flags } => {
-            w.u32(*net_id);
-            w.u8(*owner_id);
-            w.u32(*seq);
-            w.vec3(*pos);
-            w.vec3(*vel);
-            w.vec3(*rot);
-            w.u16(*flags);
+        UnreliableMsg::VehicleState(v) => {
+            w.u32(v.net_id);
+            w.u8(v.owner_id);
+            w.u32(v.seq);
+            w.u32(v.time_ms);
+            w.vec3(v.pos);
+            w.vec3(v.vel);
+            w.vec3(v.rot);
+            w.u16(v.flags & vflag::KNOWN);
+            w.i8(v.steer_i8);
+            w.i16(v.yaw_rate_mrad);
+        }
+        UnreliableMsg::PopPedBatch { cell_x, cell_y, seq, entities } => {
+            w.i16(*cell_x);
+            w.i16(*cell_y);
+            w.u16(*seq);
+            let count = entities.len().min(MAX_POP_PED_BATCH);
+            w.u8(count as u8);
+            for p in entities.iter().take(count) {
+                w.u16(p.net_id);
+                let has_model = if p.model_hash != 0 { 0x80u8 } else { 0u8 };
+                w.u8((p.kind as u8) | has_model);
+                if p.model_hash != 0 {
+                    w.u64(p.model_hash);
+                }
+                w.vec3(p.pos);
+                w.vec3(p.vel);
+                w.f32(p.heading);
+                w.u16(p.health);
+                w.u32(p.weapon);
+                w.u16(p.flags & pop_pflag::KNOWN);
+                w.u16(p.veh_net_id);
+                w.i8(p.seat.clamp(DRIVER_SEAT, MAX_SEAT));
+            }
+        }
+        UnreliableMsg::PopVehBatch { cell_x, cell_y, seq, entities } => {
+            w.i16(*cell_x);
+            w.i16(*cell_y);
+            w.u16(*seq);
+            let count = entities.len().min(MAX_POP_VEH_BATCH);
+            w.u8(count as u8);
+            for v in entities.iter().take(count) {
+                w.u16(v.net_id);
+                let has_model = if v.model_hash != 0 { 0x80u8 } else { 0u8 };
+                let packed = (v.kind as u8 & 0x0f) | (((v.veh_kind as u8) & 0x07) << 4) | has_model;
+                w.u8(packed);
+                if v.model_hash != 0 {
+                    w.u64(v.model_hash);
+                }
+                w.vec3(v.pos);
+                w.vec3(v.vel);
+                w.vec3(v.rot);
+                w.i8(v.steer_i8);
+                w.u16(v.flags & vflag::KNOWN);
+            }
         }
     }
     w.finish()
@@ -637,21 +1226,103 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
         ReliableMsg::Goodbye { player_id } => {
             w.u8(*player_id);
         }
-        ReliableMsg::VehicleSpawn { net_id, owner_id, model_key, kind, pos, heading } => {
-            w.u32(*net_id);
-            w.u8(*owner_id);
-            w.u64(*model_key);
-            w.u8(*kind);
+        ReliableMsg::VehicleRegister { tag, model, kind, pos, heading } => {
+            w.u32(*tag);
+            w.u64(*model);
+            w.u8(*kind as u8);
             w.vec3(*pos);
             w.f32(*heading);
         }
-        ReliableMsg::VehicleOwnerTransfer { net_id, new_owner_id, seat } => {
+        ReliableMsg::VehicleSpawned { net_id, owner_id, tag, model, kind, pos, heading } => {
+            w.u32(*net_id);
+            w.u8(*owner_id);
+            w.u32(*tag);
+            w.u64(*model);
+            w.u8(*kind as u8);
+            w.vec3(*pos);
+            w.f32(*heading);
+        }
+        ReliableMsg::VehicleRequestControl { net_id, seat } => {
+            w.u32(*net_id);
+            w.i8(*seat);
+        }
+        ReliableMsg::VehicleOwnerChanged { net_id, new_owner_id } => {
             w.u32(*net_id);
             w.u8(*new_owner_id);
-            w.i8(*seat);
         }
         ReliableMsg::VehicleDespawn { net_id } => {
             w.u32(*net_id);
+        }
+        ReliableMsg::Impact(i) => {
+            w.u8(i.target_id);
+            w.u8(i.attacker_id);
+            w.u8(i.kind as u8);
+            w.u16(i.damage.min(MAX_IMPACT_DAMAGE));
+            w.u32(i.weapon);
+            w.i32(i.bone);
+            w.vec3(i.at);
+        }
+        ReliableMsg::ReviveState { player_id, state, reviver_id, progress_pct } => {
+            w.u8(*player_id);
+            w.u8(*state as u8);
+            w.u8(*reviver_id);
+            w.u8((*progress_pct).min(100));
+        }
+        ReliableMsg::WantedReport { level, epoch } | ReliableMsg::WantedLevel { level, epoch } => {
+            w.u8((*level).min(MAX_WANTED));
+            w.u16(*epoch);
+        }
+        ReliableMsg::Explosion { player_id, exp_type, at } => {
+            w.u8(*player_id);
+            w.i32(*exp_type);
+            w.vec3(*at);
+        }
+        ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo } => {
+            w.i16(*cell_x);
+            w.i16(*cell_y);
+            w.u8(*owner_id);
+            w.u8(*profile as u8);
+            w.u8(u8::from(*solo));
+        }
+        ReliableMsg::PopDespawn { peds, vehicles } => {
+            let p_cnt = peds.len().min(MAX_POP_DESPAWN_IDS);
+            let v_cnt = vehicles.len().min(MAX_POP_DESPAWN_IDS);
+            w.u8(p_cnt as u8);
+            w.u8(v_cnt as u8);
+            for &id in peds.iter().take(p_cnt) {
+                w.u16(id);
+            }
+            for &id in vehicles.iter().take(v_cnt) {
+                w.u16(id);
+            }
+        }
+        ReliableMsg::PopEntityImpact { is_vehicle, net_id, damage, weapon, bone, at } => {
+            w.u8(u8::from(*is_vehicle));
+            w.u16(*net_id);
+            w.u16((*damage).min(MAX_IMPACT_DAMAGE));
+            w.u32(*weapon);
+            w.i32(*bone);
+            w.vec3(*at);
+        }
+        ReliableMsg::ActivityCmd { action, kind, param } => {
+            w.u8(*action);
+            w.u8(*kind);
+            w.u16(*param);
+        }
+        ReliableMsg::ActivityStatus { state, kind, progress_pct, timer_sec, score, target_pos, label } => {
+            w.u8(*state);
+            w.u8(*kind);
+            w.u8((*progress_pct).min(100));
+            w.u16(*timer_sec);
+            w.u32(*score);
+            w.vec3(*target_pos);
+            w.str_u8_cap(label, MAX_ACTIVITY_LABEL_BYTES);
+        }
+        ReliableMsg::ClientHealthReport { ped_pool_pct, veh_pool_pct, alloc_frag_pct, fps_ok } => {
+            w.u8(*ped_pool_pct);
+            w.u8(*veh_pool_pct);
+            w.u8(*alloc_frag_pct);
+            w.u8(u8::from(*fps_ok));
         }
     }
     w.finish()
@@ -725,22 +1396,152 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
         kind::PING => ReliableMsg::Ping { sent_ms: r.u64()? },
         kind::PONG => ReliableMsg::Pong { sent_ms: r.u64()?, server_ms: r.u64()? },
         kind::GOODBYE => ReliableMsg::Goodbye { player_id: r.u8()? },
-        kind::VEHICLE_SPAWN => {
-            let net_id = r.u32()?;
-            let owner_id = r.u8()?;
-            let model_key = r.u64()?;
-            let kind = r.u8()?;
+        kind::VEHICLE_REGISTER => {
+            let tag = r.u32()?;
+            let model = r.u64()?;
+            let kind = r.vehicle_kind()?;
             let pos = r.coord3()?;
             let heading = r.f32()?;
-            ReliableMsg::VehicleSpawn { net_id, owner_id, model_key, kind, pos, heading }
+            if model == 0 {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::VehicleRegister { tag, model, kind, pos, heading }
         }
-        kind::VEHICLE_OWNER_TRANSFER => {
+        kind::VEHICLE_SPAWNED => {
+            let net_id = r.u32()?;
+            let owner_id = r.u8()?;
+            let tag = r.u32()?;
+            let model = r.u64()?;
+            let kind = r.vehicle_kind()?;
+            let pos = r.coord3()?;
+            let heading = r.f32()?;
+            if net_id == 0 || model == 0 {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::VehicleSpawned { net_id, owner_id, tag, model, kind, pos, heading }
+        }
+        kind::VEHICLE_REQUEST_CONTROL => {
+            let net_id = r.u32()?;
+            let seat = r.seat()?;
+            ReliableMsg::VehicleRequestControl { net_id, seat }
+        }
+        kind::VEHICLE_OWNER_CHANGED => {
             let net_id = r.u32()?;
             let new_owner_id = r.u8()?;
-            let seat = r.i8()?;
-            ReliableMsg::VehicleOwnerTransfer { net_id, new_owner_id, seat }
+            ReliableMsg::VehicleOwnerChanged { net_id, new_owner_id }
         }
         kind::VEHICLE_DESPAWN => ReliableMsg::VehicleDespawn { net_id: r.u32()? },
+        kind::IMPACT => {
+            let target_id = r.u8()?;
+            let attacker_id = r.u8()?;
+            let kind = ImpactKind::from_u8(r.u8()?).ok_or(DecodeError::InvalidValue)?;
+            let damage = r.u16()?;
+            let weapon = r.u32()?;
+            let bone = r.i32()?;
+            let at = r.coord3()?;
+            if target_id == 0 || damage > MAX_IMPACT_DAMAGE {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::Impact(Impact { target_id, attacker_id, kind, damage, weapon, bone, at })
+        }
+        kind::REVIVE_STATE => {
+            let player_id = r.u8()?;
+            let state = ReviveKind::from_u8(r.u8()?).ok_or(DecodeError::InvalidValue)?;
+            let reviver_id = r.u8()?;
+            let progress_pct = r.u8()?;
+            if player_id == 0 || progress_pct > 100 {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::ReviveState { player_id, state, reviver_id, progress_pct }
+        }
+        kind::WANTED_REPORT | kind::WANTED_LEVEL => {
+            let level = r.u8()?;
+            let epoch = r.u16()?;
+            if level > MAX_WANTED {
+                return Err(DecodeError::InvalidValue);
+            }
+            if k == kind::WANTED_REPORT { ReliableMsg::WantedReport { level, epoch } } else { ReliableMsg::WantedLevel { level, epoch } }
+        }
+        kind::EXPLOSION => {
+            let player_id = r.u8()?;
+            let exp_type = r.i32()?;
+            let at = r.coord3()?;
+            if !(-1..=255).contains(&exp_type) {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::Explosion { player_id, exp_type, at }
+        }
+        kind::ZONE_ASSIGNMENT => {
+            let cell_x = r.i16()?;
+            let cell_y = r.i16()?;
+            let owner_id = r.u8()?;
+            let profile = PopProfile::from_u8(r.u8()?).ok_or(DecodeError::InvalidValue)?;
+            let solo_b = r.u8()?;
+            if solo_b > 1 {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo: solo_b == 1 }
+        }
+        kind::POP_DESPAWN => {
+            let p_cnt = usize::from(r.u8()?);
+            let v_cnt = usize::from(r.u8()?);
+            if p_cnt > MAX_POP_DESPAWN_IDS || v_cnt > MAX_POP_DESPAWN_IDS {
+                return Err(DecodeError::InvalidValue);
+            }
+            let mut peds = Vec::with_capacity(p_cnt);
+            for _ in 0..p_cnt {
+                peds.push(r.u16()?);
+            }
+            let mut vehicles = Vec::with_capacity(v_cnt);
+            for _ in 0..v_cnt {
+                vehicles.push(r.u16()?);
+            }
+            ReliableMsg::PopDespawn { peds, vehicles }
+        }
+        kind::POP_ENTITY_IMPACT => {
+            let is_v = r.u8()?;
+            if is_v > 1 {
+                return Err(DecodeError::InvalidValue);
+            }
+            let net_id = r.u16()?;
+            let damage = r.u16()?;
+            let weapon = r.u32()?;
+            let bone = r.i32()?;
+            let at = r.coord3()?;
+            if net_id == 0 || damage > MAX_IMPACT_DAMAGE {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::PopEntityImpact { is_vehicle: is_v == 1, net_id, damage, weapon, bone, at }
+        }
+        kind::ACTIVITY_CMD => {
+            let action = r.u8()?;
+            let kind = r.u8()?;
+            let param = r.u16()?;
+            ReliableMsg::ActivityCmd { action, kind, param }
+        }
+        kind::ACTIVITY_STATUS => {
+            let state = r.u8()?;
+            let kind = r.u8()?;
+            let progress_pct = r.u8()?;
+            let timer_sec = r.u16()?;
+            let score = r.u32()?;
+            let target_pos = r.coord3()?;
+            let label = r.str_u8_cap(MAX_ACTIVITY_LABEL_BYTES)?;
+            if progress_pct > 100 {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::ActivityStatus { state, kind, progress_pct, timer_sec, score, target_pos, label }
+        }
+        kind::CLIENT_HEALTH_REPORT => {
+            let ped_pool_pct = r.u8()?;
+            let veh_pool_pct = r.u8()?;
+            let alloc_frag_pct = r.u8()?;
+            let fps_b = r.u8()?;
+            if fps_b > 1 {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::ClientHealthReport { ped_pool_pct, veh_pool_pct, alloc_frag_pct, fps_ok: fps_b == 1 }
+        }
         other => return Err(DecodeError::UnknownKind(other)),
     };
     r.end()?;
@@ -781,7 +1582,18 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
             let move_speed = r.f32()?;
             let model_key = r.u64()?;
             let outfit_hash = r.u32()?;
+            let shots = r.u8()?;
             let aim_at = if flags & pflag::AIM != 0 { r.coord3()? } else { [0.0; 3] };
+            let (vehicle_net_id, seat) = if flags & (pflag::IN_VEHICLE | pflag::ON_DECK) != 0 {
+                (r.u32()?, r.seat()?)
+            } else {
+                (0, 0)
+            };
+            let deck_offset = if flags & pflag::ON_DECK != 0 && flags & pflag::IN_VEHICLE == 0 {
+                [f32::from(r.i16()?) / 1000.0, f32::from(r.i16()?) / 1000.0, f32::from(r.i16()?) / 1000.0]
+            } else {
+                [0.0; 3]
+            };
             UnreliableMsg::PlayerState(PlayerState {
                 player_id,
                 seq,
@@ -796,7 +1608,11 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 move_speed,
                 model_key,
                 outfit_hash,
+                shots,
                 aim_at,
+                vehicle_net_id,
+                seat,
+                deck_offset,
             })
         }
         kind::WORLD_TICK => {
@@ -825,15 +1641,79 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
             })
         }
         kind::REL_ACK => UnreliableMsg::RelAck { ack: r.u32()?, ack_bits: r.u32()? },
-        kind::VEHICLE_UPDATE => {
+        kind::VEHICLE_STATE => {
             let net_id = r.u32()?;
             let owner_id = r.u8()?;
             let seq = r.u32()?;
+            let time_ms = r.u32()?;
             let pos = r.coord3()?;
             let vel = r.vec3()?;
             let rot = r.vec3()?;
             let flags = r.u16()?;
-            UnreliableMsg::VehicleUpdate { net_id, owner_id, seq, pos, vel, rot, flags }
+            let steer_i8 = r.i8()?;
+            let yaw_rate_mrad = r.i16()?;
+            if net_id == 0 || flags & !vflag::KNOWN != 0 || vel.iter().any(|c| c.abs() > 500.0) || rot.iter().any(|c| c.abs() > 100.0) {
+                return Err(DecodeError::InvalidValue);
+            }
+            UnreliableMsg::VehicleState(VehicleState { net_id, owner_id, seq, time_ms, pos, vel, rot, flags, steer_i8, yaw_rate_mrad })
+        }
+        kind::POP_PED_BATCH => {
+            let cell_x = r.i16()?;
+            let cell_y = r.i16()?;
+            let seq = r.u16()?;
+            let count = usize::from(r.u8()?);
+            if count > MAX_POP_PED_BATCH {
+                return Err(DecodeError::InvalidValue);
+            }
+            let mut entities = Vec::with_capacity(count);
+            for _ in 0..count {
+                let net_id = r.u16()?;
+                let kb = r.u8()?;
+                let has_model = kb & 0x80 != 0;
+                let kind = PopPedKind::from_u8(kb & 0x7f).ok_or(DecodeError::InvalidValue)?;
+                let model_hash = if has_model { r.u64()? } else { 0 };
+                let pos = r.coord3()?;
+                let vel = r.vec3()?;
+                let heading = r.f32()?;
+                let health = r.u16()?;
+                let weapon = r.u32()?;
+                let flags = r.u16()?;
+                let veh_net_id = r.u16()?;
+                let seat = r.seat()?;
+                if net_id == 0 || flags & !pop_pflag::KNOWN != 0 || vel.iter().any(|c| c.abs() > 500.0) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                entities.push(PopPedState { net_id, kind, model_hash, pos, vel, heading, health, weapon, flags, veh_net_id, seat });
+            }
+            UnreliableMsg::PopPedBatch { cell_x, cell_y, seq, entities }
+        }
+        kind::POP_VEH_BATCH => {
+            let cell_x = r.i16()?;
+            let cell_y = r.i16()?;
+            let seq = r.u16()?;
+            let count = usize::from(r.u8()?);
+            if count > MAX_POP_VEH_BATCH {
+                return Err(DecodeError::InvalidValue);
+            }
+            let mut entities = Vec::with_capacity(count);
+            for _ in 0..count {
+                let net_id = r.u16()?;
+                let packed = r.u8()?;
+                let has_model = packed & 0x80 != 0;
+                let kind = PopVehKind::from_u8(packed & 0x0f).ok_or(DecodeError::InvalidValue)?;
+                let veh_kind = VehicleKind::from_u8((packed >> 4) & 0x07).ok_or(DecodeError::InvalidValue)?;
+                let model_hash = if has_model { r.u64()? } else { 0 };
+                let pos = r.coord3()?;
+                let vel = r.vec3()?;
+                let rot = r.vec3()?;
+                let steer_i8 = r.i8()?;
+                let flags = r.u16()?;
+                if net_id == 0 || flags & !vflag::KNOWN != 0 || vel.iter().any(|c| c.abs() > 500.0) || rot.iter().any(|c| c.abs() > 100.0) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                entities.push(PopVehState { net_id, kind, veh_kind, model_hash, pos, vel, rot, steer_i8, flags });
+            }
+            UnreliableMsg::PopVehBatch { cell_x, cell_y, seq, entities }
         }
         other => return Err(DecodeError::UnknownKind(other)),
     };
@@ -910,6 +1790,32 @@ pub fn appearance_chunks(player_id: u8, model_key: u64, outfit_hash: u32, items:
         .collect()
 }
 
+/// Splits a slice of [`PopPedState`] into MTU-safe `PopPedBatch` messages (each sealed `<= 1050 B`).
+pub fn pop_ped_batches(cell_x: i16, cell_y: i16, seq: u16, peds: &[PopPedState]) -> Vec<UnreliableMsg> {
+    peds.chunks(MAX_POP_PED_BATCH)
+        .enumerate()
+        .map(|(i, chunk)| UnreliableMsg::PopPedBatch {
+            cell_x,
+            cell_y,
+            seq: seq.wrapping_add(i as u16),
+            entities: chunk.to_vec(),
+        })
+        .collect()
+}
+
+/// Splits a slice of [`PopVehState`] into MTU-safe `PopVehBatch` messages (each sealed `<= 1050 B`).
+pub fn pop_veh_batches(cell_x: i16, cell_y: i16, seq: u16, vehs: &[PopVehState]) -> Vec<UnreliableMsg> {
+    vehs.chunks(MAX_POP_VEH_BATCH)
+        .enumerate()
+        .map(|(i, chunk)| UnreliableMsg::PopVehBatch {
+            cell_x,
+            cell_y,
+            seq: seq.wrapping_add(i as u16),
+            entities: chunk.to_vec(),
+        })
+        .collect()
+}
+
 /// Jenkins one-at-a-time lowercase hash (matches the title's weather/name hashes).
 pub fn joaat(name: &str) -> u32 {
     let mut h = 0u32;
@@ -945,7 +1851,36 @@ mod tests {
                 move_speed: 3.2,
                 model_key: 0x6b13_b6b4_3f95_9856,
                 outfit_hash: 0x81cb_12c0,
+                shots: 201,
                 aim_at: [110.0, -195.0, 31.5],
+                vehicle_net_id: 0,
+                seat: 0,
+                deck_offset: [0.0; 3],
+            }),
+            UnreliableMsg::PlayerState(PlayerState {
+                player_id: 1,
+                seq: 7,
+                time_ms: 99,
+                pos: [5.0, 6.0, 7.0],
+                flags: pflag::IN_VEHICLE | pflag::RAGDOLL,
+                health: 100,
+                max_health: 200,
+                vehicle_net_id: 12,
+                seat: DRIVER_SEAT,
+                ..PlayerState::default()
+            }),
+            UnreliableMsg::PlayerState(PlayerState {
+                player_id: 3,
+                seq: 8,
+                time_ms: 132,
+                pos: [15.0, 20.0, 3.8],
+                flags: pflag::ON_DECK,
+                health: 200,
+                max_health: 200,
+                vehicle_net_id: 9,
+                seat: DECK_SEAT,
+                deck_offset: [0.25, 1.5, 0.85],
+                ..PlayerState::default()
             }),
             UnreliableMsg::WorldTick(WorldTick {
                 server_tick: 999,
@@ -959,15 +1894,18 @@ mod tests {
                 snow: 0.0,
             }),
             UnreliableMsg::RelAck { ack: 12, ack_bits: 0x00ff_00ff },
-            UnreliableMsg::VehicleUpdate {
+            UnreliableMsg::VehicleState(VehicleState {
                 net_id: 7,
                 owner_id: 1,
                 seq: 88,
+                time_ms: 4_000,
                 pos: [1.0, 2.0, 3.0],
                 vel: [10.0, 0.0, 0.0],
-                rot: [0.0, 0.0, 1.5],
-                flags: 3,
-            },
+                rot: [0.02, -0.01, 1.5],
+                flags: vflag::ENGINE_ON | vflag::ON_WHEELS | vflag::BRAKE_LIGHTS,
+                steer_i8: -64,
+                yaw_rate_mrad: 1_250,
+            }),
         ];
         for (i, msg) in unreliable.iter().enumerate() {
             let pkt = seal_unreliable(&key, 1, 77, i as u32 + 1, msg);
@@ -995,9 +1933,24 @@ mod tests {
             ReliableMsg::Ping { sent_ms: 123_456 },
             ReliableMsg::Pong { sent_ms: 123_456, server_ms: 123_500 },
             ReliableMsg::Goodbye { player_id: 1 },
-            ReliableMsg::VehicleSpawn { net_id: 1, owner_id: 1, model_key: 0x1234, kind: 0, pos: [1.0, 2.0, 3.0], heading: 0.5 },
-            ReliableMsg::VehicleOwnerTransfer { net_id: 1, new_owner_id: 2, seat: -1 },
+            ReliableMsg::VehicleRegister { tag: 9, model: 0x1234, kind: VehicleKind::Bike, pos: [1.0, 2.0, 3.0], heading: 0.5 },
+            ReliableMsg::VehicleSpawned { net_id: 1, owner_id: 1, tag: 9, model: 0x1234, kind: VehicleKind::Boat, pos: [1.0, 2.0, 3.0], heading: 0.5 },
+            ReliableMsg::VehicleRequestControl { net_id: 1, seat: DRIVER_SEAT },
+            ReliableMsg::VehicleOwnerChanged { net_id: 1, new_owner_id: 2 },
             ReliableMsg::VehicleDespawn { net_id: 1 },
+            ReliableMsg::Impact(Impact {
+                target_id: 2,
+                attacker_id: 1,
+                kind: ImpactKind::Bullet,
+                damage: 35,
+                weapon: 0xdead_beef,
+                bone: 21030,
+                at: [10.0, 20.0, 30.0],
+            }),
+            ReliableMsg::ReviveState { player_id: 2, state: ReviveKind::Reviving, reviver_id: 1, progress_pct: 40 },
+            ReliableMsg::WantedReport { level: 3, epoch: 7 },
+            ReliableMsg::WantedLevel { level: 0, epoch: 8 },
+            ReliableMsg::Explosion { player_id: 2, exp_type: 7, at: [1.0, -2.0, 3.0] },
         ];
         for (i, msg) in reliable.iter().enumerate() {
             let frame = OutboundReliable {
@@ -1029,10 +1982,181 @@ mod tests {
     }
 
     #[test]
+    fn phase23_messages_reject_bad_values() {
+        let key = Key::from_secret("pw");
+        let seal_rel = |msg: &ReliableMsg| {
+            let frame = OutboundReliable { kind: msg.kind(), rel_seq: 1, ack: 0, ack_bits: 0, payload: encode_reliable_payload(msg) };
+            seal_reliable(&key, 1, 1, 1, &frame)
+        };
+        // Impact damage over the cap and a zero target are refused.
+        let mut payload = encode_reliable_payload(&ReliableMsg::Impact(Impact {
+            target_id: 2,
+            attacker_id: 0,
+            kind: ImpactKind::Melee,
+            damage: 10,
+            weapon: 0,
+            bone: -1,
+            at: [0.0; 3],
+        }));
+        payload[3..5].copy_from_slice(&(MAX_IMPACT_DAMAGE + 1).to_le_bytes());
+        assert_eq!(decode_reliable_payload(kind::IMPACT, &payload), Err(DecodeError::InvalidValue));
+        payload[0] = 0;
+        assert_eq!(decode_reliable_payload(kind::IMPACT, &payload), Err(DecodeError::InvalidValue));
+        // A seat outside -1..=15 is refused.
+        let mut ctl = encode_reliable_payload(&ReliableMsg::VehicleRequestControl { net_id: 3, seat: 0 });
+        ctl[4] = (-5i8) as u8;
+        assert_eq!(decode_reliable_payload(kind::VEHICLE_REQUEST_CONTROL, &ctl), Err(DecodeError::InvalidValue));
+        // A wanted level over the title's maximum is refused; the maximum passes.
+        let pkt = seal_rel(&ReliableMsg::WantedLevel { level: MAX_WANTED, epoch: 1 });
+        assert!(open_packet(&key, &pkt).is_ok());
+        let mut bad = encode_reliable_payload(&ReliableMsg::WantedReport { level: 1, epoch: 1 });
+        bad[0] = MAX_WANTED + 1;
+        assert_eq!(decode_reliable_payload(kind::WANTED_REPORT, &bad), Err(DecodeError::InvalidValue));
+        // Unknown vehicle flags, a zero net id and absurd velocities never pass.
+        let mut raw = encode_unreliable(&UnreliableMsg::VehicleState(VehicleState { net_id: 1, ..VehicleState::default() }));
+        let n = raw.len();
+        raw[n - 5..n - 3].copy_from_slice(&0x8000u16.to_le_bytes());
+        assert_eq!(decode_packet(kind::VEHICLE_STATE, &raw), Err(DecodeError::InvalidValue));
+        for v in [VehicleState { net_id: 0, ..VehicleState::default() }, VehicleState { net_id: 1, vel: [900.0, 0.0, 0.0], ..VehicleState::default() }] {
+            let pkt = seal_unreliable(&key, 1, 1, 2, &UnreliableMsg::VehicleState(v));
+            assert_eq!(open_packet(&key, &pkt), Err(PacketError::Decode(DecodeError::InvalidValue)), "{v:?}");
+        }
+        // The vehicle fields of a player state travel only while seated.
+        let walking = PlayerState { flags: 0, vehicle_net_id: 9, seat: 2, ..PlayerState::default() };
+        let seated = PlayerState { flags: pflag::IN_VEHICLE, vehicle_net_id: 9, seat: 2, ..PlayerState::default() };
+        let a = encode_unreliable(&UnreliableMsg::PlayerState(walking));
+        let b = encode_unreliable(&UnreliableMsg::PlayerState(seated));
+        assert_eq!(b.len(), a.len() + 5);
+        let Packet::Unreliable(UnreliableMsg::PlayerState(back)) = decode_packet(kind::PLAYER_STATE, &a).unwrap() else { panic!() };
+        assert_eq!((back.vehicle_net_id, back.seat), (0, 0));
+    }
+
+    #[test]
+    fn vehicle_kinds_follow_the_model_record_type_and_impact_reach() {
+        assert_eq!(VehicleKind::from_vehicle_type(0), Some(VehicleKind::Ground));
+        assert_eq!(VehicleKind::from_vehicle_type(2), Some(VehicleKind::Ground));
+        assert_eq!(VehicleKind::from_vehicle_type(7), Some(VehicleKind::Bike));
+        assert_eq!(VehicleKind::from_vehicle_type(8), Some(VehicleKind::Bike));
+        assert_eq!(VehicleKind::from_vehicle_type(10), Some(VehicleKind::Boat));
+        assert_eq!(VehicleKind::from_vehicle_type(5), Some(VehicleKind::Air));
+        assert_eq!(VehicleKind::from_vehicle_type(14), None);
+        assert!(VehicleKind::Ground.on_wheels() && VehicleKind::Bike.on_wheels());
+        assert!(!VehicleKind::Boat.on_wheels() && !VehicleKind::Air.on_wheels());
+        assert_eq!(ImpactKind::Melee.reach_m(), 12.0);
+        assert_eq!(ImpactKind::Vehicle.reach_m(), 40.0);
+        assert_eq!(ImpactKind::Bullet.reach_m(), 300.0);
+    }
+
+    #[test]
     fn invalid_flags_nan_and_out_of_range_coords_are_rejected() {
         let key = Key::from_secret("pw");
         let bad = UnreliableMsg::PlayerState(PlayerState { pos: [MAX_COORD + 10.0, 0.0, 0.0], ..PlayerState::default() });
         let pkt = seal_unreliable(&key, 1, 1, 1, &bad);
         assert_eq!(open_packet(&key, &pkt), Err(PacketError::Decode(DecodeError::InvalidValue)));
+    }
+
+    #[test]
+    fn phase4_messages_roundtrip_and_worst_case_batches_stay_under_1050_bytes() {
+        let key = Key::from_secret("phase4-mtu");
+        assert_eq!(VERSION, 22);
+
+        // Worst-case full keyframe PopPedBatch (18 peds all carrying 64-bit model_hash).
+        let peds: Vec<PopPedState> = (1..=MAX_POP_PED_BATCH as u16)
+            .map(|id| PopPedState {
+                net_id: id,
+                kind: PopPedKind::Police,
+                model_hash: 0x1122_3344_5566_7788 + u64::from(id),
+                pos: [120.5 + f32::from(id), -40.25, 12.0],
+                vel: [1.2, -0.8, 0.0],
+                heading: 1.57,
+                health: 200,
+                weapon: 0x1b06_d571,
+                flags: pop_pflag::COMBAT | pop_pflag::IN_VEH,
+                veh_net_id: 5,
+                seat: DRIVER_SEAT,
+            })
+            .collect();
+        let ped_msg = UnreliableMsg::PopPedBatch { cell_x: -3, cell_y: 7, seq: 42, entities: peds };
+        let ped_pkt = seal_unreliable(&key, 1, 99, 1, &ped_msg);
+        assert!(ped_pkt.len() <= 1050, "PopPedBatch worst-case sealed {} B > 1050 B", ped_pkt.len());
+        assert_eq!(open_packet(&key, &ped_pkt).unwrap().1, Packet::Unreliable(ped_msg));
+
+        // Worst-case full keyframe PopVehBatch (18 vehicles all carrying 64-bit model_hash).
+        let vehs: Vec<PopVehState> = (1..=MAX_POP_VEH_BATCH as u16)
+            .map(|id| PopVehState {
+                net_id: id,
+                kind: PopVehKind::MissionLocked,
+                veh_kind: VehicleKind::Ground,
+                model_hash: 0x3d45_e1e6_9ec0_9232,
+                pos: [200.0 + f32::from(id) * 4.0, 10.0, 5.0],
+                vel: [12.0, 0.5, 0.0],
+                rot: [0.01, -0.02, 2.1],
+                steer_i8: -55,
+                flags: vflag::SIRENS | vflag::BRAKE_LIGHTS | vflag::ENGINE_ON | vflag::ON_WHEELS | vflag::MISSION_LOCKED,
+            })
+            .collect();
+        let veh_msg = UnreliableMsg::PopVehBatch { cell_x: 2, cell_y: -4, seq: 77, entities: vehs };
+        let veh_pkt = seal_unreliable(&key, 1, 99, 2, &veh_msg);
+        assert!(veh_pkt.len() <= 1050, "PopVehBatch worst-case sealed {} B > 1050 B", veh_pkt.len());
+        assert_eq!(open_packet(&key, &veh_pkt).unwrap().1, Packet::Unreliable(veh_msg));
+
+        // Delta batches (model_hash = 0) are smaller and roundtrip identically.
+        let delta_ped = UnreliableMsg::PopPedBatch {
+            cell_x: 0,
+            cell_y: 0,
+            seq: 2,
+            entities: vec![PopPedState { net_id: 9, kind: PopPedKind::Ambient, model_hash: 0, pos: [1.0, 2.0, 3.0], ..PopPedState::default() }],
+        };
+        let dp = seal_unreliable(&key, 1, 99, 3, &delta_ped);
+        assert_eq!(open_packet(&key, &dp).unwrap().1, Packet::Unreliable(delta_ped));
+
+        // Chunking helpers split 36 peds and 20 vehicles into <= 1050 B datagrams.
+        let many_peds: Vec<PopPedState> = (1..=36u16).map(|id| PopPedState { net_id: id, model_hash: 0xabc, ..PopPedState::default() }).collect();
+        let chunks = pop_ped_batches(1, 2, 10, &many_peds);
+        assert_eq!(chunks.len(), 2);
+        for (i, c) in chunks.iter().enumerate() {
+            assert!(seal_unreliable(&key, 1, 99, 10 + i as u32, c).len() <= 1050);
+        }
+        let many_vehs: Vec<PopVehState> = (1..=20u16).map(|id| PopVehState { net_id: id, model_hash: 0xdef, ..PopVehState::default() }).collect();
+        let vchunks = pop_veh_batches(1, 2, 20, &many_vehs);
+        assert_eq!(vchunks.len(), 2);
+        for (i, c) in vchunks.iter().enumerate() {
+            assert!(seal_unreliable(&key, 1, 99, 20 + i as u32, c).len() <= 1050);
+        }
+
+        // All 6 new reliable Phase 4 messages roundtrip strictly under MAX_DATAGRAM.
+        let rels = [
+            ReliableMsg::ZoneAssignment { cell_x: -12, cell_y: 34, owner_id: 2, profile: PopProfile::Medium, solo: false },
+            ReliableMsg::PopDespawn { peds: vec![1, 2, 3, 4], vehicles: vec![10, 11] },
+            ReliableMsg::PopEntityImpact { is_vehicle: false, net_id: 7, damage: 45, weapon: 0x1b06_d571, bone: 21030, at: [10.0, 20.0, 30.0] },
+            ReliableMsg::ActivityCmd { action: activity::ACTION_START, kind: activity::KIND_WANTED_ESCAPE, param: 3 },
+            ReliableMsg::ActivityStatus {
+                state: 3,
+                kind: activity::KIND_CHECKPOINT_RUN,
+                progress_pct: 66,
+                timer_sec: 42,
+                score: 1250,
+                target_pos: [300.0, -150.0, 12.0],
+                label: "Checkpoint 2/3: North Plaza".into(),
+            },
+            ReliableMsg::ClientHealthReport { ped_pool_pct: 48, veh_pool_pct: 32, alloc_frag_pct: 19, fps_ok: true },
+        ];
+        for (i, msg) in rels.iter().enumerate() {
+            let frame = OutboundReliable { kind: msg.kind(), rel_seq: i as u32 + 1, ack: 0, ack_bits: 0, payload: encode_reliable_payload(msg) };
+            let pkt = seal_reliable(&key, 1, 99, 100 + i as u32, &frame);
+            assert!(pkt.len() <= MAX_DATAGRAM, "Phase 4 reliable {} B > {MAX_DATAGRAM}", pkt.len());
+            assert_eq!(
+                open_packet(&key, &pkt).unwrap().1,
+                Packet::Reliable { rel_seq: frame.rel_seq, ack: 0, ack_bits: 0, msg: msg.clone() }
+            );
+        }
+
+        assert_eq!(PopProfile::parse("off"), Some(PopProfile::Off));
+        assert_eq!(PopProfile::parse("light"), Some(PopProfile::Light));
+        assert_eq!(PopProfile::parse("medium"), Some(PopProfile::Medium));
+        assert_eq!(PopProfile::parse("heavy"), Some(PopProfile::Heavy));
+        assert_eq!(PopProfile::Light.caps(), (6, 12));
+        assert_eq!(PopProfile::Medium.caps(), (12, 24));
+        assert_eq!(PopProfile::Heavy.caps(), (20, 36));
     }
 }

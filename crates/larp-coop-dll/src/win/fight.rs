@@ -1,0 +1,509 @@
+//! Phase 3 on the title's script thread, for the local player (the logic is
+//! [`crate::combat`]'s and [`crate::party`]'s): impacts applied with the
+//! title's own damage event, the shot counter and the explosions the player
+//! causes (shown elsewhere with zero damage), revive & clean respawn, the
+//! shared wanted level, and the paused, drift-free clock.
+
+use coop_ipc::IpcEvent;
+use coop_proto::{ReviveKind, pflag};
+
+use super::game::{asks, coords, exists, heading, push_game_event};
+use super::rt::call;
+use crate::combat::{self, ExplosionWatch, ShotCounter, WeaponClass};
+use crate::crash::{self, phase};
+use crate::native::{Args, Entity, Native, entity_of};
+use crate::party::{
+    self, ClockHold, DOWN_DUCK_MS, DOWNED_CONTROLS, DownedInput, HealthReserve, LocalDowned, LocalRevive, ReserveAction,
+    WantedAction, WantedSync,
+};
+use crate::walk::{Vec3, far};
+
+/// Explosion types asked of the title when naming one found.
+const EXPLOSION_TYPES_ASKED: i32 = 40;
+
+/// What the party tick needs to know of the local game.
+pub struct PartyCtx {
+    pub me: Entity,
+    /// Co-op revive is live (world settled, connected, the server's REVIVE feature);
+    /// deliberately NOT gated on cutscenes: the title's death camera looks like one.
+    pub enabled: bool,
+    /// A loading screen: nothing is touched this tick.
+    pub loading: bool,
+    /// Remote teammates in the session.
+    pub partners: usize,
+    pub server: ReviveKind,
+    pub in_vehicle: bool,
+    pub now: f64,
+}
+
+#[derive(Default)]
+pub struct Fight {
+    clock: ClockHold,
+    revive: LocalRevive,
+    reserve: HealthReserve,
+    downed: LocalDowned,
+    /// The ped made invincible here (Downed or the post-revive shield).
+    shielded_ped: Option<Entity>,
+    party_ped: Option<Entity>,
+    wanted: WantedSync,
+    shots: ShotCounter,
+    explosion_shots: u8,
+    watch: ExplosionWatch,
+    classes: Vec<(u32, WeaponClass)>,
+    taken: u32,
+    damage_taken: u32,
+    said_clock: bool,
+    ai_melee_zeroed: bool,
+}
+
+/// `IS_EXPLOSION_IN_SPHERE(type or -1, at, radius)`: four cells.
+unsafe fn explosion_near(exp_type: i32, at: Vec3, radius: f32) -> bool {
+    // SAFETY: as the caller's.
+    unsafe { call(Native::IsExplosionInSphere, Args::new().int(exp_type).vector(at).float(radius)) }.is_some_and(|r| r[0] as u8 != 0)
+}
+
+impl Fight {
+    /// What `weapon` is (asked of the title once per weapon).
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn class_of(&mut self, weapon: u32) -> WeaponClass {
+        if weapon == 0 || weapon == combat::UNARMED {
+            return WeaponClass::Unarmed;
+        }
+        if let Some(c) = self.classes.iter().find(|c| c.0 == weapon) {
+            return c.1;
+        }
+        // SAFETY: as this function's; each takes the 32-bit hash in one cell.
+        let class = unsafe {
+            let ask = |n| call(n, Args::new().cell(u64::from(weapon))).is_some_and(|r| r[0] as u8 != 0);
+            let group = |w: u32| call(Native::GetWeaponTypeGroup, Args::new().cell(u64::from(w))).map_or(0, |r| r[0] as u32);
+            combat::weapon_class(weapon, ask(Native::IsWeaponMeleeWeapon), ask(Native::IsWeaponThrowable), ask(Native::IsWeaponAGun), group(weapon), group(combat::UNARMED))
+        };
+        if self.classes.len() >= 128 {
+            self.classes.remove(0);
+        }
+        self.classes.push((weapon, class));
+        class
+    }
+
+    /// An impact on the local player, from `source` (the attacker's clone):
+    /// the title's own damage path, so its hit reaction plays.
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn apply_impact(&mut self, me: Entity, ev: &IpcEvent, source: Option<Entity>, now: f64) {
+        crash::push(now as u32, phase::COMBAT_APPLY, u64::from(ev.u32_a), u64::from(ev.role));
+        // SAFETY (whole body): as this function's.
+        unsafe {
+            if !exists(me) || asks(Native::IsEntityDead, me) || self.revive.shield_active(now) || self.downed.is_down() {
+                return;
+            }
+            let damage = ev.u32_a.min(u32::from(coop_proto::MAX_IMPACT_DAMAGE)) as u16;
+            if damage == 0 {
+                return;
+            }
+            let source = source.filter(|s| exists(*s));
+            call(Native::ApplyDamageToPed, combat::apply_damage_args(me, damage, ev.bone(), source, ev.u32_b));
+        }
+        self.taken += 1;
+        self.damage_taken += ev.u32_a;
+        if self.taken <= 5 || self.taken.is_multiple_of(50) {
+            log!("combat: player #{} hit us for {} ({} hits, {} damage taken so far)", ev.role, ev.u32_a, self.taken, self.damage_taken);
+        }
+    }
+
+    /// The local shot counter (every tick: a shot is true only around its
+    /// frame) and the explosions the local player causes, sent once each.
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn local_shots(&mut self, me: Entity, weapon: u32, aim: Option<Vec3>, pos: Option<Vec3>, send: bool, now: f64) -> u8 {
+        // SAFETY (whole body): as this function's.
+        unsafe {
+            let shots = self.shots.observe(asks(Native::IsPedShooting, me));
+            if !send {
+                return shots;
+            }
+            if shots != self.explosion_shots {
+                self.explosion_shots = shots;
+                let class = self.class_of(weapon);
+                self.watch.arm(class, now);
+            }
+            let Some(pos) = pos else { return shots };
+            if self.watch.watching(now) {
+                let center = aim.filter(|a| far(*a, pos) <= combat::EXPLOSION_PROBE_M).unwrap_or(pos);
+                if let Some(at) = combat::locate_explosion(|c, r| explosion_near(-1, c, r), center, combat::EXPLOSION_PROBE_M, combat::LOCATE_LEVELS)
+                    && self.watch.found(at, now)
+                {
+                    let exp_type = (0..=EXPLOSION_TYPES_ASKED).find(|t| explosion_near(*t, at, 3.0)).unwrap_or(0);
+                    push_game_event(IpcEvent::explosion(0, exp_type, at));
+                    log!("combat: an explosion the local player caused (type {exp_type}) at {at:.1?}: shown to the others with zero damage");
+                }
+            }
+            shots
+        }
+    }
+
+    /// Shows another player's explosion with audible fireball VFX while keeping
+    /// close-range damage strictly controlled via `Impact`.
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn show_explosion(&mut self, ev: &IpcEvent, local_pos: Option<Vec3>, now: f64) {
+        let mut at = ev.f32_a;
+        let dist = local_pos.map(|m| far(m, at));
+        if !at.iter().all(|c| c.is_finite()) || dist.is_some_and(|d| d > combat::SHOWN_WITHIN_M) {
+            return;
+        }
+        // SAFETY: script thread; probe ground height so fireball never clips below road.
+        unsafe {
+            if let Some(gz) = super::vehicles::probe_ground_z([at[0], at[1], at[2] + 2.0])
+                && (gz - at[2]).abs() < 6.0
+            {
+                at[2] = gz + 0.35;
+            }
+            let scale = combat::shown_explosion_scale(dist);
+            let exp_type = if ev.exp_type() < 0 { 0 } else { ev.exp_type() };
+            // ADD_EXPLOSION (vector [2], type [1], scale [1], audible [1], invisible [1], cam_shake [1]): 7 cells.
+            call(
+                Native::AddExplosion,
+                Args::new()
+                    .vector(at)
+                    .int(exp_type)
+                    .float(scale)
+                    .flag(true)
+                    .flag(false)
+                    .float(combat::SHOWN_CAM_SHAKE),
+            );
+        }
+        self.watch.shown(at, now);
+    }
+
+    /// Zeroes AI melee damage while co-op combat is active so stand-in `TASK_MELEE`
+    /// punches play their full visible swing without doubling relayed `Impact` damage.
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn sync_ai_melee_damage(&mut self, combat_on: bool) {
+        if combat_on == self.ai_melee_zeroed {
+            return;
+        }
+        self.ai_melee_zeroed = combat_on;
+        // SAFETY: script thread; verified 1-cell / 0-cell handlers in build 1.0.2.1.
+        unsafe {
+            if combat_on {
+                call(Native::SetAiMeleeWeaponDamageModifier, Args::new().float(0.0));
+            } else {
+                call(Native::ResetAiMeleeWeaponDamageModifier, Args::new());
+            }
+        }
+    }
+
+    /// Whether the party tick holds anything on a ped (cushion, invincibility, Downed).
+    pub fn holds_party(&self) -> bool {
+        self.reserve.applied().is_some() || self.shielded_ped.is_some() || self.downed.is_down()
+    }
+
+    /// Whether the local player lies in co-op Downed (published as DEAD, health 0).
+    pub fn is_downed(&self) -> bool {
+        self.downed.is_down()
+    }
+
+    /// The visible `(health, most)` of `me` (the hidden cushion taken off).
+    pub fn visible_health(&self, me: Entity, raw: i32, max: i32) -> (i32, i32) {
+        self.reserve.visible(me, raw, max)
+    }
+
+    /// Disables the Downed controls for this frame (called every tick and every render frame).
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn hold_downed_controls(&self) {
+        if !self.downed.is_down() {
+            return;
+        }
+        for action in DOWNED_CONTROLS {
+            // SAFETY: as this function's; (pad group, control hash, bool): three cells.
+            unsafe { call(Native::DisableControlAction, Args::new().int(0).cell(u64::from(action)).flag(true)) };
+        }
+    }
+
+    /// Co-op Downed & revive: the hidden health cushion, Downed at its floor
+    /// (never the title's death or hospital while a teammate can help), the
+    /// fast catch of a title death that still got through, getting up in
+    /// place on the server's word, and the post-revive shield.
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn party_tick(&mut self, c: &PartyCtx) {
+        if c.loading {
+            return;
+        }
+        crash::push(c.now as u32, phase::REVIVE, c.server as u64, u64::from(self.downed.is_down()));
+        // SAFETY (whole body): as this function's; every command with the cells its handler reads.
+        unsafe {
+            let me = c.me;
+            if self.party_ped != Some(me) {
+                // A character switch (or a resurrect that made a new player ped): nothing
+                // carried over from the old ped, which is let go completely.
+                if let Some(old) = self.party_ped.take()
+                    && self.shielded_ped == Some(old)
+                {
+                    if exists(old) {
+                        call(Native::SetEntityInvincible, Args::new().entity(old).flag(false));
+                    }
+                    self.shielded_ped = None;
+                }
+                if self.downed.is_down() {
+                    log!("revive: the player ped changed while Downed; the new ped starts up");
+                }
+                self.downed.reset();
+                self.party_ped = Some(me);
+            }
+            let read = |e: Entity| {
+                let raw = call(Native::GetEntityHealth, Args::new().entity(e)).map_or(0, |r| r[0] as i32);
+                let max = call(Native::GetPedMaxHealth, Args::new().entity(e))
+                    .map(|r| r[0] as i32)
+                    .filter(|m| *m > 0)
+                    .or_else(|| call(Native::GetEntityMaxHealth, Args::new().entity(e)).map(|r| r[0] as i32))
+                    .unwrap_or(0);
+                (raw, max)
+            };
+            let set_health = |e: Entity, h: i32| {
+                call(Native::SetEntityHealth, Args::new().entity(e).int(h).entity([0, 0]).flag(false).int(0));
+            };
+            let dead = asks(Native::IsEntityDead, me) || asks(Native::IsPedDeadOrDying, me);
+            let (raw, max) = read(me);
+            let catch_death = c.enabled && c.partners > 0;
+
+            // 1. Downed: entered at the cushion's floor; left only by the server's word.
+            let step = self.downed.step(&DownedInput {
+                enabled: c.enabled,
+                partners: c.partners,
+                floor: self.reserve.floor(me),
+                raw,
+                dead,
+                server: c.server,
+                now: c.now,
+            });
+            if let Some(why) = step.why {
+                log!("revive: {why}");
+            }
+            if step.go_down && !c.in_vehicle {
+                call(Native::ClearPedTasks, Args::new().entity(me).flag(false));
+            }
+            if step.hold && raw != party::DOWNED_HEALTH_FLOOR {
+                set_health(me, party::DOWNED_HEALTH_FLOOR);
+            }
+            if step.duck && !c.in_vehicle {
+                call(Native::TaskDuck, Args::new().entity(me).int(DOWN_DUCK_MS));
+            }
+            if let Some(up) = step.get_up {
+                call(Native::ClearPedTasks, Args::new().entity(me).flag(false));
+                call(Native::AnimpostfxStopAll, Args::new());
+                let (cushioned, base) = match self.reserve.applied() {
+                    Some((p, base)) if p == me => (true, base),
+                    _ => (false, max),
+                };
+                set_health(me, party::raw_for_visible_pct(base, up.health_pct, cushioned));
+                if up.revived {
+                    self.revive.arm_shield(c.now);
+                }
+            }
+            self.hold_downed_controls();
+
+            // 2. The hidden cushion (after Downed, so a get-up reads the cushioned base).
+            let (raw, max) = read(me);
+            match self.reserve.step(catch_death, me, raw, max, dead) {
+                Some(ReserveAction::Apply { ped, base }) => {
+                    call(Native::SetPedMaxHealth, Args::new().entity(ped).int(base + party::HEALTH_RESERVE));
+                    set_health(ped, party::reserve_applied_health(raw, base));
+                    log!("revive: co-op health cushion on (+{} hidden HP over {base})", party::HEALTH_RESERVE);
+                }
+                Some(ReserveAction::Release { ped, base }) => {
+                    if exists(ped) {
+                        let (old_raw, _) = read(ped);
+                        call(Native::SetPedMaxHealth, Args::new().entity(ped).int(base));
+                        if old_raw > 0 && !asks(Native::IsEntityDead, ped) {
+                            set_health(ped, party::reserve_released_health(old_raw, base));
+                        }
+                    }
+                    log!("revive: co-op health cushion off (most health {base} restored)");
+                }
+                None => {}
+            }
+
+            // 3. A title death that still got through (a huge explosion, a long fall):
+            // caught within CATCH_DEATH_MS straight into Downed while a teammate can help,
+            // else the server's word (revived / bled out / orphaned) as before.
+            let here = coords(me).map(|p| (p, heading(me).unwrap_or(0.0)));
+            let mut target = me;
+            let back = if c.enabled { self.revive.step_with(c.server, dead, here, catch_death, c.now) } else { None };
+            if let Some(back) = back {
+                call(Native::AnimpostfxStopAll, Args::new());
+                // NETWORK_RESURRECT_LOCAL_PLAYER (vector, heading radians, int, unused, vector, bool): eight cells.
+                call(
+                    Native::NetworkResurrectLocalPlayer,
+                    Args::new().vector(back.at).float(back.heading.rem_euclid(std::f32::consts::TAU)).int(0).int(0).vector([0.0; 3]).flag(false),
+                );
+                if let Some(cur) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) {
+                    target = cur;
+                }
+                call(Native::ResurrectPed, Args::new().entity(target));
+                call(Native::ReviveInjuredPed, Args::new().entity(target));
+                call(Native::ClearPedTasksImmediately, Args::new().entity(target).flag(false).flag(true));
+                if back.downed {
+                    // Straight into Downed: the cushion on, health at its floor (next tick goes down).
+                    let base = self.reserve.applied().map(|(_, b)| b).filter(|b| *b > 0).unwrap_or_else(|| {
+                        let (_, m) = read(target);
+                        if m > party::HEALTH_RESERVE { m - party::HEALTH_RESERVE } else { m.max(100) }
+                    });
+                    call(Native::SetPedMaxHealth, Args::new().entity(target).int(base + party::HEALTH_RESERVE));
+                    set_health(target, party::DOWNED_HEALTH_FLOOR);
+                    self.reserve.adopt(target, base);
+                } else {
+                    let (_, m) = read(target);
+                    if m > 0 {
+                        set_health(target, m);
+                    }
+                }
+                self.shielded_ped = self.shielded_ped.filter(|p| *p != target);
+                let alive = !asks(Native::IsEntityDead, target);
+                log!(
+                    "revive: {} at {:.1?} (alive now: {alive}{})",
+                    back.why,
+                    back.at,
+                    if back.downed { ", Downed" } else { ", shield 2.5 s" }
+                );
+            }
+            if !c.enabled {
+                self.revive.disable();
+            }
+
+            // 4. Invincible while Downed or shielded, and never a moment longer.
+            let shield_edge = self.revive.poll_shield(c.now);
+            let want_inv = c.enabled && (self.downed.is_down() || self.revive.shield_active(c.now));
+            if want_inv {
+                if self.shielded_ped != Some(target) && exists(target) {
+                    call(Native::SetEntityInvincible, Args::new().entity(target).flag(true));
+                    self.shielded_ped = Some(target);
+                }
+            } else if let Some(p) = self.shielded_ped.take() {
+                if exists(p) {
+                    call(Native::SetEntityInvincible, Args::new().entity(p).flag(false));
+                }
+                if shield_edge == Some(false) {
+                    log!("revive: post-revive shield expired; normal vulnerability restored");
+                }
+            }
+        }
+    }
+
+    /// Lets go of everything the party tick holds on the ped (session stop, panic recovery).
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn party_release(&mut self) {
+        // SAFETY (whole body): as this function's.
+        unsafe {
+            if let Some(p) = self.shielded_ped.take()
+                && exists(p)
+            {
+                call(Native::SetEntityInvincible, Args::new().entity(p).flag(false));
+            }
+            if let Some((ped, base)) = self.reserve.applied() {
+                if exists(ped) {
+                    let raw = call(Native::GetEntityHealth, Args::new().entity(ped)).map_or(0, |r| r[0] as i32);
+                    call(Native::SetPedMaxHealth, Args::new().entity(ped).int(base));
+                    if raw > 0 {
+                        let h = party::reserve_released_health(raw, base);
+                        call(Native::SetEntityHealth, Args::new().entity(ped).int(h).entity([0, 0]).flag(false).int(0));
+                    }
+                }
+                self.reserve.forget();
+            }
+            self.downed.reset();
+            self.revive.disable();
+            self.party_ped = None;
+        }
+    }
+
+    /// The shared wanted level: applied once per party epoch. The local
+    /// level and the epoch applied, for the snapshot.
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn wanted_tick(&mut self, me: Entity, party: u8, epoch: u16, enabled: bool, now: f64) -> (u8, u16) {
+        // SAFETY (whole body): as this function's.
+        unsafe {
+            let mut local = call(Native::GetPlayerWantedLevel, Args::new().entity(me))
+                .map_or(0, |r| (r[0] as i32).clamp(0, i32::from(coop_proto::MAX_WANTED)) as u8);
+            if !enabled {
+                self.wanted.reset();
+                return (local, 0);
+            }
+            crash::push(now as u32, phase::WANTED, u64::from(party), u64::from(epoch));
+            match self.wanted.step_at(party, epoch, local, now) {
+                None => {
+                    if self.wanted.in_clear_grace(now) && local > 0 {
+                        call(Native::ClearPlayerWantedLevel, Args::new().entity(me));
+                        local = 0;
+                    }
+                }
+                Some(WantedAction::Raise(level)) => {
+                    call(Native::RaisePlayerWantedLevel, Args::new().entity(me).int(i32::from(level)));
+                    local = level;
+                    log!("wanted: raised to the party's level {level} (epoch {epoch})");
+                }
+                Some(WantedAction::Clear) => {
+                    call(Native::ClearPlayerWantedLevel, Args::new().entity(me));
+                    local = 0;
+                    log!("wanted: the party is clear (epoch {epoch})");
+                }
+                Some(WantedAction::Lower(level)) => {
+                    call(Native::ClearPlayerWantedLevel, Args::new().entity(me));
+                    call(Native::RaisePlayerWantedLevel, Args::new().entity(me).int(i32::from(level)));
+                    local = level;
+                    log!("wanted: lowered with the party to {level} (epoch {epoch})");
+                }
+            }
+            (local, self.wanted.applied_epoch())
+        }
+    }
+
+    /// The drift-free clock: paused and set to the server's once a second
+    /// while held; running again when released.
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn clock_tick(&mut self, server: Option<(u8, u8, u8)>, now: f64) {
+        let a = self.clock.step(server, now);
+        if a.pause.is_none() && a.set.is_none() {
+            return;
+        }
+        crash::push(now as u32, phase::CLOCK_HOLD, u64::from(a.pause.is_some()), 0);
+        // SAFETY (whole body): as this function's.
+        unsafe {
+            if let Some(p) = a.pause {
+                call(Native::PauseClock, Args::new().flag(p).int(0));
+                if p != self.said_clock {
+                    self.said_clock = p;
+                    log!("clock: {}", if p { "paused and held to coop-server's (drift-free)" } else { "running again (local)" });
+                }
+            }
+            if let Some((h, m, s)) = a.set {
+                call(Native::SetClockTime, Args::new().int(i32::from(h)).int(i32::from(m)).int(i32::from(s)).flag(false));
+            }
+        }
+    }
+
+    /// Whether the local player lies ragdolled (for the state's RAGDOLL flag).
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn ragdoll_flag(me: Entity) -> u16 {
+        // SAFETY: as this function's.
+        if unsafe { asks(Native::IsPedRagdoll, me) } { pflag::RAGDOLL } else { 0 }
+    }
+}

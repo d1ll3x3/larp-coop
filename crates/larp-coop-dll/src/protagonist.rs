@@ -205,6 +205,17 @@ impl SecondaryDedup {
         DedupEvent::Restored { id: p.id, to }
     }
 
+    /// The player now controls `id` (a character switch): if it is the parked
+    /// NPC it is let go at once where it stands (never moved, never re-parked
+    /// while it is the player); the caller unfreezes it. Whether it was parked.
+    pub fn forget_if_parked(&mut self, id: Entity) -> bool {
+        if self.parked.is_some_and(|p| p.id == id) {
+            self.parked = None;
+            return true;
+        }
+        false
+    }
+
     /// Puts everything back now (the DLL's session ends).
     pub fn release(&mut self, w: &mut impl PedWorld, me_pos: Option<Vec3>) -> DedupEvent {
         self.restore(w, me_pos)

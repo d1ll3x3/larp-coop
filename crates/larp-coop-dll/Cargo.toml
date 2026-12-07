@@ -1,6 +1,6 @@
 [package]
 name = "larp-coop-dll"
-description = "larp_coop.dll v2: VEH crash guard + minimal Phase 1 player sync, rides the title script thread, talks only through coop-ipc v20."
+description = "larp_coop.dll v2: VEH crash guard, player sync, shared vehicles with network ownership, combat/revive/wanted; rides the title script thread, talks only through coop-ipc v21."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -44,6 +44,24 @@ pub mod phase {
     pub const NATIVE_CALL: u16 = 13;
     pub const ENGINE_CALL: u16 = 14;
     pub const CLEANUP: u16 = 15;
+    pub const VEHICLE_OWNED: u16 = 16;
+    pub const VEHICLE_PROXY: u16 = 17;
+    pub const VEHICLE_SEAT: u16 = 18;
+    pub const COMBAT_HITS: u16 = 19;
+    pub const COMBAT_APPLY: u16 = 20;
+    pub const WEAPONS: u16 = 21;
+    pub const REVIVE: u16 = 22;
+    pub const WANTED: u16 = 23;
+    pub const CLOCK_HOLD: u16 = 24;
+    pub const STANCE: u16 = 25;
+    pub const INPUT_MUTE: u16 = 26;
+    pub const ALLOC_PROBE: u16 = 27;
+    pub const WORLD_POP_SCAN: u16 = 28;
+    pub const WORLD_POP_MIRROR: u16 = 29;
+    pub const WORLD_POP_POOL: u16 = 30;
+    pub const WORLD_POP_IMPACT: u16 = 31;
+    pub const BOT_CAMERA: u16 = 32;
+    pub const HUD: u16 = 33;
 }
 
 pub fn phase_name(p: u16) -> &'static str {
@@ -63,6 +81,24 @@ pub fn phase_name(p: u16) -> &'static str {
         phase::NATIVE_CALL => "NATIVE_CALL",
         phase::ENGINE_CALL => "ENGINE_CALL",
         phase::CLEANUP => "CLEANUP",
+        phase::VEHICLE_OWNED => "VEHICLE_OWNED",
+        phase::VEHICLE_PROXY => "VEHICLE_PROXY",
+        phase::VEHICLE_SEAT => "VEHICLE_SEAT",
+        phase::COMBAT_HITS => "COMBAT_HITS",
+        phase::COMBAT_APPLY => "COMBAT_APPLY",
+        phase::WEAPONS => "WEAPONS",
+        phase::REVIVE => "REVIVE",
+        phase::WANTED => "WANTED",
+        phase::CLOCK_HOLD => "CLOCK_HOLD",
+        phase::STANCE => "STANCE",
+        phase::INPUT_MUTE => "INPUT_MUTE",
+        phase::ALLOC_PROBE => "ALLOC_PROBE",
+        phase::WORLD_POP_SCAN => "WORLD_POP_SCAN",
+        phase::WORLD_POP_MIRROR => "WORLD_POP_MIRROR",
+        phase::WORLD_POP_POOL => "WORLD_POP_POOL",
+        phase::WORLD_POP_IMPACT => "WORLD_POP_IMPACT",
+        phase::BOT_CAMERA => "BOT_CAMERA",
+        phase::HUD => "HUD",
         _ => "NONE",
     }
 }

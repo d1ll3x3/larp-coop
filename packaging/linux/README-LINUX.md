@@ -1,4 +1,4 @@
-# larp-coop v2.0.0-alpha.1 (Linux x86_64)
+# larp-coop v2.0.0-alpha.7 (Linux x86_64)
 
 Independent, open-source (`GPL-3.0-or-later`) Client–Server co-op mod for build `1.0.2.1`
 (title binary BLAKE3: `b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`).
@@ -8,8 +8,8 @@ Not affiliated with or endorsed by any game publisher or rights holder.
 
 - `coop-launcher` — Desktop GUI (`Host Server + Play`, `Connect to Server`, `Dedicated Server Only`, 1-click DLL install, live telemetry bar, `Export Logs`, `Check Updates`).
 - `coop-server` — Dedicated authoritative co-op server (can also run headless on a VPS).
-- `coop-client` — Symmetric co-op client bridge (`coop-ipc` v20 <-> `coop-server`).
-- `mods/larp_coop.dll` — Offline game-side mod DLL (exact same PE32+ binary as Windows) with Phase 0 VEH Crash Guard (`larp-coop-crash.log`) and Phase 1 players-only sync.
+- `coop-client` — Symmetric co-op client bridge (`coop-ipc` v22 <-> `coop-server`).
+- `mods/larp_coop.dll` — Offline game-side mod DLL (exact same PE32+ binary as Windows) with the VEH Crash Guard (`larp-coop-crash.log`), player sync, shared vehicles with network ownership, combat impacts, revive and a shared wanted level (each switchable in the launcher).
 - `host-primary.sh`, `join-secondary.sh`, `run-server.sh`, `check-status.sh` — CLI launch & inspection helpers.
 
 ## Quick start

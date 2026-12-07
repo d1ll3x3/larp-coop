@@ -1,28 +1,39 @@
-//! `larp_coop.dll` v2 — Minimal Phase 0 + Phase 1 game-side core.
+//! `larp_coop.dll` v2 — Phase 0 + 1 + 2 + 3 game-side core.
 //!
 //! Architecture:
 //! - Phase 0: Forensic VEH Crash Breadcrumb Logger ([`crash`]) capturing fatal
 //!   crashes with exact RVA and the 64 most recent script-thread breadcrumbs.
-//! - Phase 1: Players-only co-op (role alignment via `CHANGE_PLAYER_PED`, up to
+//! - Phase 1: Players co-op (role alignment via `CHANGE_PLAYER_PED`, up to
 //!   3 smooth remote player stand-ins, MetaPed outfit sync `<= 23` layers,
 //!   friendly map/minimap blips + shared waypoints, pause persistence,
 //!   authoritative server clock & weather, live pool occupancy telemetry).
-//! - Vehicles (Phase 2), combat/revive/police (Phase 3), and OneSync world
-//!   traffic/NPCs (Phase 4) are intentionally OFF in Phase 1.
+//! - Phase 2 ([`vehicle`]): shared vehicles with network ownership (owner
+//!   simulates and publishes; everyone else steers a zero-clipping proxy).
+//! - Phase 3 ([`combat`], [`party`]): impacts applied with the title's own
+//!   damage event, ragdoll / impact hold, weapon/aim/gunfire/explosion
+//!   visuals, server-authoritative revive & clean respawn, the unified party
+//!   wanted level, and the drift-free paused clock.
+//! - OneSync world traffic/NPCs (Phase 4) stay OFF.
 
 pub mod beside;
+pub mod bot_cam;
+pub mod combat;
 pub mod crash;
+pub mod hud;
 pub mod layout;
 pub mod map;
 pub mod mission;
 pub mod native;
 pub mod outfit;
+pub mod party;
 pub mod pause;
+pub mod pool;
 pub mod protagonist;
 pub mod shield;
 pub mod sky;
 pub mod title;
 pub mod tune;
+pub mod vehicle;
 pub mod walk;
 
 #[cfg(windows)]
@@ -67,7 +78,7 @@ mod tests {
         assert_eq!(spawn_override(Some("1")), Some(true));
         assert_eq!(spawn_override(Some(" 0 ")), Some(false));
         assert_eq!(spawn_override(None), None);
-        let on = coop_ipc::feature::PHASE1_DEFAULT;
+        let on = coop_ipc::feature::DEFAULT;
         assert!(spawn_enabled(None, true, on));
         assert!(!spawn_enabled(None, true, 0));
         assert!(!spawn_enabled(None, false, on));

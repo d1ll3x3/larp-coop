@@ -3,6 +3,86 @@
 Rule followed throughout: *verify, then claim*. Every statement is in one of three lists: **verified by tests that
 ran**, **verified in a real `larp.exe` run**, or **still to confirm**. Unknowns are written as `unknown`.
 
+## 0. v2.0.0-alpha.2 — Phase 2 (shared vehicles, network ownership) + Phase 3 (impacts, ragdoll, revive, wanted, held clock)
+
+Status: **verified by tests that ran** (below); **not yet run live** in `larp.exe`. Ambient traffic / pedestrian
+mirroring (Phase 4) stays OFF.
+
+### Script commands added (build 1.0.2.1, read only)
+
+Each id was searched in the target binary's `.text` as the handler's own id write (`mov rcx, imm64 ; mov [rax], rcx`
+in the negative-count branch after `cmp dword [rcx+10h], 0`), and each was found **exactly once**, in exactly one
+`RUNTIME_FUNCTION` of the exception directory. The same scan finds the known `GET_GAME_TIMER` at `+0x3e85810` and
+`HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY` at `+0x3c0d1a0`, as the table already had them. At run time every handler is still
+checked by its id before use (`native::is_handler`).
+
+| Command | Id | Handler | Cells (as the handler reads them) |
+|---|---|---|---|
+| `APPLY_DAMAGE_TO_PED` | `0x29c0e72b968ea831` | `+0x4bd88b0` | ped (2), amount, bone, source entity (2), bool, weapon (8) |
+| `GET_PED_LAST_DAMAGE_BONE` | `0x42615b6328a69f09` | `+0x4bdcfe0` | ped (2), `*mut i64` -> bool |
+| `PAUSE_CLOCK` | `0x6d40c881b2e5a6f3` | `+0x3cd53c0` | paused, int |
+| `NETWORK_RESURRECT_LOCAL_PLAYER` | `0x557c530415dc3b61` | `+0x4c15360` | vector (2), heading (radians), int, unused, vector (2), bool |
+| `IS_PED_GETTING_UP` | `0x0d0ff113d58b1e2a` | `+0x44c0660` | ped (2) -> bool |
+| `GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS` | `0xea19d1f9563aa0e3` | `+0x4a84370` | vehicle (2) -> int |
+| `SET_ENTITY_MAX_HEALTH` | `0x7a68274ae9918309` | `+0x3c14790` | entity (2), int |
+
+The cell layouts of `APPLY_DAMAGE_TO_PED`, `PAUSE_CLOCK` and `NETWORK_RESURRECT_LOCAL_PLAYER` follow the
+GPL-3.0-or-later `sixm` mod's live-verified notes for this build (see NOTICE.md); its crate is **not** a dependency.
+
+### What changed
+
+- **Protocol v21** (`coop-proto`): `PlayerState` carries `vehicle_net_id` + `seat` (only while `IN_VEHICLE`), a
+  wrapping `shots` count and the `RAGDOLL` flag; unreliable `VehicleState` (51 B body); reliable `VehicleRegister`,
+  `VehicleSpawned`, `VehicleRequestControl`, `VehicleOwnerChanged`, `VehicleDespawn`, `Impact`, `ReviveState`,
+  `WantedReport`, `WantedLevel`, `Explosion`. Every message round-trips under the 1100 B MTU; bad seats, damage over
+  1000, wanted over 6, unknown vehicle flags and absurd velocities are refused.
+- **IPC v21** (`coop-ipc`, 14 976 B, offsets pinned by `const` asserts): header telemetry (`vehicle_count`,
+  `local_revive`, `revive_pct`, `party_wanted`), `LocalSnapshot` 968 B (seat, wanted, up to 4 owned vehicles),
+  `ClientState` 3216 B (party state + 8 jitter-buffered `VehicleSlot`s), new SPSC events. Feature flags `REVIVE`
+  (bit 11) and `SHARED_WANTED` (bit 12); `feature::DEFAULT` = Phase 1 + vehicles, combat, revive, shared wanted.
+- **coop-server**: `VehicleRegistry` (canonical ids, dedup within 3 m of the same model, atomic `request_control`
+  refused while the owner drives, migration to the driver / an occupant / the nearest player on disconnect or past
+  150 m with 10 m hysteresis, stale cleanup after 120 s, owner-only state relay); `ImpactGate` (target exists, not
+  self, reach 12 m melee / 40 m vehicle / 300 m bullet and explosion, 30 per second per attacker); `ReviveBook`
+  (Alive / Downed / Reviving / Dead from the players' own states: a crouching teammate within 2.5 m for 4 s, bleed-out
+  45 s, an interrupted revive falls back to Downed, a 3 s grace after a revive); `WantedBook` (party = max of reports
+  at the current epoch; clears only when everyone cleared); explosions relayed (8 per second per player).
+- **coop-client**: vehicle book with a `VehicleTrack` jitter buffer per vehicle (100 ms delay, restarts on owner
+  change), owned vehicles streamed at 30 Hz, all Phase 2/3 events carried both ways, `inspect --json` shows them.
+- **larp_coop.dll**: `vehicle.rs` (collision gate, suspension-friendly steering with the 15° full-rotation rule,
+  downward speed floor on wheels, handbrake below 0.35 m/s, `someone_ahead` yield, boarding guard, handoff, adopt
+  before spawn), `combat.rs` (health buffer, impact kinds, 600 ms impact hold, damage cells; weapon/aim/gunfire and
+  explosion visuals adapted from earlier GPL-3.0 code, weapons given by script commands only), `party.rs` (paused
+  clock set once a second, revive & clean respawn with retry and a 60 s orphan fallback, wanted applied once per
+  epoch); `win/vehicles.rs` and `win/fight.rs` on the script thread, every phase recorded for the VEH crash guard
+  (`VEHICLE_OWNED`, `VEHICLE_PROXY`, `VEHICLE_SEAT`, `COMBAT_HITS`, `COMBAT_APPLY`, `WEAPONS`, `REVIVE`, `WANTED`,
+  `CLOCK_HOLD`). Proxies respect the `RequestModel` cap (≤ 2), the vehicle pool ceiling (< 80 %), one new proxy per
+  750 ms, and pause during cutscenes and character switches. Clones are never tasked while ragdolled or getting up.
+- **coop-launcher**: toggles `Vehicles`, `Combat & Impacts`, `Revive`, `Shared Wanted`; live line
+  `Vehicles: N shared · Revive: … · Wanted ★…`.
+
+### Verified by tests that ran (2026-12-07)
+
+| Gate | Result |
+|---|---|
+| `cargo test --offline --locked` | all green: proto 18, ipc 4 + 3, server 13 + CLI 1, client 2 end-to-end (Phase 1 lifecycle; Phase 2/3: register, zero-duplication register, driver handoff, impact routing and reach drop, explosion relay, revive, shared wanted, despawn), dll 103, launcher 17 |
+| `cargo clippy --offline --locked --all-targets -- -D warnings` | clean on `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` |
+| `MSVC_SYSROOT=… ./build-all.sh` | `BUILD: OK` (DLL imports only `kernel32`, `ntdll`, `api-ms-win-core-synch`) |
+| `MSVC_SYSROOT=… ./package-all.sh` | `PACKAGE: OK` (IPC v21 inspect verified in the extracted package) |
+| `MSVC_SYSROOT=… ./test-wine.sh` | `WINE: PASS` (dll 107 + `load_dll` under Wine; Linux↔Wine v21 header 14 976 B) |
+| Zero-leak audit | forbidden-term and Spanish grep over the repository: 0 matches; `strings -a` on all 7 binaries: 0 matches (launchers: only the known third-party Unicode script table) |
+
+### Unknown until a live run
+
+- Whether a proxy's `SET_ENTITY_VELOCITY` steering with the handbrake rule looks smooth on this title's wheel
+  physics; whether `IS_VEHICLE_ON_ALL_WHEELS` is reliable for bikes.
+- Whether `APPLY_DAMAGE_TO_PED` with the attacker's clone as source plays the stagger / knockdown on the owner (the
+  `sixm` notes say yes for health and attribution).
+- Whether `NETWORK_RESURRECT_LOCAL_PLAYER` is clean after the title's own death sequence started (it is retried every
+  5 s; the role switch's 500 ms post-respawn restore still applies).
+- Whether `RAISE_PLAYER_WANTED_LEVEL` to the party's level brings police as expected on the second game.
+- Seat indices above 2 on large vehicles.
+
 ## 1. Target identity
 
 | Field | Value | How it is used |

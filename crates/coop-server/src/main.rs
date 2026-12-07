@@ -1,7 +1,13 @@
 //! `coop-server` — Dedicated authoritative co-op server CLI.
 
+mod activities;
 mod clock;
+mod combat;
+mod revive;
 mod server;
+mod vehicles;
+mod wanted;
+mod zones;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -9,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use coop_proto::{DEFAULT_PORT, MAX_PLAYERS};
+use coop_proto::{DEFAULT_PORT, MAX_PLAYERS, PopProfile};
 
 use crate::clock::parse_clock_start;
 use crate::server::{Server, ServerConfig};
@@ -42,6 +48,10 @@ struct Cli {
     /// Weather preset (clear, extrasunny, clouds, overcast, rain, thunder, foggy, snow, or 0xHASH).
     #[arg(long, default_value = "clear")]
     weather: String,
+
+    /// Phase 4 open-world population profile (off, light, medium, heavy).
+    #[arg(long, default_value = "light")]
+    pop_profile: String,
 
     /// Optional log file path (appended and flushed on every event).
     #[arg(long)]
@@ -87,6 +97,9 @@ fn main() -> Result<()> {
         bail!("--secret must not be empty");
     }
     let (clock_hour, clock_min) = parse_clock_start(&cli.clock_start).map_err(anyhow::Error::msg)?;
+    let Some(pop_profile) = PopProfile::parse(&cli.pop_profile) else {
+        bail!("--pop-profile must be one of: off, light, medium, heavy");
+    };
     install_signal_handler();
 
     let cfg = ServerConfig {
@@ -97,6 +110,7 @@ fn main() -> Result<()> {
         clock_min,
         clock_scale: cli.clock_scale,
         weather: cli.weather,
+        pop_profile,
         log_path: cli.log,
     };
     let mut srv = Server::bind(&cfg)?;

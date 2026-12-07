@@ -1,0 +1,1367 @@
+//! Phase 4 Entity Object Pool, anti-crash spawn/destroy pacing, progressive
+//! local density suppression, allocator safety watermarks, and frame-smooth
+//! game-side traffic vehicle & pedestrian steering helpers (pure Rust,
+//! unit-tested on both Linux and Windows).
+
+use std::collections::VecDeque;
+
+use coop_ipc::POOL_PCT_UNKNOWN;
+use coop_proto::{VehicleKind, vflag};
+
+use crate::native::Entity;
+use crate::shield::RateGate;
+use crate::vehicle::{self, RotationPlan};
+use crate::walk::{self, Vec3};
+
+/// Maximum dormant peds kept in the recycle pool (0-allocation reuse).
+pub const MAX_DORMANT_PEDS: usize = 16;
+/// Maximum dormant vehicles kept in the recycle pool (0-allocation reuse).
+pub const MAX_DORMANT_VEHS: usize = 8;
+/// Maximum time a dormant pooled entity stays parked before eviction (ms).
+pub const DORMANT_TTL_MS: f64 = 45_000.0;
+/// Minimum interval between cache-miss ped spawns (ms).
+pub const POP_PED_SPAWN_MIN_MS: f64 = 250.0;
+/// Minimum interval between cache-miss vehicle spawns (ms).
+pub const POP_VEH_SPAWN_MIN_MS: f64 = 350.0;
+/// Minimum interval between true `Destroy` calls (ms).
+pub const POP_DESTROY_MIN_MS: f64 = 250.0;
+/// Hard ceiling (%) above which new Phase 4 spawns pause immediately.
+pub const POP_WATERMARK_HALT_PCT: u8 = 75;
+/// Ceiling (%) above which oldest dormant entries start evicting early.
+pub const POP_EVICT_EARLY_PCT: u8 = 65;
+
+/// One dormant pooled entity parked hidden/frozen off-screen awaiting reuse.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DormantEntity {
+    pub record: usize,
+    pub id: Entity,
+    pub model_hash: u64,
+    pub kind_code: u8,
+    pub parked_at_ms: f64,
+}
+
+/// Live pool and streaming-allocator health snapshot fed to the pool gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthGate {
+    pub ped_pool_pct: u8,
+    pub veh_pool_pct: u8,
+    pub alloc_frag_pct: u8,
+    pub alloc_list_ok: bool,
+}
+
+impl Default for HealthGate {
+    fn default() -> HealthGate {
+        HealthGate {
+            ped_pool_pct: POOL_PCT_UNKNOWN,
+            veh_pool_pct: POOL_PCT_UNKNOWN,
+            alloc_frag_pct: POOL_PCT_UNKNOWN,
+            alloc_list_ok: true,
+        }
+    }
+}
+
+impl HealthGate {
+    fn known_at_least(pct: u8, threshold: u8) -> bool {
+        pct != POOL_PCT_UNKNOWN && pct >= threshold
+    }
+
+    /// Returns `true` when new cache-miss Phase 4 spawns are allowed.
+    pub fn allows_new_spawn(self) -> bool {
+        self.alloc_list_ok
+            && !Self::known_at_least(self.ped_pool_pct, POP_WATERMARK_HALT_PCT)
+            && !Self::known_at_least(self.veh_pool_pct, POP_WATERMARK_HALT_PCT)
+            && !Self::known_at_least(self.alloc_frag_pct, POP_WATERMARK_HALT_PCT)
+    }
+
+    /// Returns `true` when dormant bins should start trimming early to relieve pressure.
+    pub fn should_evict_early(self) -> bool {
+        !self.alloc_list_ok
+            || Self::known_at_least(self.ped_pool_pct, POP_EVICT_EARLY_PCT)
+            || Self::known_at_least(self.veh_pool_pct, POP_EVICT_EARLY_PCT)
+            || Self::known_at_least(self.alloc_frag_pct, POP_EVICT_EARLY_PCT)
+    }
+}
+
+/// Safe holding anchor away from players (below terrain floor, clamped above `-200 m`).
+pub fn holding_anchor(local_pos: Vec3) -> Vec3 {
+    [local_pos[0], local_pos[1], (local_pos[2] - 65.0).max(-200.0)]
+}
+
+/// Progressive local ambient ped/vehicle density multiplier for non-owners in a shared cell.
+///
+/// - Solo or Cell Owner (or feature disabled): `1.0` (100% native world).
+/// - Non-owner with `0` live mirrors: `1.0` (world never goes eerily empty during ramp-in).
+/// - Non-owner with `1..=2` live mirrors: `0.25`.
+/// - Non-owner with `>= 3` live mirrors: `0.0`.
+pub fn ambient_density_multiplier(open_world_on: bool, solo: bool, is_owner: bool, live_mirrors: usize) -> f32 {
+    if !open_world_on || solo || is_owner {
+        return 1.0;
+    }
+    match live_mirrors {
+        0 => 1.0,
+        1..=2 => 0.25,
+        _ => 0.0,
+    }
+}
+
+/// Whether local random police spawns & dispatch should be suppressed on this client.
+///
+/// Always `false` (restoring native cops) when solo, cell owner, disconnected, or feature disabled.
+pub fn should_suppress_local_cops(
+    open_world_on: bool,
+    police_ai_on: bool,
+    solo: bool,
+    is_owner: bool,
+    police_mirrors_live: usize,
+) -> bool {
+    open_world_on && police_ai_on && !solo && !is_owner && police_mirrors_live > 0
+}
+
+/// Cadence (ms) for publishing nearby unbound street vehicles to `LocalPopSnapshot.vehs` (`4 Hz`)
+/// when solo, non-owner, or Phase 4 open-world mirroring is off.
+pub const NEARBY_UNBOUND_VEH_SCAN_MS: f64 = 250.0;
+/// Search radius (m) around `local_pos` and all `protected_peds` (including Bot stand-ins)
+/// for nearby unbound street vehicles.
+pub const NEARBY_UNBOUND_VEH_RANGE_M: f32 = 80.0;
+
+/// Minimum distance (m) from `pos` to any anchor point (`local_pos` or stand-in peds).
+pub fn min_anchor_distance(pos: Vec3, anchors: &[Vec3]) -> Option<f32> {
+    anchors.iter().map(|&a| walk::far(pos, a)).min_by(f32::total_cmp)
+}
+
+/// Computes `PopVehSlot.flags` distinguishing occupied/active street traffic (`ENGINE_ON`)
+/// from empty parked street cars (`!ENGINE_ON` + `HANDBRAKE` when `< 0.5 m/s`).
+pub fn street_vehicle_flags(
+    has_driver: bool,
+    siren: bool,
+    brake_f: f32,
+    speed_xy: f32,
+    is_mission: bool,
+) -> u16 {
+    let mut flags = 0u16;
+    if has_driver || siren {
+        flags |= vflag::ENGINE_ON;
+    }
+    if !has_driver && speed_xy < 0.5 {
+        flags |= vflag::HANDBRAKE;
+    }
+    if siren {
+        flags |= vflag::SIRENS | vflag::POLICE_UNIT;
+    }
+    if brake_f > 0.10 {
+        flags |= vflag::BRAKE_LIGHTS;
+    }
+    if is_mission {
+        flags |= vflag::MISSION_LOCKED;
+    }
+    flags
+}
+
+/// Deterministic dormant recycle pool + paced spawn/destroy scheduler.
+#[derive(Debug, Default)]
+pub struct EntityRecyclePool {
+    dormant_peds: VecDeque<DormantEntity>,
+    dormant_vehs: VecDeque<DormantEntity>,
+    evict_queue: VecDeque<DormantEntity>,
+    ped_spawn_gate: RateGate,
+    veh_spawn_gate: RateGate,
+    destroy_gate: RateGate,
+    reuse_hits: u32,
+}
+
+impl EntityRecyclePool {
+    pub fn dormant_ped_count(&self) -> usize {
+        self.dormant_peds.len()
+    }
+
+    pub fn dormant_veh_count(&self) -> usize {
+        self.dormant_vehs.len()
+    }
+
+    pub fn pending_evictions(&self) -> usize {
+        self.evict_queue.len()
+    }
+
+    pub fn reuse_hits(&self) -> u16 {
+        self.reuse_hits.min(u32::from(u16::MAX)) as u16
+    }
+
+    /// Returns `true` if `id` is currently parked hidden in the dormant recycle bins or awaiting eviction.
+    pub fn is_dormant(&self, id: Entity) -> bool {
+        self.dormant_vehs.iter().any(|e| e.id == id)
+            || self.dormant_peds.iter().any(|e| e.id == id)
+            || self.evict_queue.iter().any(|e| e.id == id)
+    }
+
+    /// Tries to recycle a dormant ped with the exact `model_hash` (0 allocations).
+    pub fn acquire_ped(&mut self, model_hash: u64) -> Option<DormantEntity> {
+        let idx = self.dormant_peds.iter().position(|e| e.model_hash == model_hash)?;
+        self.reuse_hits = self.reuse_hits.saturating_add(1);
+        self.dormant_peds.remove(idx)
+    }
+
+    /// Tries to recycle a dormant vehicle with the exact `model_hash` (0 allocations).
+    pub fn acquire_veh(&mut self, model_hash: u64) -> Option<DormantEntity> {
+        let idx = self.dormant_vehs.iter().position(|e| e.model_hash == model_hash)?;
+        self.reuse_hits = self.reuse_hits.saturating_add(1);
+        self.dormant_vehs.remove(idx)
+    }
+
+    /// Parks a released ped into the dormant recycle bin, queueing the oldest
+    /// entry for paced destruction if the bin exceeds [`MAX_DORMANT_PEDS`].
+    pub fn park_ped(&mut self, entry: DormantEntity) {
+        self.dormant_peds.push_back(entry);
+        while self.dormant_peds.len() > MAX_DORMANT_PEDS {
+            if let Some(old) = self.dormant_peds.pop_front() {
+                self.evict_queue.push_back(old);
+            }
+        }
+    }
+
+    /// Parks a released vehicle into the dormant recycle bin, queueing the oldest
+    /// entry for paced destruction if the bin exceeds [`MAX_DORMANT_VEHS`].
+    pub fn park_veh(&mut self, entry: DormantEntity) {
+        self.dormant_vehs.push_back(entry);
+        while self.dormant_vehs.len() > MAX_DORMANT_VEHS {
+            if let Some(old) = self.dormant_vehs.pop_front() {
+                self.evict_queue.push_back(old);
+            }
+        }
+    }
+
+    /// Directly schedules an entity for paced destruction (e.g. a corrupted/dead ped).
+    pub fn schedule_destroy(&mut self, entry: DormantEntity) {
+        self.evict_queue.push_back(entry);
+    }
+
+    /// Checks health watermarks and ped spawn rate gate (`<= 1 / 250 ms`).
+    pub fn take_ped_spawn_slot(&mut self, health: HealthGate, now_ms: f64) -> bool {
+        health.allows_new_spawn() && self.ped_spawn_gate.take(now_ms, POP_PED_SPAWN_MIN_MS)
+    }
+
+    /// Checks health watermarks and vehicle spawn rate gate (`<= 1 / 350 ms`).
+    pub fn take_veh_spawn_slot(&mut self, health: HealthGate, now_ms: f64) -> bool {
+        health.allows_new_spawn() && self.veh_spawn_gate.take(now_ms, POP_VEH_SPAWN_MIN_MS)
+    }
+
+    /// Moves TTL-expired (or early-eviction under pool pressure) dormant entities
+    /// into the paced destroy queue and returns at most **1** entity ready for
+    /// true `Destroy` per [`POP_DESTROY_MIN_MS`] (`250 ms`).
+    pub fn poll_next_destroy(&mut self, health: HealthGate, now_ms: f64) -> Option<DormantEntity> {
+        while self.dormant_peds.front().is_some_and(|e| now_ms - e.parked_at_ms >= DORMANT_TTL_MS) {
+            if let Some(old) = self.dormant_peds.pop_front() {
+                self.evict_queue.push_back(old);
+            }
+        }
+        while self.dormant_vehs.front().is_some_and(|e| now_ms - e.parked_at_ms >= DORMANT_TTL_MS) {
+            if let Some(old) = self.dormant_vehs.pop_front() {
+                self.evict_queue.push_back(old);
+            }
+        }
+        if health.should_evict_early() && self.evict_queue.is_empty() {
+            if let Some(old) = self.dormant_peds.pop_front() {
+                self.evict_queue.push_back(old);
+            } else if let Some(old) = self.dormant_vehs.pop_front() {
+                self.evict_queue.push_back(old);
+            }
+        }
+        if self.evict_queue.is_empty() || !self.destroy_gate.take(now_ms, POP_DESTROY_MIN_MS) {
+            return None;
+        }
+        self.evict_queue.pop_front()
+    }
+
+    /// Drains every dormant and queued entity (for session disconnect / shutdown cleanup).
+    pub fn drain_all(&mut self) -> Vec<DormantEntity> {
+        let mut out = Vec::with_capacity(self.dormant_peds.len() + self.dormant_vehs.len() + self.evict_queue.len());
+        out.extend(self.evict_queue.drain(..));
+        out.extend(self.dormant_peds.drain(..));
+        out.extend(self.dormant_vehs.drain(..));
+        out
+    }
+}
+
+// ---- Phase 4 Frame-Smooth Traffic Vehicle & Pedestrian Steering ----
+
+/// Maximum intra-tick forward extrapolation past the most recent IPC slot change (ms).
+/// `coop-client` already interpolates (and, when starved, dead-reckons) the stream and
+/// refreshes the IPC slot at 50 Hz: this only bridges one 20 ms IPC tick, never a
+/// second extrapolation stacked on top of the client's.
+pub const POP_VEH_INTRA_MAX_MS: f64 = 25.0;
+/// Base speed-scaled hard-warp threshold for mirrored traffic vehicles (m).
+pub const POP_VEH_WARP_BASE_M: f32 = 34.0;
+/// Speed multiplier (`m` per `m/s`) added to [`POP_VEH_WARP_BASE_M`].
+pub const POP_VEH_WARP_SPEED_SCALE: f32 = 0.9;
+/// Minimum sustained duration (ms) above the warp limit required before a mirrored vehicle warps.
+pub const POP_VEH_WARP_SUSTAIN_MS: f64 = 800.0;
+/// Proportional catch-up velocity gain (`1/s`) for mirrored traffic vehicles.
+pub const POP_VEH_GAIN_XY: f32 = 2.1;
+/// Horizontal error deadband (m) inside which zero position pull is applied.
+pub const POP_VEH_DEADBAND_XY_M: f32 = 0.15;
+/// Maximum horizontal catch-up speed boost above the owner's reported speed (m/s).
+pub const POP_VEH_CATCHUP_CAP_MPS: f32 = 20.0;
+/// Vertical error window (m) within which a wheeled vehicle is treated as grounded.
+pub const POP_VEH_GROUNDED_DZ_M: f32 = 0.85;
+/// Vertical error window (m) within which live physics `cur_vel[2]` is preserved untouched.
+pub const POP_VEH_PRESERVE_VZ_DZ_M: f32 = 0.45;
+/// Pitch/roll ceiling (`16°` in radians) for grounded wheeled suspension handling.
+pub const POP_VEH_GROUNDED_TILT_RAD: f32 = 16.0 * std::f32::consts::PI / 180.0;
+/// Heading deadband (`3.5°` in radians) skipped when rolling straight so tires never jitter.
+pub const POP_VEH_STRAIGHT_YAW_DEADBAND_RAD: f32 = 3.5 * std::f32::consts::PI / 180.0;
+/// Tighter heading deadband (`1.0°` in radians) used while actively steering through a turn.
+pub const POP_VEH_TURN_YAW_DEADBAND_RAD: f32 = 1.0 * std::f32::consts::PI / 180.0;
+
+/// Speed-scaled warp threshold (`34 m + speed * 0.9`) for mirrored traffic vehicles.
+pub fn pop_veh_warp_limit(speed: f32) -> f32 {
+    POP_VEH_WARP_BASE_M + speed.max(0.0) * POP_VEH_WARP_SPEED_SCALE
+}
+
+fn vec3_changed(a: Vec3, b: Vec3) -> bool {
+    (a[0] - b[0]).abs() > 1e-4 || (a[1] - b[1]).abs() > 1e-4 || (a[2] - b[2]).abs() > 1e-4
+}
+
+/// Per-tick kinematic inputs fed to [`PopVehSmoother::step`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopVehInput {
+    pub kind: VehicleKind,
+    pub slot_pos: Vec3,
+    pub slot_vel: Vec3,
+    pub slot_rot: Vec3,
+    pub slot_steer_i8: i8,
+    pub here: Vec3,
+    pub cur_vel: Vec3,
+    pub cur_rot: Vec3,
+    pub on_ground: bool,
+    pub now_ms: f64,
+}
+
+/// Steering/warp action emitted by [`PopVehSmoother::step`] for one script frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PopVehPlan {
+    /// Hard-snap ONLY after exceeding `34 m + speed * 0.9` continuously for `>= 800 ms`.
+    Warp {
+        pos: Vec3,
+        heading: f32,
+        vel: Vec3,
+    },
+    /// Frame-smooth velocity, front-wheel steer bias, handbrake, and gentle heading blend.
+    Drive {
+        velocity: Vec3,
+        steer_bias: f32,
+        handbrake: bool,
+        rotation: RotationPlan,
+    },
+}
+
+/// Pure per-vehicle smoother driving mirrored traffic vehicles at 60–100 Hz without hard snaps.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PopVehSmoother {
+    last_slot: Option<(Vec3, Vec3, Vec3)>,
+    last_slot_change_ms: f64,
+    last_tick_ms: Option<f64>,
+    warp_over_since_ms: Option<f64>,
+    smoothed_steer: f32,
+}
+
+impl PopVehSmoother {
+    pub fn reset(&mut self) {
+        *self = PopVehSmoother::default();
+    }
+
+    pub fn step(&mut self, inp: PopVehInput) -> PopVehPlan {
+        let dt_s = match self.last_tick_ms {
+            Some(prev) if inp.now_ms >= prev => ((inp.now_ms - prev) / 1000.0).clamp(0.001, 0.100) as f32,
+            _ => 0.016,
+        };
+        self.last_tick_ms = Some(inp.now_ms);
+
+        let changed = match self.last_slot {
+            Some((p, v, r)) => {
+                inp.now_ms < self.last_slot_change_ms
+                    || vec3_changed(p, inp.slot_pos)
+                    || vec3_changed(v, inp.slot_vel)
+                    || vec3_changed(r, inp.slot_rot)
+            }
+            None => true,
+        };
+        if changed {
+            self.last_slot = Some((inp.slot_pos, inp.slot_vel, inp.slot_rot));
+            self.last_slot_change_ms = inp.now_ms;
+        }
+
+        let intra_s = ((inp.now_ms - self.last_slot_change_ms).clamp(0.0, POP_VEH_INTRA_MAX_MS) / 1000.0) as f32;
+        let target_pos = [
+            inp.slot_pos[0] + inp.slot_vel[0] * intra_s,
+            inp.slot_pos[1] + inp.slot_vel[1] * intra_s,
+            inp.slot_pos[2] + inp.slot_vel[2] * intra_s,
+        ];
+        let target_heading = inp.slot_rot[2].rem_euclid(std::f32::consts::TAU);
+        let speed = inp.slot_vel[0].hypot(inp.slot_vel[1]);
+
+        // 1. Sustained speed-scaled warp check (`34 m + speed * 0.9` for >= 800 ms).
+        let error = vehicle::warp_error(inp.kind, inp.here, target_pos);
+        if error > pop_veh_warp_limit(speed) {
+            let since = *self.warp_over_since_ms.get_or_insert(inp.now_ms);
+            if inp.now_ms - since >= POP_VEH_WARP_SUSTAIN_MS {
+                self.warp_over_since_ms = None;
+                self.smoothed_steer = vehicle::dequantize_steer(inp.slot_steer_i8);
+                return PopVehPlan::Warp {
+                    pos: target_pos,
+                    heading: target_heading,
+                    vel: inp.slot_vel,
+                };
+            }
+        } else {
+            self.warp_over_since_ms = None;
+        }
+
+        // 2. Grounded wheeled detection (`|dz| < 0.85 m`, pitch & roll `< 16°`).
+        let ex = target_pos[0] - inp.here[0];
+        let ey = target_pos[1] - inp.here[1];
+        let dz = target_pos[2] - inp.here[2];
+        let gap_xy = ex.hypot(ey);
+
+        let cur_rot_ok = inp.cur_rot.iter().all(|c| c.is_finite());
+        let pitch_abs = if cur_rot_ok { vehicle::turn(0.0, inp.cur_rot[0]).abs() } else { 0.0 };
+        let roll_abs = if cur_rot_ok { vehicle::turn(0.0, inp.cur_rot[1]).abs() } else { 0.0 };
+        let grounded_wheeled = inp.kind.on_wheels()
+            && inp.on_ground
+            && dz.abs() < POP_VEH_GROUNDED_DZ_M
+            && pitch_abs < POP_VEH_GROUNDED_TILT_RAD
+            && roll_abs < POP_VEH_GROUNDED_TILT_RAD;
+
+        // 3. Smoothed front-wheel steer bias (`slot.steer_i8` + cross-track steering).
+        let base_steer = vehicle::dequantize_steer(inp.slot_steer_i8);
+        let cur_h = if cur_rot_ok { inp.cur_rot[2] } else { target_heading };
+        let dh = vehicle::turn(cur_h, target_heading);
+        let (sh, ch) = cur_h.sin_cos();
+        let local_right = ex * ch + ey * sh;
+        let roll_scale = (speed / 3.0).clamp(0.0, 1.0);
+        let cross_steer = (-local_right * 0.16 + dh * 0.35).clamp(-0.45, 0.45) * roll_scale;
+        let want_steer = (base_steer + cross_steer).clamp(-1.0, 1.0);
+        let steer_alpha = (1.0 - (-12.0 * dt_s).exp()).clamp(0.05, 0.60);
+        self.smoothed_steer = (self.smoothed_steer + (want_steer - self.smoothed_steer) * steer_alpha).clamp(-1.0, 1.0);
+
+        // 4. Frame-rate-independent rotation / heading blend (`< 3.5°` straight-rolling deadband).
+        let rotation = if !cur_rot_ok {
+            RotationPlan::Full([inp.slot_rot[0], inp.slot_rot[1], target_heading])
+        } else {
+            let dp = vehicle::turn(inp.cur_rot[0], inp.slot_rot[0]);
+            let dr = vehicle::turn(inp.cur_rot[1], inp.slot_rot[1]);
+            match inp.kind {
+                VehicleKind::Boat | VehicleKind::Air => {
+                    let rate = if inp.kind == VehicleKind::Boat { 8.0 } else { 11.0 };
+                    let a = (1.0 - (-rate * dt_s).exp()).clamp(0.05, 0.50);
+                    RotationPlan::Full([
+                        inp.cur_rot[0] + dp * a,
+                        inp.cur_rot[1] + dr * a,
+                        (inp.cur_rot[2] + dh * a).rem_euclid(std::f32::consts::TAU),
+                    ])
+                }
+                VehicleKind::Ground | VehicleKind::Bike => {
+                    if !grounded_wheeled
+                        && (!inp.on_ground || dp.abs() >= POP_VEH_GROUNDED_TILT_RAD || dr.abs() >= POP_VEH_GROUNDED_TILT_RAD)
+                    {
+                        let a = (1.0 - (-10.0 * dt_s).exp()).clamp(0.06, 0.55);
+                        RotationPlan::Full([
+                            inp.cur_rot[0] + dp * a,
+                            inp.cur_rot[1] + dr * a,
+                            (inp.cur_rot[2] + dh * a).rem_euclid(std::f32::consts::TAU),
+                        ])
+                    } else {
+                        let rolling_straight = base_steer.abs() < 0.12 && self.smoothed_steer.abs() < 0.15;
+                        let deadband = if rolling_straight {
+                            POP_VEH_STRAIGHT_YAW_DEADBAND_RAD
+                        } else {
+                            POP_VEH_TURN_YAW_DEADBAND_RAD
+                        };
+                        if dh.abs() <= deadband {
+                            RotationPlan::Nothing
+                        } else {
+                            let yaw_alpha = (1.0 - (-8.5 * dt_s).exp()).clamp(0.04, 0.45);
+                            RotationPlan::Heading((inp.cur_rot[2] + dh * yaw_alpha).rem_euclid(std::f32::consts::TAU))
+                        }
+                    }
+                }
+            }
+        };
+
+        // 5. Parked hold vs smooth XY catch-up + live physics Z preservation.
+        let own_vz = if inp.cur_vel[2].is_finite() { inp.cur_vel[2] } else { 0.0 };
+        if grounded_wheeled && speed < 0.30 && gap_xy < 0.50 {
+            let vz = if dz.abs() < POP_VEH_PRESERVE_VZ_DZ_M {
+                own_vz
+            } else {
+                own_vz.max(vehicle::GROUND_VZ_MIN)
+            };
+            return PopVehPlan::Drive {
+                velocity: [0.0, 0.0, vz],
+                steer_bias: self.smoothed_steer,
+                handbrake: true,
+                rotation,
+            };
+        }
+
+        let gain_scale = if gap_xy > POP_VEH_DEADBAND_XY_M {
+            let stiff = if speed > 1.0 {
+                if gap_xy < 0.25 {
+                    0.35
+                } else if gap_xy < 0.80 {
+                    0.35 + 0.65 * ((gap_xy - 0.25) / (0.80 - 0.25))
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            ((gap_xy - POP_VEH_DEADBAND_XY_M) / gap_xy) * (POP_VEH_GAIN_XY * stiff)
+        } else {
+            0.0
+        };
+        let mut cmd_vx = inp.slot_vel[0] + ex * gain_scale;
+        let mut cmd_vy = inp.slot_vel[1] + ey * gain_scale;
+        let max_spd = speed + POP_VEH_CATCHUP_CAP_MPS;
+        let cmd_spd = cmd_vx.hypot(cmd_vy);
+        if cmd_spd > max_spd && cmd_spd > 1e-4 {
+            cmd_vx *= max_spd / cmd_spd;
+            cmd_vy *= max_spd / cmd_spd;
+        }
+        let vel_alpha = (1.0 - (-18.0 * dt_s).exp()).clamp(0.08, 0.70);
+        let (vx, vy) = if inp.cur_vel[0].is_finite() && inp.cur_vel[1].is_finite() {
+            (
+                inp.cur_vel[0] + (cmd_vx - inp.cur_vel[0]) * vel_alpha,
+                inp.cur_vel[1] + (cmd_vy - inp.cur_vel[1]) * vel_alpha,
+            )
+        } else {
+            (cmd_vx, cmd_vy)
+        };
+
+        let vz = if grounded_wheeled {
+            if dz.abs() < POP_VEH_PRESERVE_VZ_DZ_M {
+                // Preserve live cur_vel[2] so engine gravity and wheel suspension work naturally!
+                own_vz
+            } else {
+                let want_vz = (inp.slot_vel[2] + dz * 1.6).clamp(-6.0, 6.0);
+                own_vz + (want_vz - own_vz) * 0.25
+            }
+        } else if inp.kind == VehicleKind::Boat {
+            // Avoid slamming Z within < 0.75 m so mirrored boats ride waves naturally.
+            if dz.abs() < 0.75 {
+                if inp.cur_vel[2].is_finite() {
+                    own_vz
+                } else {
+                    inp.slot_vel[2] * 0.25
+                }
+            } else {
+                let excess_dz = dz - dz.signum() * 0.75;
+                let pull_vz = (inp.slot_vel[2] + excess_dz * POP_VEH_GAIN_XY * vehicle::BOAT_PULL_Z)
+                    .clamp(-vehicle::CAR_VZ_MAX, vehicle::CAR_VZ_MAX);
+                if inp.cur_vel[2].is_finite() {
+                    own_vz + (pull_vz - own_vz) * 0.35
+                } else {
+                    pull_vz
+                }
+            }
+        } else {
+            let (z_share, z_bound) = match inp.kind {
+                VehicleKind::Air => (vehicle::AIR_PULL_Z, vehicle::AIR_VZ_MAX),
+                VehicleKind::Boat | VehicleKind::Ground | VehicleKind::Bike => (vehicle::CAR_PULL_Z, vehicle::CAR_VZ_MAX),
+            };
+            (inp.slot_vel[2] + dz * POP_VEH_GAIN_XY * z_share).clamp(-z_bound, z_bound)
+        };
+
+        PopVehPlan::Drive {
+            velocity: [vx, vy, vz],
+            steer_bias: self.smoothed_steer,
+            handbrake: false,
+            rotation,
+        }
+    }
+}
+
+/// Maximum intra-tick forward extrapolation for mirrored pedestrians (ms).
+pub const POP_PED_INTRA_MAX_MS: f64 = 120.0;
+/// Forward velocity lookahead (`target + vel * 0.75`) for ambient pedestrian locomotion (s).
+pub const POP_PED_LEAD_S: f32 = 0.75;
+/// Minimum lookahead distance ahead of a moving pedestrian target (m).
+pub const POP_PED_MIN_LEAD_M: f32 = 1.2;
+/// Minimum interval between ambient `TaskGoStraightToCoord` retasks (`~450–550 ms`).
+pub const POP_PED_RETASK_MS: f64 = 500.0;
+/// Heading change (`22°` in radians) that triggers an immediate locomotion retask.
+pub const POP_PED_HEADING_CHANGE_RAD: f32 = 22.0 * std::f32::consts::PI / 180.0;
+/// Speed threshold (m/s) below which a pedestrian is considered stationary.
+pub const POP_PED_STILL_SPEED_MPS: f32 = 0.25;
+/// Position tolerance (m) within which a stationary pedestrian issues `TaskStandStill` once.
+pub const POP_PED_STILL_DIST_M: f32 = 0.50;
+/// Hard-warp error threshold (m) for ambient on-foot pedestrians.
+pub const POP_PED_AMBIENT_WARP_M: f32 = 14.0;
+/// Stuck duration (ms) before an obstructed ambient pedestrian recovers via warp (`2.5 s`).
+pub const POP_PED_STUCK_MS: f64 = 2_500.0;
+/// Minimum distance to target (m) before the stuck watchdog arms.
+pub const POP_PED_STUCK_GAP_M: f32 = 1.8;
+/// Maximum displacement from anchor (m) considered stuck.
+pub const POP_PED_STUCK_MOVED_M: f32 = 0.30;
+/// Drift threshold (m) above which a combat/police ped soft-corrects via `TaskGoStraightToCoord`.
+pub const POP_COMBAT_SOFT_CORRECT_M: f32 = 8.0;
+/// Hysteresis radius (m) within which a soft-correcting combat ped resumes `TaskCombatPed`.
+pub const POP_COMBAT_RESUME_M: f32 = 6.5;
+/// Hard-warp threshold (m) for combat/police peds.
+pub const POP_COMBAT_WARP_M: f32 = 22.0;
+/// Refresh interval (ms) for `TaskCombatPed` while engaged within range.
+pub const POP_COMBAT_RETASK_MS: f64 = 2_000.0;
+
+/// Discrete locomotion blend tiers (`1.0` walk, `2.0` run, `3.0` sprint).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopPaceTier {
+    Walk,
+    Run,
+    Sprint,
+}
+
+impl PopPaceTier {
+    pub fn blend_ratio(self) -> f32 {
+        match self {
+            PopPaceTier::Walk => 1.0,
+            PopPaceTier::Run => 2.0,
+            PopPaceTier::Sprint => 3.0,
+        }
+    }
+
+    pub fn from_speed(speed: f32, error: f32, fleeing: bool, prev: Option<PopPaceTier>) -> PopPaceTier {
+        let catchup = if error > 1.2 { (error - 1.2) * 0.55 } else { 0.0 };
+        let eff = speed.max(0.0) + catchup;
+        let (walk_up, run_up) = match prev {
+            Some(PopPaceTier::Walk) => (2.45, 5.15),
+            Some(PopPaceTier::Run) => (2.15, 5.15),
+            Some(PopPaceTier::Sprint) => (2.15, 4.75),
+            None => (2.30, 5.00),
+        };
+        if (fleeing && eff >= 3.2) || eff >= run_up {
+            PopPaceTier::Sprint
+        } else if fleeing || eff >= walk_up {
+            PopPaceTier::Run
+        } else {
+            PopPaceTier::Walk
+        }
+    }
+}
+
+/// Per-tick kinematic inputs fed to [`PopPedSmoother::step`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopPedInput {
+    pub slot_pos: Vec3,
+    pub slot_vel: Vec3,
+    pub slot_heading: f32,
+    pub in_vehicle: bool,
+    pub aggressive: bool,
+    pub fleeing: bool,
+    pub here: Vec3,
+    pub cur_heading: f32,
+    pub now_ms: f64,
+}
+
+/// Task/steering action emitted by [`PopPedSmoother::step`] for one script frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PopPedPlan {
+    /// Seated occupant: keep seated cleanly without on-foot tasks or warps.
+    Seated,
+    /// Hard-snap ONLY when ambient `error > 14 m` (or stuck `> 2.5 s`) or combat `error > 22 m`.
+    Warp {
+        pos: Vec3,
+        heading: f32,
+    },
+    /// Issue `TaskStandStill(-1)` once when stationary (`speed < 0.25 m/s` within `0.5 m`).
+    StandStill {
+        heading: f32,
+    },
+    /// Rotate in place via `SetPedDesiredHeading` while already standing still.
+    FaceHeading(f32),
+    /// Smooth locomotion via `SetPedDesiredMoveBlendRatio(blend_ratio)`, issuing
+    /// `TaskGoStraightToCoord` ONLY when `retask == true`.
+    Move {
+        goal: Vec3,
+        blend_ratio: f32,
+        target_heading: f32,
+        retask: bool,
+    },
+    /// Combat/police ped within `<= 8 m`: let `TaskCombatPed` drive natural pathing.
+    Combat {
+        issue_combat: bool,
+    },
+    /// Stationary and already holding `TaskStandStill`: no native call needed.
+    Hold,
+}
+
+/// Projected walk-target deadband (m) below which `TaskGoStraightToCoord` is not
+/// re-issued when the pedestrian's speed tier has not changed.
+pub const POP_PED_GOAL_DEADBAND_M: f32 = 0.55;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LastPedMove {
+    goal: Vec3,
+    tier: PopPaceTier,
+    heading: f32,
+    at_ms: f64,
+}
+
+/// Pure per-pedestrian locomotion smoother preventing 10 Hz teleports and task spam.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PopPedSmoother {
+    last_slot: Option<(Vec3, Vec3)>,
+    last_slot_change_ms: f64,
+    last_move: Option<LastPedMove>,
+    standing_still: bool,
+    still_heading: Option<f32>,
+    stuck_anchor: Option<(Vec3, f64)>,
+    combat_soft_correcting: bool,
+    combat_task_ms: Option<f64>,
+}
+
+impl PopPedSmoother {
+    pub fn reset(&mut self) {
+        *self = PopPedSmoother::default();
+    }
+
+    pub fn reset_on_foot(&mut self) {
+        self.last_move = None;
+        self.standing_still = false;
+        self.still_heading = None;
+        self.stuck_anchor = None;
+        self.combat_soft_correcting = false;
+        self.combat_task_ms = None;
+    }
+
+    fn should_retask_move(&self, goal: Vec3, tier: PopPaceTier, move_heading: f32, now_ms: f64) -> bool {
+        let Some(prev) = self.last_move else {
+            return true;
+        };
+        if prev.tier != tier {
+            return true;
+        }
+        if walk::far(prev.goal, goal) < POP_PED_GOAL_DEADBAND_M {
+            return false;
+        }
+        now_ms - prev.at_ms >= POP_PED_RETASK_MS
+            || walk::turn(prev.heading, move_heading) > POP_PED_HEADING_CHANGE_RAD
+    }
+
+    fn record_move(&mut self, goal: Vec3, tier: PopPaceTier, move_heading: f32, now_ms: f64) {
+        self.last_move = Some(LastPedMove { goal, tier, heading: move_heading, at_ms: now_ms });
+    }
+
+    pub fn step(&mut self, inp: PopPedInput) -> PopPedPlan {
+        if inp.in_vehicle {
+            self.reset_on_foot();
+            return PopPedPlan::Seated;
+        }
+
+        let changed = match self.last_slot {
+            Some((p, v)) => {
+                inp.now_ms < self.last_slot_change_ms || vec3_changed(p, inp.slot_pos) || vec3_changed(v, inp.slot_vel)
+            }
+            None => true,
+        };
+        if changed {
+            self.last_slot = Some((inp.slot_pos, inp.slot_vel));
+            self.last_slot_change_ms = inp.now_ms;
+        }
+
+        let intra_s = ((inp.now_ms - self.last_slot_change_ms).clamp(0.0, POP_PED_INTRA_MAX_MS) / 1000.0) as f32;
+        let target = [
+            inp.slot_pos[0] + inp.slot_vel[0] * intra_s,
+            inp.slot_pos[1] + inp.slot_vel[1] * intra_s,
+            inp.slot_pos[2],
+        ];
+        let error = walk::far(inp.here, target);
+        let speed = inp.slot_vel[0].hypot(inp.slot_vel[1]);
+        let slot_h = inp.slot_heading.rem_euclid(std::f32::consts::TAU);
+
+        let compute_lead = |vel: Vec3, spd: f32, tgt: Vec3, fallback_h: f32| -> (Vec3, f32, f32) {
+            if spd >= POP_PED_STILL_SPEED_MPS {
+                let lead_m = (spd * POP_PED_LEAD_S).max(POP_PED_MIN_LEAD_M);
+                let dir = [vel[0] / spd, vel[1] / spd];
+                let goal = [tgt[0] + dir[0] * lead_m, tgt[1] + dir[1] * lead_m, tgt[2]];
+                let move_h = (-dir[0]).atan2(dir[1]).rem_euclid(std::f32::consts::TAU);
+                (goal, walk::ANY_HEADING, move_h)
+            } else {
+                (tgt, fallback_h, fallback_h)
+            }
+        };
+
+        // 1. Hostile / Police combat peds: let TaskCombatPed drive locally; soft-correct > 8 m, warp > 22 m.
+        if inp.aggressive {
+            self.stuck_anchor = None;
+            self.standing_still = false;
+            self.still_heading = None;
+
+            if error > POP_COMBAT_WARP_M {
+                self.reset_on_foot();
+                return PopPedPlan::Warp { pos: target, heading: slot_h };
+            }
+            if error > POP_COMBAT_SOFT_CORRECT_M {
+                self.combat_soft_correcting = true;
+            } else if error <= POP_COMBAT_RESUME_M {
+                self.combat_soft_correcting = false;
+            }
+
+            if self.combat_soft_correcting {
+                let (goal, target_heading, move_h) = compute_lead(inp.slot_vel, speed, target, slot_h);
+                let tier = if error > 13.0 || speed >= 4.8 {
+                    PopPaceTier::Sprint
+                } else {
+                    PopPaceTier::Run
+                };
+                let retask = self.should_retask_move(goal, tier, move_h, inp.now_ms);
+                if retask {
+                    self.record_move(goal, tier, move_h, inp.now_ms);
+                    self.combat_task_ms = None;
+                }
+                return PopPedPlan::Move {
+                    goal,
+                    blend_ratio: tier.blend_ratio(),
+                    target_heading,
+                    retask,
+                };
+            }
+
+            self.last_move = None;
+            let issue_combat = self.combat_task_ms.is_none_or(|t| inp.now_ms - t >= POP_COMBAT_RETASK_MS);
+            if issue_combat {
+                self.combat_task_ms = Some(inp.now_ms);
+            }
+            return PopPedPlan::Combat { issue_combat };
+        }
+
+        // 2. Ambient on-foot pedestrians: never coordinate-stepped; warp only if > 14 m or stuck > 2.5 s.
+        self.combat_soft_correcting = false;
+        self.combat_task_ms = None;
+
+        let stuck_expired = if !self.standing_still && error >= POP_PED_STUCK_GAP_M {
+            match self.stuck_anchor {
+                Some((anchor, since_ms)) if walk::far(inp.here, anchor) <= POP_PED_STUCK_MOVED_M => {
+                    inp.now_ms - since_ms > POP_PED_STUCK_MS
+                }
+                _ => {
+                    self.stuck_anchor = Some((inp.here, inp.now_ms));
+                    false
+                }
+            }
+        } else {
+            self.stuck_anchor = None;
+            false
+        };
+
+        if error > POP_PED_AMBIENT_WARP_M || stuck_expired {
+            self.reset_on_foot();
+            return PopPedPlan::Warp { pos: target, heading: slot_h };
+        }
+
+        let still_dist = if self.standing_still { 0.62 } else { POP_PED_STILL_DIST_M };
+        let still_spd = if self.standing_still { 0.30 } else { POP_PED_STILL_SPEED_MPS };
+        if speed < still_spd && error <= still_dist && !inp.fleeing {
+            self.last_move = None;
+            self.stuck_anchor = None;
+            if !self.standing_still {
+                self.standing_still = true;
+                self.still_heading = Some(slot_h);
+                return PopPedPlan::StandStill { heading: slot_h };
+            }
+            if self.still_heading.is_none_or(|h| walk::turn(h, slot_h) > POP_PED_HEADING_CHANGE_RAD)
+                || walk::turn(inp.cur_heading, slot_h) > POP_PED_HEADING_CHANGE_RAD
+            {
+                self.still_heading = Some(slot_h);
+                return PopPedPlan::FaceHeading(slot_h);
+            }
+            return PopPedPlan::Hold;
+        }
+
+        let was_standing = self.standing_still;
+        self.standing_still = false;
+        self.still_heading = None;
+
+        let (goal, target_heading, move_h) = compute_lead(inp.slot_vel, speed, target, slot_h);
+        let tier = PopPaceTier::from_speed(speed, error, inp.fleeing, self.last_move.map(|m| m.tier));
+        let retask = was_standing || self.should_retask_move(goal, tier, move_h, inp.now_ms);
+        if retask {
+            self.record_move(goal, tier, move_h, inp.now_ms);
+        }
+        PopPedPlan::Move {
+            goal,
+            blend_ratio: tier.blend_ratio(),
+            target_heading,
+            retask,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ent(tag: u64, model_hash: u64, parked_at_ms: f64) -> DormantEntity {
+        DormantEntity {
+            record: (0x20000 + tag) as usize,
+            id: [tag, 1],
+            model_hash,
+            kind_code: 0,
+            parked_at_ms,
+        }
+    }
+
+    #[test]
+    fn recycle_pool_reuses_matching_model_and_enforces_caps_and_ttl() {
+        let mut pool = EntityRecyclePool::default();
+        let healthy = HealthGate { ped_pool_pct: 30, veh_pool_pct: 30, alloc_frag_pct: 20, alloc_list_ok: true };
+
+        pool.park_ped(ent(1, 0xaaaa, 1_000.0));
+        pool.park_ped(ent(2, 0xbbbb, 1_100.0));
+        assert_eq!(pool.dormant_ped_count(), 2);
+
+        // Cache hit on matching model_hash.
+        let hit = pool.acquire_ped(0xbbbb).expect("reuse hit");
+        assert_eq!(hit.id[0], 2);
+        assert_eq!(pool.reuse_hits(), 1);
+        assert_eq!(pool.dormant_ped_count(), 1);
+        assert!(pool.acquire_ped(0xcccc).is_none());
+
+        // Exceeding MAX_DORMANT_VEHS (8) pushes oldest to paced destroy queue.
+        for i in 0..10u64 {
+            pool.park_veh(ent(100 + i, 0x5000 + i, 2_000.0));
+        }
+        assert_eq!(pool.dormant_veh_count(), MAX_DORMANT_VEHS);
+        assert_eq!(pool.pending_evictions(), 2);
+
+        // True Destroy is paced to <= 1 per 250 ms.
+        let d1 = pool.poll_next_destroy(healthy, 2_100.0).expect("first destroy");
+        assert_eq!(d1.id[0], 100);
+        assert!(pool.poll_next_destroy(healthy, 2_200.0).is_none(), "paced < 250 ms");
+        let d2 = pool.poll_next_destroy(healthy, 2_350.0).expect("second destroy at +250 ms");
+        assert_eq!(d2.id[0], 101);
+
+        // TTL expiry after 45 s moves old dormant ped to destroy queue.
+        let d3 = pool.poll_next_destroy(healthy, 1_000.0 + DORMANT_TTL_MS).expect("expired ped");
+        assert_eq!(d3.id[0], 1);
+    }
+
+    #[test]
+    fn watermarks_halt_spawns_at_75_percent_and_pace_cache_misses() {
+        let mut pool = EntityRecyclePool::default();
+        let ok = HealthGate { ped_pool_pct: 74, veh_pool_pct: 74, alloc_frag_pct: 74, alloc_list_ok: true };
+        assert!(ok.allows_new_spawn());
+        assert!(pool.take_ped_spawn_slot(ok, 1_000.0));
+        assert!(!pool.take_ped_spawn_slot(ok, 1_100.0), "ped spawn paced 250 ms");
+        assert!(pool.take_ped_spawn_slot(ok, 1_250.0));
+
+        assert!(pool.take_veh_spawn_slot(ok, 1_000.0));
+        assert!(!pool.take_veh_spawn_slot(ok, 1_300.0), "veh spawn paced 350 ms");
+        assert!(pool.take_veh_spawn_slot(ok, 1_350.0));
+
+        // 75% on any pool or allocator fragmentation halts new spawns immediately.
+        assert!(!HealthGate { ped_pool_pct: 75, ..ok }.allows_new_spawn());
+        assert!(!HealthGate { veh_pool_pct: 75, ..ok }.allows_new_spawn());
+        assert!(!HealthGate { alloc_frag_pct: 75, ..ok }.allows_new_spawn());
+        assert!(!HealthGate { alloc_list_ok: false, ..ok }.allows_new_spawn());
+        assert!(!pool.take_ped_spawn_slot(HealthGate { alloc_frag_pct: 75, ..ok }, 5_000.0));
+    }
+
+    #[test]
+    fn progressive_density_and_cop_suppression_restore_cleanly() {
+        // Solo / Owner / Feature-Off always keep full 1.0 native density.
+        assert_eq!(ambient_density_multiplier(false, false, false, 10), 1.0);
+        assert_eq!(ambient_density_multiplier(true, true, false, 10), 1.0);
+        assert_eq!(ambient_density_multiplier(true, false, true, 10), 1.0);
+        // Non-owner progressive step-down: 0 -> 1.0, 1..=2 -> 0.25, >=3 -> 0.0.
+        assert_eq!(ambient_density_multiplier(true, false, false, 0), 1.0);
+        assert_eq!(ambient_density_multiplier(true, false, false, 1), 0.25);
+        assert_eq!(ambient_density_multiplier(true, false, false, 2), 0.25);
+        assert_eq!(ambient_density_multiplier(true, false, false, 3), 0.0);
+
+        // Cop suppression only when non-owner in shared cell with active police mirrors.
+        assert!(!should_suppress_local_cops(true, true, true, false, 2));
+        assert!(!should_suppress_local_cops(true, true, false, true, 2));
+        assert!(!should_suppress_local_cops(true, false, false, false, 2));
+        assert!(!should_suppress_local_cops(true, true, false, false, 0));
+        assert!(should_suppress_local_cops(true, true, false, false, 1));
+
+        assert_eq!(holding_anchor([10.0, 20.0, 30.0]), [10.0, 20.0, -35.0]);
+        assert_eq!(holding_anchor([10.0, 20.0, -180.0]), [10.0, 20.0, -200.0]);
+    }
+
+    #[test]
+    fn pop_veh_smoother_cruises_without_warps_preserves_grounded_vz_and_respects_sustained_warp() {
+        let mut sm = PopVehSmoother::default();
+        let mut here = [0.0, 0.0, 10.0];
+        let mut cur_vel = [0.0, 15.0, -0.42];
+        let mut cur_rot = [0.02, -0.01, 0.03]; // ~1.7° yaw diff (< 3.5° straight deadband)
+
+        // Simulate 2 seconds of 60 Hz script ticks against 20 ms IPC updates (cruising North at 15 m/s).
+        let mut slot_pos = [0.0, 0.2, 10.15];
+        for tick in 0..120u32 {
+            let now_ms = 1_000.0 + f64::from(tick) * 16.666;
+            if tick % 2 == 0 {
+                slot_pos[1] = 0.2 + 15.0 * ((now_ms - 1_000.0) as f32 / 1000.0);
+            }
+            let plan = sm.step(PopVehInput {
+                kind: VehicleKind::Ground,
+                slot_pos,
+                slot_vel: [0.0, 15.0, 0.0],
+                slot_rot: [0.0, 0.0, 0.0],
+                slot_steer_i8: 0,
+                here,
+                cur_vel,
+                cur_rot,
+                on_ground: true,
+                now_ms,
+            });
+            match plan {
+                PopVehPlan::Drive { velocity, steer_bias, handbrake, rotation } => {
+                    assert!(!handbrake);
+                    // |dz| = 0.15 m < 0.45 m -> live cur_vel[2] (-0.42) preserved untouched!
+                    assert!((velocity[2] - (-0.42)).abs() < 1e-5, "must preserve live vz: {}", velocity[2]);
+                    // Rolling straight within < 3.5° deadband -> zero heading write jitter!
+                    if tick < 4 {
+                        assert_eq!(rotation, RotationPlan::Nothing);
+                    }
+                    assert!(steer_bias.abs() < 0.25);
+                    cur_vel = velocity;
+                    here[0] += cur_vel[0] * (1.0 / 60.0);
+                    here[1] += cur_vel[1] * (1.0 / 60.0);
+                    if let RotationPlan::Heading(h) = rotation {
+                        cur_rot[2] = h;
+                    }
+                }
+                PopVehPlan::Warp { .. } => panic!("normal driving must NEVER warp (tick {tick})"),
+            }
+        }
+        assert!((here[1] - slot_pos[1]).abs() < 0.6, "converged smoothly: here={here:?} slot={slot_pos:?}");
+
+        // Transient spike above warp threshold (34 + 15*0.9 = 47.5 m) for < 800 ms does NOT warp.
+        let far_pos = [0.0, here[1] + 60.0, 10.0];
+        let p_spike = sm.step(PopVehInput {
+            kind: VehicleKind::Ground,
+            slot_pos: far_pos,
+            slot_vel: [0.0, 15.0, 0.0],
+            slot_rot: [0.0, 0.0, 0.0],
+            slot_steer_i8: 0,
+            here,
+            cur_vel,
+            cur_rot,
+            on_ground: true,
+            now_ms: 4_000.0,
+        });
+        assert!(matches!(p_spike, PopVehPlan::Drive { .. }), "single-frame spike < 800 ms must not warp");
+
+        let p_still_short = sm.step(PopVehInput {
+            kind: VehicleKind::Ground,
+            slot_pos: far_pos,
+            slot_vel: [0.0, 15.0, 0.0],
+            slot_rot: [0.0, 0.0, 0.0],
+            slot_steer_i8: 0,
+            here,
+            cur_vel,
+            cur_rot,
+            on_ground: true,
+            now_ms: 4_700.0,
+        });
+        assert!(matches!(p_still_short, PopVehPlan::Drive { .. }), "700 ms sustained < 800 ms must not warp");
+
+        // Sustained >= 800 ms above speed-scaled limit triggers clean recovery warp.
+        let p_warped = sm.step(PopVehInput {
+            kind: VehicleKind::Ground,
+            slot_pos: far_pos,
+            slot_vel: [0.0, 15.0, 0.0],
+            slot_rot: [0.0, 0.0, 0.0],
+            slot_steer_i8: 0,
+            here,
+            cur_vel,
+            cur_rot,
+            on_ground: true,
+            now_ms: 4_810.0,
+        });
+        assert!(matches!(p_warped, PopVehPlan::Warp { .. }), ">= 800 ms sustained error triggers warp");
+    }
+
+    #[test]
+    fn pop_veh_smoother_extrapolates_at_most_one_25_ms_ipc_tick() {
+        assert_eq!(POP_VEH_INTRA_MAX_MS, 25.0);
+        let mut sm = PopVehSmoother::default();
+        let input = |now_ms: f64| PopVehInput {
+            kind: VehicleKind::Ground,
+            slot_pos: [0.0, 0.0, 10.0],
+            slot_vel: [0.0, 12.0, 0.0],
+            slot_rot: [0.0; 3],
+            slot_steer_i8: 0,
+            // Far past the warp limit so the plan reports the target it would snap to.
+            here: [0.0, -200.0, 10.0],
+            cur_vel: [0.0; 3],
+            cur_rot: [0.0; 3],
+            on_ground: true,
+            now_ms,
+        };
+        // The slot stops changing (the client stalled): 900 ms later the target is the slot
+        // plus one 25 ms bridge (0.3 m at 12 m/s), never 120 ms (1.44 m) of stacked guessing.
+        assert!(matches!(sm.step(input(1_000.0)), PopVehPlan::Drive { .. }));
+        match sm.step(input(1_900.0)) {
+            PopVehPlan::Warp { pos, .. } => {
+                assert!((pos[1] - 0.3).abs() < 1e-4, "bridged {:.4} m", pos[1]);
+            }
+            other => panic!("expected the sustained warp, got {other:?}"),
+        }
+        // The catch-up boost converges to (and never exceeds) the owner's speed + 20 m/s.
+        let mut sm = PopVehSmoother::default();
+        let mut velocity = [0.0, 12.0, 0.0];
+        for i in 0..90u32 {
+            let lagging = PopVehInput { here: [0.0, -30.0, 10.0], cur_vel: velocity, ..input(1_000.0 + f64::from(i) * 16.0) };
+            let PopVehPlan::Drive { velocity: v, .. } = sm.step(lagging) else { panic!("30 m behind still drives") };
+            velocity = v;
+        }
+        assert!(velocity[1] > 12.0 + POP_VEH_CATCHUP_CAP_MPS - 0.5, "{velocity:?}");
+        assert!(velocity[1] <= 12.0 + POP_VEH_CATCHUP_CAP_MPS + 1e-3, "{velocity:?}");
+    }
+
+    #[test]
+    fn pop_ped_smoother_paces_retasks_stands_still_once_and_protects_combat_and_seated_peds() {
+        let mut sm = PopPedSmoother::default();
+
+        // 1. Seated ped never emits on-foot tasks or warps even if coordinates differ.
+        assert_eq!(
+            sm.step(PopPedInput {
+                slot_pos: [100.0, 100.0, 5.0],
+                slot_vel: [12.0, 0.0, 0.0],
+                slot_heading: 1.0,
+                in_vehicle: true,
+                aggressive: true,
+                fleeing: false,
+                here: [0.0, 0.0, 5.0],
+                cur_heading: 0.0,
+                now_ms: 1_000.0,
+            }),
+            PopPedPlan::Seated
+        );
+
+        // 2. Ambient walking ped (1.4 m/s North): first tick retasks with 1.2 m min lead & blend 1.0,
+        //    next 450 ms holds without task spam, then retasks at +500 ms or > 22° turn or pace change.
+        let first = sm.step(PopPedInput {
+            slot_pos: [0.0, 10.0, 1.0],
+            slot_vel: [0.0, 1.4, 0.0],
+            slot_heading: 0.0,
+            in_vehicle: false,
+            aggressive: false,
+            fleeing: false,
+            here: [0.0, 9.8, 1.0],
+            cur_heading: 0.0,
+            now_ms: 2_000.0,
+        });
+        match first {
+            PopPedPlan::Move { goal, blend_ratio, retask, .. } => {
+                assert!(retask);
+                assert_eq!(blend_ratio, 1.0);
+                // 1.4 * 0.75 = 1.05 -> clamped up to min lead 1.2 m!
+                assert!((goal[1] - 11.2).abs() < 1e-4, "aimed ahead by min lead 1.2 m: {goal:?}");
+            }
+            other => panic!("expected Move, got {other:?}"),
+        }
+
+        // 200 ms later, same heading & walk pace -> retask == false (no task reset!).
+        let mid = sm.step(PopPedInput {
+            slot_pos: [0.0, 10.28, 1.0],
+            slot_vel: [0.0, 1.4, 0.0],
+            slot_heading: 0.0,
+            in_vehicle: false,
+            aggressive: false,
+            fleeing: false,
+            here: [0.0, 10.1, 1.0],
+            cur_heading: 0.0,
+            now_ms: 2_200.0,
+        });
+        assert!(matches!(mid, PopPedPlan::Move { blend_ratio: 1.0, retask: false, .. }));
+
+        // Sharp > 22° turn (heading East, vx = 1.4) at +250 ms triggers immediate retask.
+        let turned = sm.step(PopPedInput {
+            slot_pos: [0.2, 10.35, 1.0],
+            slot_vel: [1.4, 0.0, 0.0],
+            slot_heading: 4.71,
+            in_vehicle: false,
+            aggressive: false,
+            fleeing: false,
+            here: [0.1, 10.3, 1.0],
+            cur_heading: 0.0,
+            now_ms: 2_250.0,
+        });
+        assert!(matches!(turned, PopPedPlan::Move { blend_ratio: 1.0, retask: true, .. }));
+
+        // Transition to sprint (6.0 m/s) immediately retasks with blend_ratio 3.0 and lead = 6.0 * 0.75 = 4.5 m.
+        let sprint = sm.step(PopPedInput {
+            slot_pos: [1.0, 10.35, 1.0],
+            slot_vel: [6.0, 0.0, 0.0],
+            slot_heading: 4.71,
+            in_vehicle: false,
+            aggressive: false,
+            fleeing: true,
+            here: [0.8, 10.35, 1.0],
+            cur_heading: 4.71,
+            now_ms: 2_300.0,
+        });
+        match sprint {
+            PopPedPlan::Move { goal, blend_ratio, retask, .. } => {
+                assert!(retask);
+                assert_eq!(blend_ratio, 3.0);
+                assert!((goal[0] - 5.5).abs() < 1e-3, "sprint lead 4.5 m ahead: {goal:?}");
+            }
+            other => panic!("expected sprint Move, got {other:?}"),
+        }
+
+        // Stopping within 0.5 m issues StandStill ONCE, then Hold.
+        let stop1 = sm.step(PopPedInput {
+            slot_pos: [2.0, 10.35, 1.0],
+            slot_vel: [0.0, 0.0, 0.0],
+            slot_heading: 1.0,
+            in_vehicle: false,
+            aggressive: false,
+            fleeing: false,
+            here: [1.8, 10.35, 1.0],
+            cur_heading: 1.0,
+            now_ms: 3_000.0,
+        });
+        assert!(matches!(stop1, PopPedPlan::StandStill { .. }));
+        let stop2 = sm.step(PopPedInput {
+            slot_pos: [2.0, 10.35, 1.0],
+            slot_vel: [0.0, 0.0, 0.0],
+            slot_heading: 1.0,
+            in_vehicle: false,
+            aggressive: false,
+            fleeing: false,
+            here: [1.8, 10.35, 1.0],
+            cur_heading: 1.0,
+            now_ms: 3_050.0,
+        });
+        assert_eq!(stop2, PopPedPlan::Hold);
+
+        // 3. Hostile / Police combat ped: untouched local combat <= 8 m, soft-correct 8..22 m, warp > 22 m.
+        let mut csm = PopPedSmoother::default();
+        let c_close = csm.step(PopPedInput {
+            slot_pos: [10.0, 0.0, 0.0],
+            slot_vel: [0.0, 0.0, 0.0],
+            slot_heading: 0.0,
+            in_vehicle: false,
+            aggressive: true,
+            fleeing: false,
+            here: [4.0, 0.0, 0.0], // 6 m gap (<= 8 m)
+            cur_heading: 0.0,
+            now_ms: 5_000.0,
+        });
+        assert_eq!(c_close, PopPedPlan::Combat { issue_combat: true });
+        let c_close2 = csm.step(PopPedInput {
+            slot_pos: [10.0, 0.0, 0.0],
+            slot_vel: [0.0, 0.0, 0.0],
+            slot_heading: 0.0,
+            in_vehicle: false,
+            aggressive: true,
+            fleeing: false,
+            here: [4.0, 0.0, 0.0],
+            cur_heading: 0.0,
+            now_ms: 5_100.0,
+        });
+        assert_eq!(c_close2, PopPedPlan::Combat { issue_combat: false });
+
+        let c_soft = csm.step(PopPedInput {
+            slot_pos: [20.0, 0.0, 0.0],
+            slot_vel: [2.0, 0.0, 0.0],
+            slot_heading: 0.0,
+            in_vehicle: false,
+            aggressive: true,
+            fleeing: false,
+            here: [8.0, 0.0, 0.0], // 12 m gap (> 8 m, <= 22 m)
+            cur_heading: 0.0,
+            now_ms: 5_200.0,
+        });
+        assert!(matches!(c_soft, PopPedPlan::Move { retask: true, .. }));
+
+        let c_warp = csm.step(PopPedInput {
+            slot_pos: [40.0, 0.0, 0.0],
+            slot_vel: [0.0, 0.0, 0.0],
+            slot_heading: 0.0,
+            in_vehicle: false,
+            aggressive: true,
+            fleeing: false,
+            here: [8.0, 0.0, 0.0], // 32 m gap (> 22 m)
+            cur_heading: 0.0,
+            now_ms: 5_300.0,
+        });
+        assert!(matches!(c_warp, PopPedPlan::Warp { .. }));
+    }
+
+    #[test]
+    fn parked_vs_occupied_street_vehicle_flags_and_ped_goal_deadband() {
+        // Empty parked street car: engine OFF, handbrake ON.
+        let parked = street_vehicle_flags(false, false, 0.0, 0.0, false);
+        assert_eq!(parked & vflag::ENGINE_ON, 0, "empty parked car must keep engine OFF");
+        assert_ne!(parked & vflag::HANDBRAKE, 0, "empty parked car must set HANDBRAKE");
+
+        // Occupied traffic car: engine ON, handbrake OFF.
+        let occupied = street_vehicle_flags(true, false, 0.25, 8.0, false);
+        assert_ne!(occupied & vflag::ENGINE_ON, 0, "occupied car must set ENGINE_ON");
+        assert_eq!(occupied & vflag::HANDBRAKE, 0);
+        assert_ne!(occupied & vflag::BRAKE_LIGHTS, 0);
+
+        // Unoccupied police car with active siren: engine ON + SIRENS + POLICE_UNIT + HANDBRAKE.
+        let siren_cop = street_vehicle_flags(false, true, 0.0, 0.0, true);
+        assert_ne!(siren_cop & vflag::ENGINE_ON, 0);
+        assert_ne!(siren_cop & vflag::SIRENS, 0);
+        assert_ne!(siren_cop & vflag::POLICE_UNIT, 0);
+        assert_ne!(siren_cop & vflag::MISSION_LOCKED, 0);
+
+        // Multi-anchor distance picks closest of local player vs distant Bot stand-in.
+        let anchors = [[0.0, 0.0, 0.0], [120.0, 0.0, 0.0]];
+        assert_eq!(min_anchor_distance([110.0, 0.0, 0.0], &anchors), Some(10.0));
+        assert_eq!(min_anchor_distance([110.0, 0.0, 0.0], &[]), None);
+
+        // Ped retask deadband: < 0.55 m goal shift after 600 ms does NOT re-issue TaskGoStraightToCoord.
+        let mut psm = PopPedSmoother::default();
+        let m0 = psm.step(PopPedInput {
+            slot_pos: [0.0, 10.0, 1.0],
+            slot_vel: [0.0, 0.5, 0.0],
+            slot_heading: 0.0,
+            in_vehicle: false,
+            aggressive: false,
+            fleeing: false,
+            here: [0.0, 9.8, 1.0],
+            cur_heading: 0.0,
+            now_ms: 1_000.0,
+        });
+        assert!(matches!(m0, PopPedPlan::Move { retask: true, .. }));
+        let m1 = psm.step(PopPedInput {
+            slot_pos: [0.0, 10.30, 1.0], // goal moved 0.30 m < 0.55 m deadband
+            slot_vel: [0.0, 0.5, 0.0],
+            slot_heading: 0.0,
+            in_vehicle: false,
+            aggressive: false,
+            fleeing: false,
+            here: [0.0, 10.1, 1.0],
+            cur_heading: 0.0,
+            now_ms: 1_650.0,
+        });
+        assert!(matches!(m1, PopPedPlan::Move { retask: false, .. }), "must skip retask when goal moved < 0.55 m");
+
+        // Boat Z wave riding: |dz| < 0.75 m preserves live water buoyancy without slamming Z.
+        let mut bsm = PopVehSmoother::default();
+        let bp = bsm.step(PopVehInput {
+            kind: VehicleKind::Boat,
+            slot_pos: [0.0, 20.0, 1.4],
+            slot_vel: [0.0, 8.0, 0.0],
+            slot_rot: [0.0, 0.0, 0.0],
+            slot_steer_i8: 0,
+            here: [0.0, 19.8, 1.0], // dz = 0.40 m < 0.75 m
+            cur_vel: [0.0, 8.0, 0.28],
+            cur_rot: [0.0, 0.0, 0.0],
+            on_ground: false,
+            now_ms: 2_000.0,
+        });
+        match bp {
+            PopVehPlan::Drive { velocity, .. } => {
+                assert!((velocity[2] - 0.28).abs() < 1e-5, "boat wave vz preserved: {}", velocity[2]);
+            }
+            other => panic!("expected Drive, got {other:?}"),
+        }
+    }
+}

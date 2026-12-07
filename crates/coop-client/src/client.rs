@@ -1,4 +1,14 @@
-//! `coop-client` core loop: bridges `coop-ipc` v20 <-> `coop-server` dual-channel UDP.
+//! `coop-client` core loop: bridges `coop-ipc` v22 <-> `coop-server` dual-channel UDP.
+//!
+//! Phase 2: keeps the shared vehicle book (canonical `net_id`, owner, a
+//! [`VehicleTrack`] jitter buffer per vehicle owned by someone else), streams
+//! the `VehicleState` of every vehicle the local game owns at 30 Hz, and
+//! carries vehicle registration / control requests both ways.
+//! Phase 3: carries `Impact`s, the authoritative `ReviveState`s and the party
+//! wanted level between the DLL and `coop-server`.
+//! Phase 4: bridges OneSync `ZoneAssignment`, `PopPedBatch`/`PopVehBatch`,
+//! `PopDespawn`, `PopEntityImpact`, `ActivityCmd`/`ActivityStatus`, and 1 Hz
+//! `ClientHealthReport`.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -10,22 +20,318 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use coop_ipc::{
-    AuthoritativeWorld, ClientState, EventKind, Ipc, IpcEvent, Liveness, MAX_OUTFIT_ITEMS, MAX_REMOTES, OutfitItemSnapshot,
-    OutfitSnapshot, RemotePlayerSlot, WaypointSnapshot, put_str,
+    ActivityState, AuthoritativeWorld, ClientState, EventKind, Ipc, IpcEvent, Liveness, MAX_OUTFIT_ITEMS, MAX_POP_PEDS, MAX_POP_VEHS,
+    MAX_REMOTES, MAX_VEHICLE_SLOTS, OutfitItemSnapshot, OutfitSnapshot, PartyState, PopPedSlot, PopVehSlot, RemotePlayerSlot, RemotePopSnapshot,
+    VehicleSlot, WaypointSnapshot, ZoneControlState, put_str,
 };
-use coop_proto::interp::{DelayMode, Track};
+use coop_proto::interp::{DelayMode, Track, VEHICLE_DELAY_MS, VehicleTrack, distance, mix_angle, mix_signed_angle};
 use coop_proto::{
-    Key, Packet, PlayerState, Protagonist, ReliableChannel, ReliableMsg, ReplayGuard, UnreliableMsg, VERSION, appearance_chunks,
-    encode_reliable_payload, new_run, open_packet, pflag, seal_reliable, seal_unreliable,
+    Impact, ImpactKind, Key, Packet, PlayerState, PopPedKind, PopPedState, PopVehKind, PopVehState, Protagonist, ReliableChannel, ReliableMsg,
+    ReplayGuard, ReviveKind, UnreliableMsg, VERSION, VehicleKind, VehicleState, appearance_chunks, encode_reliable_payload, new_run, open_packet,
+    pflag, pop_ped_batches, pop_pflag, pop_veh_batches, seal_reliable, seal_unreliable, vflag,
 };
 
 const HELLO_EVERY_MS: u64 = 500;
 const PING_EVERY_MS: u64 = 1_000;
+const HEALTH_EVERY_MS: u64 = 1_000;
+const POP_SEND_MS: u64 = 100;
+const POP_STALE_MS: u64 = 4_500;
+/// Playback delay (ms) behind newest 10 Hz population batch arrival so 50 Hz IPC
+/// snapshots interpolate continuously instead of stepping every 100 ms: 1.5x the
+/// batch interval, so ordinary jitter never starves the buffer into dead-reckoning.
+const POP_INTERP_DELAY_MS: f64 = 150.0;
+/// Below this mean speed (m/s) a vehicle segment is a straight chord (parked jitter);
+/// above it, cubic Hermite kinematics (C1-continuous curves through each batch).
+const POP_HERMITE_MIN_SPEED_MS: f32 = 0.2;
+/// Smoothly clamped dead-reckoning horizon (ms) past the newest population sample.
+const POP_MAX_COAST_MS: f64 = 240.0;
+/// Exponential smoothing weights (`0.65 * new_vel + 0.35 * prev_vel`) dampening noisy 10 Hz velocity spikes.
+const POP_VEL_NEW_WEIGHT: f32 = 0.65;
+const POP_VEL_PREV_WEIGHT: f32 = 0.35;
+/// Distance threshold (m) above which a mirrored world entity snaps cleanly
+/// (teleport / pool recycle) instead of interpolating across the map.
+const POP_SNAP_DIST_M: f32 = 25.0;
 const SERVER_TIMEOUT_MS: u64 = 8_000;
 const STATE_SEND_MS: u64 = 33;
 const PAUSED_SEND_MS: u64 = 333;
-const IPC_WRITE_MS: u64 = 20;
+const IPC_WRITE_MS: u64 = 16;
 const GAME_LIVE_MS: u64 = 2_500;
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn lerp_vec3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [lerp_f32(a[0], b[0], t), lerp_f32(a[1], b[1], t), lerp_f32(a[2], b[2], t)]
+}
+
+fn blend_pop_vel(prev_vel: [f32; 3], new_vel: [f32; 3]) -> [f32; 3] {
+    [
+        POP_VEL_NEW_WEIGHT * new_vel[0] + POP_VEL_PREV_WEIGHT * prev_vel[0],
+        POP_VEL_NEW_WEIGHT * new_vel[1] + POP_VEL_PREV_WEIGHT * prev_vel[1],
+        POP_VEL_NEW_WEIGHT * new_vel[2] + POP_VEL_PREV_WEIGHT * prev_vel[2],
+    ]
+}
+
+/// Smoothly decelerates dead-reckoning to zero at [`POP_MAX_COAST_MS`] (`C^1`-continuous
+/// quadratic ease-out) so extrapolation never overshoots and snaps back between packets.
+fn damped_coast(pos: [f32; 3], vel: [f32; 3], over_ms: f64) -> ([f32; 3], [f32; 3]) {
+    let horizon_s = (POP_MAX_COAST_MS / 1000.0) as f32;
+    let u = (over_ms.max(0.0) / POP_MAX_COAST_MS).clamp(0.0, 1.0) as f32;
+    let dt = u * horizon_s;
+    let disp_dt = dt * (1.0 - 0.5 * u);
+    let next_pos = [
+        pos[0] + vel[0] * disp_dt,
+        pos[1] + vel[1] * disp_dt,
+        pos[2] + vel[2] * disp_dt,
+    ];
+    let v_scale = 1.0 - u;
+    let next_vel = [vel[0] * v_scale, vel[1] * v_scale, vel[2] * v_scale];
+    (next_pos, next_vel)
+}
+
+/// Position and velocity on the segment `a -> b` (`span` ms apart) at `t`: cubic Hermite
+/// kinematics (consistent tangent velocities across 10 Hz batches) when moving, the
+/// straight chord when (nearly) parked.
+fn pop_veh_segment(a: &PopVehState, b: &PopVehState, span: f64, t: f32) -> ([f32; 3], [f32; 3]) {
+    let speed = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if 0.5 * (speed(a.vel) + speed(b.vel)) < POP_HERMITE_MIN_SPEED_MS {
+        return (lerp_vec3(a.pos, b.pos, t), lerp_vec3(a.vel, b.vel, t));
+    }
+    let ka = VehicleState { pos: a.pos, vel: a.vel, ..VehicleState::default() };
+    let kb = VehicleState { pos: b.pos, vel: b.vel, ..VehicleState::default() };
+    let span_ms = span.round().clamp(1.0, f64::from(u32::MAX)) as u32;
+    coop_proto::interp::hermite_vehicle_kinematics(&ka, &kb, span_ms, t)
+}
+
+/// Zero-allocation interpolation + bounded dead-reckoning buffer for one mirrored Phase 4 vehicle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PopVehInterp {
+    samples: [(PopVehState, f64); 4],
+    len: usize,
+    heard_ms: u64,
+}
+
+impl PopVehInterp {
+    pub(crate) fn new(first: PopVehState, now_ms: u64) -> PopVehInterp {
+        let mut samples = [(PopVehState::default(), 0.0); 4];
+        samples[0] = (first, now_ms as f64);
+        PopVehInterp { samples, len: 1, heard_ms: now_ms }
+    }
+
+    pub(crate) fn heard_ms(&self) -> u64 {
+        self.heard_ms
+    }
+
+    pub(crate) fn model_hash(&self) -> u64 {
+        self.samples[self.len.saturating_sub(1)].0.model_hash
+    }
+
+    pub(crate) fn push(&mut self, mut next: PopVehState, now_ms: u64) {
+        self.heard_ms = now_ms;
+        let now_f = now_ms as f64;
+        let (newest, newest_t) = self.samples[self.len - 1];
+        if distance(newest.pos, next.pos) > POP_SNAP_DIST_M
+            || (next.model_hash != 0 && newest.model_hash != 0 && next.model_hash != newest.model_hash)
+        {
+            self.samples[0] = (next, now_f);
+            self.len = 1;
+            return;
+        }
+        next.vel = blend_pop_vel(newest.vel, next.vel);
+        if now_f <= newest_t {
+            self.samples[self.len - 1] = (next, newest_t);
+            return;
+        }
+        let render_ms = now_f - POP_INTERP_DELAY_MS;
+        if render_ms > newest_t {
+            let anchor = self.sample_at(render_ms);
+            if distance(anchor.pos, next.pos) > POP_SNAP_DIST_M {
+                self.samples[0] = (next, now_f);
+                self.len = 1;
+            } else {
+                self.samples[0] = (anchor, render_ms);
+                self.samples[1] = (next, now_f);
+                self.len = 2;
+            }
+            return;
+        }
+        while self.len >= 2 && self.samples[1].1 <= render_ms {
+            self.samples.copy_within(1..self.len, 0);
+            self.len -= 1;
+        }
+        if self.len < 4 {
+            self.samples[self.len] = (next, now_f);
+            self.len += 1;
+        } else {
+            // Preserve the active [0..=1] segment currently being rendered.
+            self.samples[2] = self.samples[3];
+            self.samples[3] = (next, now_f);
+        }
+    }
+
+    pub(crate) fn sample(&self, now_ms: u64) -> PopVehState {
+        self.sample_at(now_ms as f64 - POP_INTERP_DELAY_MS)
+    }
+
+    fn sample_at(&self, render_ms: f64) -> PopVehState {
+        let (first, first_t) = self.samples[0];
+        if self.len == 1 {
+            if render_ms <= first_t {
+                return first;
+            }
+            let mut out = first;
+            (out.pos, out.vel) = damped_coast(first.pos, first.vel, render_ms - first_t);
+            return out;
+        }
+        if render_ms <= first_t {
+            return first;
+        }
+        let (newest, newest_t) = self.samples[self.len - 1];
+        if render_ms >= newest_t {
+            let mut out = newest;
+            (out.pos, out.vel) = damped_coast(newest.pos, newest.vel, render_ms - newest_t);
+            return out;
+        }
+        let mut idx = 1;
+        while idx + 1 < self.len && self.samples[idx].1 < render_ms {
+            idx += 1;
+        }
+        let (a, ta) = self.samples[idx - 1];
+        let (b, tb) = self.samples[idx];
+        if distance(a.pos, b.pos) > POP_SNAP_DIST_M {
+            return b;
+        }
+        let span = (tb - ta).max(1.0);
+        let t = ((render_ms - ta) / span).clamp(0.0, 1.0) as f32;
+        let mut out = b;
+        (out.pos, out.vel) = pop_veh_segment(&a, &b, span, t);
+        out.rot = [
+            mix_signed_angle(a.rot[0], b.rot[0], t),
+            mix_signed_angle(a.rot[1], b.rot[1], t),
+            mix_angle(a.rot[2], b.rot[2], t),
+        ];
+        out.steer_i8 = lerp_f32(f32::from(a.steer_i8), f32::from(b.steer_i8), t)
+            .round()
+            .clamp(-127.0, 127.0) as i8;
+        out
+    }
+}
+
+/// Zero-allocation interpolation + bounded dead-reckoning buffer for one mirrored Phase 4 pedestrian.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PopPedInterp {
+    samples: [(PopPedState, f64); 4],
+    len: usize,
+    heard_ms: u64,
+}
+
+impl PopPedInterp {
+    pub(crate) fn new(first: PopPedState, now_ms: u64) -> PopPedInterp {
+        let mut samples = [(PopPedState::default(), 0.0); 4];
+        samples[0] = (first, now_ms as f64);
+        PopPedInterp { samples, len: 1, heard_ms: now_ms }
+    }
+
+    pub(crate) fn heard_ms(&self) -> u64 {
+        self.heard_ms
+    }
+
+    pub(crate) fn model_hash(&self) -> u64 {
+        self.samples[self.len.saturating_sub(1)].0.model_hash
+    }
+
+    pub(crate) fn push(&mut self, mut next: PopPedState, now_ms: u64) {
+        self.heard_ms = now_ms;
+        let now_f = now_ms as f64;
+        let (newest, newest_t) = self.samples[self.len - 1];
+        if distance(newest.pos, next.pos) > POP_SNAP_DIST_M
+            || (next.model_hash != 0 && newest.model_hash != 0 && next.model_hash != newest.model_hash)
+        {
+            self.samples[0] = (next, now_f);
+            self.len = 1;
+            return;
+        }
+        if next.flags & pop_pflag::DEAD == 0 && newest.veh_net_id == next.veh_net_id {
+            next.vel = blend_pop_vel(newest.vel, next.vel);
+        }
+        if now_f <= newest_t {
+            self.samples[self.len - 1] = (next, newest_t);
+            return;
+        }
+        let render_ms = now_f - POP_INTERP_DELAY_MS;
+        if render_ms > newest_t {
+            let anchor = self.sample_at(render_ms);
+            if distance(anchor.pos, next.pos) > POP_SNAP_DIST_M || anchor.veh_net_id != next.veh_net_id {
+                self.samples[0] = (next, now_f);
+                self.len = 1;
+            } else {
+                self.samples[0] = (anchor, render_ms);
+                self.samples[1] = (next, now_f);
+                self.len = 2;
+            }
+            return;
+        }
+        while self.len >= 2 && self.samples[1].1 <= render_ms {
+            self.samples.copy_within(1..self.len, 0);
+            self.len -= 1;
+        }
+        if self.len < 4 {
+            self.samples[self.len] = (next, now_f);
+            self.len += 1;
+        } else {
+            self.samples[2] = self.samples[3];
+            self.samples[3] = (next, now_f);
+        }
+    }
+
+    pub(crate) fn sample(&self, now_ms: u64) -> PopPedState {
+        self.sample_at(now_ms as f64 - POP_INTERP_DELAY_MS)
+    }
+
+    fn sample_at(&self, render_ms: f64) -> PopPedState {
+        let (first, first_t) = self.samples[0];
+        if self.len == 1 {
+            if render_ms <= first_t || first.flags & pop_pflag::DEAD != 0 {
+                return first;
+            }
+            let mut out = first;
+            (out.pos, out.vel) = damped_coast(first.pos, first.vel, render_ms - first_t);
+            return out;
+        }
+        if render_ms <= first_t {
+            return first;
+        }
+        let (newest, newest_t) = self.samples[self.len - 1];
+        if render_ms >= newest_t {
+            if newest.flags & pop_pflag::DEAD != 0 {
+                return newest;
+            }
+            let mut out = newest;
+            (out.pos, out.vel) = damped_coast(newest.pos, newest.vel, render_ms - newest_t);
+            return out;
+        }
+        let mut idx = 1;
+        while idx + 1 < self.len && self.samples[idx].1 < render_ms {
+            idx += 1;
+        }
+        let (a, ta) = self.samples[idx - 1];
+        let (b, tb) = self.samples[idx];
+        if distance(a.pos, b.pos) > POP_SNAP_DIST_M {
+            return b;
+        }
+        let span = (tb - ta).max(1.0);
+        let t = ((render_ms - ta) / span).clamp(0.0, 1.0) as f32;
+        if a.veh_net_id != b.veh_net_id || ((a.flags & pop_pflag::DEAD) != (b.flags & pop_pflag::DEAD)) {
+            return if t < 0.5 { a } else { b };
+        }
+        let mut out = b;
+        out.pos = lerp_vec3(a.pos, b.pos, t);
+        out.vel = lerp_vec3(a.vel, b.vel, t);
+        out.heading = mix_angle(a.heading, b.heading, t);
+        out
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -52,6 +358,22 @@ struct RemotePeer {
     pending_items: Vec<OutfitItemSnapshot>,
     pending_hash: u32,
     pending_model: u64,
+    revive: ReviveKind,
+    revive_pct: u8,
+    reviver: u8,
+}
+
+/// One shared vehicle as this client knows it.
+struct SharedVehicle {
+    net_id: u32,
+    owner_id: u8,
+    tag: u32,
+    model: u64,
+    kind: VehicleKind,
+    /// Where the registry last put it (spawn, or our own last state).
+    pos: [f32; 3],
+    heading: f32,
+    track: VehicleTrack,
 }
 
 impl RemotePeer {
@@ -66,6 +388,9 @@ impl RemotePeer {
             pending_items: Vec::new(),
             pending_hash: 0,
             pending_model: 0,
+            revive: ReviveKind::Alive,
+            revive_pct: 0,
+            reviver: 0,
         }
     }
 }
@@ -135,6 +460,19 @@ pub struct Client {
     fake_waypoint_sent: bool,
     heartbeat: u64,
     logger: Logger,
+    vehicles: BTreeMap<u32, SharedVehicle>,
+    vstate_seq: u32,
+    party: PartyState,
+    last_wanted_sent: Option<(u8, u16)>,
+    // Phase 4: OneSync zone state, mirrored world entities, activity HUD & health reporting.
+    zone: ZoneControlState,
+    activity: ActivityState,
+    pop_peds: BTreeMap<u16, PopPedInterp>,
+    pop_vehs: BTreeMap<u16, PopVehInterp>,
+    last_health_sent_ms: u64,
+    last_pop_sent_ms: u64,
+    pop_out_seq: u16,
+    last_activity_cmd_seq: u32,
 }
 
 impl Client {
@@ -155,6 +493,8 @@ impl Client {
         hdr.local_player_id.store(0, Ordering::Release);
         hdr.assigned_role.store(0, Ordering::Release);
         hdr.remote_count.store(0, Ordering::Release);
+
+        let last_activity_cmd_seq = hdr.activity_cmd_seq.load(Ordering::Acquire);
 
         let mut logger = Logger::open(cfg.log_path.as_deref());
         logger.log(&format!(
@@ -195,7 +535,26 @@ impl Client {
             fake_waypoint_sent: false,
             heartbeat: 0,
             logger,
+            vehicles: BTreeMap::new(),
+            vstate_seq: 1,
+            party: PartyState::default(),
+            last_wanted_sent: None,
+            zone: ZoneControlState { solo: 1, ..ZoneControlState::default() },
+            activity: ActivityState::default(),
+            pop_peds: BTreeMap::new(),
+            pop_vehs: BTreeMap::new(),
+            last_health_sent_ms: 0,
+            last_pop_sent_ms: 0,
+            pop_out_seq: 1,
+            last_activity_cmd_seq,
         })
+    }
+
+    fn vehicle_delay_mode(&self) -> DelayMode {
+        match self.cfg.interp_delay_ms {
+            Some(ms) => DelayMode::Fixed(ms.min(VEHICLE_DELAY_MS)),
+            None => DelayMode::Adaptive,
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -267,6 +626,20 @@ impl Client {
                         self.last_ping_ms = now_ms;
                         self.queue_reliable(&ReliableMsg::Ping { sent_ms: now_ms });
                     }
+                    if now_ms.saturating_sub(self.last_health_sent_ms) >= HEALTH_EVERY_MS {
+                        self.last_health_sent_ms = now_ms;
+                        let h = self.ipc.header();
+                        self.queue_reliable(&ReliableMsg::ClientHealthReport {
+                            ped_pool_pct: h.ped_pool_pct,
+                            veh_pool_pct: h.veh_pool_pct,
+                            alloc_frag_pct: h.alloc_frag_pct,
+                            fps_ok: h.alloc_list_ok,
+                        });
+                    }
+                    if let Some((seq, action, kind, param)) = self.ipc.poll_activity_cmd(self.last_activity_cmd_seq) {
+                        self.last_activity_cmd_seq = seq;
+                        self.queue_reliable(&ReliableMsg::ActivityCmd { action, kind, param });
+                    }
                     self.pump_game_outbound(now_ms);
                 }
             }
@@ -290,7 +663,7 @@ impl Client {
                 self.write_ipc(now_ms);
             }
 
-            std::thread::sleep(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(3));
         }
 
         self.shutdown();
@@ -314,6 +687,23 @@ impl Client {
         for id in old_ids {
             self.push_event_to_game(IpcEvent::player_left(id, 2));
         }
+        let old_vehicles: Vec<u32> = self.vehicles.keys().copied().collect();
+        self.vehicles.clear();
+        for net_id in old_vehicles {
+            self.push_event_to_game(IpcEvent::vehicle_despawn(net_id));
+        }
+        self.party = PartyState::default();
+        self.last_wanted_sent = None;
+        self.zone = ZoneControlState { solo: 1, ..ZoneControlState::default() };
+        self.activity = ActivityState::default();
+        for &id in self.pop_peds.keys() {
+            self.push_event_to_game(IpcEvent::pop_despawn(false, id));
+        }
+        for &id in self.pop_vehs.keys() {
+            self.push_event_to_game(IpcEvent::pop_despawn(true, id));
+        }
+        self.pop_peds.clear();
+        self.pop_vehs.clear();
         self.connected = false;
         self.local_id = 0;
         self.assigned_role = Protagonist::Any;
@@ -382,7 +772,58 @@ impl Client {
             UnreliableMsg::RelAck { ack, ack_bits } => {
                 self.reliable.on_ack(ack, ack_bits);
             }
-            UnreliableMsg::VehicleUpdate { .. } => {}
+            UnreliableMsg::VehicleState(st) => {
+                if !self.connected || st.owner_id == self.local_id {
+                    return;
+                }
+                if let Some(v) = self.vehicles.get_mut(&st.net_id)
+                    && v.owner_id == st.owner_id
+                {
+                    v.track.push(st, now_ms as f64);
+                }
+            }
+            UnreliableMsg::PopPedBatch { entities, .. } => {
+                if !self.connected {
+                    return;
+                }
+                for mut p in entities {
+                    if p.net_id == 0 {
+                        continue;
+                    }
+                    if p.model_hash == 0
+                        && let Some(prev) = self.pop_peds.get(&p.net_id)
+                    {
+                        p.model_hash = prev.model_hash();
+                    }
+                    if p.model_hash != 0 {
+                        self.pop_peds
+                            .entry(p.net_id)
+                            .and_modify(|tr| tr.push(p, now_ms))
+                            .or_insert_with(|| PopPedInterp::new(p, now_ms));
+                    }
+                }
+            }
+            UnreliableMsg::PopVehBatch { entities, .. } => {
+                if !self.connected {
+                    return;
+                }
+                for mut v in entities {
+                    if v.net_id == 0 {
+                        continue;
+                    }
+                    if v.model_hash == 0
+                        && let Some(prev) = self.pop_vehs.get(&v.net_id)
+                    {
+                        v.model_hash = prev.model_hash();
+                    }
+                    if v.model_hash != 0 {
+                        self.pop_vehs
+                            .entry(v.net_id)
+                            .and_modify(|tr| tr.push(v, now_ms))
+                            .or_insert_with(|| PopVehInterp::new(v, now_ms));
+                    }
+                }
+            }
         }
     }
 
@@ -448,10 +889,12 @@ impl Client {
                 }
             }
             ReliableMsg::Waypoint { player_id, active, x, y, z } => {
-                if player_id == 0 || player_id == self.local_id {
+                if player_id == self.local_id {
                     return;
                 }
-                if let Some(peer) = self.peers.get_mut(&player_id) {
+                if player_id != 0
+                    && let Some(peer) = self.peers.get_mut(&player_id)
+                {
                     peer.waypoint = if active { WaypointSnapshot::at([x, y, z]) } else { WaypointSnapshot::default() };
                 }
                 self.push_event_to_game(IpcEvent::waypoint(player_id, active, [x, y, z]));
@@ -463,6 +906,128 @@ impl Client {
             ReliableMsg::Goodbye { player_id: 0 } => {
                 self.logger.log("server announced shutdown; will reconnect when back online");
                 self.reset_connection(now_ms);
+            }
+            ReliableMsg::VehicleSpawned { net_id, owner_id, tag, model, kind, pos, heading } => {
+                let vmode = self.vehicle_delay_mode();
+                let entry = self.vehicles.entry(net_id).or_insert_with(|| SharedVehicle {
+                    net_id,
+                    owner_id,
+                    tag,
+                    model,
+                    kind,
+                    pos,
+                    heading,
+                    track: VehicleTrack::with_mode(vmode),
+                });
+                if entry.owner_id != owner_id {
+                    entry.track.clear();
+                }
+                entry.owner_id = owner_id;
+                entry.model = model;
+                entry.kind = kind;
+                // The owner's tag binds its own vehicle; a later echo never overwrites it.
+                if owner_id == self.local_id || entry.tag == 0 {
+                    entry.tag = tag;
+                }
+                self.logger.log(&format!("vehicle #{net_id} shared (owner #{owner_id}, model {model:#x}, {})", kind.name()));
+                self.push_event_to_game(IpcEvent::vehicle_spawned(net_id, owner_id, tag, model, kind as u8, pos, heading));
+            }
+            ReliableMsg::VehicleOwnerChanged { net_id, new_owner_id } => {
+                if let Some(v) = self.vehicles.get_mut(&net_id)
+                    && v.owner_id != new_owner_id
+                {
+                    v.owner_id = new_owner_id;
+                    v.track.clear();
+                    self.logger.log(&format!("vehicle #{net_id}: owner is now player #{new_owner_id}"));
+                }
+                self.push_event_to_game(IpcEvent::vehicle_owner_changed(net_id, new_owner_id));
+            }
+            ReliableMsg::VehicleDespawn { net_id } => {
+                if self.vehicles.remove(&net_id).is_some() {
+                    self.logger.log(&format!("vehicle #{net_id} despawned"));
+                }
+                self.push_event_to_game(IpcEvent::vehicle_despawn(net_id));
+            }
+            ReliableMsg::Impact(i) => {
+                if i.target_id == self.local_id {
+                    self.push_event_to_game(IpcEvent::impact(i.target_id, i.attacker_id, i.kind as u8, i.damage, i.weapon, i.bone, i.at));
+                }
+            }
+            ReliableMsg::ReviveState { player_id, state, reviver_id, progress_pct } => {
+                if player_id == self.local_id {
+                    if self.party.local_revive != state as u8 {
+                        self.logger.log(&format!("local revive state: {} (reviver #{reviver_id})", state.name()));
+                    }
+                    self.party.local_revive = state as u8;
+                    self.party.local_revive_pct = progress_pct;
+                    self.party.local_reviver = reviver_id;
+                } else if let Some(peer) = self.peers.get_mut(&player_id) {
+                    peer.revive = state;
+                    peer.revive_pct = progress_pct;
+                    peer.reviver = reviver_id;
+                }
+                self.push_event_to_game(IpcEvent::revive_state(player_id, state as u8, reviver_id, progress_pct));
+            }
+            ReliableMsg::Explosion { player_id, exp_type, at } => {
+                if player_id != self.local_id {
+                    self.push_event_to_game(IpcEvent::explosion(player_id, exp_type, at));
+                }
+            }
+            ReliableMsg::WantedLevel { level, epoch } => {
+                if self.party.party_wanted != level {
+                    self.logger.log(&format!("party wanted level: {level} (epoch {epoch})"));
+                }
+                self.party.party_wanted = level;
+                self.party.wanted_epoch = epoch;
+                self.push_event_to_game(IpcEvent::wanted_level(level, epoch));
+            }
+            ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo } => {
+                let is_owner = owner_id == self.local_id;
+                self.zone.cell_x = cell_x;
+                self.zone.cell_y = cell_y;
+                self.zone.owner_id = owner_id;
+                self.zone.profile = profile as u8;
+                self.zone.solo = u8::from(solo);
+                self.zone.is_owner = u8::from(is_owner);
+                if solo || is_owner || profile == coop_proto::PopProfile::Off {
+                    for &id in self.pop_peds.keys() {
+                        self.push_event_to_game(IpcEvent::pop_despawn(false, id));
+                    }
+                    for &id in self.pop_vehs.keys() {
+                        self.push_event_to_game(IpcEvent::pop_despawn(true, id));
+                    }
+                    self.pop_peds.clear();
+                    self.pop_vehs.clear();
+                }
+                self.push_event_to_game(IpcEvent::zone_assignment(cell_x, cell_y, owner_id, profile as u8, solo));
+                self.logger.log(&format!(
+                    "zone ({cell_x},{cell_y}) owner=#{owner_id} (me={}, solo={solo}, profile={})",
+                    is_owner,
+                    profile.name()
+                ));
+            }
+            ReliableMsg::PopDespawn { peds, vehicles } => {
+                for id in peds {
+                    self.pop_peds.remove(&id);
+                    self.push_event_to_game(IpcEvent::pop_despawn(false, id));
+                }
+                for id in vehicles {
+                    self.pop_vehs.remove(&id);
+                    self.push_event_to_game(IpcEvent::pop_despawn(true, id));
+                }
+            }
+            ReliableMsg::PopEntityImpact { is_vehicle, net_id, damage, weapon, bone, at } => {
+                self.push_event_to_game(IpcEvent::pop_entity_impact(is_vehicle, net_id, damage, weapon, bone, at));
+            }
+            ReliableMsg::ActivityStatus { state, kind, progress_pct, timer_sec, score, target_pos, label } => {
+                self.activity.state = state;
+                self.activity.kind = kind;
+                self.activity.progress_pct = progress_pct;
+                self.activity.timer_sec = timer_sec;
+                self.activity.score = score;
+                self.activity.target_pos = target_pos;
+                put_str(&mut self.activity.label, &label);
+                self.push_event_to_game(IpcEvent::activity_status(state, kind, progress_pct, timer_sec, score, target_pos, &label));
             }
             _ => {}
         }
@@ -483,6 +1048,40 @@ impl Client {
                         z: ev.f32_a[2],
                     });
                 }
+                EventKind::VehicleRegister => {
+                    let Some(kind) = VehicleKind::from_u8(ev.role) else { continue };
+                    if ev.u64_a == 0 || ev.f32_a.iter().any(|c| !c.is_finite() || c.abs() > coop_proto::MAX_COORD) {
+                        continue;
+                    }
+                    let heading = if ev.f32_b[0].is_finite() { ev.f32_b[0] } else { 0.0 };
+                    self.queue_reliable(&ReliableMsg::VehicleRegister { tag: ev.u32_a, model: ev.u64_a, kind, pos: ev.f32_a, heading });
+                }
+                EventKind::VehicleRequestControl => {
+                    let seat = ev.seat().clamp(coop_proto::DRIVER_SEAT, coop_proto::MAX_SEAT);
+                    self.queue_reliable(&ReliableMsg::VehicleRequestControl { net_id: ev.u32_a, seat });
+                }
+                EventKind::VehicleDespawn => {
+                    // Only the owner's despawn counts (the server checks too): forget it here as well.
+                    if self.vehicles.get(&ev.u32_a).is_some_and(|v| v.owner_id == self.local_id) {
+                        self.vehicles.remove(&ev.u32_a);
+                        self.logger.log(&format!("vehicle #{} despawned by this game", ev.u32_a));
+                    }
+                    self.queue_reliable(&ReliableMsg::VehicleDespawn { net_id: ev.u32_a });
+                }
+                EventKind::Impact => {
+                    let Some(kind) = ImpactKind::from_u8(ev.flags) else { continue };
+                    if ev.player_id == 0 || ev.f32_a.iter().any(|c| !c.is_finite() || c.abs() > coop_proto::MAX_COORD) {
+                        continue;
+                    }
+                    let damage = ev.u32_a.min(u32::from(coop_proto::MAX_IMPACT_DAMAGE)) as u16;
+                    let impact = Impact { target_id: ev.player_id, attacker_id: 0, kind, damage, weapon: ev.u32_b, bone: ev.bone(), at: ev.f32_a };
+                    self.queue_reliable(&ReliableMsg::Impact(impact));
+                }
+                EventKind::Explosion => {
+                    if ev.f32_a.iter().all(|c| c.is_finite() && c.abs() <= coop_proto::MAX_COORD) && (-1..=255).contains(&ev.exp_type()) {
+                        self.queue_reliable(&ReliableMsg::Explosion { player_id: self.local_id, exp_type: ev.exp_type(), at: ev.f32_a });
+                    }
+                }
                 EventKind::OutfitSync => {
                     if let Some(loc) = self.ipc.read_local()
                         && loc.outfit.hash != 0
@@ -494,6 +1093,29 @@ impl Client {
                         }
                         self.last_sent_outfit_hash = loc.outfit.hash;
                     }
+                }
+                EventKind::PopEntityImpact => {
+                    let (net_id, damage) = ev.pop_impact_net_id_and_damage();
+                    if net_id != 0
+                        && damage > 0
+                        && ev.f32_a.iter().all(|c| c.is_finite() && c.abs() <= coop_proto::MAX_COORD)
+                    {
+                        self.queue_reliable(&ReliableMsg::PopEntityImpact {
+                            is_vehicle: ev.flags != 0,
+                            net_id,
+                            damage: damage.min(coop_proto::MAX_IMPACT_DAMAGE),
+                            weapon: ev.u32_b,
+                            bone: ev.bone(),
+                            at: ev.f32_a,
+                        });
+                    }
+                }
+                EventKind::ActivityCmd => {
+                    self.queue_reliable(&ReliableMsg::ActivityCmd {
+                        action: ev.flags,
+                        kind: ev.role,
+                        param: ev.u32_a as u16,
+                    });
                 }
                 _ => {}
             }
@@ -523,9 +1145,44 @@ impl Client {
                     move_speed: loc.move_speed,
                     model_key: loc.model_key,
                     outfit_hash: loc.outfit_hash,
+                    shots: loc.shots,
                     aim_at: loc.aim_at,
+                    vehicle_net_id: loc.vehicle_net_id,
+                    seat: loc.seat,
+                    deck_offset: loc.deck_offset,
                 };
                 self.send_unreliable(&UnreliableMsg::PlayerState(st));
+                // Stream every vehicle this game owns (the registry relays only the owner's).
+                for owned in loc.owned.iter().filter(|o| o.active != 0 && o.net_id != 0) {
+                    let ours = self.vehicles.get(&owned.net_id).is_some_and(|v| v.owner_id == self.local_id);
+                    if !ours || owned.pos.iter().chain(&owned.vel).chain(&owned.rot).any(|c| !c.is_finite()) {
+                        continue;
+                    }
+                    let vseq = self.vstate_seq;
+                    self.vstate_seq = self.vstate_seq.wrapping_add(1);
+                    let vs = VehicleState {
+                        net_id: owned.net_id,
+                        owner_id: self.local_id,
+                        seq: vseq,
+                        time_ms: owned.time_ms.max(1),
+                        pos: owned.pos,
+                        vel: owned.vel.map(|c| c.clamp(-499.0, 499.0)),
+                        rot: owned.rot.map(|c| c.clamp(-99.0, 99.0)),
+                        flags: owned.flags & coop_proto::vflag::KNOWN,
+                        steer_i8: owned.steer_i8,
+                        yaw_rate_mrad: owned.yaw_rate_mrad,
+                    };
+                    if let Some(v) = self.vehicles.get_mut(&owned.net_id) {
+                        v.pos = owned.pos;
+                        v.heading = owned.rot[2];
+                    }
+                    self.send_unreliable(&UnreliableMsg::VehicleState(vs));
+                }
+            }
+            // Party wanted level: report once the DLL applied an epoch, on every change.
+            if loc.wanted_epoch != 0 && self.last_wanted_sent != Some((loc.wanted_level, loc.wanted_epoch)) {
+                self.last_wanted_sent = Some((loc.wanted_level, loc.wanted_epoch));
+                self.queue_reliable(&ReliableMsg::WantedReport { level: loc.wanted_level.min(coop_proto::MAX_WANTED), epoch: loc.wanted_epoch });
             }
             // Also detect outfit / waypoint state changes via snapshot in case SPSC queue dropped.
             if loc.outfit.hash != 0 && loc.outfit.hash != self.last_sent_outfit_hash {
@@ -546,6 +1203,65 @@ impl Client {
                     y: loc.waypoint.pos[1],
                     z: loc.waypoint.pos[2],
                 });
+            }
+            // Phase 4: when this client is the shared-cell Population Owner, stream LocalPopSnapshot at 10 Hz.
+            if self.zone.solo == 0
+                && self.zone.is_owner != 0
+                && self.zone.profile != 0
+                && now_ms.saturating_sub(self.last_pop_sent_ms) >= POP_SEND_MS
+                && let Some(pop) = self.ipc.read_pop_local()
+            {
+                self.last_pop_sent_ms = now_ms;
+                let mut vehs = Vec::with_capacity(usize::from(pop.veh_count).min(MAX_POP_VEHS));
+                for v in pop.vehs.iter().take(usize::from(pop.veh_count).min(MAX_POP_VEHS)) {
+                    if v.active == 0 || v.net_id == 0 || v.pos.iter().chain(&v.vel).chain(&v.rot).any(|c| !c.is_finite()) {
+                        continue;
+                    }
+                    vehs.push(PopVehState {
+                        net_id: v.net_id,
+                        kind: PopVehKind::from_u8(v.kind).unwrap_or_default(),
+                        veh_kind: VehicleKind::from_u8(v.veh_kind).unwrap_or_default(),
+                        model_hash: v.model_hash,
+                        pos: v.pos,
+                        vel: v.vel.map(|c| c.clamp(-499.0, 499.0)),
+                        rot: v.rot.map(|c| c.clamp(-99.0, 99.0)),
+                        steer_i8: v.steer_i8,
+                        flags: v.flags & vflag::KNOWN,
+                    });
+                }
+                let mut peds = Vec::with_capacity(usize::from(pop.ped_count).min(MAX_POP_PEDS));
+                for p in pop.peds.iter().take(usize::from(pop.ped_count).min(MAX_POP_PEDS)) {
+                    if p.active == 0 || p.net_id == 0 || p.pos.iter().chain(&p.vel).any(|c| !c.is_finite()) {
+                        continue;
+                    }
+                    peds.push(PopPedState {
+                        net_id: p.net_id,
+                        kind: PopPedKind::from_u8(p.kind).unwrap_or_default(),
+                        model_hash: p.model_hash,
+                        pos: p.pos,
+                        vel: p.vel.map(|c| c.clamp(-499.0, 499.0)),
+                        heading: if p.heading.is_finite() { p.heading } else { 0.0 },
+                        health: p.health,
+                        weapon: p.weapon,
+                        flags: p.flags & pop_pflag::KNOWN,
+                        veh_net_id: p.veh_net_id,
+                        seat: p.seat.clamp(coop_proto::DRIVER_SEAT, coop_proto::MAX_SEAT),
+                    });
+                }
+                if !vehs.is_empty() {
+                    let seq = self.pop_out_seq;
+                    self.pop_out_seq = self.pop_out_seq.wrapping_add(1);
+                    for batch in pop_veh_batches(self.zone.cell_x, self.zone.cell_y, seq, &vehs) {
+                        self.send_unreliable(&batch);
+                    }
+                }
+                if !peds.is_empty() {
+                    let seq = self.pop_out_seq;
+                    self.pop_out_seq = self.pop_out_seq.wrapping_add(1);
+                    for batch in pop_ped_batches(self.zone.cell_x, self.zone.cell_y, seq, &peds) {
+                        self.send_unreliable(&batch);
+                    }
+                }
             }
             return;
         }
@@ -582,8 +1298,52 @@ impl Client {
         }
     }
 
+    fn vehicle_slots(&self, now_ms: u64) -> [VehicleSlot; MAX_VEHICLE_SLOTS] {
+        let mut out = [VehicleSlot::default(); MAX_VEHICLE_SLOTS];
+        // Vehicles others own, nearest the local player first (stable), then our own.
+        let me = self.ipc.read_local().filter(|l| l.valid != 0).map(|l| l.pos);
+        let dist = |v: &SharedVehicle| me.map_or(0.0, |m| coop_proto::interp::distance(m, v.track.newest().map_or(v.pos, |s| s.pos)));
+        let mut order: Vec<&SharedVehicle> = self.vehicles.values().collect();
+        order.sort_by(|a, b| {
+            let mine = |v: &SharedVehicle| v.owner_id == self.local_id;
+            mine(a).cmp(&mine(b)).then(dist(a).total_cmp(&dist(b))).then(a.net_id.cmp(&b.net_id))
+        });
+        for (dst, v) in out.iter_mut().zip(order) {
+            *dst = VehicleSlot {
+                active: 1,
+                kind: v.kind as u8,
+                owner_id: v.owner_id,
+                net_id: v.net_id,
+                model: v.model,
+                tag: v.tag,
+                age_ms: u32::MAX,
+                pos: v.pos,
+                rot: [0.0, 0.0, v.heading],
+                ..VehicleSlot::default()
+            };
+            if v.owner_id != self.local_id
+                && let Some((st, _)) = v.track.sample(now_ms as f64)
+            {
+                dst.age_ms = (now_ms as f64 - v.track.heard_ms()).clamp(0.0, f64::from(u32::MAX - 1)) as u32;
+                dst.pos = st.pos;
+                dst.vel = st.vel;
+                dst.rot = st.rot;
+                dst.flags = st.flags;
+                dst.steer_i8 = st.steer_i8;
+                dst.yaw_rate_mrad = st.yaw_rate_mrad;
+            }
+        }
+        out
+    }
+
     fn write_ipc(&mut self, now_ms: u64) {
-        let mut client_state = ClientState { world: self.world, remotes: [RemotePlayerSlot::default(); MAX_REMOTES] };
+        self.party.vehicle_count = self.vehicles.len().min(255) as u8;
+        let mut client_state = ClientState {
+            world: self.world,
+            remotes: [RemotePlayerSlot::default(); MAX_REMOTES],
+            party: self.party,
+            vehicles: self.vehicle_slots(now_ms),
+        };
         let mut count = 0usize;
         let mut max_delay = 0.0f64;
 
@@ -597,6 +1357,9 @@ impl Client {
                 role: peer.role as u8,
                 waypoint: peer.waypoint,
                 outfit: peer.outfit,
+                revive: peer.revive as u8,
+                revive_pct: peer.revive_pct,
+                reviver: peer.reviver,
                 ..RemotePlayerSlot::default()
             };
             put_str(&mut slot.name, &peer.name);
@@ -614,6 +1377,10 @@ impl Client {
                 slot.aim_at = st.aim_at;
                 slot.model_key = st.model_key;
                 slot.outfit_hash = st.outfit_hash;
+                slot.vehicle_net_id = st.vehicle_net_id;
+                slot.seat = st.seat;
+                slot.deck_offset = st.deck_offset;
+                slot.shots = st.shots;
                 max_delay = max_delay.max(peer.track.delay_ms());
             } else {
                 slot.age_ms = u32::MAX;
@@ -624,6 +1391,61 @@ impl Client {
 
         self.ipc.write_client(&client_state);
 
+        // Prune stale Phase 4 mirrored population entries and write 50 Hz interpolated RemotePopSnapshot.
+        self.pop_peds.retain(|_, tr| now_ms.saturating_sub(tr.heard_ms()) <= POP_STALE_MS);
+        self.pop_vehs.retain(|_, tr| now_ms.saturating_sub(tr.heard_ms()) <= POP_STALE_MS);
+        let mut pop_remote = RemotePopSnapshot {
+            zone: self.zone,
+            activity: self.activity,
+            peds: [PopPedSlot::default(); MAX_POP_PEDS],
+            vehs: [PopVehSlot::default(); MAX_POP_VEHS],
+        };
+        let mut ped_cnt = 0usize;
+        for (dst, tr) in pop_remote.peds.iter_mut().zip(self.pop_peds.values()) {
+            let p = tr.sample(now_ms);
+            let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
+            *dst = PopPedSlot {
+                active: 1,
+                kind: p.kind as u8,
+                seat: p.seat,
+                _pad0: 0,
+                net_id: p.net_id,
+                veh_net_id: p.veh_net_id,
+                flags: p.flags,
+                health: p.health,
+                weapon: p.weapon,
+                model_hash: p.model_hash,
+                pos: p.pos,
+                vel: p.vel,
+                heading: p.heading,
+                age_ms,
+            };
+            ped_cnt += 1;
+        }
+        let mut veh_cnt = 0usize;
+        for (dst, tr) in pop_remote.vehs.iter_mut().zip(self.pop_vehs.values()) {
+            let v = tr.sample(now_ms);
+            let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
+            *dst = PopVehSlot {
+                active: 1,
+                kind: v.kind as u8,
+                veh_kind: v.veh_kind as u8,
+                steer_i8: v.steer_i8,
+                net_id: v.net_id,
+                flags: v.flags,
+                model_hash: v.model_hash,
+                pos: v.pos,
+                vel: v.vel,
+                rot: v.rot,
+                age_ms,
+                _pad0: 0,
+            };
+            veh_cnt += 1;
+        }
+        pop_remote.zone.ped_count = ped_cnt as u8;
+        pop_remote.zone.veh_count = veh_cnt as u8;
+        self.ipc.write_pop_remote(&pop_remote);
+
         self.heartbeat = self.heartbeat.wrapping_add(1);
         let hdr = self.ipc.header_raw();
         hdr.server_connected.store(u8::from(self.connected), Ordering::Release);
@@ -633,6 +1455,26 @@ impl Client {
         hdr.rtt_ms.store(self.rtt_ms.round().clamp(0.0, f64::from(u16::MAX)) as u16, Ordering::Relaxed);
         hdr.interp_delay_ms.store(max_delay.round().clamp(0.0, f64::from(u16::MAX)) as u16, Ordering::Relaxed);
         hdr.server_tick.store(self.world.server_tick, Ordering::Relaxed);
+        hdr.vehicle_count.store(self.party.vehicle_count, Ordering::Relaxed);
+        hdr.local_revive.store(self.party.local_revive, Ordering::Relaxed);
+        // The local player's revive progress, or that of the teammate they kneel beside.
+        let reviving = self.peers.values().find(|p| p.revive == ReviveKind::Reviving && p.reviver == self.local_id).map(|p| p.revive_pct);
+        hdr.revive_pct.store(reviving.unwrap_or(self.party.local_revive_pct), Ordering::Relaxed);
+        hdr.party_wanted.store(self.party.party_wanted, Ordering::Relaxed);
+        hdr.pop_profile.store(self.zone.profile, Ordering::Relaxed);
+        let zone_role = if self.zone.solo != 0 {
+            0
+        } else if self.zone.is_owner != 0 {
+            1
+        } else {
+            2
+        };
+        hdr.zone_role.store(zone_role, Ordering::Relaxed);
+        hdr.activity_state.store(self.activity.state, Ordering::Relaxed);
+        hdr.activity_kind.store(self.activity.kind, Ordering::Relaxed);
+        hdr.activity_progress_pct.store(self.activity.progress_pct, Ordering::Relaxed);
+        hdr.activity_timer_sec.store(self.activity.timer_sec, Ordering::Relaxed);
+        hdr.activity_score.store(self.activity.score, Ordering::Relaxed);
         hdr.client_heartbeat.store(self.heartbeat, Ordering::Release);
     }
 
@@ -655,5 +1497,207 @@ impl Client {
         let hdr = self.ipc.header_raw();
         hdr.server_connected.store(0, Ordering::Release);
         hdr.remote_count.store(0, Ordering::Release);
+        hdr.vehicle_count.store(0, Ordering::Relaxed);
+        hdr.party_wanted.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_veh(x: f32, vx: f32, yaw: f32, steer: i8) -> PopVehState {
+        PopVehState {
+            net_id: 42,
+            kind: PopVehKind::Ambient,
+            veh_kind: VehicleKind::Ground,
+            model_hash: 0x3d45_e1e6_9ec0_9232,
+            pos: [x, 10.0, 5.0],
+            vel: [vx, 0.0, 0.0],
+            rot: [0.0, 0.0, yaw],
+            steer_i8: steer,
+            flags: vflag::ENGINE_ON | vflag::ON_WHEELS,
+        }
+    }
+
+    fn mk_ped(x: f32, vx: f32, heading: f32) -> PopPedState {
+        PopPedState {
+            net_id: 77,
+            kind: PopPedKind::Ambient,
+            model_hash: 0xfbf1_dae4_1545_b75d,
+            pos: [x, 4.0, 1.0],
+            vel: [vx, 0.0, 0.0],
+            heading,
+            health: 200,
+            weapon: 0,
+            flags: 0,
+            veh_net_id: 0,
+            seat: 0,
+        }
+    }
+
+    #[test]
+    fn pop_veh_interp_advances_monotonically_at_50_hz_across_10_hz_batches_and_wraps_angles() {
+        let d = POP_INTERP_DELAY_MS as u64;
+        let mut tr = PopVehInterp::new(mk_veh(0.0, 12.0, 6.20, -40), 1_000);
+        // Feed 10 Hz batches at t = 1100, 1200, 1300, 1400 ms while sampling at 50 Hz (every 20 ms).
+        let mut prev_x = tr.sample(1_000 + d).pos[0];
+        let mut batch_t = 1_100u64;
+        let mut batch_idx = 1u32;
+
+        tr.push(mk_veh(1.2, 12.0, 0.08, 40), 1_100);
+
+        for now in (1_020 + d..=1_480).step_by(20) {
+            while batch_t <= now && batch_idx < 5 {
+                if batch_t > 1_100 {
+                    let bx = batch_idx as f32 * 1.2;
+                    let byaw = (0.08 + batch_idx as f32 * 0.05).rem_euclid(std::f32::consts::TAU);
+                    tr.push(mk_veh(bx, 12.0, byaw, 60), batch_t);
+                }
+                batch_idx += 1;
+                batch_t += 100;
+            }
+            let s = tr.sample(now);
+            let step_dx = s.pos[0] - prev_x;
+            assert!(
+                step_dx > 0.05 && step_dx < 0.45,
+                "expected smooth ~0.24 m 50 Hz step at t={now}, got dx={step_dx:.4} (x={:.3})",
+                s.pos[0]
+            );
+            if now <= 1_100 + d {
+                // Shortest-arc wrap from 6.20 rad -> 0.08 rad crosses 0/2pi cleanly, never sweeping through pi.
+                assert!(
+                    !(0.25..6.05).contains(&s.rot[2]),
+                    "yaw should wrap across 0/2pi short way, got {:.3} at t={now}",
+                    s.rot[2]
+                );
+            }
+            prev_x = s.pos[0];
+        }
+    }
+
+    #[test]
+    fn pop_interp_dead_reckons_up_to_240_ms_with_zero_jump_recovery_and_snaps_over_25_m() {
+        let d = POP_INTERP_DELAY_MS as u64;
+        let mut ped = PopPedInterp::new(mk_ped(0.0, 2.0, 1.5), 1_000);
+        ped.push(mk_ped(0.2, 2.0, 1.5), 1_100);
+
+        // At render_ms = 1_100, reaches 0.2 m; simulate dropped 1_200 packet -> dead-reckon.
+        let at_edge = ped.sample(1_100 + d).pos[0];
+        assert!((at_edge - 0.2).abs() < 1e-4);
+
+        let coast_100 = ped.sample(1_200 + d);
+        assert!(coast_100.pos[0] > 0.35 && coast_100.pos[0] < 0.41, "100 ms damped coast: {:?}", coast_100.pos);
+
+        // Beyond 240 ms coast cap, position clamps without drifting indefinitely.
+        let coast_240 = ped.sample(1_340 + d);
+        let coast_500 = ped.sample(1_600 + d);
+        assert!((coast_240.pos[0] - coast_500.pos[0]).abs() < 1e-5, "clamped at 240 ms coast ceiling");
+        assert_eq!(coast_500.vel, [0.0, 0.0, 0.0]);
+
+        // Late packet arrives while coasting at t = 1_315: anchor preserves C0 continuity (zero backward snap).
+        let mut ped2 = PopPedInterp::new(mk_ped(0.0, 2.0, 1.5), 1_000);
+        ped2.push(mk_ped(0.2, 2.0, 1.5), 1_100);
+        let before_arrival = ped2.sample(1_300).pos[0];
+        ped2.push(mk_ped(0.6, 2.0, 1.5), 1_300);
+        let after_arrival = ped2.sample(1_300).pos[0];
+        assert!(
+            (after_arrival - before_arrival).abs() < 1e-4,
+            "late arrival must bridge smoothly from coasted anchor: before={before_arrival}, after={after_arrival}"
+        );
+        assert!(ped2.sample(1_340).pos[0] > after_arrival);
+
+        // Large teleport / recycle jump (> 25 m) snaps immediately without map-crossing interpolation.
+        ped2.push(mk_ped(80.0, 0.0, 0.5), 1_360);
+        let snapped = ped2.sample(1_360);
+        assert!((snapped.pos[0] - 80.0).abs() < 1e-4, "must snap > 25 m jump immediately: {:?}", snapped.pos);
+    }
+
+    #[test]
+    fn pop_veh_interp_is_cubic_hermite_at_150_ms_and_never_starves_under_jitter() {
+        assert_eq!(POP_INTERP_DELAY_MS, 150.0);
+        // A car on a 20 m radius curve at 10 m/s, 10 Hz batches arriving with +/-25 ms jitter.
+        let (r, speed) = (20.0f32, 10.0f32);
+        let on_curve = |k: u32| {
+            let th = k as f32 * 0.05;
+            PopVehState {
+                pos: [r * th.cos(), r * th.sin(), 5.0],
+                vel: [-speed * th.sin(), speed * th.cos(), 0.0],
+                rot: [0.0, 0.0, th],
+                ..mk_veh(0.0, 0.0, 0.0, 0)
+            }
+        };
+        // 1. Batches arriving with +/-25 ms jitter: the playback point always lies inside
+        // the buffer (never dead-reckoning).
+        let jittered = |k: u32| 1_000 + u64::from(k) * 100 + if k % 2 == 1 { 25 } else { 0 } - if k % 4 == 2 { 25 } else { 0 };
+        let mut tr = PopVehInterp::new(on_curve(0), jittered(0));
+        let mut k = 1u32;
+        for now in (1_000u64..=2_000).step_by(2) {
+            while k <= 12 && jittered(k) <= now {
+                tr.push(on_curve(k), jittered(k));
+                k += 1;
+            }
+            if now >= 1_000 + 2 * POP_INTERP_DELAY_MS as u64 {
+                let newest_t = tr.samples[tr.len - 1].1;
+                assert!(now as f64 - POP_INTERP_DELAY_MS <= newest_t + 1e-9, "starved at {now}");
+            }
+        }
+        // 2. Steady 10 Hz: C1 kinematics along the arc.
+        let mut tr = PopVehInterp::new(on_curve(0), 1_000);
+        let mut k = 1u32;
+        let mut samples = Vec::new();
+        for now in (1_000u64..=2_000).step_by(2) {
+            while k <= 12 && 1_000 + u64::from(k) * 100 <= now {
+                tr.push(on_curve(k), 1_000 + u64::from(k) * 100);
+                k += 1;
+            }
+            if now >= 1_000 + 2 * POP_INTERP_DELAY_MS as u64 {
+                samples.push((now, tr.sample(now)));
+            }
+        }
+        // The finite-difference velocity never jumps (a straight chord would jump by
+        // ~speed * 0.05 rad = 0.5 m/s at every batch on this curve).
+        let fd: Vec<[f32; 2]> = samples
+            .windows(2)
+            .map(|w| {
+                let dt = (w[1].0 - w[0].0) as f32 / 1000.0;
+                [(w[1].1.pos[0] - w[0].1.pos[0]) / dt, (w[1].1.pos[1] - w[0].1.pos[1]) / dt]
+            })
+            .collect();
+        let max_jump = fd.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).fold(0.0f32, f32::max);
+        assert!(max_jump < 0.25, "velocity must stay continuous across batches, max jump {max_jump:.3} m/s");
+        // The path follows the arc, not the chords, and the speed stays near 10 m/s.
+        for (_, st) in &samples {
+            let radius = st.pos[0].hypot(st.pos[1]);
+            assert!((radius - r).abs() < 0.05, "off the curve: radius {radius:.4}");
+            let v = st.vel[0].hypot(st.vel[1]);
+            assert!((v - speed).abs() < 1.0, "speed {v:.3}");
+        }
+        // A (nearly) parked car stays a straight chord (no spline wobble from jitter).
+        let parked_a = PopVehState { vel: [0.05, 0.0, 0.0], ..mk_veh(0.0, 0.0, 0.0, 0) };
+        let parked_b = PopVehState { pos: [0.01, 10.0, 5.0], vel: [0.0; 3], ..parked_a };
+        let (p, _) = pop_veh_segment(&parked_a, &parked_b, 100.0, 0.5);
+        assert!((p[0] - 0.005).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pop_interp_blends_noisy_10hz_velocities_and_clamps_horizon_smoothly() {
+        let mut tr = PopVehInterp::new(mk_veh(0.0, 10.0, 0.0, 0), 1_000);
+        // Noisy velocity spike (20.0 m/s) blends as 0.65 * 20.0 + 0.35 * 10.0 = 16.5 m/s.
+        tr.push(mk_veh(1.0, 20.0, 0.0, 0), 1_100);
+        let d = POP_INTERP_DELAY_MS as u64;
+        let s_at_1100 = tr.sample(1_100 + d);
+        assert!(
+            (s_at_1100.vel[0] - 16.5).abs() < 1e-4,
+            "expected 0.65*new + 0.35*prev = 16.5 m/s, got {}",
+            s_at_1100.vel[0]
+        );
+
+        // Smooth C1 coasting decays velocity continuously to 0 at +240 ms without overshooting next packet.
+        let near_end = tr.sample(1_335 + d); // +235 ms coast
+        let at_end = tr.sample(1_340 + d); // +240 ms coast
+        assert!(near_end.vel[0] > 0.0 && near_end.vel[0] < 1.0, "smooth velocity taper near horizon: {}", near_end.vel[0]);
+        assert_eq!(at_end.vel[0], 0.0);
+        assert!((at_end.pos[0] - near_end.pos[0]).abs() < 0.01, "C1 tangent landing at horizon ceiling");
     }
 }

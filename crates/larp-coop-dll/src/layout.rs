@@ -215,6 +215,23 @@ pub const METAPED_LAYERS: usize = 0x154;
 pub const METAPED_ITEMS_COUNT: usize = 0x160;
 pub const METAPED_ITEMS_CHUNKS: usize = 0x168;
 pub const METAPED_LAYER_TYPES: usize = 0x300;
+/// Read-only ECS Component `0x0C` (Vehicle Control) globals & property keys (build 1.0.2.1).
+pub const ECS_ROW_WIDTH: usize = 0xabb_dfe4;
+pub const ECS_IDX_TABLE: usize = 0xabb_dff0;
+pub const ECS_COMP_META: usize = 0xabb_e000;
+pub const ECS_VEH_ARCHETYPE_MASK: u32 = 0x003e_0000;
+pub const ECS_VEH_ARCHETYPE: u32 = 0x0004_0000;
+pub const ECS_SLOT_MASK: u32 = 0x0001_ffff;
+pub const ECS_COMP_VEH_CONTROL: usize = 0x0c;
+pub const VEH_PROP_STEERING: u32 = 0x74d5_e091;
+pub const VEH_PROP_BRAKE: u32 = 0x0e83_633c;
+/// Read-only streaming range allocator globals for fragmentation probing (build 1.0.2.1).
+pub const ALLOC_COUNT: usize = 0x908_f01c;
+pub const ALLOC_NODES: usize = 0x908_f020;
+pub const ALLOC_BOUNDARY: usize = 0x908_f02e;
+pub const ALLOC_HEAD: usize = 0x908_f030;
+pub const ALLOC_SENTINEL: usize = 0x908_f032;
+pub const ALLOC_NODE_STRIDE: usize = 20;
 
 /// The sites asking for a vehicle needs (plus the vehicle pool and ENTITY_ID).
 pub const VEHICLES: &[Site] = &[Site::VehicleRequest, Site::Destroy, Site::LockEnter, Site::LockLeave];

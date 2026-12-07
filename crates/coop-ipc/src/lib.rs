@@ -1,30 +1,47 @@
-//! `coop-ipc` v20 — Shared-memory IPC between `larp_coop.dll` and `coop-client`.
+//! `coop-ipc` v22 — Shared-memory IPC between `larp_coop.dll` and `coop-client`.
 //!
 //! Layout (`IpcFile`, cache-line aligned, zero heap allocations):
-//! 1. [`Header`] (64 B): atomic heartbeats, PIDs, `feature_flags`, RTT,
+//! 1. [`Header`] (128 B): atomic heartbeats, PIDs, `feature_flags`, RTT,
 //!    `server_connected`, `local_player_id`, `assigned_role`, `ped_pool_pct`,
-//!    `veh_pool_pct`, `veh_guard_armed`, `attach_state`.
+//!    `veh_pool_pct`, `veh_guard_armed`, `attach_state`, Phase 2/3 telemetry
+//!    (`vehicle_count`, `local_revive`, `revive_pct`, `party_wanted`), and
+//!    Phase 4 telemetry (`alloc_frag_pct`, `alloc_list_ok`, `pop_profile`,
+//!    `zone_role`, `world_pop_peds_live`, `world_pop_vehs_live`,
+//!    `pop_pool_hits`, activity HUD counters, and launcher activity command
+//!    mailbox).
 //! 2. `Region<LocalSnapshot>`: seqlock-protected continuous local player state
-//!    written by the DLL and read by `coop-client`.
-//! 3. `Region<ClientState>`: seqlock-protected authoritative world + up to 4
-//!    interpolated remote player slots written by `coop-client` and read by DLL.
-//! 4. Two lock-free SPSC ring-buffer event queues (`game_to_client` and
+//!    written by the DLL and read by `coop-client`, including the local seat
+//!    and up to [`MAX_OWNED`] vehicles this game owns (streamed at 30 Hz).
+//! 3. `Region<ClientState>`: seqlock-protected authoritative world, party
+//!    (revive & wanted), up to 4 interpolated remote player slots and up to
+//!    [`MAX_VEHICLE_SLOTS`] jitter-buffered shared vehicles written by
+//!    `coop-client` and read by the DLL.
+//! 4. `Region<LocalPopSnapshot>` & `Region<RemotePopSnapshot>`: seqlock-protected
+//!    Phase 4 open-world population buffers (`MAX_POP_PEDS = 36`,
+//!    `MAX_POP_VEHS = 20`), [`ZoneControlState`], and [`ActivityState`].
+//! 5. Two lock-free SPSC ring-buffer event queues (`game_to_client` and
 //!    `client_to_game`, 64 × 80 B slots each) with `Acquire`/`Release` atomic
-//!    `head`/`tail` indices for discrete reliable events (`PlayerJoined`,
-//!    `PlayerLeft`, `OutfitSync`, `Waypoint`, `ClockWeather`, `FeatureFlags`,
-//!    plus reserved Phase 2 vehicle ownership events).
+//!    `head`/`tail` indices for discrete reliable events.
 
 use std::io;
 use std::mem::{align_of, offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
-/// Shared-memory magic bytes (`v2.0`).
-pub const MAGIC: [u8; 8] = *b"LARPC20\0";
+/// Shared-memory magic bytes (`v2.2`).
+pub const MAGIC: [u8; 8] = *b"LARPC22\0";
 /// Shared-memory layout version.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 22;
 /// Maximum remote players stored in `ClientState`.
 pub const MAX_REMOTES: usize = 4;
+/// Maximum shared vehicles mirrored to the DLL in `ClientState`.
+pub const MAX_VEHICLE_SLOTS: usize = 8;
+/// Maximum vehicles the local game publishes as their network owner.
+pub const MAX_OWNED: usize = 4;
+/// Maximum Phase 4 mirrored world pedestrians carried in IPC seqlock buffers.
+pub const MAX_POP_PEDS: usize = 36;
+/// Maximum Phase 4 mirrored world vehicles carried in IPC seqlock buffers.
+pub const MAX_POP_VEHS: usize = 20;
 /// Maximum MetaPed clothing items carried in `OutfitSnapshot`.
 pub const MAX_OUTFIT_ITEMS: usize = 64;
 /// Capacity of each SPSC event ring buffer (must be a power of 2).
@@ -32,15 +49,18 @@ pub const QUEUE_CAP: usize = 64;
 const QUEUE_MASK: u32 = (QUEUE_CAP as u32) - 1;
 /// Sentinel value when a pool's occupancy could not be read.
 pub const POOL_PCT_UNKNOWN: u8 = 255;
+/// Dead-man timeout (ms) after which local player input mute auto-releases if
+/// the muting controller stops refreshing its heartbeat.
+pub const CONTROL_MUTE_TIMEOUT_MS: u64 = 1_000;
 
 pub const ENV_PATH: &str = "LARP_COOP_IPC";
 pub const FILE_NAME: &str = "larp-coop-v2.ipc";
 
 /// Feature-flag bitmask controlling every DLL subsystem independently.
 ///
-/// Phase 1 default turns on ONLY players, outfits, blips, waypoints, clock/weather,
-/// role alignment, and companion dedup. Vehicles, combat, traffic, and climb
-/// stay OFF until their respective phases pass real-world stability gates.
+/// [`feature::PHASE1_DEFAULT`] is the players-only baseline. `2.0.0-alpha.3`
+/// defaults to [`feature::DEFAULT`]: Phase 1–3 plus Phase 4 open-world cell
+/// population, police AI sync, and mission wingman support.
 pub mod feature {
     pub const PLAYERS: u32 = 1 << 0;
     pub const OUTFITS: u32 = 1 << 1;
@@ -49,17 +69,33 @@ pub mod feature {
     pub const CLOCK_WEATHER: u32 = 1 << 4;
     pub const ROLE_SWITCH: u32 = 1 << 5;
     pub const DEDUP_SECONDARY: u32 = 1 << 6;
-    /// Phase 2 (OFF in Phase 1).
+    /// Phase 2: shared vehicles with network ownership.
     pub const VEHICLES: u32 = 1 << 7;
-    /// Phase 3 (OFF in Phase 1).
+    /// Phase 3: impacts, weapons/aim/gunfire visuals, ragdoll hold.
     pub const COMBAT: u32 = 1 << 8;
-    /// Phase 4 (OFF in Phase 1).
+    /// Legacy alias reserved for world traffic (superseded by `OPEN_WORLD`).
     pub const WORLD_TRAFFIC: u32 = 1 << 9;
-    /// Phase 3 optional (OFF in Phase 1).
+    /// Optional (OFF).
     pub const CLIMB_ASSIST: u32 = 1 << 10;
+    /// Phase 3: server-authoritative revive & clean respawn.
+    pub const REVIVE: u32 = 1 << 11;
+    /// Phase 3: unified server-authoritative party wanted level.
+    pub const SHARED_WANTED: u32 = 1 << 12;
+    /// Phase 4: OneSync open-world cell population sync & entity object pooling.
+    pub const OPEN_WORLD: u32 = 1 << 13;
+    /// Phase 4: cell-owner police dispatch & mirrored pursuit units.
+    pub const POLICE_AI: u32 = 1 << 14;
+    /// Phase 4: host-driven story mission hostile mirroring & safe locks.
+    pub const MISSION_WINGMAN: u32 = 1 << 15;
 
     pub const PHASE1_DEFAULT: u32 =
         PLAYERS | OUTFITS | BLIPS | WAYPOINTS | CLOCK_WEATHER | ROLE_SWITCH | DEDUP_SECONDARY;
+    /// Phase 2 + 3 additions.
+    pub const PHASE23: u32 = VEHICLES | COMBAT | REVIVE | SHARED_WANTED;
+    /// Phase 4 open-world, police AI, and mission wingman additions (`2.0.0-alpha.3`).
+    pub const PHASE4: u32 = OPEN_WORLD | POLICE_AI | MISSION_WINGMAN;
+    /// The `2.0.0-alpha.3` default (when population profile != Off).
+    pub const DEFAULT: u32 = PHASE1_DEFAULT | PHASE23 | PHASE4;
 }
 
 /// DLL attachment lifecycle state.
@@ -104,10 +140,42 @@ pub enum EventKind {
     Waypoint = 4,
     ClockWeather = 5,
     FeatureFlags = 6,
-    /// Reserved for Phase 2 vehicles.
-    VehicleSpawn = 16,
-    VehicleOwnerTransfer = 17,
-    VehicleDespawn = 18,
+    /// Game -> client: register a driven vehicle (`u32_a` tag, `u64_a` model,
+    /// `role` kind, `f32_a` position, `f32_b[0]` heading).
+    VehicleRegister = 16,
+    /// Client -> game: a shared vehicle exists (`u32_a` net id, `u32_b` tag,
+    /// `player_id` owner, `u64_a` model, `role` kind, `f32_a` position, `f32_b[0]` heading).
+    VehicleSpawned = 17,
+    /// Game -> client: take ownership (`u32_a` net id, `flags` seat as `i8`).
+    VehicleRequestControl = 18,
+    /// Client -> game: ownership moved (`u32_a` net id, `player_id` new owner).
+    VehicleOwnerChanged = 19,
+    /// Both ways: the vehicle is gone (`u32_a` net id).
+    VehicleDespawn = 20,
+    /// Both ways: a hit (`player_id` target, `role` attacker, `flags` kind,
+    /// `u32_a` damage, `u32_b` weapon, `_pad0` bone as `i32`, `f32_a` where).
+    Impact = 24,
+    /// Client -> game: revive state (`player_id`, `flags` state, `role` reviver, `u32_a` percent).
+    ReviveState = 25,
+    /// Client -> game: party wanted level (`flags` level, `u32_a` epoch).
+    WantedLevel = 26,
+    /// Both ways: an explosion to show with zero damage (`player_id` who,
+    /// `_pad0` type as `i32`, `f32_a` where).
+    Explosion = 27,
+    /// Phase 4 client -> game: OneSync cell assignment (`player_id` owner_id,
+    /// `role` profile, `flags` solo, `u32_a` packed `(cell_x, cell_y)`).
+    ZoneAssignment = 28,
+    /// Phase 4 client -> game: despawn mirrored world entity (`flags` is_vehicle, `u32_a` net_id).
+    PopDespawn = 29,
+    /// Phase 4 both ways: hit on a mirrored world entity (`flags` is_vehicle,
+    /// `u32_a` `(net_id as u32) | ((damage as u32) << 16)`, `u32_b` weapon,
+    /// `_pad0` bone as `i32`, `f32_a` at).
+    PopEntityImpact = 30,
+    /// Phase 4 game -> client: co-op activity command (`flags` action, `role` kind, `u32_a` param).
+    ActivityCmd = 31,
+    /// Phase 4 client -> game: co-op activity status (`flags` state, `role` kind,
+    /// `player_id` progress_pct, `u32_a` timer_sec, `u32_b` score, `f32_a` target_pos).
+    ActivityStatus = 32,
 }
 
 impl EventKind {
@@ -119,9 +187,20 @@ impl EventKind {
             4 => EventKind::Waypoint,
             5 => EventKind::ClockWeather,
             6 => EventKind::FeatureFlags,
-            16 => EventKind::VehicleSpawn,
-            17 => EventKind::VehicleOwnerTransfer,
-            18 => EventKind::VehicleDespawn,
+            16 => EventKind::VehicleRegister,
+            17 => EventKind::VehicleSpawned,
+            18 => EventKind::VehicleRequestControl,
+            19 => EventKind::VehicleOwnerChanged,
+            20 => EventKind::VehicleDespawn,
+            24 => EventKind::Impact,
+            25 => EventKind::ReviveState,
+            26 => EventKind::WantedLevel,
+            27 => EventKind::Explosion,
+            28 => EventKind::ZoneAssignment,
+            29 => EventKind::PopDespawn,
+            30 => EventKind::PopEntityImpact,
+            31 => EventKind::ActivityCmd,
+            32 => EventKind::ActivityStatus,
             _ => EventKind::None,
         }
     }
@@ -201,6 +280,168 @@ impl IpcEvent {
     pub fn feature_flags(mask: u32) -> IpcEvent {
         IpcEvent { kind: EventKind::FeatureFlags as u8, u32_a: mask, ..IpcEvent::default() }
     }
+
+    pub fn vehicle_register(tag: u32, model: u64, kind: u8, pos: [f32; 3], heading: f32) -> IpcEvent {
+        IpcEvent {
+            kind: EventKind::VehicleRegister as u8,
+            role: kind,
+            u32_a: tag,
+            u64_a: model,
+            f32_a: pos,
+            f32_b: [heading, 0.0, 0.0],
+            ..IpcEvent::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vehicle_spawned(net_id: u32, owner_id: u8, tag: u32, model: u64, kind: u8, pos: [f32; 3], heading: f32) -> IpcEvent {
+        IpcEvent {
+            kind: EventKind::VehicleSpawned as u8,
+            player_id: owner_id,
+            role: kind,
+            u32_a: net_id,
+            u32_b: tag,
+            u64_a: model,
+            f32_a: pos,
+            f32_b: [heading, 0.0, 0.0],
+            ..IpcEvent::default()
+        }
+    }
+
+    pub fn vehicle_request_control(net_id: u32, seat: i8) -> IpcEvent {
+        IpcEvent { kind: EventKind::VehicleRequestControl as u8, flags: seat as u8, u32_a: net_id, ..IpcEvent::default() }
+    }
+
+    pub fn vehicle_owner_changed(net_id: u32, new_owner_id: u8) -> IpcEvent {
+        IpcEvent { kind: EventKind::VehicleOwnerChanged as u8, player_id: new_owner_id, u32_a: net_id, ..IpcEvent::default() }
+    }
+
+    pub fn vehicle_despawn(net_id: u32) -> IpcEvent {
+        IpcEvent { kind: EventKind::VehicleDespawn as u8, u32_a: net_id, ..IpcEvent::default() }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn impact(target_id: u8, attacker_id: u8, kind: u8, damage: u16, weapon: u32, bone: i32, at: [f32; 3]) -> IpcEvent {
+        IpcEvent {
+            kind: EventKind::Impact as u8,
+            player_id: target_id,
+            role: attacker_id,
+            flags: kind,
+            u32_a: u32::from(damage),
+            u32_b: weapon,
+            _pad0: bone as u32,
+            f32_a: at,
+            ..IpcEvent::default()
+        }
+    }
+
+    pub fn revive_state(player_id: u8, state: u8, reviver_id: u8, progress_pct: u8) -> IpcEvent {
+        IpcEvent {
+            kind: EventKind::ReviveState as u8,
+            player_id,
+            role: reviver_id,
+            flags: state,
+            u32_a: u32::from(progress_pct),
+            ..IpcEvent::default()
+        }
+    }
+
+    pub fn wanted_level(level: u8, epoch: u16) -> IpcEvent {
+        IpcEvent { kind: EventKind::WantedLevel as u8, flags: level, u32_a: u32::from(epoch), ..IpcEvent::default() }
+    }
+
+    pub fn explosion(player_id: u8, exp_type: i32, at: [f32; 3]) -> IpcEvent {
+        IpcEvent { kind: EventKind::Explosion as u8, player_id, _pad0: exp_type as u32, f32_a: at, ..IpcEvent::default() }
+    }
+
+    pub fn zone_assignment(cell_x: i16, cell_y: i16, owner_id: u8, profile: u8, solo: bool) -> IpcEvent {
+        let packed = u32::from(cell_x as u16) | (u32::from(cell_y as u16) << 16);
+        IpcEvent {
+            kind: EventKind::ZoneAssignment as u8,
+            player_id: owner_id,
+            role: profile,
+            flags: u8::from(solo),
+            u32_a: packed,
+            ..IpcEvent::default()
+        }
+    }
+
+    pub fn zone_cell(&self) -> (i16, i16) {
+        ((self.u32_a & 0xffff) as u16 as i16, ((self.u32_a >> 16) & 0xffff) as u16 as i16)
+    }
+
+    pub fn pop_despawn(is_vehicle: bool, net_id: u16) -> IpcEvent {
+        IpcEvent {
+            kind: EventKind::PopDespawn as u8,
+            flags: u8::from(is_vehicle),
+            u32_a: u32::from(net_id),
+            ..IpcEvent::default()
+        }
+    }
+
+    pub fn pop_entity_impact(is_vehicle: bool, net_id: u16, damage: u16, weapon: u32, bone: i32, at: [f32; 3]) -> IpcEvent {
+        IpcEvent {
+            kind: EventKind::PopEntityImpact as u8,
+            flags: u8::from(is_vehicle),
+            u32_a: u32::from(net_id) | (u32::from(damage) << 16),
+            u32_b: weapon,
+            _pad0: bone as u32,
+            f32_a: at,
+            ..IpcEvent::default()
+        }
+    }
+
+    pub fn pop_impact_net_id_and_damage(&self) -> (u16, u16) {
+        ((self.u32_a & 0xffff) as u16, ((self.u32_a >> 16) & 0xffff) as u16)
+    }
+
+    pub fn activity_cmd(action: u8, kind: u8, param: u16) -> IpcEvent {
+        IpcEvent {
+            kind: EventKind::ActivityCmd as u8,
+            role: kind,
+            flags: action,
+            u32_a: u32::from(param),
+            ..IpcEvent::default()
+        }
+    }
+
+    pub fn activity_status(
+        state: u8,
+        kind: u8,
+        progress_pct: u8,
+        timer_sec: u16,
+        score: u32,
+        target_pos: [f32; 3],
+        label: &str,
+    ) -> IpcEvent {
+        let mut ev = IpcEvent {
+            kind: EventKind::ActivityStatus as u8,
+            player_id: progress_pct,
+            role: kind,
+            flags: state,
+            u32_a: u32::from(timer_sec),
+            u32_b: score,
+            f32_a: target_pos,
+            ..IpcEvent::default()
+        };
+        put_str(&mut ev.name, label);
+        ev
+    }
+
+    /// The type of an [`EventKind::Explosion`] event.
+    pub fn exp_type(&self) -> i32 {
+        self._pad0 as i32
+    }
+
+    /// The seat of a [`EventKind::VehicleRequestControl`] event.
+    pub fn seat(&self) -> i8 {
+        self.flags as i8
+    }
+
+    /// The bone of an [`EventKind::Impact`] event.
+    pub fn bone(&self) -> i32 {
+        self._pad0 as i32
+    }
 }
 
 /// Lock-free Single-Producer Single-Consumer ring buffer of [`IpcEvent`].
@@ -270,7 +511,7 @@ impl SpscQueue {
     }
 }
 
-/// Shared-memory 64-byte atomic header.
+/// Shared-memory 128-byte atomic header (cache-line aligned).
 #[repr(C, align(64))]
 pub struct Header {
     pub magic: [u8; 8],
@@ -292,7 +533,49 @@ pub struct Header {
     pub veh_pool_pct: AtomicU8,
     pub veh_guard_armed: AtomicU8,
     pub attach_state: AtomicU8,
-    pub _pad: [u8; 4],
+    /// Shared vehicles known to `coop-client`.
+    pub vehicle_count: AtomicU8,
+    /// The local player's revive state (0 alive, 1 downed, 2 reviving, 3 dead).
+    pub local_revive: AtomicU8,
+    /// Revive progress (0..=100) of the local player, or of the teammate the local player revives.
+    pub revive_pct: AtomicU8,
+    /// The authoritative party wanted level (0..=6).
+    pub party_wanted: AtomicU8,
+    // ---- Second cache line (bytes 64..128): Phase 4 telemetry & activity mailbox ----
+    /// Streaming range allocator fragmentation (`0..=100`, `255` = unknown).
+    pub alloc_frag_pct: AtomicU8,
+    /// `1` when streaming allocator free-list walk succeeded cleanly, `0` if degraded.
+    pub alloc_list_ok: AtomicU8,
+    /// Active Phase 4 population profile (`0=Off, 1=Light, 2=Medium, 3=Heavy`).
+    pub pop_profile: AtomicU8,
+    /// Local OneSync cell role (`0=Solo, 1=Owner, 2=Mirror`).
+    pub zone_role: AtomicU8,
+    /// Live Phase 4 mirrored (or published) world peds count.
+    pub world_pop_peds_live: AtomicU8,
+    /// Live Phase 4 mirrored (or published) world vehicles count.
+    pub world_pop_vehs_live: AtomicU8,
+    /// Cumulative Phase 4 entity recycle-bin reuse hits.
+    pub pop_pool_hits: AtomicU16,
+    /// Current server-authoritative co-op activity phase code (`0=Idle .. 6=Cooldown`).
+    pub activity_state: AtomicU8,
+    /// Current co-op activity kind (`0=None, 1=WantedEscape, 2=CheckpointRun, 3=Holdout`).
+    pub activity_kind: AtomicU8,
+    /// Activity progress percentage (`0..=100`).
+    pub activity_progress_pct: AtomicU8,
+    pub _hdr_pad0: u8,
+    /// Activity timer (seconds).
+    pub activity_timer_sec: AtomicU16,
+    pub _hdr_pad1: u16,
+    /// Activity score.
+    pub activity_score: AtomicU32,
+    /// Monotonic sequence bumped by `coop-launcher` when submitting an activity command.
+    pub activity_cmd_seq: AtomicU32,
+    /// Packed launcher activity command: `action | (kind << 8) | (param << 16)`.
+    pub activity_cmd_packed: AtomicU32,
+    /// Test Bot camera orbit from the gamepad's right stick, written by
+    /// `coop-launcher`: `yaw_mrad as u16 | (pitch_mrad as u16) << 16` (two `i16`).
+    pub bot_cam_orbit: AtomicU32,
+    pub _hdr_reserved: [u8; 32],
 }
 
 /// Snapshot of header values read atomically for diagnostics & UI.
@@ -317,6 +600,22 @@ pub struct HeaderSnapshot {
     pub veh_pool_pct: u8,
     pub veh_guard_armed: bool,
     pub attach_state: AttachState,
+    pub vehicle_count: u8,
+    pub local_revive: u8,
+    pub revive_pct: u8,
+    pub party_wanted: u8,
+    pub alloc_frag_pct: u8,
+    pub alloc_list_ok: bool,
+    pub pop_profile: u8,
+    pub zone_role: u8,
+    pub world_pop_peds_live: u8,
+    pub world_pop_vehs_live: u8,
+    pub pop_pool_hits: u16,
+    pub activity_state: u8,
+    pub activity_kind: u8,
+    pub activity_progress_pct: u8,
+    pub activity_timer_sec: u16,
+    pub activity_score: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -366,6 +665,28 @@ impl WaypointSnapshot {
     }
 }
 
+/// One vehicle the local game owns (network owner), published by the DLL and
+/// streamed by `coop-client` as `VehicleState` at 30 Hz.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
+pub struct OwnedVehicle {
+    pub net_id: u32,
+    pub flags: u16,
+    pub kind: u8,
+    pub active: u8,
+    pub time_ms: u32,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    /// `[pitch, roll, heading]` in radians.
+    pub rot: [f32; 3],
+    /// Quantized steering bias (`-127..=127` for `-1.0..=1.0`, positive = left).
+    pub steer_i8: i8,
+    pub _pad0: u8,
+    /// Angular yaw rate in milliradians/second.
+    pub yaw_rate_mrad: i16,
+    pub _pad1: u32,
+}
+
 /// Local player & engine snapshot published by `larp_coop.dll`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
@@ -380,7 +701,9 @@ pub struct LocalSnapshot {
     pub flags: u16,
     pub health: u16,
     pub max_health: u16,
-    pub _pad0: u16,
+    /// Wrapping count of shots fired.
+    pub shots: u8,
+    pub _pad0: u8,
     pub weapon_hash: u32,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
@@ -397,6 +720,19 @@ pub struct LocalSnapshot {
     pub role_warning: u8,
     pub waypoint: WaypointSnapshot,
     pub outfit: OutfitSnapshot,
+    /// The shared vehicle the local player sits in (`pflag::IN_VEHICLE`) or stands on (`pflag::ON_DECK`).
+    pub vehicle_net_id: u32,
+    /// Their seat (`-1` driver, `0..` passengers, or `15` on deck).
+    pub seat: i8,
+    /// The local wanted level (0..=6).
+    pub wanted_level: u8,
+    /// The party wanted epoch the DLL last applied.
+    pub wanted_epoch: u16,
+    /// Vehicle-local offset `[right, forward, up]` in metres when `pflag::ON_DECK` is set.
+    pub deck_offset: [f32; 3],
+    pub _deck_pad: u32,
+    /// Vehicles this game owns.
+    pub owned: [OwnedVehicle; MAX_OWNED],
     pub last_error: [u8; 128],
 }
 
@@ -413,6 +749,7 @@ impl Default for LocalSnapshot {
             flags: 0,
             health: 0,
             max_health: 0,
+            shots: 0,
             _pad0: 0,
             weapon_hash: 0,
             pos: [0.0; 3],
@@ -430,6 +767,13 @@ impl Default for LocalSnapshot {
             role_warning: 0,
             waypoint: WaypointSnapshot::default(),
             outfit: OutfitSnapshot::default(),
+            vehicle_net_id: 0,
+            seat: 0,
+            wanted_level: 0,
+            wanted_epoch: 0,
+            deck_offset: [0.0; 3],
+            _deck_pad: 0,
+            owned: [OwnedVehicle::default(); MAX_OWNED],
             last_error: [0; 128],
         }
     }
@@ -466,7 +810,9 @@ pub struct RemotePlayerSlot {
     pub flags: u16,
     pub health: u16,
     pub max_health: u16,
-    pub _pad1: u16,
+    /// Wrapping count of their shots.
+    pub shots: u8,
+    pub _pad1: u8,
     pub weapon_hash: u32,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
@@ -477,6 +823,16 @@ pub struct RemotePlayerSlot {
     pub model_key: u64,
     pub waypoint: WaypointSnapshot,
     pub outfit: OutfitSnapshot,
+    /// The shared vehicle they sit in (`pflag::IN_VEHICLE`) or stand on (`pflag::ON_DECK`).
+    pub vehicle_net_id: u32,
+    pub seat: i8,
+    /// Their server-authoritative revive state (0 alive, 1 downed, 2 reviving, 3 dead).
+    pub revive: u8,
+    pub revive_pct: u8,
+    pub reviver: u8,
+    /// Vehicle-local offset `[right, forward, up]` in metres when `pflag::ON_DECK` is set.
+    pub deck_offset: [f32; 3],
+    pub _deck_pad: u32,
 }
 
 impl Default for RemotePlayerSlot {
@@ -492,6 +848,7 @@ impl Default for RemotePlayerSlot {
             flags: 0,
             health: 0,
             max_health: 0,
+            shots: 0,
             _pad1: 0,
             weapon_hash: 0,
             pos: [0.0; 3],
@@ -503,6 +860,13 @@ impl Default for RemotePlayerSlot {
             model_key: 0,
             waypoint: WaypointSnapshot::default(),
             outfit: OutfitSnapshot::default(),
+            vehicle_net_id: 0,
+            seat: 0,
+            revive: 0,
+            revive_pct: 0,
+            reviver: 0,
+            deck_offset: [0.0; 3],
+            _deck_pad: 0,
         }
     }
 }
@@ -516,19 +880,198 @@ impl RemotePlayerSlot {
     }
 }
 
+/// The local player's party state: revive and the shared wanted level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct PartyState {
+    /// The local player's revive state (0 alive, 1 downed, 2 reviving, 3 dead).
+    pub local_revive: u8,
+    pub local_revive_pct: u8,
+    pub local_reviver: u8,
+    /// The authoritative party wanted level (0..=6).
+    pub party_wanted: u8,
+    /// Bumped by `coop-server` on every party wanted change.
+    pub wanted_epoch: u16,
+    pub vehicle_count: u8,
+    pub _pad0: u8,
+    pub _reserved: [u8; 8],
+}
+
+/// One shared vehicle, jitter-buffered by `coop-client` (or, for vehicles
+/// the local game owns, the registry's last word on it).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
+pub struct VehicleSlot {
+    pub active: u8,
+    pub kind: u8,
+    pub owner_id: u8,
+    /// Quantized steering bias (`-127..=127` for `-1.0..=1.0`, positive = left).
+    pub steer_i8: i8,
+    pub net_id: u32,
+    pub model: u64,
+    /// The registering client's tag (lets the owner bind its own vehicle).
+    pub tag: u32,
+    /// Ms since the newest state arrived (`u32::MAX` none yet).
+    pub age_ms: u32,
+    pub flags: u16,
+    /// Angular yaw rate in milliradians/second.
+    pub yaw_rate_mrad: i16,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    /// `[pitch, roll, heading]` in radians.
+    pub rot: [f32; 3],
+}
+
 /// Complete client -> game state written by `coop-client` at 50 Hz.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
 pub struct ClientState {
     pub world: AuthoritativeWorld,
     pub remotes: [RemotePlayerSlot; MAX_REMOTES],
+    pub party: PartyState,
+    pub vehicles: [VehicleSlot; MAX_VEHICLE_SLOTS],
+}
+
+/// One Phase 4 world pedestrian slot in shared memory (56 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
+pub struct PopPedSlot {
+    pub active: u8,
+    pub kind: u8,
+    pub seat: i8,
+    pub _pad0: u8,
+    pub net_id: u16,
+    pub veh_net_id: u16,
+    pub flags: u16,
+    pub health: u16,
+    pub weapon: u32,
+    pub model_hash: u64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub heading: f32,
+    pub age_ms: u32,
+}
+
+/// One Phase 4 world vehicle slot in shared memory (64 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
+pub struct PopVehSlot {
+    pub active: u8,
+    pub kind: u8,
+    pub veh_kind: u8,
+    pub steer_i8: i8,
+    pub net_id: u16,
+    pub flags: u16,
+    pub model_hash: u64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub rot: [f32; 3],
+    pub age_ms: u32,
+    pub _pad0: u64,
+}
+
+/// OneSync spatial cell control state written by `coop-client` (16 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct ZoneControlState {
+    pub cell_x: i16,
+    pub cell_y: i16,
+    pub owner_id: u8,
+    pub profile: u8,
+    pub solo: u8,
+    pub is_owner: u8,
+    pub ped_count: u8,
+    pub veh_count: u8,
+    pub _pad: [u8; 6],
+}
+
+/// Server-authoritative co-op activity HUD & objective state (96 bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct ActivityState {
+    pub state: u8,
+    pub kind: u8,
+    pub progress_pct: u8,
+    pub _pad0: u8,
+    pub timer_sec: u16,
+    pub _pad1: u16,
+    pub score: u32,
+    pub target_pos: [f32; 3],
+    pub label: [u8; 64],
+    pub _pad2: [u8; 8],
+}
+
+impl Default for ActivityState {
+    fn default() -> ActivityState {
+        ActivityState {
+            state: 0,
+            kind: 0,
+            progress_pct: 0,
+            _pad0: 0,
+            timer_sec: 0,
+            _pad1: 0,
+            score: 0,
+            target_pos: [0.0; 3],
+            label: [0; 64],
+            _pad2: [0; 8],
+        }
+    }
+}
+
+/// Phase 4 local-owner population snapshot published by `larp_coop.dll` (3304 bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct LocalPopSnapshot {
+    pub ped_count: u8,
+    pub veh_count: u8,
+    pub _pad0: [u8; 6],
+    pub peds: [PopPedSlot; MAX_POP_PEDS],
+    pub vehs: [PopVehSlot; MAX_POP_VEHS],
+}
+
+impl Default for LocalPopSnapshot {
+    fn default() -> LocalPopSnapshot {
+        LocalPopSnapshot {
+            ped_count: 0,
+            veh_count: 0,
+            _pad0: [0; 6],
+            peds: [PopPedSlot::default(); MAX_POP_PEDS],
+            vehs: [PopVehSlot::default(); MAX_POP_VEHS],
+        }
+    }
+}
+
+/// Phase 4 mirrored world population + zone + activity snapshot written by `coop-client` (3408 bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct RemotePopSnapshot {
+    pub zone: ZoneControlState,
+    pub activity: ActivityState,
+    pub peds: [PopPedSlot; MAX_POP_PEDS],
+    pub vehs: [PopVehSlot; MAX_POP_VEHS],
+}
+
+impl Default for RemotePopSnapshot {
+    fn default() -> RemotePopSnapshot {
+        RemotePopSnapshot {
+            zone: ZoneControlState::default(),
+            activity: ActivityState::default(),
+            peds: [PopPedSlot::default(); MAX_POP_PEDS],
+            vehs: [PopVehSlot::default(); MAX_POP_VEHS],
+        }
+    }
 }
 
 /// Seqlock-protected region for `T` (`size_of::<T>()` must be a multiple of 8).
 #[repr(C, align(64))]
 pub struct Region<T> {
     seq: AtomicU64,
-    _pad: [u8; 56],
+    /// Auxiliary atomic control byte (on `local`: live `mute_local_input` flag).
+    aux_u8: AtomicU8,
+    _pad0: [u8; 7],
+    /// Auxiliary atomic monotonic counter (on `local`: dead-man heartbeat for `mute_local_input`).
+    aux_u64: AtomicU64,
+    _pad1: [u8; 40],
     data: T,
 }
 
@@ -580,37 +1123,58 @@ impl<T: Copy> Region<T> {
     }
 }
 
-/// Complete shared-memory file layout.
+/// Complete shared-memory file layout (v22).
 #[repr(C, align(64))]
 pub struct IpcFile {
     pub header: Header,
     pub local: Region<LocalSnapshot>,
     pub client: Region<ClientState>,
+    pub pop_local: Region<LocalPopSnapshot>,
+    pub pop_remote: Region<RemotePopSnapshot>,
     pub game_to_client: SpscQueue,
     pub client_to_game: SpscQueue,
 }
 
 pub const FILE_SIZE: usize = size_of::<IpcFile>();
+/// The Test Bot camera's largest pitch from the right stick (radians).
+pub const BOT_CAM_PITCH_MAX: f32 = 0.6;
 
 const _: () = {
-    assert!(size_of::<Header>() == 64);
+    assert!(size_of::<Header>() == 128);
     assert!(align_of::<Header>() == 64);
     assert!(size_of::<IpcEvent>() == 80);
     assert!(size_of::<SpscQueue>() == 5248);
     assert!(size_of::<OutfitSnapshot>() == 528);
     assert!(size_of::<WaypointSnapshot>() == 16);
-    assert!(size_of::<LocalSnapshot>() == 768);
+    assert!(size_of::<OwnedVehicle>() == 56);
+    assert!(size_of::<LocalSnapshot>() == 1016);
     assert!(size_of::<LocalSnapshot>().is_multiple_of(8));
     assert!(size_of::<AuthoritativeWorld>() == 32);
-    assert!(size_of::<RemotePlayerSlot>() == 656);
-    assert!(size_of::<ClientState>() == 2656);
+    assert!(size_of::<RemotePlayerSlot>() == 680);
+    assert!(size_of::<PartyState>() == 16);
+    assert!(size_of::<VehicleSlot>() == 64);
+    assert!(size_of::<ClientState>() == 3280);
     assert!(size_of::<ClientState>().is_multiple_of(8));
+    assert!(size_of::<PopPedSlot>() == 56);
+    assert!(size_of::<PopVehSlot>() == 64);
+    assert!(size_of::<ZoneControlState>() == 16);
+    assert!(size_of::<ActivityState>() == 96);
+    assert!(size_of::<LocalPopSnapshot>() == 3304);
+    assert!(size_of::<LocalPopSnapshot>().is_multiple_of(8));
+    assert!(size_of::<RemotePopSnapshot>() == 3408);
+    assert!(size_of::<RemotePopSnapshot>().is_multiple_of(8));
+    // Every seqlock payload fits inside the 4 KiB stack buffer of `Region::read`.
+    assert!(size_of::<ClientState>() <= 4096 && size_of::<LocalSnapshot>() <= 4096);
+    assert!(size_of::<LocalPopSnapshot>() <= 4096 && size_of::<RemotePopSnapshot>() <= 4096);
     assert!(offset_of!(IpcFile, header) == 0);
-    assert!(offset_of!(IpcFile, local) == 64);
-    assert!(offset_of!(IpcFile, client) == 896);
-    assert!(offset_of!(IpcFile, game_to_client) == 3648);
-    assert!(offset_of!(IpcFile, client_to_game) == 8896);
-    assert!(FILE_SIZE == 14_144);
+    assert!(offset_of!(Header, bot_cam_orbit) == 92);
+    assert!(offset_of!(IpcFile, local) == 128);
+    assert!(offset_of!(IpcFile, client) == 1216);
+    assert!(offset_of!(IpcFile, pop_local) == 4608);
+    assert!(offset_of!(IpcFile, pop_remote) == 8000);
+    assert!(offset_of!(IpcFile, game_to_client) == 11520);
+    assert!(offset_of!(IpcFile, client_to_game) == 16768);
+    assert!(FILE_SIZE == 22_016);
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -620,7 +1184,7 @@ pub enum Opened {
     ResetVersion(u32),
 }
 
-/// Mapped handle to the v20 shared-memory file.
+/// Mapped handle to the v21 shared-memory file.
 pub struct Ipc {
     map: platform::Mapping,
     opened: Opened,
@@ -632,7 +1196,7 @@ unsafe impl Send for Ipc {}
 unsafe impl Sync for Ipc {}
 
 impl Ipc {
-    /// Opens or creates the IPC file, initializing the v20 header when new or upgrading an old version.
+    /// Opens or creates the IPC file, initializing the v21 header when new or upgrading an old version.
     pub fn open(path: &Path) -> io::Result<Ipc> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -652,9 +1216,11 @@ impl Ipc {
                 let hdr = &mut *map.ptr().cast::<Header>();
                 hdr.version = VERSION;
                 hdr.struct_size = FILE_SIZE as u32;
-                hdr.feature_flags.store(feature::PHASE1_DEFAULT, Ordering::Relaxed);
+                hdr.feature_flags.store(feature::DEFAULT, Ordering::Relaxed);
                 hdr.ped_pool_pct.store(POOL_PCT_UNKNOWN, Ordering::Relaxed);
                 hdr.veh_pool_pct.store(POOL_PCT_UNKNOWN, Ordering::Relaxed);
+                hdr.alloc_frag_pct.store(POOL_PCT_UNKNOWN, Ordering::Relaxed);
+                hdr.alloc_list_ok.store(1, Ordering::Relaxed);
                 fence(Ordering::Release);
                 hdr.magic = MAGIC;
             }
@@ -670,7 +1236,7 @@ impl Ipc {
     pub fn open_existing(path: &Path) -> io::Result<Ipc> {
         let meta = std::fs::metadata(path)?;
         if meta.len() < FILE_SIZE as u64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "IPC file smaller than v20 layout"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "IPC file smaller than v21 layout"));
         }
         let map = platform::Mapping::open(path, FILE_SIZE)?;
         // SAFETY: mapping is valid for `FILE_SIZE`.
@@ -719,6 +1285,22 @@ impl Ipc {
             veh_pool_pct: h.veh_pool_pct.load(Ordering::Relaxed),
             veh_guard_armed: h.veh_guard_armed.load(Ordering::Relaxed) != 0,
             attach_state: AttachState::from_u8(h.attach_state.load(Ordering::Acquire)),
+            vehicle_count: h.vehicle_count.load(Ordering::Relaxed),
+            local_revive: h.local_revive.load(Ordering::Relaxed),
+            revive_pct: h.revive_pct.load(Ordering::Relaxed),
+            party_wanted: h.party_wanted.load(Ordering::Relaxed),
+            alloc_frag_pct: h.alloc_frag_pct.load(Ordering::Relaxed),
+            alloc_list_ok: h.alloc_list_ok.load(Ordering::Relaxed) != 0,
+            pop_profile: h.pop_profile.load(Ordering::Relaxed),
+            zone_role: h.zone_role.load(Ordering::Relaxed),
+            world_pop_peds_live: h.world_pop_peds_live.load(Ordering::Relaxed),
+            world_pop_vehs_live: h.world_pop_vehs_live.load(Ordering::Relaxed),
+            pop_pool_hits: h.pop_pool_hits.load(Ordering::Relaxed),
+            activity_state: h.activity_state.load(Ordering::Relaxed),
+            activity_kind: h.activity_kind.load(Ordering::Relaxed),
+            activity_progress_pct: h.activity_progress_pct.load(Ordering::Relaxed),
+            activity_timer_sec: h.activity_timer_sec.load(Ordering::Relaxed),
+            activity_score: h.activity_score.load(Ordering::Relaxed),
         }
     }
 
@@ -738,12 +1320,93 @@ impl Ipc {
         self.file().client.write(value);
     }
 
+    pub fn read_pop_local(&self) -> Option<LocalPopSnapshot> {
+        self.file().pop_local.read()
+    }
+
+    pub fn write_pop_local(&self, value: &LocalPopSnapshot) {
+        self.file().pop_local.write(value);
+    }
+
+    pub fn read_pop_remote(&self) -> Option<RemotePopSnapshot> {
+        self.file().pop_remote.read()
+    }
+
+    pub fn write_pop_remote(&self, value: &RemotePopSnapshot) {
+        self.file().pop_remote.write(value);
+    }
+
+    /// Submits a launcher co-op activity command through the header atomic mailbox
+    /// (preserves strict SPSC ownership on `game_to_client`).
+    pub fn submit_activity_cmd(&self, action: u8, kind: u8, param: u16) {
+        let h = &self.file().header;
+        let packed = u32::from(action) | (u32::from(kind) << 8) | (u32::from(param) << 16);
+        h.activity_cmd_packed.store(packed, Ordering::Relaxed);
+        h.activity_cmd_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Sets the Test Bot camera orbit (radians, clamped to `±PI` yaw and `±0.6` pitch).
+    pub fn set_bot_cam_orbit(&self, yaw: f32, pitch: f32) {
+        let to_mrad = |v: f32, lim: f32| (v.clamp(-lim, lim) * 1000.0).round() as i16 as u16;
+        let packed = u32::from(to_mrad(yaw, std::f32::consts::PI)) | u32::from(to_mrad(pitch, BOT_CAM_PITCH_MAX)) << 16;
+        self.file().header.bot_cam_orbit.store(packed, Ordering::Relaxed);
+    }
+
+    /// The Test Bot camera orbit `(yaw, pitch)` in radians (`(0, 0)` when centred).
+    pub fn bot_cam_orbit(&self) -> (f32, f32) {
+        let packed = self.file().header.bot_cam_orbit.load(Ordering::Relaxed);
+        let from_mrad = |v: u16| f32::from(v as i16) / 1000.0;
+        (from_mrad(packed as u16), from_mrad((packed >> 16) as u16))
+    }
+
+    /// Polls the launcher activity command mailbox; returns `Some((new_seq, action, kind, param))`
+    /// when `activity_cmd_seq` differs from `last_seq`.
+    pub fn poll_activity_cmd(&self, last_seq: u32) -> Option<(u32, u8, u8, u16)> {
+        let h = &self.file().header;
+        let seq = h.activity_cmd_seq.load(Ordering::Acquire);
+        if seq == last_seq {
+            return None;
+        }
+        let packed = h.activity_cmd_packed.load(Ordering::Relaxed);
+        let action = (packed & 0xff) as u8;
+        let kind = ((packed >> 8) & 0xff) as u8;
+        let param = ((packed >> 16) & 0xffff) as u16;
+        Some((seq, action, kind, param))
+    }
+
     pub fn game_to_client(&self) -> &SpscQueue {
         &self.file().game_to_client
     }
 
     pub fn client_to_game(&self) -> &SpscQueue {
         &self.file().client_to_game
+    }
+
+    /// Sets or clears the live `mute_local_input` flag in shared memory.
+    ///
+    /// When `muted` is `true`, advances a monotonic dead-man heartbeat counter
+    /// so `larp_coop.dll` can verify the controller is still alive and
+    /// automatically restore local controls within [`CONTROL_MUTE_TIMEOUT_MS`]
+    /// if the controller ever exits or crashes.
+    pub fn set_mute_local_input(&self, muted: bool) {
+        let loc = &self.file().local;
+        if muted {
+            let prev = loc.aux_u64.fetch_add(1, Ordering::Release);
+            if prev == u64::MAX {
+                loc.aux_u64.fetch_add(1, Ordering::Release);
+            }
+            loc.aux_u8.store(1, Ordering::Release);
+        } else {
+            loc.aux_u8.store(0, Ordering::Release);
+        }
+    }
+
+    /// Reads `(muted, heartbeat)` for the live local-input mute control.
+    pub fn mute_local_input_raw(&self) -> (bool, u64) {
+        let loc = &self.file().local;
+        let flag = loc.aux_u8.load(Ordering::Acquire) != 0;
+        let hb = loc.aux_u64.load(Ordering::Acquire);
+        (flag, hb)
     }
 }
 
@@ -793,6 +1456,57 @@ impl Liveness {
             self.changed_at = Some(now);
         }
         counter != 0 && self.changed_at.is_some_and(|t| now.duration_since(t).as_millis() as u64 <= fresh_ms)
+    }
+}
+
+/// Dead-man switch guarding local-player gamepad muting (`mute_local_input`).
+///
+/// Automatically restores local player controls if:
+/// - `flag` is cleared (`false`),
+/// - `client_live` drops (`false`),
+/// - the monotonic heartbeat stops advancing for longer than `timeout_ms`, or
+/// - a stale `flag = true` was left behind before this guard started (requires
+///   at least one live heartbeat increment before activating).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InputMuteGuard {
+    initialized: bool,
+    last_hb: u64,
+    last_change_ms: Option<f64>,
+    active: bool,
+}
+
+impl InputMuteGuard {
+    pub fn step(&mut self, flag: bool, hb: u64, client_live: bool, now_ms: f64, timeout_ms: f64) -> bool {
+        if !flag || !client_live || hb == 0 {
+            self.initialized = true;
+            self.last_hb = hb;
+            self.last_change_ms = None;
+            self.active = false;
+            return false;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.last_hb = hb;
+            self.last_change_ms = None;
+            self.active = false;
+            return false;
+        }
+        if hb != self.last_hb {
+            self.last_hb = hb;
+            self.last_change_ms = Some(now_ms);
+            self.active = true;
+        } else if self.last_change_ms.is_none_or(|t| now_ms < t || now_ms - t > timeout_ms) {
+            self.active = false;
+        }
+        self.active
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn reset(&mut self) {
+        *self = InputMuteGuard::default();
     }
 }
 
@@ -926,16 +1640,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v20_layout_and_feature_flags_are_exact() {
-        assert_eq!(VERSION, 20);
-        assert_eq!(FILE_SIZE, 14_144);
+    fn v22_layout_and_feature_flags_are_exact() {
+        assert_eq!(VERSION, 22);
+        assert_eq!(FILE_SIZE, 22_016);
+        assert_eq!(feature::DEFAULT & feature::CLIMB_ASSIST, 0, "climb assist stays OFF");
+        for f in [
+            feature::VEHICLES,
+            feature::COMBAT,
+            feature::REVIVE,
+            feature::SHARED_WANTED,
+            feature::OPEN_WORLD,
+            feature::POLICE_AI,
+            feature::MISSION_WINGMAN,
+        ] {
+            assert_ne!(feature::DEFAULT & f, 0, "{f:#x} on in alpha.3");
+            assert_eq!(feature::PHASE1_DEFAULT & f, 0, "{f:#x} not in the Phase 1 baseline");
+        }
+        let all = [
+            feature::PLAYERS,
+            feature::OUTFITS,
+            feature::BLIPS,
+            feature::WAYPOINTS,
+            feature::CLOCK_WEATHER,
+            feature::ROLE_SWITCH,
+            feature::DEDUP_SECONDARY,
+            feature::VEHICLES,
+            feature::COMBAT,
+            feature::WORLD_TRAFFIC,
+            feature::CLIMB_ASSIST,
+            feature::REVIVE,
+            feature::SHARED_WANTED,
+            feature::OPEN_WORLD,
+            feature::POLICE_AI,
+            feature::MISSION_WINGMAN,
+        ];
+        for (i, f) in all.iter().enumerate() {
+            assert_eq!(f.count_ones(), 1);
+            assert!(all[..i].iter().all(|o| o != f), "{f:#x} twice");
+        }
         assert_eq!(feature::PHASE1_DEFAULT & feature::VEHICLES, 0, "vehicles OFF in Phase 1");
         assert_eq!(feature::PHASE1_DEFAULT & feature::COMBAT, 0, "combat OFF in Phase 1");
-        assert_eq!(feature::PHASE1_DEFAULT & feature::WORLD_TRAFFIC, 0, "traffic OFF in Phase 1");
+        assert_eq!(feature::PHASE1_DEFAULT & feature::OPEN_WORLD, 0, "open world OFF in Phase 1");
         assert_eq!(feature::PHASE1_DEFAULT & feature::CLIMB_ASSIST, 0, "climb assist OFF in Phase 1");
         assert_ne!(feature::PHASE1_DEFAULT & feature::PLAYERS, 0);
         assert_ne!(feature::PHASE1_DEFAULT & feature::OUTFITS, 0);
         assert_ne!(feature::PHASE1_DEFAULT & feature::CLOCK_WEATHER, 0);
+    }
+
+    #[test]
+    fn phase4_events_roundtrip_their_fields() {
+        let z = IpcEvent::zone_assignment(-5, 12, 2, 1, false);
+        assert_eq!(z.event_kind(), EventKind::ZoneAssignment);
+        assert_eq!(z.zone_cell(), (-5, 12));
+        assert_eq!((z.player_id, z.role, z.flags), (2, 1, 0));
+
+        let d = IpcEvent::pop_despawn(true, 42);
+        assert_eq!((d.event_kind(), d.flags, d.u32_a), (EventKind::PopDespawn, 1, 42));
+
+        let imp = IpcEvent::pop_entity_impact(false, 19, 55, 0x1b06_d571, 21030, [1.0, 2.0, 3.0]);
+        assert_eq!(imp.event_kind(), EventKind::PopEntityImpact);
+        assert_eq!(imp.pop_impact_net_id_and_damage(), (19, 55));
+        assert_eq!((imp.u32_b, imp.bone(), imp.f32_a), (0x1b06_d571, 21030, [1.0, 2.0, 3.0]));
+
+        let cmd = IpcEvent::activity_cmd(1, 2, 3);
+        assert_eq!((cmd.event_kind(), cmd.flags, cmd.role, cmd.u32_a), (EventKind::ActivityCmd, 1, 2, 3));
+
+        let st = IpcEvent::activity_status(3, 1, 75, 42, 900, [10.0, 20.0, 30.0], "Escape Heat");
+        assert_eq!((st.event_kind(), st.flags, st.role, st.player_id, st.u32_a, st.u32_b), (EventKind::ActivityStatus, 3, 1, 75, 42, 900));
+        assert_eq!(get_str(&st.name), "Escape Heat");
+    }
+
+    #[test]
+    fn phase23_events_roundtrip_their_fields() {
+        let e = IpcEvent::vehicle_request_control(77, -1);
+        assert_eq!((e.event_kind(), e.u32_a, e.seat()), (EventKind::VehicleRequestControl, 77, -1));
+        let e = IpcEvent::impact(2, 1, 3, 45, 0xabcd, -1, [1.0, 2.0, 3.0]);
+        assert_eq!((e.event_kind(), e.player_id, e.role, e.flags, e.u32_a, e.u32_b, e.bone()), (EventKind::Impact, 2, 1, 3, 45, 0xabcd, -1));
+        let e = IpcEvent::vehicle_spawned(5, 2, 9, 0x1234, 1, [4.0, 5.0, 6.0], 1.5);
+        assert_eq!((e.u32_a, e.player_id, e.u32_b, e.u64_a, e.role, e.f32_b[0]), (5, 2, 9, 0x1234, 1, 1.5));
+        let e = IpcEvent::revive_state(3, 2, 1, 55);
+        assert_eq!((e.event_kind(), e.player_id, e.flags, e.role, e.u32_a), (EventKind::ReviveState, 3, 2, 1, 55));
+        let e = IpcEvent::wanted_level(4, 9);
+        assert_eq!((EventKind::from_u8(e.kind), e.flags, e.u32_a), (EventKind::WantedLevel, 4, 9));
+        let e = IpcEvent::explosion(2, -1, [1.0, 2.0, 3.0]);
+        assert_eq!((e.event_kind(), e.player_id, e.exp_type(), e.f32_a), (EventKind::Explosion, 2, -1, [1.0, 2.0, 3.0]));
+        for k in [16u8, 17, 18, 19, 20, 24, 25, 26, 27] {
+            assert_eq!(EventKind::from_u8(k) as u8, k);
+        }
     }
 
     #[test]
@@ -954,5 +1745,26 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(25));
         assert!(!l.observe(1, 10));
         assert!(l.observe(2, 500));
+    }
+
+    #[test]
+    fn input_mute_guard_enforces_dead_man_timeout_and_immediate_unmute() {
+        let mut g = InputMuteGuard::default();
+        // Stale flag left behind from a crashed controller never activates without a live tick.
+        assert!(!g.step(true, 99, true, 0.0, 1000.0));
+        assert!(!g.step(true, 99, true, 500.0, 1000.0));
+        // Live heartbeat increment activates immediately.
+        assert!(g.step(true, 100, true, 600.0, 1000.0));
+        assert!(g.is_active());
+        // Stays muted within timeout even if a tick is skipped.
+        assert!(g.step(true, 100, true, 1500.0, 1000.0));
+        // Dead-man switch triggers past timeout (controller crashed).
+        assert!(!g.step(true, 100, true, 1601.0, 1000.0));
+        assert!(!g.is_active());
+        // Re-activates on fresh heartbeat, then immediately clears on flag=false or client disconnect.
+        assert!(g.step(true, 101, true, 1700.0, 1000.0));
+        assert!(!g.step(false, 101, true, 1710.0, 1000.0));
+        assert!(g.step(true, 102, true, 1720.0, 1000.0));
+        assert!(!g.step(true, 102, false, 1730.0, 1000.0), "disconnect immediately restores controls");
     }
 }
