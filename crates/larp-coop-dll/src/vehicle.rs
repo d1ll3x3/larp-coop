@@ -29,6 +29,21 @@
 //!   game every [`SEAT_CHECK_MS`] and put right when it is not in it; a seat
 //!   the title says is not free with nobody in it (someone getting in) is
 //!   waited for a moment ([`SEAT_WAIT_CHECKS`]) before it is taken.
+//! - [`VehicleKind`]: every vehicle moves by one of four rules (wheels on a
+//!   road, two wheels, a hull on water, free in the air): [`steer_typed`],
+//!   [`blend_rotation_typed`] and [`safe_warp_pos`] follow the right one, so
+//!   a car is never sunk into the road, a boat never dragged to the seabed
+//!   and an aircraft never left to fall.
+//! - [`same_vehicle`] / [`VehicleBook`]: the host gives every occupied
+//!   vehicle one network id; two reports with the same id are the same
+//!   vehicle however far apart they are (fast vehicles, late packets), two
+//!   different ids never are however close (two players side by side in the
+//!   same model), and only reports without an id fall back to distance.
+//! - [`RideGuard`]: a one- or two-tick drop of a remote player's in-vehicle
+//!   flag never throws their stand-in out of its seat.
+//! - [`boarding`]: while the local player walks up to or gets into a remote
+//!   player's vehicle, the two never collide and the vehicle holds still: no
+//!   false run-over, nobody dragged behind it.
 //!
 //! Adapted from earlier GPL-3.0-or-later co-op implementations
 //! (`Car`, `car_step`, `drop_car`, `steer`, `Seatable`, `ride`; the capped
@@ -46,20 +61,28 @@ pub const CAR_WAIT_MS: f64 = 8_000.0;
 pub const RETRY_MS: f64 = 5_000.0;
 /// The new vehicle is looked for this near where it was asked for (m).
 pub const FIND_WITHIN_M: f32 = 25.0;
-/// A passenger's vehicle here must be this near where theirs is (m).
-pub const SEAT_WITHIN_M: f32 = 4.0;
+/// A passenger's vehicle here must be this near where theirs is (m), when
+/// no network id says which one it is: generous for ~130 ms RTT at speed;
+/// wider for boats and aircraft ([`seat_within`]).
+pub const SEAT_WITHIN_M: f32 = 18.0;
+pub const SEAT_WITHIN_WIDE_M: f32 = 30.0;
 /// `PlayerState` flag: in a vehicle.
 pub const IN_VEHICLE: u16 = 1 << 0;
-/// How long a stand-in's own vehicle stays after its player got out (ms).
-pub const CAR_LEAVE_GRACE_MS: f64 = 1500.0;
+/// How long a stand-in's own vehicle stays after its player got out (ms):
+/// long enough for them to get back in, or to swap seats, at ~130 ms RTT.
+pub const CAR_LEAVE_GRACE_MS: f64 = 4000.0;
 /// No vehicle is asked for farther than this from the local player (m): the
 /// title does not stream one in there (a request at 150 m timed out live).
 pub const SPAWN_RANGE_M: f32 = 110.0;
 /// The local player's vehicle counts as the remote one when it is of the
-/// same model and this near where the remote one is (m).
-pub const SHARE_WITHIN_M: f32 = 6.0;
-/// An empty vehicle of the model this near is taken instead of a new one (m).
-pub const ADOPT_WITHIN_M: f32 = 5.0;
+/// same model and this near where the remote one is (m), when no network id
+/// says so; wider for boats and aircraft ([`share_within`]).
+pub const SHARE_WITHIN_M: f32 = 14.0;
+pub const SHARE_WITHIN_WIDE_M: f32 = 24.0;
+/// An empty vehicle of the model this near is taken instead of a new one
+/// (m); wider for boats and aircraft ([`adopt_within`]).
+pub const ADOPT_WITHIN_M: f32 = 14.0;
+pub const ADOPT_WITHIN_WIDE_M: f32 = 24.0;
 /// How often a seated stand-in's seat is checked against the game (ms).
 pub const SEAT_CHECK_MS: f64 = 200.0;
 /// A stand-in farther than this from the vehicle it should sit in is moved
@@ -85,6 +108,245 @@ pub const PASSENGER_WARP_M: f32 = 40.0;
 /// A seat the title says is not free while nobody sits in it (someone getting
 /// in) is waited for this many seat checks before it is taken anyway.
 pub const SEAT_WAIT_CHECKS: u32 = 10;
+/// A remote player out of their vehicle for less than this (ms) is still
+/// taken to be in it ([`RideGuard`]).
+pub const EXIT_DEBOUNCE_MS: f64 = 350.0;
+/// The local player on foot this near a remote player's vehicle (m) never
+/// collides with it; wider for boats and aircraft ([`board_guard_within`]).
+pub const BOARD_GUARD_M: f32 = 6.0;
+pub const BOARD_GUARD_WIDE_M: f32 = 14.0;
+/// A ground vehicle whose remote one stands (slower than this, m/s) within
+/// [`PARKED_GAP_M`] of it on the map and [`CAR_GROUND_DZ_M`] in height is
+/// held still by its handbrake instead of nudged every tick.
+pub const PARKED_SPEED_MS: f32 = 0.4;
+pub const PARKED_GAP_M: f32 = 0.75;
+/// A ground vehicle whose middle sank this far below the road (m) is lifted
+/// back onto it; only within [`FLOOR_PROBE_M`] of it, so a road far above
+/// (an overpass) is never taken for the one under it.
+pub const FLOOR_SINK_M: f32 = 0.45;
+pub const FLOOR_PROBE_M: f32 = 1.0;
+/// A ground vehicle warped this high above the ground at least (m), an
+/// aircraft [`WARP_AIR_CLEAR_M`]; the ground is believed only within
+/// [`WARP_GROUND_WINDOW_M`] of where the vehicle should be.
+pub const WARP_GROUND_CLEAR_M: f32 = 0.5;
+pub const WARP_AIR_CLEAR_M: f32 = 1.0;
+pub const WARP_GROUND_WINDOW_M: f32 = 3.0;
+/// The vertical pull of a boat (buoyant: soft) and of an aircraft (all of
+/// it), as shares of `car_pull`, and an aircraft's vertical speed bound (m/s).
+pub const BOAT_PULL_Z: f32 = 0.5;
+pub const AIR_PULL_Z: f32 = 1.0;
+pub const AIR_VZ_MAX: f32 = 25.0;
+/// Each tick a steered vehicle turns this share of the way to the remote
+/// one's pitch and roll: a car's suspension and a bike's lean are their own
+/// at first, a hull's and an aircraft's follow sooner.
+pub const GROUND_TILT_EASE: f32 = 0.12;
+pub const BIKE_TILT_EASE: f32 = 0.20;
+pub const BOAT_EASE: f32 = 0.20;
+pub const AIR_EASE: f32 = 0.30;
+
+/// How a vehicle moves: the values of `coop_ipc::vehicle_kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VehicleKind {
+    /// Four or more wheels on the ground (cars, vans, trucks, quads).
+    #[default]
+    Ground,
+    /// Two wheels (motorcycles, bicycles).
+    Bike,
+    /// A hull on water.
+    Boat,
+    /// Helicopters and planes.
+    Air,
+}
+
+impl VehicleKind {
+    /// A kind byte as written to the shared file (unknown values: ground).
+    pub fn from_u8(b: u8) -> VehicleKind {
+        match b {
+            coop_ipc::vehicle_kind::BIKE => VehicleKind::Bike,
+            coop_ipc::vehicle_kind::BOAT => VehicleKind::Boat,
+            coop_ipc::vehicle_kind::AIR => VehicleKind::Air,
+            _ => VehicleKind::Ground,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            VehicleKind::Ground => coop_ipc::vehicle_kind::GROUND,
+            VehicleKind::Bike => coop_ipc::vehicle_kind::BIKE,
+            VehicleKind::Boat => coop_ipc::vehicle_kind::BOAT,
+            VehicleKind::Air => coop_ipc::vehicle_kind::AIR,
+        }
+    }
+
+    /// On wheels: the ground holds it (put on it properly, its suspension owns its height).
+    pub fn on_wheels(self) -> bool {
+        matches!(self, VehicleKind::Ground | VehicleKind::Bike)
+    }
+
+    /// Boats and aircraft: they lag farther behind a report at speed.
+    pub fn wide(self) -> bool {
+        matches!(self, VehicleKind::Boat | VehicleKind::Air)
+    }
+}
+
+/// A vehicle model's type (the model record's vehicle type field, as the
+/// title's `IS_THIS_MODEL_A_*` commands read it) as a kind: 0 (car) and 2
+/// (quad) on the ground, 7..=8 two wheels, 9..=11 on water, 1 (plane) and
+/// 5 (helicopter) in the air; trains and unknown types are none (the
+/// caller falls back to the ground).
+pub fn kind_of_vehicle_type(t: u32) -> Option<VehicleKind> {
+    match t {
+        0 | 2 => Some(VehicleKind::Ground),
+        7 | 8 => Some(VehicleKind::Bike),
+        9..=11 => Some(VehicleKind::Boat),
+        1 | 5 => Some(VehicleKind::Air),
+        _ => None,
+    }
+}
+
+/// [`SHARE_WITHIN_M`] for `kind`.
+pub fn share_within(kind: VehicleKind) -> f32 {
+    if kind.wide() { SHARE_WITHIN_WIDE_M } else { SHARE_WITHIN_M }
+}
+
+/// [`ADOPT_WITHIN_M`] for `kind`.
+pub fn adopt_within(kind: VehicleKind) -> f32 {
+    if kind.wide() { ADOPT_WITHIN_WIDE_M } else { ADOPT_WITHIN_M }
+}
+
+/// [`SEAT_WITHIN_M`] for `kind`.
+pub fn seat_within(kind: VehicleKind) -> f32 {
+    if kind.wide() { SEAT_WITHIN_WIDE_M } else { SEAT_WITHIN_M }
+}
+
+/// [`BOARD_GUARD_M`] for `kind`.
+pub fn board_guard_within(kind: VehicleKind) -> f32 {
+    if kind.wide() { BOARD_GUARD_WIDE_M } else { BOARD_GUARD_M }
+}
+
+/// Which local vehicle each network id was last found to be (learned when a
+/// remote vehicle with an id is matched to one here): from then on the id
+/// alone finds it, wherever the reports put it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VehicleBook {
+    entries: Vec<(u16, u64, Entity)>,
+}
+
+impl VehicleBook {
+    /// `net_id` (of `model`) is `id` here; any older binding of either goes.
+    pub fn bind(&mut self, net_id: u16, model: u64, id: Entity) {
+        if net_id == 0 || model == 0 {
+            return;
+        }
+        self.entries.retain(|e| e.0 != net_id && e.2 != id);
+        self.entries.push((net_id, model, id));
+    }
+
+    /// The vehicle here that is `net_id`, when it is of `model`.
+    pub fn entity_of(&self, net_id: u16, model: u64) -> Option<Entity> {
+        self.entries.iter().find(|e| net_id != 0 && e.0 == net_id && e.1 == model).map(|e| e.2)
+    }
+
+    /// The network id of the vehicle `id` here (0: none known).
+    pub fn net_id_of(&self, id: Entity) -> u16 {
+        self.entries.iter().find(|e| e.2 == id).map_or(0, |e| e.0)
+    }
+
+    /// Forgets every vehicle that is no longer here.
+    pub fn retain(&mut self, mut here: impl FnMut(Entity) -> bool) {
+        self.entries.retain(|e| here(e.2));
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Whether a remote vehicle (`model`, `net_id`, at `at`) is the local one
+/// `here` (`id`, `here_model`, `here_net_id`, at `here_at`): the same model,
+/// and the same network id (both known: they decide; two that differ are
+/// two vehicles however close), or the one the `book` learned for that id,
+/// or, with no id to go by, within `within` metres.
+#[allow(clippy::too_many_arguments)]
+pub fn same_vehicle(model: u64, net_id: u16, at: Vec3, id: Entity, here_model: u64, here_net_id: u16, here_at: Vec3, within: f32, book: &VehicleBook) -> bool {
+    if model == 0 || model != here_model {
+        return false;
+    }
+    if net_id != 0 && here_net_id != 0 {
+        return net_id == here_net_id;
+    }
+    if net_id != 0
+        && let Some(known) = book.entity_of(net_id, model)
+    {
+        return known == id;
+    }
+    far(at, here_at) < within
+}
+
+/// Debounces a remote player's in-vehicle flag: getting in counts at once,
+/// getting out only once it held [`EXIT_DEBOUNCE_MS`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RideGuard {
+    riding: bool,
+    out_since: Option<f64>,
+}
+
+impl RideGuard {
+    /// Whether the stand-in rides now, given the flag this tick.
+    pub fn step(&mut self, in_vehicle: bool, now: f64) -> bool {
+        if in_vehicle {
+            self.riding = true;
+            self.out_since = None;
+            return true;
+        }
+        if !self.riding {
+            return false;
+        }
+        let since = *self.out_since.get_or_insert(now);
+        if now - since >= EXIT_DEBOUNCE_MS {
+            *self = RideGuard::default();
+            return false;
+        }
+        true
+    }
+
+    /// How long the flag has been off while still taken to be on (ms; 0 if not).
+    pub fn held_ms(&self, now: f64) -> f64 {
+        self.out_since.map_or(0.0, |t| (now - t).max(0.0))
+    }
+
+    pub fn reset(&mut self) {
+        *self = RideGuard::default();
+    }
+}
+
+/// What a remote player's vehicle does about the local player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boarding {
+    /// Far, or the local player rides somewhere: as usual.
+    Apart,
+    /// The local player stands near it on foot: the two never collide.
+    Near,
+    /// The local player is getting into it: no collision, and it holds still
+    /// (no steering push) so they get in smoothly.
+    Entering,
+}
+
+/// `entering`: the title says the local player is getting into this very
+/// vehicle; `on_foot`: they are on foot; `apart`: their distance to it.
+pub fn boarding(kind: VehicleKind, on_foot: bool, apart: Option<f32>, entering: bool) -> Boarding {
+    if entering {
+        Boarding::Entering
+    } else if on_foot && apart.is_some_and(|d| d < board_guard_within(kind)) {
+        Boarding::Near
+    } else {
+        Boarding::Apart
+    }
+}
 
 /// What [`Car`] needs of the title.
 pub trait CarWorld {
@@ -314,6 +576,92 @@ pub fn blend_rotation(current: Vec3, want: Vec3) -> Vec3 {
     [lerp_angle(current[0], want[0], CAR_EASE), lerp_angle(current[1], want[1], CAR_EASE), lerp_angle(current[2], want[2], CAR_EASE)]
 }
 
+/// What steering asks of a vehicle this tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Steer {
+    pub velocity: Vec3,
+    /// Its handbrake on (parked: no micro-drift) or off.
+    pub handbrake: bool,
+    /// Sunk below the road: put at this height first (and on its wheels).
+    pub lift_to: Option<f32>,
+}
+
+/// [`steer`], by the rules of `kind`:
+///
+/// - On wheels: [`steer`] (the suspension owns the vertical speed on the
+///   road); held still by the handbrake while the remote vehicle stands
+///   ([`PARKED_SPEED_MS`], [`PARKED_GAP_M`]); lifted back onto the road
+///   (`ground_z`, probed just above it) when it sank [`FLOOR_SINK_M`] below.
+/// - A boat: the same on the water's plane, its height pulled softly
+///   ([`BOAT_PULL_Z`]) towards the remote one's: never to any ground.
+/// - An aircraft: all three axes followed ([`AIR_PULL_Z`], up to
+///   [`AIR_VZ_MAX`]): never left to gravity.
+#[allow(clippy::too_many_arguments)]
+pub fn steer_typed(
+    kind: VehicleKind,
+    want_position: Vec3,
+    want_velocity: Vec3,
+    here: Vec3,
+    current: Vec3,
+    on_ground: bool,
+    ground_z: Option<f32>,
+    tune: &Tune,
+) -> Steer {
+    let dz = want_position[2] - here[2];
+    match kind {
+        VehicleKind::Ground | VehicleKind::Bike => {
+            let lift_to = ground_z.filter(|g| here[2] < g - FLOOR_SINK_M && g - here[2] <= FLOOR_PROBE_M + FLOOR_SINK_M).map(|g| g + FLOOR_SINK_M);
+            let gap = (want_position[0] - here[0]).hypot(want_position[1] - here[1]);
+            let parked = want_velocity[0].hypot(want_velocity[1]) < PARKED_SPEED_MS && gap < PARKED_GAP_M && dz.abs() < CAR_GROUND_DZ_M;
+            if parked {
+                let vz = if current[2].is_finite() { current[2] } else { 0.0 };
+                return Steer { velocity: [0.0, 0.0, vz], handbrake: true, lift_to };
+            }
+            Steer { velocity: steer(want_position, want_velocity, here, current, on_ground, tune), handbrake: false, lift_to }
+        }
+        VehicleKind::Boat | VehicleKind::Air => {
+            let flat = steer(want_position, [want_velocity[0], want_velocity[1], 0.0], here, current, false, tune);
+            let (share, bound) = if kind == VehicleKind::Boat { (BOAT_PULL_Z, CAR_VZ_MAX) } else { (AIR_PULL_Z, AIR_VZ_MAX) };
+            let vz = (want_velocity[2] + dz * tune.car_pull * share).clamp(-bound, bound);
+            Steer { velocity: [flat[0], flat[1], vz], handbrake: false, lift_to: None }
+        }
+    }
+}
+
+/// Where a vehicle of `kind` is warped to instead of `want`: on wheels never
+/// below [`WARP_GROUND_CLEAR_M`] over the ground, an aircraft never below
+/// [`WARP_AIR_CLEAR_M`], a boat where it floats (the ground under water is
+/// the seabed). The ground counts only within [`WARP_GROUND_WINDOW_M`] of
+/// `want` (a probe that found a roof or a cave floor is not believed).
+pub fn safe_warp_pos(kind: VehicleKind, want: Vec3, ground_z: Option<f32>) -> Vec3 {
+    let clear = match kind {
+        VehicleKind::Ground | VehicleKind::Bike => WARP_GROUND_CLEAR_M,
+        VehicleKind::Air => WARP_AIR_CLEAR_M,
+        VehicleKind::Boat => return want,
+    };
+    match ground_z.filter(|g| g.is_finite() && (g - want[2]).abs() <= WARP_GROUND_WINDOW_M) {
+        Some(g) => [want[0], want[1], want[2].max(g + clear)],
+        None => want,
+    }
+}
+
+/// [`blend_rotation`] by the rules of `kind`: on wheels the pitch and roll
+/// ease in slowly ([`GROUND_TILT_EASE`], [`BIKE_TILT_EASE`]: the suspension
+/// and the lean are the vehicle's own), the heading at [`CAR_EASE`]; a
+/// hull all three at [`BOAT_EASE`]; an aircraft all three at [`AIR_EASE`].
+pub fn blend_rotation_typed(kind: VehicleKind, current: Vec3, want: Vec3) -> Vec3 {
+    if !current.iter().all(|c| c.is_finite()) {
+        return want;
+    }
+    let (tilt, yaw) = match kind {
+        VehicleKind::Ground => (GROUND_TILT_EASE, CAR_EASE),
+        VehicleKind::Bike => (BIKE_TILT_EASE, CAR_EASE),
+        VehicleKind::Boat => (BOAT_EASE, BOAT_EASE),
+        VehicleKind::Air => (AIR_EASE, AIR_EASE),
+    };
+    [lerp_angle(current[0], want[0], tilt), lerp_angle(current[1], want[1], tilt), lerp_angle(current[2], want[2], yaw)]
+}
+
 /// How far off a steered vehicle may be before it is warped: farther while
 /// the local player rides in it ([`PASSENGER_WARP_M`]), never nearer than
 /// `car_warp_m`.
@@ -329,6 +677,9 @@ pub struct LocalRide {
     pub at: Vec3,
     /// -1 the driver's seat, 0.. a passenger's.
     pub seat: i8,
+    pub kind: VehicleKind,
+    /// Its network id (0: not known).
+    pub net_id: u16,
 }
 
 /// A vehicle of the world near a remote driver's.
@@ -357,9 +708,19 @@ pub enum DrivePlan {
     Adopt { record: usize, id: Entity },
 }
 
-/// The local player's vehicle, when it is the remote driver's one here.
-pub fn shared_ride(model: u64, want_at: Vec3, local: Option<LocalRide>) -> Option<DrivePlan> {
-    let l = local.filter(|l| model != 0 && l.model == model && far(l.at, want_at) < SHARE_WITHIN_M)?;
+/// A remote driver's vehicle as reported: model, network id, kind, where.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wanted {
+    pub model: u64,
+    pub net_id: u16,
+    pub kind: VehicleKind,
+    pub at: Vec3,
+}
+
+/// The local player's vehicle, when it is the remote driver's one here
+/// ([`same_vehicle`] within [`share_within`]).
+pub fn shared_ride(want: Wanted, local: Option<LocalRide>, book: &VehicleBook) -> Option<DrivePlan> {
+    let l = local.filter(|l| same_vehicle(want.model, want.net_id, want.at, l.id, l.model, l.net_id, l.at, share_within(want.kind), book))?;
     Some(if l.seat == -1 {
         // Both at the wheel of one vehicle: the stand-in rides beside the local player.
         DrivePlan::Share { id: l.id, seat: 0, steer: false }
@@ -369,18 +730,26 @@ pub fn shared_ride(model: u64, want_at: Vec3, local: Option<LocalRide>) -> Optio
     })
 }
 
-/// The nearest free vehicle of `model` within [`ADOPT_WITHIN_M`] of `at`.
-pub fn adoptable(near: &[Nearby], model: u64, at: Vec3) -> Option<Nearby> {
+/// The nearest free vehicle of `model` within [`adopt_within`] of `at`.
+pub fn adoptable(near: &[Nearby], model: u64, at: Vec3, kind: VehicleKind) -> Option<Nearby> {
     near.iter()
-        .filter(|n| n.free && n.model == model && far(n.at, at) < ADOPT_WITHIN_M)
+        .filter(|n| n.free && n.model == model && far(n.at, at) < adopt_within(kind))
         .min_by(|a, b| far(a.at, at).total_cmp(&far(b.at, at)))
         .copied()
 }
 
 /// Decides which vehicle a remote driver's stand-in uses; `near` (the
 /// world's vehicles around, costly to list) is asked only when needed.
-pub fn plan_drive(model: u64, want_at: Vec3, car: &Car, local_pos: Option<Vec3>, local: Option<LocalRide>, near: impl FnOnce() -> Vec<Nearby>) -> DrivePlan {
-    if let Some(share) = shared_ride(model, want_at, local) {
+pub fn plan_drive(
+    want: Wanted,
+    car: &Car,
+    local_pos: Option<Vec3>,
+    local: Option<LocalRide>,
+    book: &VehicleBook,
+    near: impl FnOnce() -> Vec<Nearby>,
+) -> DrivePlan {
+    let (model, want_at) = (want.model, want.at);
+    if let Some(share) = shared_ride(want, local, book) {
         return share;
     }
     let underway = car.model() == Some(model) && matches!(car, Car::Here { .. } | Car::Loading { .. } | Car::Asked { .. });
@@ -395,7 +764,7 @@ pub fn plan_drive(model: u64, want_at: Vec3, car: &Car, local_pos: Option<Vec3>,
         // world is looked through once per attempt, not every tick.
         return DrivePlan::Own;
     }
-    match adoptable(&near(), model, want_at) {
+    match adoptable(&near(), model, want_at, want.kind) {
         Some(n) => DrivePlan::Adopt { record: n.record, id: n.id },
         None => DrivePlan::Own,
     }
@@ -425,7 +794,9 @@ impl LeaveTimer {
         self.since = None;
     }
 
-    pub fn step(&mut self, has_car: bool, local_inside: bool, now: f64) -> Leave {
+    /// `hold`: the local player stands right by it or is getting into it:
+    /// never removed under them (the grace starts over once they leave it).
+    pub fn step(&mut self, has_car: bool, local_inside: bool, hold: bool, now: f64) -> Leave {
         if !has_car {
             self.since = None;
             return Leave::Nothing;
@@ -433,6 +804,10 @@ impl LeaveTimer {
         if local_inside {
             self.since = None;
             return Leave::Detach;
+        }
+        if hold {
+            self.since = None;
+            return Leave::Wait;
         }
         let since = *self.since.get_or_insert(now);
         if now - since >= CAR_LEAVE_GRACE_MS {
@@ -535,14 +910,24 @@ pub struct Seatable {
     pub id: Entity,
     pub model: u64,
     pub at: Vec3,
+    /// Its network id (0: not known).
+    pub net_id: u16,
 }
 
-/// The nearest vehicle of `model` within [`SEAT_WITHIN_M`] of `at`.
-pub fn find_seat(seats: &[Seatable], model: u64, at: Vec3) -> Option<Seatable> {
+/// The vehicle here a remote passenger rides in: the one with their
+/// vehicle's network id whatever the distance, else the nearest of `model`
+/// within [`seat_within`] of `at` that is not known to be another vehicle.
+pub fn find_seat(seats: &[Seatable], want: Wanted, book: &VehicleBook) -> Option<Seatable> {
+    let exact = |s: &&Seatable| {
+        want.net_id != 0 && s.model == want.model && (s.net_id == want.net_id || book.entity_of(want.net_id, want.model) == Some(s.id))
+    };
+    if let Some(s) = seats.iter().find(exact) {
+        return Some(*s);
+    }
     seats
         .iter()
-        .filter(|s| s.model == model && far(s.at, at) < SEAT_WITHIN_M)
-        .min_by(|a, b| far(a.at, at).total_cmp(&far(b.at, at)))
+        .filter(|s| same_vehicle(want.model, want.net_id, want.at, s.id, s.model, s.net_id, s.at, seat_within(want.kind), book))
+        .min_by(|a, b| far(a.at, want.at).total_cmp(&far(b.at, want.at)))
         .copied()
 }
 
@@ -667,6 +1052,10 @@ mod tests {
                 v.3 = false;
             }
         }
+    }
+
+    fn want(model: u64, at: Vec3) -> Wanted {
+        Wanted { model, net_id: 0, kind: VehicleKind::Ground, at }
     }
 
     fn world() -> World {
@@ -857,14 +1246,15 @@ mod tests {
     #[test]
     fn a_passenger_is_seated_in_the_nearest_vehicle_of_their_model() {
         let seats = [
-            Seatable { id: [1, 0], model: 5, at: [0.0, 0.0, 0.0] },
-            Seatable { id: [2, 0], model: 5, at: [3.0, 0.0, 0.0] },
-            Seatable { id: [3, 0], model: 6, at: [2.9, 0.0, 0.0] },
+            Seatable { id: [1, 0], model: 5, at: [0.0, 0.0, 0.0], net_id: 0 },
+            Seatable { id: [2, 0], model: 5, at: [3.0, 0.0, 0.0], net_id: 0 },
+            Seatable { id: [3, 0], model: 6, at: [2.9, 0.0, 0.0], net_id: 0 },
         ];
-        assert_eq!(find_seat(&seats, 5, [2.8, 0.0, 0.0]).map(|s| s.id), Some([2, 0]));
-        assert_eq!(find_seat(&seats, 6, [2.8, 0.0, 0.0]).map(|s| s.id), Some([3, 0]));
-        assert_eq!(find_seat(&seats, 5, [20.0, 0.0, 0.0]), None, "too far");
-        assert_eq!(find_seat(&seats, 9, [0.0; 3]), None, "no such model");
+        let book = VehicleBook::default();
+        assert_eq!(find_seat(&seats, want(5, [2.8, 0.0, 0.0]), &book).map(|s| s.id), Some([2, 0]));
+        assert_eq!(find_seat(&seats, want(6, [2.8, 0.0, 0.0]), &book).map(|s| s.id), Some([3, 0]));
+        assert_eq!(find_seat(&seats, want(5, [40.0, 0.0, 0.0]), &book), None, "too far");
+        assert_eq!(find_seat(&seats, want(9, [0.0; 3]), &book), None, "no such model");
     }
 
     #[test]
@@ -890,16 +1280,16 @@ mod tests {
     #[test]
     fn a_stand_ins_vehicle_goes_after_the_grace_unless_its_player_gets_back_in() {
         let mut l = LeaveTimer::default();
-        assert_eq!(l.step(false, false, 0.0), Leave::Nothing, "no vehicle: nothing to do");
-        assert_eq!(l.step(true, false, 100.0), Leave::Wait);
-        assert_eq!(l.step(true, false, 100.0 + CAR_LEAVE_GRACE_MS - 1.0), Leave::Wait);
-        assert_eq!(l.step(true, false, 100.0 + CAR_LEAVE_GRACE_MS), Leave::Destroy);
+        assert_eq!(l.step(false, false, false, 0.0), Leave::Nothing, "no vehicle: nothing to do");
+        assert_eq!(l.step(true, false, false, 100.0), Leave::Wait);
+        assert_eq!(l.step(true, false, false, 100.0 + CAR_LEAVE_GRACE_MS - 1.0), Leave::Wait);
+        assert_eq!(l.step(true, false, false, 100.0 + CAR_LEAVE_GRACE_MS), Leave::Destroy);
         // Getting back in within the grace cancels it; the next exit starts over.
         let mut l = LeaveTimer::default();
-        assert_eq!(l.step(true, false, 0.0), Leave::Wait);
+        assert_eq!(l.step(true, false, false, 0.0), Leave::Wait);
         l.cancel();
-        assert_eq!(l.step(true, false, 1400.0), Leave::Wait, "a fresh grace");
-        assert_eq!(l.step(true, false, 1400.0 + CAR_LEAVE_GRACE_MS), Leave::Destroy);
+        assert_eq!(l.step(true, false, false, 1400.0), Leave::Wait, "a fresh grace");
+        assert_eq!(l.step(true, false, false, 1400.0 + CAR_LEAVE_GRACE_MS), Leave::Destroy);
         // The dropped vehicle really goes, and its model is let go.
         let mut w = world();
         let mut car = Car::None;
@@ -917,8 +1307,8 @@ mod tests {
     #[test]
     fn a_vehicle_the_local_player_sits_in_is_handed_over_not_destroyed() {
         let mut l = LeaveTimer::default();
-        assert_eq!(l.step(true, false, 0.0), Leave::Wait);
-        assert_eq!(l.step(true, true, 500.0), Leave::Detach, "the local player got in during the grace");
+        assert_eq!(l.step(true, false, false, 0.0), Leave::Wait);
+        assert_eq!(l.step(true, true, false, 500.0), Leave::Detach, "the local player got in during the grace");
         let mut w = world();
         let mut car = Car::None;
         let mut t = 0.0;
@@ -943,20 +1333,24 @@ mod tests {
     #[test]
     fn no_duplicate_when_the_local_player_sits_in_that_vehicle_or_an_empty_one_stands_there() {
         let at = [100.0, 0.0, 5.0];
-        let mine = LocalRide { id: [50, 0], model: 7, at: [101.0, 0.0, 5.0], seat: -1 };
+        let mine = LocalRide { id: [50, 0], model: 7, at: [101.0, 0.0, 5.0], seat: -1, kind: VehicleKind::Ground, net_id: 0 };
+        let book = VehicleBook::default();
         let nothing = || -> Vec<Nearby> { panic!("not looked at") };
         // Live case: the local player drives the car the remote player is reported in.
-        assert_eq!(plan_drive(7, at, &Car::None, Some(at), Some(mine), nothing), DrivePlan::Share { id: [50, 0], seat: 0, steer: false });
+        assert_eq!(plan_drive(want(7, at), &Car::None, Some(at), Some(mine), &book, nothing), DrivePlan::Share { id: [50, 0], seat: 0, steer: false });
         // The local player is a passenger: the stand-in drives that same vehicle.
         let passenger = LocalRide { seat: 0, ..mine };
-        assert_eq!(plan_drive(7, at, &Car::None, Some(at), Some(passenger), nothing), DrivePlan::Share { id: [50, 0], seat: -1, steer: true });
+        assert_eq!(
+            plan_drive(want(7, at), &Car::None, Some(at), Some(passenger), &book, nothing),
+            DrivePlan::Share { id: [50, 0], seat: -1, steer: true }
+        );
         // Even with a vehicle of its own already here, no second one is driven on top.
         let own = Car::Here { model: 7, entity: 1, id: [9, 0], held: true };
-        assert!(matches!(plan_drive(7, at, &own, Some(at), Some(mine), nothing), DrivePlan::Share { .. }));
+        assert!(matches!(plan_drive(want(7, at), &own, Some(at), Some(mine), &book, nothing), DrivePlan::Share { .. }));
         // Another model, or too far: not shared.
-        assert_eq!(shared_ride(8, at, Some(mine)), None);
-        assert_eq!(shared_ride(7, [110.0, 0.0, 5.0], Some(mine)), None);
-        assert_eq!(shared_ride(0, at, Some(LocalRide { model: 0, ..mine })), None, "an unknown model is never shared");
+        assert_eq!(shared_ride(want(8, at), Some(mine), &book), None);
+        assert_eq!(shared_ride(want(7, [120.0, 0.0, 5.0]), Some(mine), &book), None);
+        assert_eq!(shared_ride(want(0, at), Some(LocalRide { model: 0, ..mine }), &book), None, "an unknown model is never shared");
         // An empty vehicle of the model right there is adopted.
         let near = vec![
             Nearby { record: 1, id: [1, 0], model: 7, at: [103.0, 0.0, 5.0], free: true },
@@ -964,11 +1358,11 @@ mod tests {
             Nearby { record: 3, id: [3, 0], model: 9, at: [100.0, 0.0, 5.0], free: true },
             Nearby { record: 4, id: [4, 0], model: 7, at: [101.0, 0.5, 5.0], free: true },
         ];
-        assert_eq!(plan_drive(7, at, &Car::None, Some(at), None, || near.clone()), DrivePlan::Adopt { record: 4, id: [4, 0] });
-        assert_eq!(adoptable(&near, 7, [120.0, 0.0, 5.0]), None, "farther than ADOPT_WITHIN_M");
-        assert_eq!(plan_drive(7, at, &Car::None, Some(at), None, Vec::new), DrivePlan::Own, "nothing to take: ask for one");
+        assert_eq!(plan_drive(want(7, at), &Car::None, Some(at), None, &book, || near.clone()), DrivePlan::Adopt { record: 4, id: [4, 0] });
+        assert_eq!(adoptable(&near, 7, [120.0, 0.0, 5.0], VehicleKind::Ground), None, "farther than ADOPT_WITHIN_M");
+        assert_eq!(plan_drive(want(7, at), &Car::None, Some(at), None, &book, Vec::new), DrivePlan::Own, "nothing to take: ask for one");
         // A vehicle of its own on its way is not second-guessed.
-        assert_eq!(plan_drive(7, at, &Car::Loading { model: 7, since: 0.0 }, Some(at), None, nothing), DrivePlan::Own);
+        assert_eq!(plan_drive(want(7, at), &Car::Loading { model: 7, since: 0.0 }, Some(at), None, &book, nothing), DrivePlan::Own);
         // Adopting keeps it (protected), without holding a model request.
         let mut w = world();
         let r = w.add(7, [101.0, 0.5, 5.0]);
@@ -985,15 +1379,17 @@ mod tests {
     fn nothing_is_asked_for_beyond_streaming_range() {
         let at = [150.0, 0.0, 0.0];
         let none = Vec::new;
-        assert_eq!(plan_drive(7, at, &Car::None, Some([0.0; 3]), None, none), DrivePlan::TooFar, "150 m (live: the request timed out)");
-        assert_eq!(plan_drive(7, at, &Car::Failed { model: 7, until: 0.0, late: None }, Some([0.0; 3]), None, none), DrivePlan::TooFar);
-        assert_eq!(plan_drive(7, at, &Car::None, Some([45.0, 0.0, 0.0]), None, none), DrivePlan::Own, "105 m: asked for");
-        assert_eq!(plan_drive(7, at, &Car::None, None, None, none), DrivePlan::Own, "the local player's place unknown");
+        let b = VehicleBook::default();
+        let w = want(7, at);
+        assert_eq!(plan_drive(w, &Car::None, Some([0.0; 3]), None, &b, none), DrivePlan::TooFar, "150 m (live: the request timed out)");
+        assert_eq!(plan_drive(w, &Car::Failed { model: 7, until: 0.0, late: None }, Some([0.0; 3]), None, &b, none), DrivePlan::TooFar);
+        assert_eq!(plan_drive(w, &Car::None, Some([45.0, 0.0, 0.0]), None, &b, none), DrivePlan::Own, "105 m: asked for");
+        assert_eq!(plan_drive(w, &Car::None, None, None, &b, none), DrivePlan::Own, "the local player's place unknown");
         let waiting = Car::Failed { model: 7, until: 0.0, late: None };
-        assert_eq!(plan_drive(7, at, &waiting, Some([45.0, 0.0, 0.0]), None, || panic!("not every tick")), DrivePlan::Own);
+        assert_eq!(plan_drive(w, &waiting, Some([45.0, 0.0, 0.0]), None, &b, || panic!("not every tick")), DrivePlan::Own);
         // Its own vehicle that it already has follows it out of range.
         let own = Car::Here { model: 7, entity: 1, id: [9, 0], held: true };
-        assert_eq!(plan_drive(7, at, &own, Some([0.0; 3]), None, none), DrivePlan::Own);
+        assert_eq!(plan_drive(w, &own, Some([0.0; 3]), None, &b, none), DrivePlan::Own);
     }
 
     #[test]
@@ -1055,5 +1451,241 @@ mod tests {
         c.clear();
         assert_eq!(c.fixes, 3, "the count survives");
         assert!(c.due([6, 0], 0, SEAT_CHECK_MS + 3.0));
+    }
+
+    const KINDS: [VehicleKind; 4] = [VehicleKind::Ground, VehicleKind::Bike, VehicleKind::Boat, VehicleKind::Air];
+
+    #[test]
+    fn every_kind_crosses_the_shared_file_and_types_map_to_kinds() {
+        for k in KINDS {
+            assert_eq!(VehicleKind::from_u8(k.as_u8()), k);
+        }
+        assert_eq!(VehicleKind::from_u8(200), VehicleKind::Ground, "an unknown byte is the safe default");
+        assert_eq!(
+            (KINDS.map(|k| k.on_wheels()), KINDS.map(|k| k.wide())),
+            ([true, true, false, false], [false, false, true, true])
+        );
+        assert_eq!(kind_of_vehicle_type(0), Some(VehicleKind::Ground), "car");
+        assert_eq!(kind_of_vehicle_type(2), Some(VehicleKind::Ground), "quad");
+        assert_eq!(kind_of_vehicle_type(7), Some(VehicleKind::Bike));
+        assert_eq!(kind_of_vehicle_type(8), Some(VehicleKind::Bike), "bicycle");
+        for t in 9..=11 {
+            assert_eq!(kind_of_vehicle_type(t), Some(VehicleKind::Boat), "type {t}");
+        }
+        assert_eq!(kind_of_vehicle_type(1), Some(VehicleKind::Air), "plane");
+        assert_eq!(kind_of_vehicle_type(5), Some(VehicleKind::Air), "helicopter");
+        assert_eq!((kind_of_vehicle_type(12), kind_of_vehicle_type(13), kind_of_vehicle_type(99)), (None, None, None), "trains, unknown");
+        // Radii: generous on the road, wider on water and in the air.
+        assert_eq!(KINDS.map(share_within), [14.0, 14.0, 24.0, 24.0]);
+        assert_eq!(KINDS.map(adopt_within), [14.0, 14.0, 24.0, 24.0]);
+        assert_eq!(KINDS.map(seat_within), [18.0, 18.0, 30.0, 30.0]);
+        assert_eq!(KINDS.map(board_guard_within), [6.0, 6.0, 14.0, 14.0]);
+    }
+
+    #[test]
+    fn network_ids_decide_before_distance_does() {
+        let book = VehicleBook::default();
+        let (here, there) = ([0.0; 3], [200.0, 0.0, 0.0]);
+        // The same id: the same vehicle, 200 m apart (a late report of a fast one).
+        assert!(same_vehicle(7, 5, there, [1, 0], 7, 5, here, 14.0, &book));
+        // Two known ids that differ: two vehicles, side by side.
+        assert!(!same_vehicle(7, 5, [1.0, 0.0, 0.0], [1, 0], 7, 6, here, 14.0, &book));
+        // Ids unknown on either side: by distance.
+        assert!(same_vehicle(7, 5, [10.0, 0.0, 0.0], [1, 0], 7, 0, here, 14.0, &book));
+        assert!(same_vehicle(7, 0, [10.0, 0.0, 0.0], [1, 0], 7, 6, here, 14.0, &book));
+        assert!(!same_vehicle(7, 0, [15.0, 0.0, 0.0], [1, 0], 7, 0, here, 14.0, &book));
+        // Never another model, never model 0.
+        assert!(!same_vehicle(8, 5, here, [1, 0], 7, 5, here, 14.0, &book));
+        assert!(!same_vehicle(0, 0, here, [1, 0], 0, 0, here, 14.0, &book));
+        // The book: id 5 learned as vehicle [1, 0] finds it at any distance, and only it.
+        let mut book = VehicleBook::default();
+        book.bind(5, 7, [1, 0]);
+        assert!(same_vehicle(7, 5, there, [1, 0], 7, 0, here, 14.0, &book));
+        assert!(!same_vehicle(7, 5, [1.0, 0.0, 0.0], [2, 0], 7, 0, here, 14.0, &book), "id 5 is known to be another vehicle");
+        // Known ids on both sides overrule an older binding.
+        assert!(!same_vehicle(7, 5, here, [1, 0], 7, 9, here, 14.0, &book));
+    }
+
+    #[test]
+    fn the_book_keeps_one_binding_per_id_and_per_vehicle() {
+        let mut book = VehicleBook::default();
+        book.bind(0, 7, [1, 0]);
+        book.bind(3, 0, [1, 0]);
+        assert!(book.is_empty(), "no id or no model: nothing learned");
+        book.bind(3, 7, [1, 0]);
+        book.bind(4, 7, [2, 0]);
+        assert_eq!((book.entity_of(3, 7), book.entity_of(3, 8), book.net_id_of([2, 0])), (Some([1, 0]), None, 4));
+        // The id moves to another vehicle (the old one was left): one binding each.
+        book.bind(3, 7, [5, 0]);
+        assert_eq!((book.entity_of(3, 7), book.net_id_of([1, 0]), book.len()), (Some([5, 0]), 0, 2));
+        // The vehicle gets a new id: the old id is forgotten.
+        book.bind(9, 7, [5, 0]);
+        assert_eq!((book.entity_of(3, 7), book.entity_of(9, 7)), (None, Some([5, 0])));
+        book.retain(|id| id != [5, 0]);
+        assert_eq!((book.len(), book.entity_of(9, 7)), (1, None));
+    }
+
+    #[test]
+    fn zero_duplication_with_network_ids_at_any_distance() {
+        let book = VehicleBook::default();
+        let mine = LocalRide { id: [50, 0], model: 7, at: [0.0; 3], seat: -1, kind: VehicleKind::Ground, net_id: 12 };
+        // The remote report of the very car the local player drives lags 30 m behind (fast, late): shared.
+        let w = Wanted { model: 7, net_id: 12, kind: VehicleKind::Ground, at: [-30.0, 0.0, 0.0] };
+        assert_eq!(shared_ride(w, Some(mine), &book), Some(DrivePlan::Share { id: [50, 0], seat: 0, steer: false }));
+        // Another player's own car of the same model 3 m off: never merged into the local one.
+        let other = Wanted { net_id: 13, at: [3.0, 0.0, 0.0], ..w };
+        assert_eq!(shared_ride(other, Some(mine), &book), None);
+        assert_eq!(plan_drive(other, &Car::None, Some([0.0; 3]), Some(mine), &book, Vec::new), DrivePlan::Own);
+        // Without ids, the generous radius still shares a car 12 m off at speed (was 6 m).
+        let noid = LocalRide { net_id: 0, ..mine };
+        assert!(shared_ride(Wanted { net_id: 0, at: [12.0, 0.0, 0.0], ..w }, Some(noid), &book).is_some());
+        // Boats and aircraft: 20 m off still the same hull.
+        let boat = LocalRide { kind: VehicleKind::Boat, ..noid };
+        assert!(shared_ride(Wanted { net_id: 0, kind: VehicleKind::Boat, at: [20.0, 0.0, 0.0], ..w }, Some(boat), &book).is_some());
+        assert!(shared_ride(Wanted { net_id: 0, kind: VehicleKind::Ground, at: [20.0, 0.0, 0.0], ..w }, Some(noid), &book).is_none());
+        // A passenger finds its driver's vehicle by id first, whatever the distance.
+        let seats = [
+            Seatable { id: [1, 0], model: 7, at: [2.0, 0.0, 0.0], net_id: 13 },
+            Seatable { id: [2, 0], model: 7, at: [60.0, 0.0, 0.0], net_id: 12 },
+        ];
+        assert_eq!(find_seat(&seats, Wanted { at: [0.0; 3], ..w }, &book).map(|s| s.id), Some([2, 0]));
+        // An id nobody here has: the nearest vehicle not known to be another one, within reach.
+        let seats = [Seatable { id: [1, 0], model: 7, at: [2.0, 0.0, 0.0], net_id: 13 }, Seatable { id: [3, 0], model: 7, at: [5.0, 0.0, 0.0], net_id: 0 }];
+        assert_eq!(find_seat(&seats, Wanted { net_id: 99, at: [0.0; 3], ..w }, &book).map(|s| s.id), Some([3, 0]));
+        // The book bridges the gap when the local side has no id.
+        let mut learned = VehicleBook::default();
+        learned.bind(99, 7, [1, 0]);
+        assert_eq!(find_seat(&seats, Wanted { net_id: 99, at: [100.0, 0.0, 0.0], ..w }, &learned).map(|s| s.id), Some([1, 0]));
+    }
+
+    #[test]
+    fn a_short_drop_of_the_in_vehicle_flag_never_ejects_the_stand_in() {
+        let mut g = RideGuard::default();
+        assert!(!g.step(false, 0.0), "on foot from the start");
+        assert!(g.step(true, 10.0), "getting in counts at once");
+        // One and two ticks without the flag (a late or reordered packet): still riding.
+        assert!(g.step(false, 43.0));
+        assert!(g.step(false, 76.0));
+        assert!((g.held_ms(76.0) - 33.0).abs() < 1e-9);
+        assert!(g.step(true, 109.0));
+        assert_eq!(g.held_ms(109.0), 0.0, "back in: the hold is over");
+        // A real exit: out once it held EXIT_DEBOUNCE_MS.
+        assert!(g.step(false, 200.0));
+        assert!(g.step(false, 200.0 + EXIT_DEBOUNCE_MS - 1.0));
+        assert!(!g.step(false, 200.0 + EXIT_DEBOUNCE_MS));
+        assert!(!g.step(false, 1000.0));
+        assert!(g.step(true, 1100.0));
+        g.reset();
+        assert!(!g.step(false, 1101.0));
+    }
+
+    #[test]
+    fn boarding_a_remote_vehicle_never_collides_with_it() {
+        assert_eq!(boarding(VehicleKind::Ground, true, Some(5.0), false), Boarding::Near);
+        assert_eq!(boarding(VehicleKind::Ground, true, Some(7.0), false), Boarding::Apart);
+        assert_eq!(boarding(VehicleKind::Boat, true, Some(12.0), false), Boarding::Near, "wider on water");
+        assert_eq!(boarding(VehicleKind::Air, true, Some(13.9), false), Boarding::Near, "and under rotors");
+        assert_eq!(boarding(VehicleKind::Ground, false, Some(1.0), false), Boarding::Apart, "riding something else");
+        assert_eq!(boarding(VehicleKind::Ground, true, None, false), Boarding::Apart, "where it is unknown");
+        // Getting into it, from any distance the title allows: entering wins.
+        assert_eq!(boarding(VehicleKind::Bike, true, Some(9.0), true), Boarding::Entering);
+        assert_eq!(boarding(VehicleKind::Ground, false, None, true), Boarding::Entering);
+        // The vehicle is never removed while they stand by it; the grace starts over once they leave.
+        let mut l = LeaveTimer::default();
+        assert_eq!(l.step(true, false, false, 0.0), Leave::Wait);
+        assert_eq!(l.step(true, false, true, CAR_LEAVE_GRACE_MS * 3.0), Leave::Wait, "held while beside it");
+        let left = CAR_LEAVE_GRACE_MS * 3.0 + 1.0;
+        assert_eq!(l.step(true, false, false, left), Leave::Wait);
+        assert_eq!(l.step(true, false, false, left + CAR_LEAVE_GRACE_MS - 1.0), Leave::Wait);
+        assert_eq!(l.step(true, false, false, left + CAR_LEAVE_GRACE_MS), Leave::Destroy);
+        const { assert!(CAR_LEAVE_GRACE_MS >= 4000.0) };
+    }
+
+    #[test]
+    fn ground_vehicles_park_on_the_handbrake_and_climb_out_of_the_road() {
+        let t = Tune::DEFAULT;
+        for kind in [VehicleKind::Ground, VehicleKind::Bike] {
+            // Parked: still, handbrake on, its own vertical speed kept.
+            let s = steer_typed(kind, [0.3, 0.2, 10.1], [0.1, 0.0, 0.0], [0.0, 0.0, 10.0], [0.2, 0.1, -0.05], true, None, &t);
+            assert_eq!(s, Steer { velocity: [0.0, 0.0, -0.05], handbrake: true, lift_to: None }, "{kind:?}");
+            // Moving: exactly the ground steering, handbrake off.
+            let s = steer_typed(kind, [10.0, 0.0, 0.0], [5.0, 0.0, 0.0], [9.0, 0.5, 0.0], [0.0; 3], false, None, &t);
+            assert_eq!(s.velocity, steer([10.0, 0.0, 0.0], [5.0, 0.0, 0.0], [9.0, 0.5, 0.0], [0.0; 3], false, &t));
+            assert!(!s.handbrake);
+            // Standing but a metre off: pulled there, not parked.
+            assert!(!steer_typed(kind, [1.0, 0.0, 10.0], [0.0; 3], [0.0, 0.0, 10.0], [0.0; 3], true, None, &t).handbrake);
+            // Sunk 0.6 m into the road: lifted back onto it.
+            let s = steer_typed(kind, [0.0, 0.0, 10.0], [5.0, 0.0, 0.0], [0.0, 0.0, 9.4], [0.0; 3], true, Some(10.0), &t);
+            assert_eq!(s.lift_to, Some(10.0 + FLOOR_SINK_M));
+            // A road 4 m above (an overpass) is never taken for the one under it.
+            assert_eq!(steer_typed(kind, [0.0, 0.0, 10.0], [5.0, 0.0, 0.0], [0.0, 0.0, 10.0], [0.0; 3], true, Some(14.0), &t).lift_to, None);
+            // On the road as it should be: nothing lifted.
+            assert_eq!(steer_typed(kind, [0.0, 0.0, 10.0], [5.0, 0.0, 0.0], [0.0, 0.0, 10.5], [0.0; 3], true, Some(10.0), &t).lift_to, None);
+        }
+        // A non-finite own vertical speed is never passed on, even parked.
+        let s = steer_typed(VehicleKind::Ground, [0.0; 3], [0.0; 3], [0.0; 3], [0.0, 0.0, f32::NAN], true, None, &t);
+        assert_eq!(s.velocity, [0.0; 3]);
+    }
+
+    #[test]
+    fn boats_float_and_aircraft_follow_all_three_axes() {
+        let t = Tune::DEFAULT;
+        // A boat 1 m below the remote one (a wave): pulled up softly, never to the seabed, never parked.
+        let s = steer_typed(VehicleKind::Boat, [0.0, 0.0, 1.0], [0.0; 3], [0.0, 0.0, 0.0], [0.0; 3], true, Some(-20.0), &t);
+        assert!((s.velocity[2] - t.car_pull * BOAT_PULL_Z).abs() < 1e-6, "{s:?}");
+        assert_eq!((s.handbrake, s.lift_to), (false, None));
+        // On the map it is driven like a car (their speed plus a capped pull).
+        let s = steer_typed(VehicleKind::Boat, [30.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0; 3], [0.0; 3], false, None, &t);
+        assert!((s.velocity[0].hypot(s.velocity[1]) - (10.0 + CAR_CATCH_UP_MS)).abs() < 1e-4, "{s:?}");
+        // An aircraft climbing at 8 m/s, 2 m low: all of it followed, never left to gravity.
+        let s = steer_typed(VehicleKind::Air, [0.0, 0.0, 102.0], [0.0, 0.0, 8.0], [0.0, 0.0, 100.0], [0.0, 0.0, -3.0], false, Some(0.0), &t);
+        assert!((s.velocity[2] - (8.0 + 2.0 * t.car_pull * AIR_PULL_Z)).abs() < 1e-5, "{s:?}");
+        // Even when the title says it touches the ground (a landing skid), its height is steered.
+        let s = steer_typed(VehicleKind::Air, [0.0, 0.0, 10.5], [0.0; 3], [0.0, 0.0, 10.0], [0.0, 0.0, -1.0], true, None, &t);
+        assert!(s.velocity[2] > 0.0, "{s:?}");
+        // Bounds: a dive is followed up to AIR_VZ_MAX, a boat's bob only up to CAR_VZ_MAX.
+        assert_eq!(steer_typed(VehicleKind::Air, [0.0, 0.0, -500.0], [0.0, 0.0, -60.0], [0.0; 3], [0.0; 3], false, None, &t).velocity[2], -AIR_VZ_MAX);
+        assert_eq!(steer_typed(VehicleKind::Boat, [0.0, 0.0, 50.0], [0.0; 3], [0.0; 3], [0.0; 3], false, None, &t).velocity[2], CAR_VZ_MAX);
+        // A parked aircraft or boat is never put on a handbrake.
+        assert!(!steer_typed(VehicleKind::Air, [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3], true, None, &t).handbrake);
+    }
+
+    #[test]
+    fn warps_never_embed_a_vehicle_in_the_ground_nor_drag_a_boat_down() {
+        let want = [10.0, 20.0, 30.0];
+        // On wheels: never below the ground's clearance; a lower ground leaves the height alone.
+        for k in [VehicleKind::Ground, VehicleKind::Bike] {
+            assert_eq!(safe_warp_pos(k, want, Some(30.2)), [10.0, 20.0, 30.2 + WARP_GROUND_CLEAR_M]);
+            assert_eq!(safe_warp_pos(k, want, Some(29.0)), want);
+            // A probe that found a roof 10 m up, or nothing: not believed.
+            assert_eq!(safe_warp_pos(k, want, Some(40.0)), want);
+            assert_eq!(safe_warp_pos(k, want, None), want);
+            assert_eq!(safe_warp_pos(k, want, Some(f32::NAN)), want);
+        }
+        // A boat: where it floats, whatever the seabed or a pier says.
+        assert_eq!(safe_warp_pos(VehicleKind::Boat, [0.0, 0.0, 0.2], Some(1.0)), [0.0, 0.0, 0.2]);
+        // An aircraft: at least a metre up.
+        assert_eq!(safe_warp_pos(VehicleKind::Air, [0.0, 0.0, 5.2], Some(5.0)), [0.0, 0.0, 6.0]);
+        assert_eq!(safe_warp_pos(VehicleKind::Air, [0.0, 0.0, 150.0], Some(5.0)), [0.0, 0.0, 150.0]);
+    }
+
+    #[test]
+    fn each_kind_eases_its_rotation_by_its_own_rules() {
+        let want = [0.4, -0.4, 1.0];
+        let eased = |k| blend_rotation_typed(k, [0.0; 3], want);
+        let close = |a: Vec3, b: Vec3| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+        assert!(close(eased(VehicleKind::Ground), [0.4 * GROUND_TILT_EASE, -0.4 * GROUND_TILT_EASE, CAR_EASE]));
+        assert!(close(eased(VehicleKind::Bike), [0.4 * BIKE_TILT_EASE, -0.4 * BIKE_TILT_EASE, CAR_EASE]));
+        assert!(close(eased(VehicleKind::Boat), [0.4 * BOAT_EASE, -0.4 * BOAT_EASE, BOAT_EASE]));
+        assert!(close(eased(VehicleKind::Air), [0.4 * AIR_EASE, -0.4 * AIR_EASE, AIR_EASE]));
+        // Every kind converges, the short way across the seam, and an unknown rotation takes theirs.
+        for k in KINDS {
+            let mut cur = [0.2, -0.1, -3.0];
+            for _ in 0..200 {
+                cur = blend_rotation_typed(k, cur, [0.0, 0.0, 3.0]);
+            }
+            assert!(cur[0].abs() < 1e-3 && cur[1].abs() < 1e-3 && (cur[2] - 3.0).abs() < 1e-3, "{k:?} {cur:?}");
+            assert_eq!(blend_rotation_typed(k, [f32::NAN; 3], want), want);
+        }
     }
 }

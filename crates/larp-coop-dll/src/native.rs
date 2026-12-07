@@ -306,6 +306,34 @@ natives! {
     SetRelationshipBetweenGroups = 0xc8a5_c852_40da_1476 @ 0x4bd_b410;
     // (vector).
     RequestCollisionAtCoord = 0x9d5f_cc36_f5c8_df0e @ 0x446_9e80;
+    // Vehicles of every kind and the start-up camera (build 1.0.2.1; every
+    // id checked against its handler's bytes, cells as the handlers read them).
+    // (vehicle, false, 0, false) -> bool: five cells.
+    SetVehicleOnGroundProperly = 0xfe1f_80ad_8d9c_ccda @ 0x4a9_4020;
+    // (vehicle) -> bool.
+    IsVehicleOnAllWheels = 0xd69a_b11f_f2a2_ee6a @ 0x4a8_a420;
+    // (vehicle, bool).
+    SetVehicleGravity = 0x588a_dbcc_60b3_3179 @ 0x4a9_34e0;
+    // (vehicle, bool).
+    SetVehicleHandbrake = 0x3b16_68ef_6e41_ae51 @ 0x4a9_3540;
+    // (ped) -> bool.
+    IsPedGettingIntoAVehicle = 0xa8dd_b871_44f9_d4d4 @ 0x4bf_5b70;
+    // (ped, false) -> vehicle: three cells.
+    GetVehiclePedIsEntering = 0x27c8_5a03_06d9_6e51 @ 0x4bf_4fc0;
+    // (ped, int: 1 never knocked off, 0 the default).
+    SetPedCanBeKnockedOffVehicle = 0xe4b8_83b7_859a_ca96 @ 0x4bf_8da0;
+    // (entity, proof mask, bool): a mask in this build, not one flag per proof.
+    SetEntityProofs = 0x9076_f447_0511_f663 @ 0x3c1_4ac0;
+    // () -> bool: a character switch (and its camera) is under way.
+    IsPlayerSwitchInProgress = 0xad68_86e2_12df_34e0 @ 0x445_fe00;
+    // (model key, one 64-bit cell) -> bool, each.
+    IsThisModelACar = 0x5385_2e42_645e_00e9 @ 0x4a8_9840;
+    IsThisModelAPlane = 0x5350_7852_9427_c5e3 @ 0x4a8_9960;
+    IsThisModelAQuadbike = 0xeafc_eb0e_8164_eabf @ 0x4a8_99c0;
+    IsThisModelAHeli = 0x6241_eb3f_464a_92e9 @ 0x4a8_98a0;
+    IsThisModelABike = 0xdeda_3388_8cce_42e0 @ 0x4a8_9780;
+    IsThisModelABicycle = 0xd7ca_5ae9_d45f_5198 @ 0x4a8_9720;
+    IsThisModelABoat = 0xa48b_c4ea_8663_0383 @ 0x4a8_97e0;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -450,7 +478,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 124);
+        assert_eq!(NATIVES.len(), 140);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

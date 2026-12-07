@@ -178,6 +178,20 @@ pub unsafe trait Pod: Copy + 'static {
     }
 }
 
+/// [`VehicleSnapshot::kind`] values: how a vehicle moves, so a remote one is
+/// steered by the right rules (wheels on a road, a hull on water, or free in
+/// the air).
+pub mod vehicle_kind {
+    /// Cars, vans, trucks, quads: four or more wheels on the ground.
+    pub const GROUND: u8 = 0;
+    /// Motorcycles and bicycles: two wheels, leaning.
+    pub const BIKE: u8 = 1;
+    /// Anything that floats.
+    pub const BOAT: u8 = 2;
+    /// Helicopters and planes.
+    pub const AIR: u8 = 3;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
 pub struct VehicleSnapshot {
@@ -188,7 +202,10 @@ pub struct VehicleSnapshot {
     pub velocity: [f32; 3],
     /// -1 driver.
     pub seat: i8,
-    pub _pad: [u8; 3],
+    /// Physics domain: one of [`vehicle_kind`].
+    pub kind: u8,
+    /// Host-authoritative network vehicle ID (`0` = unassigned).
+    pub net_id: u16,
 }
 
 /// One player's state: the local player (DLL) or a remote one (bridge).
@@ -457,7 +474,13 @@ pub struct BridgeToGame {
     pub party_reward_seq: u32,
     pub party_reward_amount: u32,
     pub mirror_npcs_count: u8,
-    pub _pad1: [u8; 7],
+    pub _pad1: u8,
+    /// The host-assigned network id of the vehicle the local player sits in
+    /// (`0`: none or not known yet). The host's bridge stamps it on its own
+    /// state; a guest's bridge learns it from the host-stamped states of the
+    /// remote players riding in that same vehicle.
+    pub local_vehicle_net_id: u16,
+    pub _pad2: [u8; 4],
 }
 
 // SAFETY: all repr(C), integers/floats/byte arrays only, sizes multiples of
@@ -531,6 +554,8 @@ pub const FILE_SIZE: usize = size_of::<IpcFile>();
 const _: () = {
     assert!(size_of::<VehicleSnapshot>() == 48);
     assert!(offset_of!(VehicleSnapshot, seat) == 44);
+    assert!(offset_of!(VehicleSnapshot, kind) == 45);
+    assert!(offset_of!(VehicleSnapshot, net_id) == 46);
     assert!(size_of::<PlayerSnapshot>() == 120);
     assert!(offset_of!(PlayerSnapshot, role) == 7);
     assert!(offset_of!(PlayerSnapshot, position) == 8);
@@ -638,6 +663,7 @@ const _: () = {
     assert!(offset_of!(BridgeToGame, party_reward_seq) == 6208);
     assert!(offset_of!(BridgeToGame, party_reward_amount) == 6212);
     assert!(offset_of!(BridgeToGame, mirror_npcs_count) == 6216);
+    assert!(offset_of!(BridgeToGame, local_vehicle_net_id) == 6218);
     assert!(size_of::<BridgeToGame>() == 6224);
 
     assert!(size_of::<Header>() == 64);

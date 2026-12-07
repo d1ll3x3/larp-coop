@@ -145,7 +145,7 @@ impl Bot {
             Motion::Foot(gait) => s.gait = gait,
             Motion::Drive => {
                 s.flags |= flag::IN_VEHICLE;
-                s.vehicle = VehicleState { model: self.vehicle_model, position, rotation: [0.0, 0.0, theta as f32], velocity, seat: -1 };
+                s.vehicle = VehicleState { model: self.vehicle_model, position, rotation: [0.0, 0.0, theta as f32], velocity, seat: -1, ..VehicleState::default() };
             }
         }
         s

@@ -28,6 +28,7 @@ fn game_payload(k: u64) -> GameToBridge {
         secondary_outfit: !(k as u32),
         local: PlayerSnapshot {
             time_ms: k as u32,
+            vehicle: coop_ipc::VehicleSnapshot { seat: -1, kind: (k % 4) as u8, net_id: !(k as u16), ..Default::default() },
             position: [f, f + 1.0, f + 2.0],
             velocity: [f; 3],
             heading: f,
@@ -68,6 +69,9 @@ fn bridge_payload(k: u64) -> BridgeToGame {
         slot.state.position = [k as f32, i as f32, -(k as f32)];
         slot.state.shots = (k as u8).wrapping_add(i as u8);
         slot.state.aim_at = [i as f32, k as f32, 1.0];
+        // The vehicle kind and network id share the old padding of the vehicle record.
+        slot.state.vehicle.kind = (k % 4) as u8;
+        slot.state.vehicle.net_id = (k as u16).wrapping_mul(7).wrapping_add(i as u16);
         slot.waypoint = WaypointSnapshot { active: (k % 2) as u8, _pad: [0; 3], position: [k as f32, i as f32, 2.0] };
         put_str(&mut slot.name, &format!("p{k}"));
     }
@@ -78,6 +82,8 @@ fn bridge_payload(k: u64) -> BridgeToGame {
     b.npc_hit_from[MAX_NPC_HITS - 1] = (k % 9) as u8;
     b.party_reward_seq = k as u32;
     b.mirror_npcs_count = (k % 13) as u8;
+    // The very last bytes of the payload: a torn read of the tail shows here.
+    b.local_vehicle_net_id = (k as u16) ^ 0xa5a5;
     b
 }
 

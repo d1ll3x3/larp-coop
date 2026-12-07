@@ -70,7 +70,8 @@ running does not notice and keeps its old layout, so **restart the bridges after
 ### 2.3 coop-bridge
 `host` (default role primary, name Player1), `join` (secondary, Player2), `bot` (secondary, CoopBot). Spawn, map
 blips and companion dedup are on by default; a joining game also gets clock sync and beside-host; each has a `--no-*`
-switch. Local state at 20 Hz, ping/roster/world at 1 Hz, `LOST_MS` 8 s with `Hello` every 500 ms, remotes written to
+switch. Local state from the game sent as soon as each new 30 Hz sample is read (at most one per 30 ms, 40 ms with
+more than 4 players, at least one per 50 ms; synthetic sources keep 20 Hz), ping/roster/world at 1 Hz, `LOST_MS` 8 s with `Hello` every 500 ms, remotes written to
 the shared file at 50 Hz, `--status-json` every 500 ms. Waypoints: the local one (from the file while the DLL is live
 and the player in the world; `--fake-waypoint x,y,z` with `--fake-pos` for headless tests; none for a bot) is sent
 when set, moved > 2 m on the map, or cleared, at once to a newcomer (the host also sends it the others' set
@@ -117,7 +118,36 @@ both revive counters; `--status-json` the remotes' combat fields and `revives_re
 - **Public release preparation**: English everywhere, neutral role names (primary/secondary), no third-party or
   personal names in sources or binaries, `LICENSE`/`NOTICE.md`, `MSVC_SYSROOT`/`CHAOS_PY` instead of fixed paths.
 
-## 5. Latest verification (2026-12-07, Block 3: missions/cutscenes, combat mirror, shared mission cash)
+## 5. Latest verification (2026-12-07, Phase 1 polish + Phase 2: vehicle ownership, all vehicle kinds, start-up camera)
+
+| Gate | Result |
+|---|---|
+| `cargo test --offline --locked` | **234 tests, 0 failures** (bridge 25 + `revive` + `block3` two-process tests, ipc 7 + 8, proto 41, dll 140, launcher 11; 1 ignored as before) |
+| `cargo clippy --offline --locked --all-targets -- -D warnings`, Linux and `x86_64-pc-windows-msvc` | 0 warnings |
+| `MSVC_SYSROOT=… ./build-all.sh` | `BUILD: OK`; DLL imports only `kernel32`, `ntdll`, `api-ms-win-core-synch`; no local paths |
+| `MSVC_SYSROOT=… ./package-all.sh` | `PACKAGE: OK` |
+| `./test-chaos.sh` | `RESULT: PASS`, 6/6 phases (22 corrupted packets rejected in the bit-flip phase) |
+| `MSVC_SYSROOT=… ./test-wine.sh` | `WINE: PASS` (Windows tests under Wine: ipc 7+8, proto 41, dll 144+1; Linux↔Wine v6 header 7936 bytes) |
+| Zero-leak audit | forbidden-term grep over repository text: **0 matches**; `strings -a` on `coop-bridge`, `coop-bridge.exe`, `larp_coop.dll`: **0 matches**; adjacent `Native` variant names checked pairwise: 0 matches; reference repositories found next to this one (3): **0 dirty** |
+
+Known, not from this repository's text: `strings -a` on the two **launcher** binaries matches the forbidden-term
+pattern by accident, where two Unicode script codes (Tagalog, Tagbanwa) sit end to end in a text-shaping
+dependency's table and, in the Windows launcher only, where two words (rows, paint) sit end to end in a font
+dependency's. Both are third-party data tables of the GUI stack, not names.
+
+Chaos phases (host's view; BotTest on foot, CarBot walking and driving at 8 m/s). The chaos bots are synthetic
+sources, so they keep the fixed 20 Hz cadence; the heartbeat-triggered 30 Hz game path is covered by unit tests only:
+
+| Phase | Dropped by the relay | Adaptive delay | BotTest median / p90 error | CarBot median / p90 error |
+|---|---|---|---|---|
+| high_latency_130ms | 20 | 149 ms | 0.006 / 0.028 m | 0.012 / 0.033 m |
+| transatlantic | 9 | 138 ms | 0.004 / 0.012 m | 0.008 / 0.031 m |
+| bad_wifi | 61 (31 burst) | 214 ms | 0.008 / 0.059 m | 0.026 / 0.119 m |
+| 5 % bit flips | — | — | 22 packets rejected, session intact | |
+| 3 s outage | 426 (406 by the cut) | 151 ms | 0.003 / 0.014 m | 0.025 / 0.087 m |
+| 9 s outage | 1117 (1087 by the cut) | 155 ms | 0.002 / 0.023 m | 0.013 / 0.106 m |
+
+## 5a. Previous verification (2026-12-07, Block 3: missions/cutscenes, combat mirror, shared mission cash)
 
 | Gate | Result |
 |---|---|
@@ -479,6 +509,56 @@ knows (an unknown one disables nothing); the empty-hands hash (`weapon_unarmed` 
 - `economy.rs` + `win/game.rs` + `coop-bridge/src/reward.rs`: host `PayoutWatch` monitors `CashBalance` every `500 ms` and shares positive mission deltas (plus 5 s post-mission tail, capped at `500,000`, never sharing self-granted cash or save loads) via `PartyReward` (3× `250 ms` retries); guest `GrantQueue` deduplicates by `seq`, submits `GrantCash` in `<= 100,000` batches, and confirms via `CashBalance` readback (`10 s` cap).
 - Kill switches: `--no-combat-mirror` / `LARP_COOP_COMBAT_MIRROR=0`, `--no-share-cash` / `LARP_COOP_SHARE_CASH=0`.
 
+## 7f. Phase 1 polish + Phase 2 — vehicle ownership, every vehicle kind, start-up camera (tests only; not yet run live)
+
+### Read in build 1.0.2.1 before use (read only; from the byte-verified native reference)
+- 16 new script commands, each checked by `is_handler` at its offset before any call (140 commands in all; the
+  handler table now has room for 224): `SetVehicleOnGroundProperly` (5 cells), `IsVehicleOnAllWheels`,
+  `SetVehicleGravity`, `SetVehicleHandbrake`, `IsPedGettingIntoAVehicle`, `GetVehiclePedIsEntering` (3 cells),
+  `SetPedCanBeKnockedOffVehicle`, `SetEntityProofs` (a mask, registered only), `IsPlayerSwitchInProgress` (0 cells),
+  and the seven `IsThisModelA*` (one 64-bit model cell each).
+- The vehicle model record: kind in the low 3 bits of `+0x99` (5 = vehicle), vehicle type at `+0x1dc`; read only as
+  the fallback when no `IsThisModelA*` command answers (types 0/2 ground, 7..8 two wheels, 9..11 water, 1/5 air;
+  trains and unknown types fall back to the ground).
+
+### What changed
+- Phase 1, `coop-bridge`: a game source's state leaves as soon as the bridge reads a new heartbeat carrying a new
+  sample (read every 16 ms), at most one per 30 ms (40 ms past 4 players), at least one per 50 ms: no more 30 Hz
+  DLL vs 20 Hz timer beat. Synthetic sources keep 20 Hz. `interp` constants unchanged (`SEND_INTERVAL_MS = 50` still
+  bounds the slowest sender: bots and older peers).
+- Phase 1, ownership: the host's `VehicleRegistry` stamps a `net_id` on every occupied vehicle (wire: 3 extra bytes
+  only with `VEHICLE_META`). Fixed: a driver is never matched onto a vehicle another player is driving right now
+  (two same-model cars side by side were merged); the reconcile radius is the wider of the reporter's and the
+  vehicle's kind. The host's own vehicle id is exact; a guest's bridge infers its own from the host-stamped states
+  of whoever rides with it; either reaches the DLL as `BridgeToGame::local_vehicle_net_id` (IPC still v6, 7936 B: the
+  field sits in the old tail padding, `kind`/`net_id` in the vehicle record's). `inspect` and the status file show
+  `vehicle_kind`, `vehicle_net_id`, `local_vehicle_net_id` and `net_vehicles`.
+- Phase 2, `vehicle.rs` (pure, tested): `VehicleKind` (ground, bike, boat, air) with per-kind `steer_typed`
+  (wheels: parked deadband + handbrake, floor recovery only within 1 m so an overpass is never taken for the road;
+  boat: soft buoyant height, never grounded; air: all three axes, up to 25 m/s vertically), `safe_warp_pos`
+  (wheels ≥ ground + 0.5 m, air ≥ ground + 1 m, boats never) and `blend_rotation_typed`. Matching: two known ids
+  decide (same id at any distance, different ids never), then the `VehicleBook` (ids learned for vehicles here),
+  then distance: share/adopt 14 m (24 m boats/air), seat 18 m (30 m). `RideGuard` (350 ms) keeps a stand-in seated
+  through a short in-vehicle flag drop. Leave grace 4 s, held while the local player stands by the vehicle or gets
+  into it.
+- Phase 2, `win/game.rs`: new vehicles on wheels are put on the ground once; warps use `safe_warp_pos` then
+  `SetVehicleOnGroundProperly`; a handbrake set by steering is always let off the tick it is no longer wanted
+  (never left on under the local player). The local player on foot near a remote vehicle (6 m, 14 m boats/air)
+  never collides with it; while getting into it (`GetVehiclePedIsEntering`) the vehicle also holds still.
+  Stand-ins are made never to be knocked off, are seated from where they are when already using that vehicle, and
+  match its velocity first; a passenger whose report drifted out of reach stays in the vehicle it sits in.
+- Phase 2, start-up camera (`beside.rs`): found and fixed: the old `enabled` included `world_settled`, so the very
+  first sample (before the world settled, or before the bridge was up) turned `Beside` to `Done` for the whole
+  session. Now `enabled` is false only when known (host, `BESIDE_HOST` off) and `ready` waits for the world, the
+  gameplay camera, no character switch (title's or the automatic one, which comes first; given up after 20 s) and
+  1 s after one ended. The player's own heading is kept (no `SetEntityHeading` with the host's), collision is
+  requested at the spot while held, and they are let go 0.05 m above the ground (was 1 m: a drop and a camera bounce).
+
+### Unknown until a live run
+- That the `IsThisModelA*` answers match the vehicles in use (the log line `vehicle model … moves as …` says).
+- That `SetVehicleOnGroundProperly` and the handbrake behave on stand-in vehicles as on script vehicles.
+- The real cadence of the local player's states with the game attached (`packets_sent` per second in the status file).
+
 ## 8. Still to confirm in `larp.exe`
 1. Run 2c live: `p1` visually seeing `p2` as the secondary protagonist on the same floor (`Beside` Z fix + `RoleOverride`
    + `DressOutcome` + `vis=Some(true)`), and `p2` seeing `p1`.
@@ -507,6 +587,12 @@ knows (an unknown one disables nothing); the empty-hands hash (`weapon_unarmed` 
    `combat mirror (host): sharing N nearby combat/mission person(s)` and guest mirrored enemies + ambient thinning +
    forwarded hits killing real host enemies; `local_cash` visible in `inspect`, host `shared cash: mission payout +N`,
    and guest `shared cash: confirmed +N in balance` via `GrantCash`.
+
+10. Phase 1–2 live: `local vehicle has network id N` on both sides with the same N when sharing a vehicle; two
+   players driving the same model side by side keep two vehicles; a passenger stays seated through a short flag
+   drop; walking up to and getting into a remote player's car without being run over or dragged; a boat and a
+   helicopter followed without sinking or falling; the guest's start-up: role switch first, then `put beside the
+   host (… heading … kept)` and `let go just above the ground`, with no camera jerk.
 
 ## 9. Reproduce
 ```

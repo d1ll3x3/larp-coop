@@ -36,7 +36,17 @@ fn player_json(s: &PlayerSnapshot) -> String {
         .int("health_pct", s.health_pct)
         .int("pose_flags", s.pose_flags)
         .raw("aim_at", if s.pose_flags & coop_proto::pose::AIMING != 0 { json::vec3(s.aim_at) } else { "null".into() })
+        .bool("in_vehicle", s.flags & coop_proto::flag::IN_VEHICLE != 0)
+        .str("vehicle_model", &format!("{:#x}", s.vehicle.model))
+        .int("vehicle_seat", s.vehicle.seat)
+        .str("vehicle_kind", vehicle_kind_name(s.vehicle.kind))
+        .int("vehicle_net_id", s.vehicle.net_id)
         .finish()
+}
+
+/// A vehicle kind byte as a word (`unknown` for a value no build writes).
+pub fn vehicle_kind_name(kind: u8) -> &'static str {
+    coop_proto::VehicleKind::from_u8(kind).map_or("unknown", coop_proto::VehicleKind::name)
 }
 
 /// The pose bits as words.
@@ -171,6 +181,9 @@ fn bridge_json(b: &BridgeToGame) -> String {
                 .int("pose_flags", r.state.pose_flags)
                 .bool("in_vehicle", r.state.flags & coop_proto::flag::IN_VEHICLE != 0)
                 .str("vehicle_model", &format!("{:#x}", r.state.vehicle.model))
+                .int("vehicle_seat", r.state.vehicle.seat)
+                .str("vehicle_kind", vehicle_kind_name(r.state.vehicle.kind))
+                .int("vehicle_net_id", r.state.vehicle.net_id)
                 .int("appearance_items", r.appearance.count)
                 .str("appearance_hash", &format!("{:#x}", r.appearance.hash))
                 .raw("waypoint", waypoint_json(&r.waypoint))
@@ -195,6 +208,7 @@ fn bridge_json(b: &BridgeToGame) -> String {
         .int("npc_hit_seq", b.npc_hit_seq)
         .int("party_reward_seq", b.party_reward_seq)
         .int("party_reward_amount", b.party_reward_amount)
+        .int("local_vehicle_net_id", b.local_vehicle_net_id)
         .int("remote_count", b.remote_count)
         .raw("remotes", json::array(remotes))
         .finish()
@@ -348,7 +362,13 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                             pose_text(r.state.pose_flags),
                             waypoint_text(&r.waypoint),
                             if r.state.flags & coop_proto::flag::IN_VEHICLE != 0 {
-                                format!(" in vehicle {:#x} seat {}", r.state.vehicle.model, r.state.vehicle.seat)
+                                format!(
+                                    " in vehicle {:#x} seat {} kind {} net id {}",
+                                    r.state.vehicle.model,
+                                    r.state.vehicle.seat,
+                                    vehicle_kind_name(r.state.vehicle.kind),
+                                    r.state.vehicle.net_id
+                                )
                             } else {
                                 String::new()
                             }

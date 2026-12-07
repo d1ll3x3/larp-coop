@@ -11,7 +11,11 @@
 //!   be when stuck; their jumps copied, [`crate::stance`]), driving their
 //!   vehicle ([`crate::vehicle::Car`], glided by a capped velocity, its
 //!   rotation eased, warped beyond `car_warp_m`, or 40 m while the local
-//!   player rides in it), or seated as a passenger in a vehicle here;
+//!   player rides in it, each by the rules of its kind: ground, bike, boat
+//!   or aircraft), or seated as a passenger in a vehicle here; the host's
+//!   network vehicle ids keep one vehicle one vehicle (never duplicated,
+//!   never merged with another); the local player walking up to or getting
+//!   into a remote player's vehicle never collides with it;
 //!   destroyed (with their vehicle, unless the local player sits in it) when
 //!   the remote player goes;
 //! - `DEDUP_SECONDARY`: the other protagonist's NPC is parked while a
@@ -20,7 +24,8 @@
 //!   waypoint, on a keeper script ([`crate::map`]);
 //! - every 500 ms: the local player's own map waypoint into the shared file
 //!   (read only: never set or cleared here);
-//! - `BESIDE_HOST` (joined): put beside the host once, safely ([`crate::beside`]);
+//! - `BESIDE_HOST` (joined): put beside the host once, safely, after any
+//!   automatic character switch and its camera settled ([`crate::beside`]);
 //! - `CLOCK_SYNC` (joined): clock and weather follow the host;
 //! - combat ([`crate::combat`], unless `LARP_COOP_COMBAT=0`): the local
 //!   player's weapon, shots (counted every tick) and aim point go out with
@@ -49,6 +54,7 @@
 //!   balance readback;
 //! - `larp-coop-tune.txt` is read again when it changes ([`crate::tune`]).
 
+use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -60,7 +66,7 @@ use coop_ipc::{
 
 use super::rt::{self, ModelHold, WeaponTx, call};
 use super::{SAMPLED_MS, clock_ms, try_publish};
-use crate::beside::{Beside, BesideAction, Me};
+use crate::beside::{self, Beside, BesideAction, Me, Readiness};
 use crate::combat::{self, AimOrder, GunfirePacer, ShotCounter, WeaponStep, WeaponSync};
 use crate::down::{self, DownInput, DownState, DownStep, Partner, ReviveWatch};
 use crate::economy::{GrantQueue, GrantStep, PayoutWatch};
@@ -72,7 +78,10 @@ use crate::outfit::{self, OutfitStep, OutfitSync};
 use crate::protagonist::{self, DedupEvent, LocalRoleSwitch, PedWorld, RoleWatch, SecondaryDedup, StandIn, SwitchEvent, SwitchWorld};
 use crate::stance::{self, StanceTracker, pose};
 use crate::tune::TuneFile;
-use crate::vehicle::{self, Car, CarWorld, DrivePlan, Leave, LeaveTimer, LocalRide, Nearby, Ride, SeatCheck, SeatFix, Seatable};
+use crate::vehicle::{
+    self, Boarding, Car, CarWorld, DrivePlan, Leave, LeaveTimer, LocalRide, Nearby, Ride, RideGuard, SeatCheck, SeatFix, Seatable, VehicleBook,
+    VehicleKind, Wanted,
+};
 use crate::walk::{self, Foot, ModelFrom, StuckWatch, Tune, Vec3, Walk};
 
 const SAMPLE_EVERY_MS: f64 = 33.0;
@@ -95,6 +104,14 @@ const LEVEL_LOG_MS: f64 = 5000.0;
 const WEATHER_SLACK: f32 = 0.04;
 /// A stand-in's weapon is looked at this often (ms).
 const WEAPON_EVERY_MS: f64 = 250.0;
+/// The local vehicle's network id from the bridge is believed once the
+/// local player sat in that same vehicle this long (ms): before that it may
+/// still be the previous vehicle's.
+const NET_ID_SETTLE_MS: f64 = 400.0;
+/// How often a steered ground vehicle's road height is probed (ms).
+const GROUND_PROBE_MS: f64 = 250.0;
+/// A model whose kind no command nor record could tell is asked again after this (ms).
+const KIND_RETRY_MS: f64 = 2_000.0;
 /// A name tag sits this high above a stand-in's feet (m).
 const NAMETAG_HEAD_M: f32 = 1.1;
 
@@ -358,7 +375,7 @@ impl CarWorld for Live {
 
 /// The world's vehicles of `model` near `at` (for adoption); `taken`: the
 /// local player's vehicle and the stand-ins' own.
-unsafe fn nearby_vehicles(model: u64, at: Vec3, taken: &[Entity]) -> Vec<Nearby> {
+unsafe fn nearby_vehicles(model: u64, at: Vec3, kind: VehicleKind, taken: &[Entity]) -> Vec<Nearby> {
     let mut records = Vec::with_capacity(256);
     // SAFETY (whole body): commands and records of the title on its script thread.
     unsafe {
@@ -369,7 +386,7 @@ unsafe fn nearby_vehicles(model: u64, at: Vec3, taken: &[Entity]) -> Vec<Nearby>
                 continue;
             }
             let Some(id) = rt::script_id(r) else { continue };
-            let Some(c) = coords(id).filter(|c| walk::far(*c, at) < 2.0 * vehicle::ADOPT_WITHIN_M) else { continue };
+            let Some(c) = coords(id).filter(|c| walk::far(*c, at) < 2.0 * vehicle::adopt_within(kind)) else { continue };
             let driver = call(Native::GetPedInVehicleSeat, Args::new().entity(id).int(-1)).and_then(entity_of);
             out.push(Nearby { record: r, id, model, at: c, free: driver.is_none() && !taken.contains(&id) });
         }
@@ -381,6 +398,76 @@ unsafe fn nearby_vehicles(model: u64, at: Vec3, taken: &[Entity]) -> Vec<Nearby>
 unsafe fn in_seat(v: Entity, seat: i8) -> Option<Entity> {
     // SAFETY: as the caller's.
     unsafe { call(Native::GetPedInVehicleSeat, Args::new().entity(v).int(i32::from(seat))) }.and_then(entity_of)
+}
+
+/// Vehicle kinds by model (`None`: not known yet, asked again after [`KIND_RETRY_MS`]).
+static KINDS: Mutex<Vec<(u64, Option<VehicleKind>, f64)>> = Mutex::new(Vec::new());
+
+/// How vehicles of `model` move: as this game's own commands say (once per
+/// model), else as the remote game reported (`reported`), else on the ground.
+unsafe fn kind_of(model: u64, reported: u8, now: f64) -> VehicleKind {
+    let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    let known = match kinds.iter().position(|k| k.0 == model) {
+        Some(i) if kinds[i].1.is_some() || now - kinds[i].2 < KIND_RETRY_MS => kinds[i].1,
+        found => {
+            // SAFETY: as the caller's.
+            let kind = unsafe { rt::vehicle_kind_of_model(model) };
+            match found {
+                Some(i) => kinds[i] = (model, kind, now),
+                None => {
+                    if kinds.len() >= 256 {
+                        kinds.remove(0);
+                    }
+                    kinds.push((model, kind, now));
+                }
+            }
+            if let Some(k) = kind {
+                log!("vehicle model {model:#x} moves as {k:?}");
+            }
+            kind
+        }
+    };
+    known.unwrap_or_else(|| VehicleKind::from_u8(reported))
+}
+
+/// The ground under `at`, probed from `above` metres over it.
+unsafe fn ground_z(at: Vec3, above: f32) -> Option<f32> {
+    let (mut height, mut normal) = (0f32, [0f32; 4]);
+    // SAFETY: as the caller's; GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD (vector, *mut f32, *mut vector).
+    let found = unsafe {
+        call(
+            Native::GetGroundZAndNormalFor3dCoord,
+            Args::new().vector([at[0], at[1], at[2] + above]).cell(&raw mut height as u64).cell(&raw mut normal as u64),
+        )
+    }?;
+    (found[0] & 1 != 0 && height.is_finite()).then_some(height)
+}
+
+/// `SET_VEHICLE_ON_GROUND_PROPERLY(vehicle, false, 0, false)`: on its wheels, none in the road.
+unsafe fn on_ground_properly(vid: Entity) {
+    // SAFETY: as the caller's; five cells as the handler reads them.
+    unsafe { call(Native::SetVehicleOnGroundProperly, Args::new().entity(vid).flag(false).int(0).flag(false)) };
+}
+
+/// `a` and `b` pass through each other (both ways, this frame).
+unsafe fn no_collision(a: Entity, b: Entity) {
+    // SAFETY: as the caller's.
+    unsafe {
+        call(Native::SetEntityNoCollisionEntity, Args::new().entity(a).entity(b).flag(false));
+        call(Native::SetEntityNoCollisionEntity, Args::new().entity(b).entity(a).flag(false));
+    }
+}
+
+/// `REQUEST_COLLISION_AT_COORD(at)`: the ground there is loaded soon.
+unsafe fn request_collision(at: Vec3) {
+    // SAFETY: as the caller's.
+    unsafe { call(Native::RequestCollisionAtCoord, Args::new().vector(at)) };
+}
+
+/// Whether the wheels of `vid` hold it (`IS_VEHICLE_ON_ALL_WHEELS`, or not in the air).
+unsafe fn wheels_down(vid: Entity) -> bool {
+    // SAFETY: as the caller's.
+    unsafe { call(Native::IsVehicleOnAllWheels, Args::new().entity(vid)).map_or_else(|| !asks(Native::IsEntityInAir, vid), |r| r[0] as u8 != 0) }
 }
 
 impl PedWorld for Live {
@@ -547,6 +634,23 @@ struct Avatar {
     aim_ms: f64,
     aim_said: bool,
     climb_said: bool,
+    /// A brief drop of the remote player's in-vehicle flag never unseats it;
+    /// their vehicle as last reported, followed meanwhile.
+    ride_guard: RideGuard,
+    last_ride: Option<VehicleSnapshot>,
+    /// The kind of the vehicle it rides or drives.
+    kind: VehicleKind,
+    /// The vehicle last put on its wheels (once per vehicle).
+    grounded: Option<Entity>,
+    /// The handbrake it set, and whether it was set this tick (else let off).
+    handbrake: Option<Entity>,
+    handbrake_touched: bool,
+    /// The road height under its vehicle, and when it was probed.
+    ground_probe: (f64, Option<f32>),
+    /// The vehicle it was last made never to be knocked off.
+    knock_set: Option<Entity>,
+    /// The boarding guard was logged for this vehicle.
+    board_said: Option<Entity>,
 }
 
 /// What every stand-in needs to know of this tick.
@@ -562,6 +666,13 @@ struct Ctx<'a> {
     can_vehicles: bool,
     /// Weapons, aiming and gunfire are mirrored.
     combat: bool,
+    /// The local player, on foot or not, and the vehicle the title says they
+    /// are getting into.
+    me: Entity,
+    local_on_foot: bool,
+    entering: Option<Entity>,
+    /// Network ids and the vehicles here they were found to be.
+    book: &'a RefCell<VehicleBook>,
 }
 
 impl Avatar {
@@ -606,6 +717,15 @@ impl Avatar {
             aim_ms: f64::MIN,
             aim_said: false,
             climb_said: false,
+            ride_guard: RideGuard::default(),
+            last_ride: None,
+            kind: VehicleKind::Ground,
+            grounded: None,
+            handbrake: None,
+            handbrake_touched: false,
+            ground_probe: (f64::MIN, None),
+            knock_set: None,
+            board_said: None,
         }
     }
 
@@ -628,7 +748,7 @@ impl Avatar {
     fn seatable(&self, state: &PlayerSnapshot) -> Option<Seatable> {
         let id = self.car.here()?;
         (state.flags & flag::IN_VEHICLE != 0 && state.vehicle.seat == -1 && self.seated_in == Some(id))
-            .then(|| Seatable { id, model: self.car.model().unwrap_or(0), at: state.vehicle.position })
+            .then(|| Seatable { id, model: self.car.model().unwrap_or(0), at: state.vehicle.position, net_id: state.vehicle.net_id })
     }
 
     unsafe fn remove(&mut self) {
@@ -657,10 +777,17 @@ impl Avatar {
         self.weapon_ms = f64::MIN;
         self.held = 0;
         self.gunfire = GunfirePacer::default();
+        self.ride_guard.reset();
+        self.last_ride = None;
+        self.grounded = None;
+        self.knock_set = None;
+        self.board_said = None;
     }
 
     /// Its own vehicle goes; if the local player sits in it, it stays theirs.
     fn let_car_go(&mut self) {
+        // SAFETY: on the script thread (every caller is).
+        unsafe { self.let_off_handbrake() };
         if self.car.here().is_some() && self.car.here() == self.local_vehicle {
             log!("{}: their vehicle is left to the local player, who sits in it", self.name);
             self.car.detach(&mut Live);
@@ -835,11 +962,40 @@ impl Avatar {
                         }
                         self.fire(id, state, now);
                     }
+                    // A one- or two-tick drop of the in-vehicle flag: still in their vehicle.
+                    let in_veh = state.flags & flag::IN_VEHICLE != 0;
+                    if in_veh {
+                        self.last_ride = Some(state.vehicle);
+                    }
+                    let riding = self.ride_guard.step(in_veh, now);
+                    let held_ride;
+                    let state = match self.last_ride.filter(|_| riding && !in_veh) {
+                        Some(mut v) => {
+                            let dt = (self.ride_guard.held_ms(now) / 1000.0) as f32;
+                            v.position = [v.position[0] + v.velocity[0] * dt, v.position[1] + v.velocity[1] * dt, v.position[2] + v.velocity[2] * dt];
+                            held_ride = PlayerSnapshot { flags: state.flags | flag::IN_VEHICLE, vehicle: v, ..*state };
+                            &held_ride
+                        }
+                        None => state,
+                    };
+                    if !riding {
+                        self.last_ride = None;
+                    }
+                    self.handbrake_touched = false;
                     match vehicle::plan_ride(state, ctx.can_vehicles, ctx.local_last_vehicle) {
                         Ride::OnFoot => {
                             let has_car = matches!(self.car, Car::Here { .. } | Car::Loading { .. } | Car::Asked { .. });
                             let local_inside = self.car.here().is_some() && self.car.here() == self.local_vehicle;
-                            match self.leave.step(has_car, local_inside, now) {
+                            // The local player beside its vehicle, or getting into it: kept, and never run over.
+                            let mut hold = false;
+                            if let Some(vid) = self.car.here().filter(|_| !local_inside) {
+                                let apart = ctx.local_pos.zip(coords(vid)).map(|(a, b)| walk::far(a, b));
+                                if vehicle::boarding(self.kind, ctx.local_on_foot, apart, ctx.entering == Some(vid)) != Boarding::Apart {
+                                    no_collision(ctx.me, vid);
+                                    hold = true;
+                                }
+                            }
+                            match self.leave.step(has_car, local_inside, hold, now) {
                                 Leave::Detach => {
                                     log!("{}: got out; the local player sits in their vehicle, so it is left to them", self.name);
                                     self.car.detach(&mut Live);
@@ -869,6 +1025,11 @@ impl Avatar {
                                 place(id, at, state.heading);
                             }
                         }
+                    }
+                    // A handbrake this stand-in set and did not keep set this tick is let off:
+                    // never left on under the local player.
+                    if !self.handbrake_touched {
+                        self.let_off_handbrake();
                     }
                 }
             }
@@ -1232,9 +1393,23 @@ impl Avatar {
                         if evict && let Some(o) = occupant {
                             unseat(o);
                         }
-                        unseat(id);
-                        if teleport && let Some(at) = coords(vid) {
-                            put(id, [at[0], at[1], at[2] + 1.0]);
+                        // Already in (or getting into) that vehicle: seated straight from
+                        // there, never pulled out and dropped beside it first.
+                        let using = call(Native::GetVehiclePedIsUsing, Args::new().entity(id).flag(false)).and_then(entity_of) == Some(vid);
+                        if !using {
+                            unseat(id);
+                            if teleport && let Some(at) = coords(vid) {
+                                put(id, [at[0], at[1], at[2] + 1.0]);
+                            }
+                            // Moving with the vehicle: no fling when the seat takes it.
+                            if let Some(v) = velocity_of(vid) {
+                                call(Native::SetEntityVelocity, Args::new().entity(id).vector(v));
+                            }
+                        }
+                        if self.knock_set != Some(vid) {
+                            // SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE (ped, 1): never thrown off by a jolt.
+                            call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(id).int(1));
+                            self.knock_set = Some(vid);
                         }
                         call(Native::SetPedIntoVehicle, Args::new().entity(id).entity(vid).int(i32::from(seat)));
                         let ok = in_seat(vid, seat) == Some(id);
@@ -1263,26 +1438,127 @@ impl Avatar {
         ok
     }
 
-    /// Moves vehicle `vid` the way the remote driver's moves; `local_inside`:
-    /// the local player rides in it (glided much longer before a warp).
-    unsafe fn steer_vehicle(&mut self, vid: Entity, want: &VehicleSnapshot, tune: &Tune, local_inside: bool) {
+    /// Sets the handbrake of `vid` (a vehicle on wheels this stand-in steers).
+    unsafe fn set_handbrake(&mut self, vid: Entity, on: bool) {
+        self.handbrake_touched = true;
+        if on == (self.handbrake == Some(vid)) {
+            return;
+        }
+        // SAFETY (whole body): as `update`; SET_VEHICLE_HANDBRAKE (vehicle, bool).
+        unsafe {
+            if on && self.handbrake.is_some() {
+                self.let_off_handbrake();
+            }
+            call(Native::SetVehicleHandbrake, Args::new().entity(vid).flag(on));
+        }
+        self.handbrake = on.then_some(vid);
+    }
+
+    /// Lets off the handbrake this stand-in set, if any.
+    unsafe fn let_off_handbrake(&mut self) {
+        if let Some(vid) = self.handbrake.take() {
+            // SAFETY: as `update`.
+            unsafe {
+                if exists(vid) {
+                    call(Native::SetVehicleHandbrake, Args::new().entity(vid).flag(false));
+                }
+            }
+        }
+    }
+
+    /// Holds `vid` still while the local player gets into it.
+    unsafe fn hold_still(&mut self, vid: Entity) {
+        // SAFETY (whole body): as `update`.
+        unsafe {
+            if self.kind.on_wheels() {
+                self.set_handbrake(vid, true);
+                let vz = velocity_of(vid).map_or(0.0, |v| v[2]);
+                call(Native::SetEntityVelocity, Args::new().entity(vid).vector([0.0, 0.0, vz]));
+            } else {
+                call(Native::SetEntityVelocity, Args::new().entity(vid).vector([0.0; 3]));
+            }
+        }
+    }
+
+    /// Puts a vehicle on wheels this stand-in has (a new one) on the road, once.
+    unsafe fn ground_once(&mut self, vid: Entity) {
+        if self.kind.on_wheels() && self.grounded != Some(vid) {
+            // SAFETY: as `update`.
+            unsafe { on_ground_properly(vid) };
+            self.grounded = Some(vid);
+        }
+    }
+
+    /// Moves vehicle `vid` the way the remote driver's moves, by the rules of
+    /// its kind; `local_inside`: the local player rides in it (glided much
+    /// longer before a warp).
+    unsafe fn steer_vehicle(&mut self, vid: Entity, want: &VehicleSnapshot, tune: &Tune, local_inside: bool, now: f64) {
+        let kind = self.kind;
         // SAFETY (whole body): as `update`. IS_ENTITY_IN_AIR (entity) and
         // GET_ENTITY_ROTATION (entity, order; radians) as their handlers read
         // them in build 1.0.2.1.
         unsafe {
             let Some(here) = coords(vid) else { return };
             if vehicle::needs_warp(want.position, here, tune, local_inside) {
-                place(vid, want.position, want.rotation[2]);
+                let ground = if kind == VehicleKind::Boat { None } else { ground_z(want.position, 2.0) };
+                let to = vehicle::safe_warp_pos(kind, want.position, ground);
+                place(vid, to, want.rotation[2]);
                 call(Native::SetEntityRotation, Args::new().entity(vid).vector(want.rotation).int(2).flag(true));
+                if kind.on_wheels() {
+                    on_ground_properly(vid);
+                }
                 call(Native::SetEntityVelocity, Args::new().entity(vid).vector(want.velocity));
                 return;
             }
             let current = velocity_of(vid).unwrap_or([0.0, 0.0, f32::NAN]);
-            let on_ground = !asks(Native::IsEntityInAir, vid);
+            let on_ground = if kind.on_wheels() { wheels_down(vid) } else { !asks(Native::IsEntityInAir, vid) };
+            let ground = if kind.on_wheels() {
+                if now - self.ground_probe.0 >= GROUND_PROBE_MS {
+                    self.ground_probe = (now, ground_z(here, vehicle::FLOOR_PROBE_M));
+                }
+                self.ground_probe.1
+            } else {
+                None
+            };
             let rotation = call(Native::GetEntityRotation, Args::new().entity(vid).int(2)).map_or([f32::NAN; 3], vector_of);
-            call(Native::SetEntityRotation, Args::new().entity(vid).vector(vehicle::blend_rotation(rotation, want.rotation)).int(2).flag(true));
-            let v = vehicle::steer(want.position, want.velocity, here, current, on_ground, tune);
-            call(Native::SetEntityVelocity, Args::new().entity(vid).vector(v));
+            call(Native::SetEntityRotation, Args::new().entity(vid).vector(vehicle::blend_rotation_typed(kind, rotation, want.rotation)).int(2).flag(true));
+            let s = vehicle::steer_typed(kind, want.position, want.velocity, here, current, on_ground, ground, tune);
+            if let Some(z) = s.lift_to {
+                put(vid, [here[0], here[1], z]);
+                on_ground_properly(vid);
+                self.ground_probe.0 = f64::MIN;
+                log!("{}: their vehicle sank into the road ({:.2} m): lifted back onto it", self.name, z - here[2]);
+            }
+            if kind.on_wheels() {
+                self.set_handbrake(vid, s.handbrake);
+            }
+            call(Native::SetEntityVelocity, Args::new().entity(vid).vector(s.velocity));
+        }
+    }
+
+    /// The local player near or getting into `vid` (a remote player's vehicle
+    /// on foot): no collision between them; `true` while getting in (the
+    /// vehicle then holds still).
+    unsafe fn guard_boarding(&mut self, vid: Entity, ctx: &Ctx) -> bool {
+        // SAFETY (whole body): as `update`.
+        unsafe {
+            let apart = ctx.local_pos.zip(coords(vid)).map(|(a, b)| walk::far(a, b));
+            let b = vehicle::boarding(self.kind, ctx.local_on_foot, apart, ctx.entering == Some(vid));
+            if b == Boarding::Apart {
+                return false;
+            }
+            no_collision(ctx.me, vid);
+            if self.board_said != Some(vid) {
+                self.board_said = Some(vid);
+                log!(
+                    "{}: the local player {} their {:?} vehicle: no collision between them{}",
+                    self.name,
+                    if b == Boarding::Entering { "gets into" } else { "stands by" },
+                    self.kind,
+                    if b == Boarding::Entering { ", held still" } else { "" }
+                );
+            }
+            b == Boarding::Entering
         }
     }
 
@@ -1290,7 +1566,13 @@ impl Avatar {
         let want = &state.vehicle;
         // SAFETY (whole body): as `update`.
         unsafe {
-            let plan = vehicle::plan_drive(model, want.position, &self.car, ctx.local_pos, ctx.local_ride, || nearby_vehicles(model, want.position, ctx.taken));
+            self.kind = kind_of(model, want.kind, now);
+            let wanted = Wanted { model, net_id: want.net_id, kind: self.kind, at: want.position };
+            let kind = self.kind;
+            let plan = {
+                let book = ctx.book.borrow();
+                vehicle::plan_drive(wanted, &self.car, ctx.local_pos, ctx.local_ride, &book, || nearby_vehicles(model, want.position, kind, ctx.taken))
+            };
             let kind = match plan {
                 DrivePlan::Own => 0,
                 DrivePlan::TooFar => 1,
@@ -1329,9 +1611,10 @@ impl Avatar {
                     if !exists(vid) {
                         return;
                     }
+                    ctx.book.borrow_mut().bind(want.net_id, model, vid);
                     self.ensure_seated(id, vid, seat, now, ctx.protected);
                     if steer && self.seat == -1 {
-                        self.steer_vehicle(vid, want, tune, true);
+                        self.steer_vehicle(vid, want, tune, true, now);
                     }
                     return;
                 }
@@ -1345,6 +1628,7 @@ impl Avatar {
                         self.let_car_go();
                     }
                     self.car.adopt(&mut Live, model, record, vid);
+                    ctx.book.borrow_mut().bind(want.net_id, model, vid);
                 }
                 DrivePlan::Own => {}
             }
@@ -1382,10 +1666,12 @@ impl Avatar {
                 self.seat_check.clear();
                 return;
             }
+            ctx.book.borrow_mut().bind(want.net_id, model, vid);
+            self.ground_once(vid);
             let first = self.seated_in != Some(vid);
             self.ensure_seated(id, vid, -1, now, ctx.protected);
             if first {
-                log!("{}: driving a {:#x}", self.name, model);
+                log!("{}: driving a {:#x} ({:?}, network id {})", self.name, model, self.kind, want.net_id);
             }
             // Two players at the wheel of two vehicles on top of each other: no crash between them.
             if let Some(l) = ctx.local_ride
@@ -1398,9 +1684,15 @@ impl Avatar {
                     log!("{}: their vehicle overlaps the local player's: no collision between the two", self.name);
                 }
             }
+            // The local player walking up to it or getting into it: never run over.
+            let entering = self.guard_boarding(vid, ctx);
             if self.seat == -1 {
-                let local_inside = ctx.local_ride.is_some_and(|l| l.id == vid);
-                self.steer_vehicle(vid, want, tune, local_inside);
+                if entering {
+                    self.hold_still(vid);
+                } else {
+                    let local_inside = ctx.local_ride.is_some_and(|l| l.id == vid);
+                    self.steer_vehicle(vid, want, tune, local_inside, now);
+                }
             }
         }
     }
@@ -1409,8 +1701,18 @@ impl Avatar {
         let at = state.vehicle.position;
         // SAFETY (whole body): as `update`.
         unsafe {
-            match vehicle::find_seat(ctx.seats, model, at) {
+            self.kind = kind_of(model, state.vehicle.kind, now);
+            let wanted = Wanted { model, net_id: state.vehicle.net_id, kind: self.kind, at };
+            let found = vehicle::find_seat(ctx.seats, wanted, &ctx.book.borrow()).or_else(|| {
+                // Seated in a vehicle of that model that is still here: kept in it
+                // (a report that drifted out of reach never throws it out).
+                self.seated_in
+                    .filter(|v| exists(*v) && self::model(*v) == model)
+                    .and_then(|v| Some(Seatable { id: v, model, at: coords(v)?, net_id: state.vehicle.net_id }))
+            });
+            match found {
                 Some(host) => {
+                    ctx.book.borrow_mut().bind(state.vehicle.net_id, model, host.id);
                     let first = self.seated_in != Some(host.id);
                     if first {
                         // Its own vehicle is not needed any more.
@@ -2136,6 +2438,13 @@ struct Game {
     local_vehicle: Option<Entity>,
     local_seat: i8,
     local_last_vehicle: u64,
+    /// The network id of the local vehicle: (that vehicle, since when it was
+    /// sat in, the id believed for it).
+    local_net: (Option<Entity>, f64, u16),
+    /// Network ids and the vehicles here they were found to be.
+    book: VehicleBook,
+    /// When the last character switch (or switch back) ended.
+    last_switch_ms: Option<f64>,
     world: Option<WorldSnapshot>,
     secondary: Option<(u64, u32)>,
     bridge_live: Liveness,
@@ -2222,6 +2531,9 @@ impl Game {
             local_vehicle: None,
             local_seat: -1,
             local_last_vehicle: 0,
+            local_net: (None, 0.0, 0),
+            book: VehicleBook::default(),
+            last_switch_ms: None,
             world: None,
             secondary: None,
             bridge_live: Liveness::new(),
@@ -2387,7 +2699,11 @@ unsafe fn sample(g: &mut Game, me: Entity, now: f64) -> Option<PlayerSnapshot> {
                 s.flags |= flag::IN_VEHICLE;
                 let gone = speed(&mut g.car_was, now, at);
                 let vmodel = model(v);
-                s.vehicle = VehicleSnapshot { model: vmodel, position: at, rotation, velocity: velocity_of(v).unwrap_or(gone), seat, _pad: [0; 3] };
+                if g.local_net.0 != Some(v) {
+                    g.local_net = (Some(v), now, g.book.net_id_of(v));
+                }
+                let kind = kind_of(vmodel, 0, now).as_u8();
+                s.vehicle = VehicleSnapshot { model: vmodel, position: at, rotation, velocity: velocity_of(v).unwrap_or(gone), seat, kind, net_id: g.local_net.2 };
                 if vmodel != 0 && g.local_last_vehicle != vmodel {
                     g.local_last_vehicle = vmodel;
                     log!("local player in vehicle model {vmodel:#x} (used for bots that send no vehicle model)");
@@ -2395,7 +2711,10 @@ unsafe fn sample(g: &mut Game, me: Entity, now: f64) -> Option<PlayerSnapshot> {
                 g.local_vehicle = Some(v);
                 g.local_seat = seat;
             }
-            None => g.car_was = None,
+            None => {
+                g.car_was = None;
+                g.local_net = (None, now, 0);
+            }
         }
         Some(s)
     }
@@ -2930,6 +3249,9 @@ unsafe fn tick_inner() {
                     }
                 };
                 log_switch(ev);
+                if matches!(ev, SwitchEvent::Switched { .. } | SwitchEvent::Restored { .. }) {
+                    g.last_switch_ms = Some(now);
+                }
                 if matches!(ev, SwitchEvent::Switched { .. } | SwitchEvent::Restored { .. })
                     && let Some(new_me) = call(Native::PlayerPedId, Args::new()).and_then(entity_of)
                 {
@@ -2948,16 +3270,32 @@ unsafe fn tick_inner() {
             if world_settled && g.local.is_some() {
                 SAMPLED_MS.store(now as u64, Ordering::Relaxed);
             }
-            // Beside the host (joined games), on the same rhythm (wait briefly while role model loads).
+            // Beside the host (joined games), on the same rhythm: only once the world, the camera and
+            // any automatic character switch (which comes first) settled.
             let host = slots.iter().find(|s| s.player_id == 0).map(|s| (blip_at(&s.state), s.state.heading));
-            let enabled = world_settled && !g.role_switch.is_loading() && b.is_some_and(|b| b.is_host == 0 && b.flags & ipc_flags::BESIDE_HOST != 0);
+            let enabled = b.is_none_or(|b| b.is_host == 0 && b.flags & ipc_flags::BESIDE_HOST != 0);
+            let readiness = Readiness {
+                world_settled,
+                settled_ms: g.world_ready_since.map_or(now, |t| t + WORLD_SETTLE_MS),
+                gameplay_cam: asks0(Native::IsGameplayCamRendering),
+                player_switching: asks0(Native::IsPlayerSwitchInProgress),
+                role_switch_loading: g.role_switch.is_loading(),
+                role_switch_wanted: g.role_switch.wants_to_switch(switch_enabled, local_role, g.local.map_or(0, |l| l.model)),
+                last_switch_ms: g.last_switch_ms,
+            };
+            let ready = b.is_some() && beside::ready(&readiness, now);
             let mine = g.local.map(|l| Me {
                 at: l.position,
+                heading: l.heading,
                 busy: l.flags & (flag::IN_VEHICLE | flag::DEAD) != 0 || g.down.is_down() || g.cutscene_hold.holding(),
             });
+            if let Some(to) = g.beside.held_at() {
+                request_collision(to);
+            }
             match g.beside.step(
                 now,
                 enabled,
+                ready,
                 mine,
                 host,
                 |to| {
@@ -2985,31 +3323,31 @@ unsafe fn tick_inner() {
                     if !loaded {
                         return None;
                     }
-                    let (mut height, mut normal) = (0f32, [0f32; 4]);
-                    let found = call(
-                        Native::GetGroundZAndNormalFor3dCoord,
-                        Args::new().vector([to[0], to[1], to[2] + 2.0]).cell(&raw mut height as u64).cell(&raw mut normal as u64),
-                    )?;
-                    (found[0] & 1 != 0 && height.is_finite()).then_some(height)
+                    ground_z(to, 2.0)
                 },
             ) {
                 BesideAction::Nothing => {}
                 BesideAction::FreezeAndPlace { to, heading, apart_m } => {
+                    // Their own heading is kept (never the host's): the camera stays behind them.
+                    request_collision(to);
                     freeze(me, true);
-                    place(me, to, heading);
-                    log!("put beside the host ({apart_m:.0} m away); held until the ground is loaded");
+                    put(me, to);
+                    log!("put beside the host ({apart_m:.0} m away, heading {heading:.2} kept); held until the ground is loaded");
                 }
-                BesideAction::Relocate { to, heading, tried } => {
-                    place(me, to, heading);
+                BesideAction::Relocate { to, tried, .. } => {
+                    request_collision(to);
+                    put(me, to);
                     log!("beside the host: spot occupied; trying spot {tried}");
                 }
-                BesideAction::Release { to, ground } => {
-                    if let Some(z) = ground {
-                        let h = heading(me).unwrap_or(0.0);
-                        place(me, [to[0], to[1], z + 1.0], h);
+                BesideAction::Release { to, ground, .. } => {
+                    if ground.is_some() {
+                        put(me, beside::release_at(to, ground));
                     }
                     freeze(me, false);
-                    log!("beside the host: let go {}", if ground.is_some() { "on the ground" } else { "(ground not found in 12 s)" });
+                    log!(
+                        "beside the host: let go {}",
+                        if ground.is_some() { "just above the ground" } else { "(ground not found in 12 s)" }
+                    );
                 }
             }
             // Guest cutscene hold: wait safely while the host watches a cutscene, then regroup behind them.
@@ -3241,14 +3579,37 @@ unsafe fn tick_inner() {
                 g.avatars.push(Avatar::new(s));
             }
         }
+        // The local vehicle's network id: the bridge's, once the local player sat in it long
+        // enough for that to be this vehicle's (else what the book learned for it).
+        if let (Some(v), Some(b)) = (g.local_net.0, b)
+            && b.local_vehicle_net_id != 0
+            && now - g.local_net.1 >= NET_ID_SETTLE_MS
+            && g.local_net.2 != b.local_vehicle_net_id
+        {
+            g.local_net.2 = b.local_vehicle_net_id;
+            if let Some(model) = g.local.filter(|l| l.flags & flag::IN_VEHICLE != 0).map(|l| l.vehicle.model) {
+                g.book.bind(b.local_vehicle_net_id, model, v);
+            }
+            log!("local vehicle has network id {}", b.local_vehicle_net_id);
+        }
+        if slow {
+            g.book.retain(|id| exists(id));
+        }
         // Seats for passengers: the local player's vehicle (any seat), and the stand-ins' own.
         let local_ride = match (g.local_vehicle, g.local) {
-            (Some(v), Some(l)) if l.flags & flag::IN_VEHICLE != 0 => Some(LocalRide { id: v, model: l.vehicle.model, at: l.vehicle.position, seat: g.local_seat }),
+            (Some(v), Some(l)) if l.flags & flag::IN_VEHICLE != 0 => Some(LocalRide {
+                id: v,
+                model: l.vehicle.model,
+                at: l.vehicle.position,
+                seat: g.local_seat,
+                kind: VehicleKind::from_u8(l.vehicle.kind),
+                net_id: g.local_net.2,
+            }),
             _ => None,
         };
         let mut seats: Vec<Seatable> = Vec::new();
         if let Some(l) = local_ride {
-            seats.push(Seatable { id: l.id, model: l.model, at: l.at });
+            seats.push(Seatable { id: l.id, model: l.model, at: l.at, net_id: l.net_id });
         }
         for s in &slots {
             if let Some(seat) = g.avatars.iter().find(|a| a.player == s.player_id).and_then(|a| a.seatable(&s.state)) {
@@ -3259,6 +3620,14 @@ unsafe fn tick_inner() {
         protected.extend(g.avatars.iter().filter_map(Avatar::here));
         let mut taken: Vec<Entity> = local_ride.map(|l| l.id).into_iter().collect();
         taken.extend(g.avatars.iter().filter_map(|a| a.car.here()));
+        // The vehicle the local player is getting into (IS_PED_GETTING_INTO_A_VEHICLE (ped),
+        // GET_VEHICLE_PED_IS_ENTERING (ped, false)), if any.
+        let entering = if slots.is_empty() || call(Native::IsPedGettingIntoAVehicle, Args::new().entity(me)).is_some_and(|r| r[0] as u8 == 0) {
+            None
+        } else {
+            call(Native::GetVehiclePedIsEntering, Args::new().entity(me).flag(false)).and_then(entity_of)
+        };
+        let book = RefCell::new(std::mem::take(&mut g.book));
         let ctx = Ctx {
             local_pos: g.local.map(|l| l.position),
             local_ride,
@@ -3268,6 +3637,10 @@ unsafe fn tick_inner() {
             local_last_vehicle: g.local_last_vehicle,
             can_vehicles: rt::can_vehicles(),
             combat: combat_on(),
+            me,
+            local_on_foot: g.local.is_some_and(|l| l.flags & flag::IN_VEHICLE == 0),
+            entering,
+            book: &book,
         };
         let local = g.local.map_or((0, 0), |l| (l.model, l.outfit));
         let prefer_role_model = EXACT_REMOTE_MODEL.load(Ordering::Relaxed) == 0;
@@ -3280,6 +3653,7 @@ unsafe fn tick_inner() {
                 a.update(s, wanted, fallback_outfit, now, &tune, &ctx);
             }
         }
+        g.book = book.into_inner();
 
         // Combat mirror (host shares up to 12 nearby combat/mission people; guest mirrors and forwards hits).
         step_host_mirror(g, me, b.as_ref(), &slots, world_settled, now);

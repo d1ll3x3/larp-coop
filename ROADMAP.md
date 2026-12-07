@@ -57,13 +57,13 @@ Story missions run inside each player's own script VM. True mission sync therefo
 ## Priority 2 — Vehicles (Hardening & Shared Rides)
 
 ### Already Implemented (unit-tested; pending live 2-player driving verification)
-- End-to-end vehicle snapshot replication (`model`, `position`, `rotation`, `velocity`, `seat`) at 20 Hz over UDP and 50 Hz over IPC.
+- End-to-end vehicle snapshot replication (`model`, `position`, `rotation`, `velocity`, `seat`, plus `kind` and the host's `net_id`) sent as each new 30 Hz game sample is read, and 50 Hz over IPC.
 - `Car` state machine (`None → Loading → Asked → Here / Failed`) using verified build `1.0.2.1` `VehicleRequest` and vehicle pool scanning.
 - Velocity + pull steering (`steer`) with `car_warp_m = 15 m` and `car_pull = 4.0 /s`, tuned for ~130 ms RTT.
 - Passenger seating (`SetPedIntoVehicle` in the nearest matching vehicle within `4.0 m`, including riding as passenger in the local player's vehicle).
 - Defensive `exists(vid)` checks before applying rotation/velocity and single-shot failure logging.
 - **After 2-window run 3 (unit-tested, pending live re-run)**:
-  - Exit lifecycle: a stand-in's own vehicle is removed `CAR_LEAVE_GRACE_MS = 1500 ms` after its player gets out (cancelled if they get back in), or handed over (left in the world, protection removed) when the local player sits in it.
+  - Exit lifecycle: a stand-in's own vehicle is removed `CAR_LEAVE_GRACE_MS = 4000 ms` after its player gets out (cancelled if they get back in, held while the local player stands by it or gets into it), or handed over (left in the world, protection removed) when the local player sits in it.
   - No duplicates: when the remote driver is reported in the vehicle the local player sits in (same model, within `6 m`), the stand-in shares it (passenger seat `0` when the local player drives; at the wheel, steering it, when the local player is a passenger); an empty vehicle of the model within `5 m` is adopted instead of asking for a copy; a vehicle that arrives after its request timed out is taken, not asked for again.
   - Streaming range: no `VehicleRequest` beyond `110 m` of the local player (the stand-in stands at the vehicle's place until nearer).
   - Seats: the local player's seat is found among `-1..2` (their vehicle is protected in every seat); the stand-in's seat is checked with `GET_PED_IN_VEHICLE_SEAT` at once and every `200 ms`, and re-seated (an NPC in the seat is cleared first, the local player and other stand-ins never are; a blocked passenger seat moves to the next one).

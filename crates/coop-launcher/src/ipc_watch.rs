@@ -11,6 +11,7 @@ const LIVE_WINDOW_MS: u64 = 2500;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverallStatus {
     Offline,
+    HostingWaiting,
     Connecting,
     Connected,
     Error,
@@ -20,6 +21,7 @@ impl OverallStatus {
     pub fn label(self) -> &'static str {
         match self {
             OverallStatus::Offline => "Offline",
+            OverallStatus::HostingWaiting => "Hosting · Waiting",
             OverallStatus::Connecting => "Connecting",
             OverallStatus::Connected => "Connected",
             OverallStatus::Error => "Error",
@@ -200,7 +202,7 @@ pub fn classify_status(st: &LiveStatus, bridge_running: bool, proc_error: Option
                 if !st.remotes.is_empty() {
                     OverallStatus::Connected
                 } else {
-                    OverallStatus::Connecting
+                    OverallStatus::HostingWaiting
                 }
             }
             SessionPhase::Connecting | SessionPhase::Lost => OverallStatus::Connecting,
@@ -227,7 +229,8 @@ mod tests {
 
         st.bridge_live = true;
         st.phase = SessionPhase::Hosting;
-        assert_eq!(classify_status(&st, true, None), OverallStatus::Connecting);
+        assert_eq!(classify_status(&st, true, None), OverallStatus::HostingWaiting);
+        assert_eq!(OverallStatus::HostingWaiting.label(), "Hosting · Waiting");
         st.remotes.push(RemotePeer {
             name: "Player2".into(),
             role: "Secondary".into(),

@@ -141,6 +141,8 @@ pub mod flag {
     pub const SWIMMING: u16 = 1 << 3;
     pub const RAGDOLL: u16 = 1 << 4;
     pub const DEAD: u16 = 1 << 5;
+    /// Carries extended vehicle ownership metadata (`net_id`, `kind`) while `IN_VEHICLE`.
+    pub const VEHICLE_META: u16 = 1 << 6;
     /// A synthetic state (bot or `--fake-pos`), not read from a game.
     pub const SYNTHETIC: u16 = 1 << 15;
 }
@@ -222,6 +224,38 @@ impl Gait {
     }
 }
 
+/// Coarse vehicle physics domain for ground/water/air synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum VehicleKind {
+    #[default]
+    Ground = 0,
+    Bike = 1,
+    Boat = 2,
+    Air = 3,
+}
+
+impl VehicleKind {
+    pub fn from_u8(b: u8) -> Option<VehicleKind> {
+        match b {
+            0 => Some(VehicleKind::Ground),
+            1 => Some(VehicleKind::Bike),
+            2 => Some(VehicleKind::Boat),
+            3 => Some(VehicleKind::Air),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VehicleKind::Ground => "ground",
+            VehicleKind::Bike => "bike",
+            VehicleKind::Boat => "boat",
+            VehicleKind::Air => "air",
+        }
+    }
+}
+
 /// The vehicle a player is in.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VehicleState {
@@ -233,6 +267,10 @@ pub struct VehicleState {
     pub velocity: [f32; 3],
     /// -1: the driver's seat.
     pub seat: i8,
+    /// Physics class (ground, bike, boat, air).
+    pub kind: VehicleKind,
+    /// Host-authoritative network vehicle ID (0 = unassigned).
+    pub net_id: u16,
 }
 
 /// One player at one moment, as their own game has them.
@@ -468,9 +506,12 @@ impl Writer {
         self.0.extend(name.as_bytes());
     }
     fn state(&mut self, s: &PlayerState) {
+        let has_veh = s.has(flag::IN_VEHICLE);
+        let has_meta = has_veh && (s.vehicle.net_id != 0 || s.vehicle.kind != VehicleKind::Ground);
+        let flags = if has_meta { s.flags | flag::VEHICLE_META } else { s.flags & !flag::VEHICLE_META };
         self.u32(s.time_ms);
         self.u8(s.role as u8);
-        self.u16(s.flags);
+        self.u16(flags);
         self.u8(s.gait as u8);
         self.vector(s.position);
         self.vector(s.velocity);
@@ -478,7 +519,7 @@ impl Writer {
         self.u16(s.health);
         self.u64(s.model);
         self.u32(s.outfit);
-        if s.has(flag::IN_VEHICLE) {
+        if has_veh {
             self.u64(s.vehicle.model);
             self.vector(s.vehicle.position);
             self.vector(s.vehicle.rotation);
@@ -491,6 +532,10 @@ impl Writer {
         self.u16(s.pose & pose::KNOWN);
         if s.posed(pose::AIMING) {
             self.vector(s.aim_at);
+        }
+        if has_meta {
+            self.u16(s.vehicle.net_id);
+            self.u8(s.vehicle.kind as u8);
         }
     }
 }
@@ -548,6 +593,9 @@ impl Reader<'_> {
             outfit: self.u32()?,
             ..PlayerState::default()
         };
+        if s.has(flag::VEHICLE_META) && !s.has(flag::IN_VEHICLE) {
+            return None;
+        }
         if s.has(flag::IN_VEHICLE) {
             s.vehicle = VehicleState {
                 model: self.u64()?,
@@ -555,6 +603,8 @@ impl Reader<'_> {
                 rotation: self.vector()?,
                 velocity: self.vector()?,
                 seat: self.u8()? as i8,
+                kind: VehicleKind::Ground,
+                net_id: 0,
             };
         }
         s.weapon = self.u32()?;
@@ -563,6 +613,11 @@ impl Reader<'_> {
         s.pose = self.u16().filter(|p| p & !pose::KNOWN == 0)?;
         if s.posed(pose::AIMING) {
             s.aim_at = self.vector().filter(|v| v.iter().all(|c| c.abs() <= MAX_COORD))?;
+        }
+        if s.has(flag::VEHICLE_META) {
+            s.vehicle.net_id = self.u16()?;
+            s.vehicle.kind = VehicleKind::from_u8(self.u8()?)?;
+            s.flags &= !flag::VEHICLE_META;
         }
         Some(s)
     }
@@ -821,6 +876,7 @@ mod tests {
                 rotation: [0.1, -0.2, 3.0],
                 velocity: [15.0, 0.0, -1.0],
                 seat: -1,
+                ..VehicleState::default()
             },
             ..walking()
         }
@@ -888,6 +944,62 @@ mod tests {
         let (kind, body) = Message::Leave.encode();
         assert!(body.is_empty());
         assert_eq!(Message::decode(kind, &body), Some(Message::Leave));
+    }
+
+    #[test]
+    fn vehicle_kind_and_net_id_roundtrip_for_every_kind() {
+        for kind in [VehicleKind::Ground, VehicleKind::Bike, VehicleKind::Boat, VehicleKind::Air] {
+            assert_eq!(VehicleKind::from_u8(kind as u8), Some(kind));
+            for net_id in [0u16, 1, 0x1234, u16::MAX] {
+                let mut s = driving();
+                s.vehicle.kind = kind;
+                s.vehicle.net_id = net_id;
+                roundtrip(Message::State { player: 1, state: s });
+                let (k, body) = Message::State { player: 1, state: s }.encode();
+                let Some(Message::State { state: back, .. }) = Message::decode(k, &body) else { panic!("{s:?}") };
+                assert_eq!((back.vehicle.kind, back.vehicle.net_id), (kind, net_id));
+                assert_eq!(back.flags & flag::VEHICLE_META, 0, "the wire-only bit never reaches the caller");
+            }
+        }
+        assert_eq!(VehicleKind::from_u8(4), None);
+        assert_eq!(VehicleKind::default(), VehicleKind::Ground);
+        assert_eq!([VehicleKind::Ground.name(), VehicleKind::Air.name()], ["ground", "air"]);
+    }
+
+    #[test]
+    fn vehicle_metadata_costs_nothing_when_absent_and_three_bytes_when_present() {
+        let (_, plain) = Message::State { player: 1, state: driving() }.encode();
+        let tagged = PlayerState { vehicle: VehicleState { kind: VehicleKind::Boat, net_id: 9, ..driving().vehicle }, ..driving() };
+        let (_, meta) = Message::State { player: 1, state: tagged }.encode();
+        assert_eq!(meta.len(), plain.len() + 3);
+        // On foot, whatever the vehicle fields say, nothing is written for them.
+        let foot = PlayerState { vehicle: VehicleState { kind: VehicleKind::Air, net_id: 5, ..VehicleState::default() }, ..walking() };
+        let (_, a) = Message::State { player: 1, state: foot }.encode();
+        let (_, b) = Message::State { player: 1, state: walking() }.encode();
+        assert_eq!(a, b);
+        // A caller that leaves VEHICLE_META set by mistake on a plain state does not corrupt it.
+        let stray = PlayerState { flags: driving().flags | flag::VEHICLE_META, ..driving() };
+        let (k, body) = Message::State { player: 1, state: stray }.encode();
+        assert_eq!(Message::decode(k, &body), Some(Message::State { player: 1, state: driving() }));
+    }
+
+    #[test]
+    fn malformed_vehicle_metadata_is_rejected() {
+        let tagged = PlayerState { vehicle: VehicleState { kind: VehicleKind::Air, net_id: 0x0102, ..driving().vehicle }, ..driving() };
+        let (k, body) = Message::State { player: 1, state: tagged }.encode();
+        // The kind is the last byte: anything above 3 is no kind at all.
+        for bad in [4u8, 7, 0xff] {
+            let mut b = body.clone();
+            *b.last_mut().unwrap() = bad;
+            assert_eq!(Message::decode(k, &b), None, "kind {bad}");
+        }
+        // VEHICLE_META without IN_VEHICLE: rejected (flags sit after player, time and role).
+        let (k, mut b) = Message::State { player: 1, state: walking() }.encode();
+        let flags = u16::from_le_bytes([b[6], b[7]]) | flag::VEHICLE_META;
+        b[6..8].copy_from_slice(&flags.to_le_bytes());
+        assert_eq!(Message::decode(k, &b), None);
+        // Truncated metadata is not a message either.
+        assert_eq!(Message::decode(k, &body[..body.len() - 2]), None);
     }
 
     #[test]

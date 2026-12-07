@@ -51,17 +51,28 @@ use coop_proto::{
 };
 
 use crate::json::{self, Obj};
+use crate::ownership::{self, VehicleRegistry};
 use crate::revive::ReviveRelay;
 use crate::reward::RewardRelay;
 
+/// Synthetic sources (bot, fake position) send on this fixed cadence (20 Hz),
+/// and a game source never stays silent longer than this.
 pub const SEND_STATE_MS: f64 = 50.0;
+/// A game source sends each new sample the moment it is read (the DLL samples
+/// at 30 Hz), but never two within this gap: no bursts on a late read.
+pub const SEND_STATE_MIN_GAP_MS: f64 = 30.0;
+/// With more than [`CROWD_PLAYERS`] players in the session the gap widens to
+/// 25 Hz, to keep every peer's upload well inside its budget.
+pub const SEND_STATE_CROWD_GAP_MS: f64 = 40.0;
+pub const CROWD_PLAYERS: usize = 4;
 pub const APPEARANCE_MS: f64 = 2000.0;
 pub const PING_MS: f64 = 1000.0;
 pub const WORLD_MS: f64 = 1000.0;
 pub const HELLO_MS: f64 = 500.0;
 pub const LOST_MS: f64 = 8000.0;
 pub const IPC_WRITE_MS: f64 = 20.0;
-pub const IPC_READ_MS: f64 = 50.0;
+/// Read game state at ~60 Hz so fresh DLL snapshots never sit waiting on the bridge.
+pub const IPC_READ_MS: f64 = 16.0;
 pub const STATUS_MS: f64 = 500.0;
 pub const TRACK_LOG_MS: f64 = 100.0;
 /// The DLL counts as alive while its heartbeat moved within this long.
@@ -246,6 +257,15 @@ pub struct Session {
     /// The local waypoint as last sent (`None`: never, or to be sent at once).
     last_sent_waypoint: Option<WaypointState>,
     bridge_heartbeat: u64,
+    /// Host: authoritative network vehicle registry and ownership table.
+    vehicles: VehicleRegistry,
+    /// The network id of the local player's vehicle (0: none or unknown), for the game.
+    local_net_id: u16,
+    /// The game published a new sample of the local player since the last state sent.
+    fresh_sample: bool,
+    /// The game's heartbeat and local sample time as last read.
+    last_game_heartbeat: u64,
+    last_sample_ms: u32,
     /// Revives sent for the local game and received for it.
     revive: ReviveRelay,
     /// Mission cash shared by the host's game, or taken for a guest's.
@@ -373,6 +393,11 @@ impl Session {
             last_sent_appearance_hash: 0,
             last_sent_waypoint: None,
             bridge_heartbeat: 0,
+            vehicles: VehicleRegistry::default(),
+            local_net_id: 0,
+            fresh_sample: false,
+            last_game_heartbeat: 0,
+            last_sample_ms: 0,
             revive: ReviveRelay::default(),
             reward: RewardRelay::starting_at(seal::new_run()),
             npc_seq: 1,
@@ -541,12 +566,13 @@ impl Session {
         self.peers[index].heard = now;
         let id = self.peers[index].id;
         match message {
-            Message::State { player, state } => {
+            Message::State { player, mut state } => {
                 if player != id {
                     // A client speaks for itself only.
                     self.stats.decode_errors += 1;
                     return;
                 }
+                self.vehicles.observe(id, &mut state, now);
                 if let Some(r) = self.remotes.get_mut(&id) {
                     r.track.push(state, now);
                 }
@@ -613,6 +639,7 @@ impl Session {
                 tracing::info!(id = p.id, name = %p.name, "left the session");
                 self.departed.push(p.name.clone());
                 self.remotes.remove(&p.id);
+                self.vehicles.release_player(p.id);
             }
             _ => self.stats.decode_errors += 1,
         }
@@ -951,6 +978,29 @@ impl Session {
         }
     }
 
+    /// Players in the session, this one included.
+    fn players(&self) -> usize {
+        1 + if self.host { self.peers.len() } else { self.remotes.len() }
+    }
+
+    /// Whether the local state goes out now. A game source sends each fresh
+    /// sample at once (read every [`IPC_READ_MS`], so it leaves within a few
+    /// ms of the DLL writing it, instead of waiting on a timer that beats
+    /// against the DLL's own 30 Hz), at most one per [`SEND_STATE_MIN_GAP_MS`]
+    /// ([`SEND_STATE_CROWD_GAP_MS`] in a crowd) and at least one per
+    /// [`SEND_STATE_MS`]. Synthetic sources keep their fixed cadence.
+    fn state_due(&mut self, now: f64) -> bool {
+        if !matches!(self.config.source, Source::Game) {
+            return Self::due(&mut self.timers.state, now, SEND_STATE_MS);
+        }
+        let go = game_state_due(self.fresh_sample, now - self.timers.state, self.players());
+        if go {
+            self.timers.state = now;
+            self.fresh_sample = false;
+        }
+        go
+    }
+
     fn host_timers(&mut self, now: f64) {
         // Forget clients silent for too long.
         let lost: Vec<usize> = self.peers.iter().enumerate().filter(|(_, p)| now - p.heard > LOST_MS).map(|(i, _)| i).collect();
@@ -960,14 +1010,17 @@ impl Session {
             self.stats.lost_events += 1;
             self.departed.push(p.name);
             self.remotes.remove(&p.id);
+            self.vehicles.release_player(p.id);
         }
         let to: Vec<SocketAddr> = self.peers.iter().map(|p| p.addr).collect();
         if to.is_empty() {
             return;
         }
-        if Self::due(&mut self.timers.state, now, SEND_STATE_MS)
-            && let Some(state) = self.local_state()
+        if self.state_due(now)
+            && let Some(mut state) = self.local_state()
         {
+            self.vehicles.observe(HOST_ID, &mut state, now);
+            self.local_net_id = if state.has(flag::IN_VEHICLE) { state.vehicle.net_id } else { 0 };
             for addr in &to {
                 self.send(*addr, &Message::State { player: HOST_ID, state });
             }
@@ -1043,9 +1096,10 @@ impl Session {
             }
             return;
         }
-        if Self::due(&mut self.timers.state, now, SEND_STATE_MS)
+        if self.state_due(now)
             && let (Some(id), Some(state)) = (self.my_id, self.local_state())
         {
+            self.local_net_id = ownership::infer_local_net_id(&state, self.remotes.values().filter_map(|r| r.track.newest()));
             self.send(server, &Message::State { player: id, state });
         }
         if let (Some(id), Some(app)) = (self.my_id, self.local_appearance())
@@ -1124,6 +1178,14 @@ impl Session {
         let Some(ipc) = &self.ipc else { return };
         let Some(g) = ipc.read_game() else { return };
         self.game_fresh = self.game_live.observe(g.game_heartbeat, GAME_FRESH_MS);
+        // A new heartbeat carrying a new sample of the local player: sent at once.
+        if g.game_heartbeat != self.last_game_heartbeat {
+            self.last_game_heartbeat = g.game_heartbeat;
+            if g.local_valid != 0 && g.local.time_ms != self.last_sample_ms {
+                self.last_sample_ms = g.local.time_ms;
+                self.fresh_sample = true;
+            }
+        }
         if self.game_fresh && g.attach_state != self.last_attach {
             self.last_attach = g.attach_state;
             tracing::info!(
@@ -1196,6 +1258,7 @@ impl Session {
         }
         b.mirror_npcs_seq = self.npcs_counter;
         b.mirror_npcs_count = self.npcs.len().min(MAX_MIRROR_NPCS) as u8;
+        b.local_vehicle_net_id = self.local_net_id;
         for (dst, src) in b.mirror_npcs.iter_mut().zip(&self.npcs) {
             *dst = npc_to_snapshot(src);
         }
@@ -1315,6 +1378,8 @@ impl Session {
                         .int("model", st.model)
                         .bool("in_vehicle", st.has(flag::IN_VEHICLE))
                         .int("vehicle_model", st.vehicle.model)
+                        .int("vehicle_net_id", st.vehicle.net_id)
+                        .str("vehicle_kind", st.vehicle.kind.name())
                         .int("weapon", st.weapon)
                         .int("shots", st.shots)
                         .int("health_pct", st.health_pct)
@@ -1380,6 +1445,8 @@ impl Session {
             .int("world_npcs_sent", s.world_npcs_sent)
             .int("world_npcs_recv", s.world_npcs_recv)
             .int("mirror_npcs", self.npcs.len() as u64)
+            .int("net_vehicles", self.vehicles.len() as u64)
+            .int("local_vehicle_net_id", self.local_net_id)
             .int("npc_hits_sent", s.npc_hits_sent)
             .int("npc_hits_recv", s.npc_hits_recv)
             .int("party_rewards_shared", self.reward.shared().0)
@@ -1510,6 +1577,13 @@ pub fn waypoint_to_snapshot(w: &WaypointState) -> WaypointSnapshot {
     if w.active { WaypointSnapshot::at(w.position) } else { WaypointSnapshot::default() }
 }
 
+/// Whether a game source sends now: `fresh` a new sample was read since the
+/// last send, `since_ms` ago; `players` in the session (this one included).
+pub fn game_state_due(fresh: bool, since_ms: f64, players: usize) -> bool {
+    let gap = if players > CROWD_PLAYERS { SEND_STATE_CROWD_GAP_MS } else { SEND_STATE_MIN_GAP_MS };
+    (fresh && since_ms >= gap) || since_ms >= SEND_STATE_MS
+}
+
 pub fn snapshot_to_state(s: &PlayerSnapshot) -> PlayerState {
     let finite = |v: [f32; 3]| if v.iter().all(|c| c.is_finite()) { v } else { [0.0; 3] };
     // An aim point the wire would refuse is no aim at all.
@@ -1535,6 +1609,8 @@ pub fn snapshot_to_state(s: &PlayerSnapshot) -> PlayerState {
             rotation: finite(s.vehicle.rotation),
             velocity: finite(s.vehicle.velocity),
             seat: s.vehicle.seat,
+            kind: coop_proto::VehicleKind::from_u8(s.vehicle.kind).unwrap_or_default(),
+            net_id: s.vehicle.net_id,
         },
         weapon: s.weapon,
         shots: s.shots,
@@ -1562,7 +1638,8 @@ pub fn state_to_snapshot(s: &PlayerState) -> PlayerSnapshot {
             rotation: s.vehicle.rotation,
             velocity: s.vehicle.velocity,
             seat: s.vehicle.seat,
-            _pad: [0; 3],
+            kind: s.vehicle.kind as u8,
+            net_id: s.vehicle.net_id,
         },
         pose_flags: s.pose,
         weapon: s.weapon,
@@ -1633,6 +1710,35 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_game_sample_leaves_at_once_at_up_to_30_hz() {
+        // A new sample 34 ms after the last send goes now (not on a beating 50 ms timer).
+        assert!(game_state_due(true, 34.0, 2));
+        // Never two within the gap, however fresh.
+        assert!(!game_state_due(true, 20.0, 2));
+        // Nothing new: wait, but never stay silent past SEND_STATE_MS.
+        assert!(!game_state_due(false, 40.0, 2));
+        assert!(game_state_due(false, SEND_STATE_MS, 2));
+        // A crowd (more than CROWD_PLAYERS): 25 Hz at most.
+        assert!(!game_state_due(true, 34.0, CROWD_PLAYERS + 1));
+        assert!(game_state_due(true, SEND_STATE_CROWD_GAP_MS, CROWD_PLAYERS + 1));
+        // 30 Hz samples read every 16 ms are all sent: none skipped, none doubled.
+        let (mut last, mut sent, mut seen) = (0.0f64, 0, 0.0f64);
+        for tick in 0..600 {
+            let now = f64::from(tick) * 16.0;
+            let fresh = (now / (1000.0 / 30.0)).floor() > (seen / (1000.0 / 30.0)).floor();
+            if fresh {
+                seen = now;
+            }
+            if game_state_due(fresh, now - last, 2) {
+                last = now;
+                sent += 1;
+            }
+        }
+        let per_s = f64::from(sent) / (600.0 * 16.0 / 1000.0);
+        assert!((27.0..=31.0).contains(&per_s), "{per_s} sends per second");
+    }
+
+    #[test]
     fn states_cross_the_shared_file_unchanged() {
         let s = PlayerState {
             time_ms: 77,
@@ -1645,7 +1751,15 @@ mod tests {
             health: 150,
             model: 0xabc,
             outfit: 0xdef,
-            vehicle: coop_proto::VehicleState { model: 9, position: [7.0; 3], rotation: [0.1; 3], velocity: [2.0; 3], seat: -1 },
+            vehicle: coop_proto::VehicleState {
+                model: 9,
+                position: [7.0; 3],
+                rotation: [0.1; 3],
+                velocity: [2.0; 3],
+                seat: -1,
+                kind: coop_proto::VehicleKind::Boat,
+                net_id: 0x0203,
+            },
             weapon: 0x1b06_d571,
             shots: 17,
             health_pct: 64,

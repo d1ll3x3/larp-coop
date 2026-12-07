@@ -261,6 +261,7 @@ impl LauncherApp {
         let st = self.ipc.status().clone();
         let dot_color = match st.overall {
             OverallStatus::Offline => STATUS_GRAY,
+            OverallStatus::HostingWaiting => ACCENT_BLUE,
             OverallStatus::Connecting => ACCENT_AMBER,
             OverallStatus::Connected => ACCENT_GREEN,
             OverallStatus::Error => ACCENT_RED,

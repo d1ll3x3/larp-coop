@@ -16,11 +16,13 @@ use crate::layout::{
 use crate::native::{self, Args, CELLS, Context, Entity, Handler, NATIVES, Native};
 use crate::outfit;
 use crate::protagonist::{self, OutfitProbe, classify_outfit};
+use crate::vehicle::{self, VehicleKind};
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
-static HANDLERS: [AtomicUsize; 160] = [const { AtomicUsize::new(0) }; 160];
-const _: () = assert!(NATIVES.len() <= 160);
+/// Room for every command of [`NATIVES`] and the ones later phases add.
+static HANDLERS: [AtomicUsize; 224] = [const { AtomicUsize::new(0) }; 224];
+const _: () = assert!(NATIVES.len() <= 224);
 static SECONDARY: AtomicUsize = AtomicUsize::new(0);
 static SET_VISIBLE: AtomicUsize = AtomicUsize::new(0);
 static IS_VISIBLE: AtomicUsize = AtomicUsize::new(0);
@@ -785,6 +787,54 @@ pub unsafe fn script_now() -> Option<u32> {
 pub fn model_key(entity: usize) -> Option<u64> {
     let model: usize = read(entity + ENTITY_MODEL)?;
     read::<u64>(model + MODEL_KEY).filter(|k| *k != 0)
+}
+
+/// The vehicle type field of the model of the vehicle record `entity`
+/// (build 1.0.2.1), when that model is a vehicle's.
+pub fn vehicle_type_of_record(entity: usize) -> Option<u32> {
+    let model: usize = read(entity + ENTITY_MODEL)?;
+    let kind: u8 = read(model + layout::MODEL_KIND_OFFSET)?;
+    if kind & layout::MODEL_KIND_MASK != layout::MODEL_KIND_VEHICLE {
+        return None;
+    }
+    read::<u32>(model + layout::VEHICLE_TYPE_OFFSET)
+}
+
+/// How vehicles of `model` move: the title's own `IS_THIS_MODEL_A_*`
+/// commands first; if none says yes, the vehicle type of a vehicle of that
+/// model in the world ([`vehicle_type_of_record`]); `None` if neither knows.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn vehicle_kind_of_model(model: u64) -> Option<VehicleKind> {
+    if model == 0 {
+        return None;
+    }
+    let questions = [
+        (Native::IsThisModelABoat, VehicleKind::Boat),
+        (Native::IsThisModelAHeli, VehicleKind::Air),
+        (Native::IsThisModelAPlane, VehicleKind::Air),
+        (Native::IsThisModelABike, VehicleKind::Bike),
+        (Native::IsThisModelABicycle, VehicleKind::Bike),
+        (Native::IsThisModelAQuadbike, VehicleKind::Ground),
+        (Native::IsThisModelACar, VehicleKind::Ground),
+    ];
+    for (n, kind) in questions {
+        // SAFETY: as this function's; each takes the 64-bit model key alone.
+        if unsafe { call(n, Args::new().cell(model)) }.is_some_and(|r| r[0] as u8 != 0) {
+            return Some(kind);
+        }
+    }
+    let mut found = None;
+    // SAFETY: as this function's.
+    unsafe {
+        each_vehicle(|record| {
+            if found.is_none() && model_key(record) == Some(model) {
+                found = vehicle_type_of_record(record);
+            }
+        });
+    }
+    found.and_then(vehicle::kind_of_vehicle_type)
 }
 
 /// Asks the title for a vehicle of `model` at `pos` facing `heading`

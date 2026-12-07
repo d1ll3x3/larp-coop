@@ -199,6 +199,14 @@ pub const MODEL_NUMBER: usize = 0x5c;
 pub const MODEL_KEY: usize = 0x60;
 /// A model number that is none.
 pub const NO_MODEL: u32 = 0x3f_ffff;
+/// In a model record: its kind in the low three bits of this byte
+/// ([`MODEL_KIND_VEHICLE`] for a vehicle's), and in a vehicle's model record
+/// the vehicle type (`m_vehicleType`), as the `IS_THIS_MODEL_A_*` commands
+/// of build 1.0.2.1 read them.
+pub const MODEL_KIND_OFFSET: usize = 0x99;
+pub const MODEL_KIND_MASK: u8 = 0x7;
+pub const MODEL_KIND_VEHICLE: u8 = 5;
+pub const VEHICLE_TYPE_OFFSET: usize = 0x1dc;
 /// Entity kinds at [`ENTITY_KIND`].
 pub const KIND_VEHICLE: u8 = 2;
 pub const KIND_PED: u8 = 3;

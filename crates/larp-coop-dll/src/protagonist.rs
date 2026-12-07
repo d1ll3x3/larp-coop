@@ -387,6 +387,19 @@ impl LocalRoleSwitch {
         matches!(self.state, SwitchState::Active { .. })
     }
 
+    /// Whether a switch is loading or should start (enabled, and the player
+    /// plays another protagonist than the one assigned, whose model is
+    /// known): what else moves the player waits for it to come first.
+    pub fn wants_to_switch(&self, enabled: bool, local_role: u8, local_model: u64) -> bool {
+        match self.state {
+            SwitchState::Loading { .. } => true,
+            SwitchState::Active { .. } => false,
+            SwitchState::Idle | SwitchState::Cooldown { .. } => {
+                enabled && role_mismatch(local_role, local_model) && known_model_for_role(local_role) != 0
+            }
+        }
+    }
+
     /// The original story ped this switch parked (while it is active).
     pub fn parked_orig(&self) -> Option<Entity> {
         match self.state {
@@ -1129,5 +1142,30 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_eq!(a, appearance_hash(MODEL_PRIMARY, &[(0x1122_3344, 0x5566_7788), (0x99aa_bbcc, 0)]));
+    }
+
+    #[test]
+    fn a_wanted_switch_is_known_before_it_starts() {
+        let primary = known_model_for_role(ROLE_PRIMARY);
+        let secondary = known_model_for_role(ROLE_SECONDARY);
+        let idle = LocalRoleSwitch::default();
+        assert!(idle.wants_to_switch(true, ROLE_SECONDARY, primary), "assigned the other protagonist");
+        assert!(!idle.wants_to_switch(false, ROLE_SECONDARY, primary), "switching off");
+        assert!(!idle.wants_to_switch(true, ROLE_SECONDARY, secondary), "already them");
+        assert!(!idle.wants_to_switch(true, ROLE_ANY, primary), "any role");
+        let loading = LocalRoleSwitch { state: SwitchState::Loading { target_role: ROLE_SECONDARY, target_model: secondary, number: 1, asked: true, since: 0.0 } };
+        assert!(loading.wants_to_switch(false, ROLE_SECONDARY, primary), "loading: always first");
+        let active = LocalRoleSwitch {
+            state: SwitchState::Active {
+                target_role: ROLE_SECONDARY,
+                target_model: secondary,
+                orig_id: [1, 0],
+                orig_saved: [0.0; 3],
+                borrowed_ped: 1,
+                borrowed_id: [2, 0],
+                asked: true,
+            },
+        };
+        assert!(!active.wants_to_switch(true, ROLE_SECONDARY, secondary), "done");
     }
 }

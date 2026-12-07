@@ -141,9 +141,13 @@ pub enum Shown {
 }
 
 /// Whether two consecutive states cannot be blended: the player got into or
-/// out of a vehicle, or became another character, between them.
+/// out of a vehicle, switched vehicle/seat, or became another character.
 pub fn is_boundary(a: &PlayerState, b: &PlayerState) -> bool {
-    a.has(flag::IN_VEHICLE) != b.has(flag::IN_VEHICLE) || a.model != b.model
+    let a_veh = a.has(flag::IN_VEHICLE);
+    let b_veh = b.has(flag::IN_VEHICLE);
+    a_veh != b_veh
+        || a.model != b.model
+        || (a_veh && (a.vehicle.seat != b.vehicle.seat || a.vehicle.net_id != b.vehicle.net_id || a.vehicle.model != b.vehicle.model))
 }
 
 /// One remote player's received states.
