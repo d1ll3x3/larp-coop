@@ -139,7 +139,14 @@ pub fn nametags_json(tags: &[NameTagSnapshot]) -> String {
 
 /// A mirrored person's flags as words.
 pub fn npc_text(flags: u8) -> String {
-    let names = [(npc_flag::HOSTILE, "hostile"), (npc_flag::DEAD, "dead"), (npc_flag::SHOOTING, "shooting"), (npc_flag::AIMING, "aiming")];
+    let names = [
+        (npc_flag::HOSTILE, "hostile"),
+        (npc_flag::DEAD, "dead"),
+        (npc_flag::SHOOTING, "shooting"),
+        (npc_flag::AIMING, "aiming"),
+        (npc_flag::AMBIENT, "ambient"),
+        (npc_flag::FLEEING, "fleeing"),
+    ];
     let words: Vec<&str> = names.iter().filter(|(b, _)| flags & b != 0).map(|(_, n)| *n).collect();
     if words.is_empty() { "-".into() } else { words.join("+") }
 }
@@ -155,6 +162,8 @@ pub fn npcs_json(npcs: &[MirrorNpcSnapshot], count: u8) -> String {
             .str("weapon", &format!("{:#x}", n.weapon))
             .int("health_pct", n.health_pct)
             .str("flags", &npc_text(n.flags))
+            .int("vehicle_net_id", n.vehicle_net_id)
+            .int("seat_index", n.seat_index)
             .finish()
     }))
 }
@@ -218,6 +227,10 @@ fn game_json(g: &GameToBridge) -> String {
         .int("explosion_seq", g.explosion_seq)
         .raw("explosions", explosions_json(g.explosion_seq, &g.explosions, None))
         .raw("local_cash", cash_json(g.local_cash))
+        .int("world_npcs_active", g.world_npcs_active)
+        .int("world_vehs_active", g.world_vehs_active)
+        .int("ped_pool_pct", g.ped_pool_pct)
+        .int("veh_pool_pct", g.veh_pool_pct)
         .str("last_error", &get_str(&g.last_error))
         .finish()
 }

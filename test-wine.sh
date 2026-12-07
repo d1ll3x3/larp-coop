@@ -69,7 +69,7 @@ def check(cond, what):
     print(("  ok   " if cond else "  FAIL ") + what)
     ok &= bool(cond)
 a = json.loads((run / "wine-reads-linux.json").read_text() or "null")
-check(a and a["magic"] == "LARPCOOP" and a["version"] == 8 and a["struct_size"] == 9344, "Wine (MapViewOfFile) reads the Linux-written v8 header (9344 bytes: appearances, waypoints, combat, mirrors, cash, revives, explosions, traffic, sky)")
+check(a and a["magic"] == "LARPCOOP" and a["version"] == 9 and a["struct_size"] == 13696, "Wine (MapViewOfFile) reads the Linux-written v9 header (13696 bytes: 48-NPC/24-vehicle focus bubble + pool telemetry)")
 rem = (a or {}).get("bridge", {}).get("remotes", [])
 check(any(r["name"] == "BotTest" for r in rem), "Wine sees the bot the Linux host wrote")
 b = json.loads((run / "linux-reads-wine.json").read_text() or "null")
@@ -113,6 +113,8 @@ check(all(k in br_b for k in ("party_wanted", "world_traffic", "world_target_sky
 check(bot and bot[0].get("wanted") == 0, f"the bot's v4 wanted level crossed UDP into the Wine-written file: {[r.get('wanted') for r in bot]}")
 check(bot and bot[0].get("paused") is False and "paused" in (g.get("local") or {}),
       f"the pause bit is read across the boundary (a playing bot is not paused): {[r.get('paused') for r in bot]}")
+check(all(k in g for k in ("world_npcs_active", "world_vehs_active", "ped_pool_pct", "veh_pool_pct")),
+      "the v9 game-side fields (live bubble counts and pool fill percentages) are read across the boundary")
 rem_a = (a or {}).get("bridge", {}).get("remotes", [])
 check(any(r["name"] == "BotTest" and r.get("health_pct") == 100 for r in rem_a), "Wine reads the v6 remote slot the Linux host wrote (health percentage)")
 hs = json.loads((run / "host.json").read_text() or "null")

@@ -2212,6 +2212,8 @@ struct MirroredPed {
     weapon_ms: f64,
     held: u32,
     aim_ms: f64,
+    /// `(traffic_net_id, vehicle_entity, seat_index)` when seated inside a mirrored vehicle.
+    seated_veh: Option<(u16, Entity, i8)>,
 }
 
 impl MirroredPed {
@@ -2242,6 +2244,7 @@ impl MirroredPed {
                 weapon_ms: f64::MIN,
                 held: 0,
                 aim_ms: f64::MIN,
+                seated_veh: None,
             })
         }
     }
@@ -2376,27 +2379,42 @@ unsafe fn step_host_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, s
         rt::each_ped_at(|slot, generation, record| records.push((slot, generation, record)));
 
         let mut seen: Vec<Seen> = Vec::new();
+        let max_host_reach = mirror::HOST_RANGE_M + mirror::STICKY_EXTRA_M;
+        let max_ambient_reach = mirror::AMBIENT_RANGE_M + mirror::STICKY_EXTRA_M;
         for (slot, generation, record) in records {
             let Some(id) = rt::script_id(record) else { continue };
             if skip.contains(&id) || !exists(id) {
                 continue;
             }
             let Some(at) = coords(id) else { continue };
-            if walk::far(at, me_pos) > mirror::HOST_RANGE_M {
+            let dist = walk::far(at, me_pos);
+            if dist > max_host_reach {
                 continue;
             }
             if !asks(Native::IsPedHuman, id) || asks(Native::IsPedAPlayer, id) {
                 continue;
             }
             let in_veh = call(Native::IsPedInAnyVehicle, Args::new().entity(id).flag(false).flag(false).flag(false)).is_some_and(|r| r[0] as u8 != 0);
-            if in_veh {
-                continue;
-            }
+            let (vehicle_net_id, seat_index) = if in_veh {
+                let Some(veh) = call(Native::GetVehiclePedIsUsing, Args::new().entity(id).flag(false)).and_then(entity_of) else {
+                    continue;
+                };
+                let Some(vid_net) = g.host_traffic.id_of_entity(veh) else {
+                    continue;
+                };
+                let Some(seat) = (-1i8..=7i8).find(|&s| in_seat(veh, s) == Some(id)) else {
+                    continue;
+                };
+                (u32::from(vid_net), seat)
+            } else {
+                (0, -1)
+            };
             let in_combat = call(Native::IsPedInCombat, Args::new().entity(id).entity([0, 0])).is_some_and(|r| r[0] as u8 != 0);
+            let fleeing = asks(Native::IsPedFleeing, id);
             let mission = asks(Native::IsEntityAMissionEntity, id);
             let relationship = call(Native::GetRelationshipBetweenPeds, Args::new().entity(id).entity(me)).map_or(255, |r| r[0] as u32);
-            let fights = in_combat || mission || mirror::hostile_relationship(relationship);
-            if !fights && !(ambient && walk::far(at, me_pos) <= mirror::AMBIENT_RANGE_M) {
+            let fights = in_combat || fleeing || mission || mirror::hostile_relationship(relationship);
+            if !fights && vehicle_net_id == 0 && !(ambient && dist <= max_ambient_reach) {
                 continue;
             }
             let m = {
@@ -2421,8 +2439,11 @@ unsafe fn step_host_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, s
                 weapon: w,
                 health_pct: if dead { 0 } else { down::health_pct(hp, max_hp) },
                 dead,
-                in_vehicle: false,
+                in_vehicle: in_veh,
+                vehicle_net_id,
+                seat_index,
                 in_combat,
+                fleeing,
                 mission,
                 relationship,
                 shooting,
@@ -2486,7 +2507,10 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
         }
         let busy = g.mirrors.iter().any(|m| matches!(m.stage, MirrorStage::Loading { .. }));
         let ambient_ready = now - g.ambient_made_ms >= mirror::AMBIENT_EVERY_MS;
-        let (remove_ids, make_idx) = mirror::plan_mirrors(&existing, busy, &g.guest_mirror.npcs, ambient_ready, g.bad_mirror_models.bad());
+        let ped_cap = shield::ped_bubble_cap(rt::ped_pool_fill());
+        let ready_vehicles: Vec<u16> = g.traffic_cars.iter().filter_map(|t| t.car.here().map(|_| t.id)).collect();
+        let (remove_ids, make_idx) =
+            mirror::plan_mirrors(&existing, busy, &g.guest_mirror.npcs, ambient_ready, g.bad_mirror_models.bad(), ped_cap, &ready_vehicles);
         if !remove_ids.is_empty() {
             g.mirrors.retain_mut(|m| {
                 if remove_ids.contains(&m.npc_id) {
@@ -2649,6 +2673,31 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
                     m.dead_here_since = None;
                     if combat {
                         m.arm(id, npc.weapon, now);
+                    }
+                    // Linked vehicle occupant: seat directly inside the mirrored vehicle instead of walking on the road.
+                    if npc.vehicle_net_id != 0 {
+                        let target_veh = u16::try_from(npc.vehicle_net_id).ok().and_then(|nid| {
+                            g.traffic_cars.iter().find(|t| t.id == nid).and_then(|t| t.car.here().map(|v| (nid, v)))
+                        });
+                        if let Some((nid, vid)) = target_veh {
+                            let already = m.seated_veh == Some((nid, vid, npc.seat_index)) && in_seat(vid, npc.seat_index) == Some(id);
+                            if !already && now - m.told_ms >= shield::PED_RETASK_MIN_MS {
+                                call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(id).int(1));
+                                call(Native::SetPedIntoVehicle, Args::new().entity(id).entity(vid).int(i32::from(npc.seat_index)));
+                                m.seated_veh = Some((nid, vid, npc.seat_index));
+                                m.told_ms = now;
+                                m.standing = false;
+                            }
+                        } else {
+                            m.seated_veh = None;
+                        }
+                        continue;
+                    }
+                    if m.seated_veh.take().is_some() {
+                        call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(id).int(0));
+                        unseat(id);
+                        m.standing = false;
+                        m.told_ms = now;
                     }
                     let Some(here) = coords(id) else { continue };
                     let aim_target = if npc.flags & npc_flag::HOSTILE != 0 {
@@ -2857,10 +2906,11 @@ unsafe fn step_host_traffic(g: &mut Game, b: Option<&BridgeToGame>, slots: &[Rem
         let mut records: Vec<(u16, usize)> = Vec::with_capacity(256);
         rt::each_vehicle_at(|slot, record| records.push((slot, record)));
         let mut seen = Vec::new();
+        let max_traffic_reach = traffic::TRAFFIC_RANGE_M + traffic::TRAFFIC_STICKY_EXTRA_M;
         for (slot, record) in records {
             let Some(model) = rt::model_key(record) else { continue };
             let Some(id) = rt::script_id(record) else { continue };
-            let Some(at) = coords(id).filter(|c| walk::far(*c, me_pos) <= traffic::TRAFFIC_RANGE_M) else { continue };
+            let Some(at) = coords(id).filter(|c| walk::far(*c, me_pos) <= max_traffic_reach) else { continue };
             let driver = in_seat(id, -1);
             let player_driven = driver.is_some_and(|d| asks(Native::IsPedAPlayer, d) || g.avatars.iter().any(|a| a.here() == Some(d)));
             let Some(rotation) = call(Native::GetEntityRotation, Args::new().entity(id).int(2)).map(vector_of).filter(|r| r.iter().all(|c| c.is_finite())) else { continue };
@@ -2942,7 +2992,8 @@ unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>,
         }
         let existing: Vec<(u16, u64)> = g.traffic_cars.iter().map(|t| (t.id, t.model)).collect();
         let busy = g.traffic_cars.iter().any(|t| matches!(t.car, Car::None | Car::Loading { .. } | Car::Asked { .. }));
-        let plan = g.traffic_planner.plan(&existing, busy, &wanted, g.bad_traffic_models.bad(), now);
+        let veh_cap = shield::veh_bubble_cap(rt::vehicle_pool_fill());
+        let plan = g.traffic_planner.plan(&existing, busy, &wanted, g.bad_traffic_models.bad(), veh_cap, now);
         if !plan.remove.is_empty() {
             let mut cars = std::mem::take(&mut g.traffic_cars);
             cars.retain_mut(|t| {
@@ -4425,6 +4476,19 @@ unsafe fn tick_inner() {
             let cutscene_hold = u8::from(g.cutscene_hold.holding());
             let (explosion_seq, explosions) = (g.explosion_seq, g.explosion_ring);
             let (traffic_seq, traffic_count, traffic_list) = (g.traffic_out_seq, g.traffic_out_count, g.traffic_out);
+            let is_host = b.is_some_and(|b| b.is_host != 0);
+            let world_npcs_active = if is_host {
+                mirror_count
+            } else {
+                g.mirrors.iter().filter(|m| matches!(m.stage, MirrorStage::Here { .. })).count().min(255) as u8
+            };
+            let world_vehs_active = if is_host {
+                traffic_count
+            } else {
+                g.traffic_cars.iter().filter(|t| t.car.here().is_some()).count().min(255) as u8
+            };
+            let ped_pool_pct = shield::pool_pct_byte(rt::ped_pool_fill());
+            let veh_pool_pct = shield::pool_pct_byte(rt::vehicle_pool_fill());
             STAND_INS.store(count, Ordering::Relaxed);
             try_publish(|s| {
                 s.local_valid = u8::from(world_settled && local.is_some());
@@ -4467,6 +4531,10 @@ unsafe fn tick_inner() {
                 s.traffic_seq = traffic_seq;
                 s.traffic_count = traffic_count;
                 s.traffic = traffic_list;
+                s.world_npcs_active = world_npcs_active;
+                s.world_vehs_active = world_vehs_active;
+                s.ped_pool_pct = ped_pool_pct;
+                s.veh_pool_pct = veh_pool_pct;
             });
         }
 
@@ -4644,10 +4712,12 @@ unsafe fn tick_inner() {
                 if pause_mirrors { "paused (mission, cutscene or character switch)" } else { "resumed" }
             );
         }
-        step_host_mirror(g, me, b.as_ref(), &slots, world_settled, now);
-        step_guest_mirror(g, me, b.as_ref(), &slots, world_settled, pause_mirrors, now);
+        // Run street traffic before people mirror so host vehicle-occupant links and guest
+        // ready-vehicle checks always see this tick's mirrored vehicles.
         step_host_traffic(g, b.as_ref(), &slots, world_settled, now);
         step_guest_traffic(g, me, b.as_ref(), &slots, world_settled, pause_mirrors, &tune, now);
+        step_host_mirror(g, me, b.as_ref(), &slots, world_settled, now);
+        step_guest_mirror(g, me, b.as_ref(), &slots, world_settled, pause_mirrors, now);
 
         // Never two of one protagonist: park the NPC while a stand-in plays them (never during a mission or cutscene).
         if now - g.dedup_ms >= DEDUP_EVERY_MS {

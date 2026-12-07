@@ -199,8 +199,9 @@ fn collect_entries(input: &BundleInput<'_>) -> Vec<(String, Vec<u8>)> {
     );
     out.push(("summary.txt".into(), summary.into_bytes()));
 
-    // 2. ipc-status.txt (full live telemetry snapshot).
-    let ipc_txt = format!("{:#?}\n", input.ipc_status);
+    // 2. ipc-status.txt (live OneSync bubble telemetry + full snapshot).
+    let bubble_line = crate::ipc_watch::bubble_telemetry_line(input.ipc_status);
+    let ipc_txt = format!("{bubble_line}\n\n{:#?}\n", input.ipc_status);
     out.push(("ipc-status.txt".into(), redact_secrets(&ipc_txt, secret).into_bytes()));
 
     // 3. bridge.log (captured bridge stdout/stderr).

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use coop_ipc::{AttachState, Ipc, Liveness, SessionPhase, get_str};
+use coop_ipc::{AttachState, Ipc, Liveness, POOL_PCT_UNKNOWN, SessionPhase, get_str};
 use coop_proto::{Protagonist, pose};
 
 const LIVE_WINDOW_MS: u64 = 2500;
@@ -78,6 +78,10 @@ pub struct LiveStatus {
     pub in_cutscene: bool,
     pub cutscene_hold: bool,
     pub mirror_npcs_count: u8,
+    pub world_npcs_active: u8,
+    pub world_vehs_active: u8,
+    pub ped_pool_pct: Option<u8>,
+    pub veh_pool_pct: Option<u8>,
     pub local_cash: i64,
     /// The local player's revive as a line ("Being revived... 40%", ...).
     pub local_revive: Option<String>,
@@ -106,6 +110,10 @@ impl Default for LiveStatus {
             in_cutscene: false,
             cutscene_hold: false,
             mirror_npcs_count: 0,
+            world_npcs_active: 0,
+            world_vehs_active: 0,
+            ped_pool_pct: None,
+            veh_pool_pct: None,
             local_cash: -1,
             local_revive: None,
             local_paused: false,
@@ -194,6 +202,10 @@ impl IpcMonitor {
                     st.in_cutscene = g.local.pose_flags & pose::IN_CUTSCENE != 0;
                     st.cutscene_hold = g.cutscene_hold != 0;
                     st.mirror_npcs_count = g.mirror_npcs_count;
+                    st.world_npcs_active = g.world_npcs_active;
+                    st.world_vehs_active = g.world_vehs_active;
+                    st.ped_pool_pct = (g.ped_pool_pct != POOL_PCT_UNKNOWN).then(|| g.ped_pool_pct.min(100));
+                    st.veh_pool_pct = (g.veh_pool_pct != POOL_PCT_UNKNOWN).then(|| g.veh_pool_pct.min(100));
                     st.local_cash = g.local_cash;
                     st.local_revive = coop_ipc::revive_text(&g.local, true);
                     st.local_paused = g.local.pose_flags & pose::PAUSED != 0;
@@ -204,6 +216,19 @@ impl IpcMonitor {
         st.overall = classify_status(&st, bridge_running, proc_error);
         self.status = st;
     }
+}
+
+/// Compact live OneSync bubble and pool occupancy telemetry line for the
+/// launcher header and exported `ipc-status.txt`.
+pub fn bubble_telemetry_line(st: &LiveStatus) -> String {
+    let fmt_pct = |p: Option<u8>| p.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
+    format!(
+        "World Bubble: {} NPCs · {} Vehicles | Pools: Ped {} · Veh {}",
+        st.world_npcs_active,
+        st.world_vehs_active,
+        fmt_pct(st.ped_pool_pct),
+        fmt_pct(st.veh_pool_pct),
+    )
 }
 
 fn role_label(role: u8) -> String {
@@ -277,5 +302,16 @@ mod tests {
 
         st.phase = SessionPhase::Refused;
         assert_eq!(classify_status(&st, true, None), OverallStatus::Error);
+    }
+
+    #[test]
+    fn bubble_telemetry_formats_counts_and_pool_percentages() {
+        let mut st = LiveStatus::default();
+        assert_eq!(bubble_telemetry_line(&st), "World Bubble: 0 NPCs · 0 Vehicles | Pools: Ped -- · Veh --");
+        st.world_npcs_active = 28;
+        st.world_vehs_active = 14;
+        st.ped_pool_pct = Some(41);
+        st.veh_pool_pct = Some(33);
+        assert_eq!(bubble_telemetry_line(&st), "World Bubble: 28 NPCs · 14 Vehicles | Pools: Ped 41% · Veh 33%");
     }
 }

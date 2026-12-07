@@ -824,6 +824,16 @@ knows (an unknown one disables nothing); the empty-hands hash (`weapon_unarmed` 
    and engage the handbrake below `0.35 m/s`; long roaming sessions stay within the `<= 2` in-flight model streaming
    cap, `< 80%` live pool ceilings, 200 ms ped / 300 ms vehicle spawn pacing, and transition pause guard.
 
+16. `v0.4.0` live (OneSync-style 120 m dynamic focus bubble + tiered delta-sync, Protocol v5, IPC v9 13 696 B):
+   startup banner logs `larp_coop.dll 0.4.0 loaded`; host scans up to 48 NPCs (priority: combat/fleeing -> linked
+   vehicle occupants -> calm pedestrians, `+12 m` stickiness) and 24 vehicles (wheeled, boats and aircraft, `+15 m`
+   stickiness) within 120 m; `coop-bridge` delivers Tier 1 (`10 Hz`) / Tier 2 (`280 ms`) delta updates with `0.15 m` /
+   `5°` suppression, `1.5 s` periodic refresh, explicit scope-exit despawns, and MTU-safe chunking (`<= 1100 B`
+   sealed); guest defers spawning linked vehicle occupants until their mirrored vehicle is live and seats them cleanly
+   with `SET_PED_INTO_VEHICLE` (never floating on the road), scales caps dynamically under live pool pressure
+   (`<55% -> 48/24`, `55–70% -> 24/12`, `70–80% -> 12/6`, `>=80% -> 0`), and reports live bubble counts and pool fill
+   percentages in the launcher header and exported `ipc-status.txt`.
+
 ## 9. Reproduce
 ```
 cargo test

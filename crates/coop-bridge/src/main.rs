@@ -12,6 +12,7 @@
 //! coop-bridge inspect [--ipc PATH] [--once] [--json]
 //! ```
 
+mod bubble;
 mod explosion;
 mod json;
 mod ownership;

@@ -102,7 +102,7 @@ fn world_npcs_hits_and_mission_cash_cross_a_real_session() {
     pump(&join_ipc, &mut jbeat, &mut jg, 350);
     wait_for(&host_file, "host sees peer", 10_000, |b| b.remote_count >= 1);
 
-    // 1. Host shares 2 combat NPCs -> guest receives them in BridgeToGame.
+    // 1. Host shares 2 combat NPCs (one seated as driver of mirrored vehicle #11) -> guest receives them in BridgeToGame.
     hg.mirror_npcs_seq = 1;
     hg.mirror_npcs_count = 2;
     hg.mirror_npcs[0] = MirrorNpcSnapshot {
@@ -113,6 +113,9 @@ fn world_npcs_hits_and_mission_cash_cross_a_real_session() {
         id: 7,
         health_pct: 85,
         flags: npc_flag::HOSTILE | npc_flag::AIMING,
+        vehicle_net_id: 11,
+        seat_index: -1,
+        _pad0: [0; 3],
     };
     hg.mirror_npcs[1] = MirrorNpcSnapshot {
         model: 0xdead_beef_0002,
@@ -122,12 +125,23 @@ fn world_npcs_hits_and_mission_cash_cross_a_real_session() {
         id: 8,
         health_pct: 40,
         flags: npc_flag::HOSTILE | npc_flag::SHOOTING,
+        vehicle_net_id: 0,
+        seat_index: -1,
+        _pad0: [0; 3],
     };
     pump(&host_ipc, &mut hbeat, &mut hg, 400);
     let jb = wait_for(&join_file, "guest receives host mirror NPCs", 5000, |b| b.mirror_npcs_count == 2 && b.mirror_npcs[0].id == 7);
     assert_eq!(jb.mirror_npcs[0].model, 0xdead_beef_0001);
+    assert_eq!((jb.mirror_npcs[0].vehicle_net_id, jb.mirror_npcs[0].seat_index), (11, -1));
     assert_eq!(jb.mirror_npcs[1].id, 8);
     assert_eq!(jb.mirror_npcs[1].flags, npc_flag::HOSTILE | npc_flag::SHOOTING);
+
+    // Explicit scope-exit despawn: host drops NPC #8 and guest removes it immediately without waiting for TTL.
+    hg.mirror_npcs_seq = 2;
+    hg.mirror_npcs_count = 1;
+    pump(&host_ipc, &mut hbeat, &mut hg, 300);
+    let jb = wait_for(&join_file, "guest removes despawned NPC", 5000, |b| b.mirror_npcs_count == 1 && b.mirror_npcs[0].id == 7);
+    assert_eq!(jb.mirror_npcs[0].vehicle_net_id, 11);
 
     // 2. Guest reports a hit on NPC #7 -> host receives it attributed to `join_id`.
     jg.npc_hit_seq = 1;

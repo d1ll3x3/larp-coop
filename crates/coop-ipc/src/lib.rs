@@ -7,10 +7,16 @@
 //! checked by `const` assertions so the ELF and PE builds agree):
 //!
 //! ```text
-//!    0  Header        magic "LARPCOOP", version 8, struct_size
+//!    0  Header        magic "LARPCOOP", version 9, struct_size
 //!   64  Region<GameToBridge>   written by the DLL only
-//! 2304  Region<BridgeToGame>   written by the bridge only
+//! 4480  Region<BridgeToGame>   written by the bridge only
 //! ```
+//!
+//! Version 9 expands the OneSync-style dynamic focus bubble: `MAX_MIRROR_NPCS`
+//! grows from 16 to 48 (40 bytes each, adding `vehicle_net_id` and `seat_index`
+//! for linked vehicle-occupant sync plus `npc_flag::FLEEING`), `MAX_TRAFFIC`
+//! grows from 8 to 24, and `GameToBridge` appends live bubble & pool telemetry
+//! (`world_npcs_active`, `world_vehs_active`, `ped_pool_pct`, `veh_pool_pct`).
 //!
 //! Version 5 adds combat and stance to every player (weapon, shot counter,
 //! health percentage, pose bits, aim point), the remote players' name tags
@@ -63,14 +69,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 pub const MAGIC: [u8; 8] = *b"LARPCOOP";
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 pub const MAX_REMOTES: usize = 8;
-/// The most people the host shares for mirroring (version 8: 16) ...
-pub const MAX_MIRROR_NPCS: usize = 16;
-/// ... of whom at most this many in a fight or a mission.
-pub const MAX_COMBAT_NPCS: usize = 12;
-/// The most street traffic vehicles the host shares (version 8).
-pub const MAX_TRAFFIC: usize = 8;
+/// The most people the host shares in the focus bubble (version 9: 48) ...
+pub const MAX_MIRROR_NPCS: usize = 48;
+/// ... of whom at most this many are high-priority combat/mission/fleeing people.
+pub const MAX_COMBAT_NPCS: usize = 24;
+/// The most world vehicles the host shares in the focus bubble (version 9: 24).
+pub const MAX_TRAFFIC: usize = 24;
+/// Sentinel value for unknown pool fill percentage (`ped_pool_pct` / `veh_pool_pct`).
+pub const POOL_PCT_UNKNOWN: u8 = 255;
 /// The hits on mirrored people one region holds (a ring).
 pub const MAX_NPC_HITS: usize = 8;
 /// The explosions one region holds (a ring, version 7).
@@ -111,8 +119,10 @@ pub mod npc_flag {
     pub const AIMING: u8 = 1 << 3;
     /// A passer-by, shared to fill the street (version 8).
     pub const AMBIENT: u8 = 1 << 4;
+    /// Actively fleeing panic/combat (version 9).
+    pub const FLEEING: u8 = 1 << 5;
     /// Every bit this version knows.
-    pub const KNOWN: u8 = HOSTILE | DEAD | SHOOTING | AIMING | AMBIENT;
+    pub const KNOWN: u8 = HOSTILE | DEAD | SHOOTING | AIMING | AMBIENT | FLEEING;
 }
 
 /// [`TrafficSnapshot::flags`] bits.
@@ -451,7 +461,7 @@ pub struct NameTagSnapshot {
     pub distance_m: f32,
 }
 
-/// One combat or mission person of the host's world (32 bytes, version 6).
+/// One person in the host's focus bubble (40 bytes, version 9).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
 pub struct MirrorNpcSnapshot {
@@ -467,6 +477,11 @@ pub struct MirrorNpcSnapshot {
     pub health_pct: u8,
     /// [`npc_flag`] bits.
     pub flags: u8,
+    /// Mirrored world vehicle id this person rides in (`0` = on foot; version 9).
+    pub vehicle_net_id: u32,
+    /// Seat inside `vehicle_net_id` (`-1` = driver, `0..` = passenger; version 9).
+    pub seat_index: i8,
+    pub _pad0: [u8; 3],
 }
 
 /// One hit of a player on a mirrored person (8 bytes, version 6).
@@ -561,11 +576,19 @@ pub struct GameToBridge {
     pub explosion_seq: u32,
     pub _pad3: u32,
     pub explosions: [ExplosionSnapshot; MAX_EXPLOSIONS],
-    /// Host: bumped at each new list of `traffic` (version 8).
+    /// Host: bumped at each new list of `traffic` (version 8; expanded to 24 in v9).
     pub traffic_seq: u32,
     pub traffic_count: u8,
     pub _pad4: [u8; 3],
     pub traffic: [TrafficSnapshot; MAX_TRAFFIC],
+    /// Live focus bubble & pool telemetry (version 9).
+    pub world_npcs_active: u8,
+    pub world_vehs_active: u8,
+    /// Live `PED_POOL` fill percentage (`0..=100`, [`POOL_PCT_UNKNOWN`] when unread).
+    pub ped_pool_pct: u8,
+    /// Live `VEHICLE_POOL` fill percentage (`0..=100`, [`POOL_PCT_UNKNOWN`] when unread).
+    pub veh_pool_pct: u8,
+    pub _pad5: [u8; 4],
 }
 
 /// One remote player, as the bridge shows them now (interpolated).
@@ -791,31 +814,37 @@ const _: () = {
     assert!(offset_of!(GameToBridge, nametags) == 880);
     assert!(offset_of!(GameToBridge, revive_target_seq) == 1008);
     assert!(offset_of!(GameToBridge, revive_target_player) == 1012);
-    assert!(size_of::<MirrorNpcSnapshot>() == 32);
+    assert!(size_of::<MirrorNpcSnapshot>() == 40);
     assert!(offset_of!(MirrorNpcSnapshot, position) == 8);
     assert!(offset_of!(MirrorNpcSnapshot, heading) == 20);
     assert!(offset_of!(MirrorNpcSnapshot, weapon) == 24);
     assert!(offset_of!(MirrorNpcSnapshot, id) == 28);
     assert!(offset_of!(MirrorNpcSnapshot, health_pct) == 30);
     assert!(offset_of!(MirrorNpcSnapshot, flags) == 31);
+    assert!(offset_of!(MirrorNpcSnapshot, vehicle_net_id) == 32);
+    assert!(offset_of!(MirrorNpcSnapshot, seat_index) == 36);
     assert!(size_of::<NpcHitSnapshot>() == 8);
     assert!(offset_of!(NpcHitSnapshot, damage) == 2);
     assert!(offset_of!(NpcHitSnapshot, weapon) == 4);
     assert!(offset_of!(GameToBridge, mirror_npcs_seq) == 1016);
     assert!(offset_of!(GameToBridge, npc_hit_seq) == 1020);
     assert!(offset_of!(GameToBridge, mirror_npcs) == 1024);
-    assert!(offset_of!(GameToBridge, npc_hits) == 1536);
-    assert!(offset_of!(GameToBridge, party_reward_seq) == 1600);
-    assert!(offset_of!(GameToBridge, party_reward_amount) == 1604);
-    assert!(offset_of!(GameToBridge, local_cash) == 1608);
-    assert!(offset_of!(GameToBridge, mirror_npcs_count) == 1616);
-    assert!(offset_of!(GameToBridge, cutscene_hold) == 1617);
-    assert!(offset_of!(GameToBridge, explosion_seq) == 1624);
-    assert!(offset_of!(GameToBridge, explosions) == 1632);
-    assert!(offset_of!(GameToBridge, traffic_seq) == 1760);
-    assert!(offset_of!(GameToBridge, traffic_count) == 1764);
-    assert!(offset_of!(GameToBridge, traffic) == 1768);
-    assert!(size_of::<GameToBridge>() == 2152);
+    assert!(offset_of!(GameToBridge, npc_hits) == 2944);
+    assert!(offset_of!(GameToBridge, party_reward_seq) == 3008);
+    assert!(offset_of!(GameToBridge, party_reward_amount) == 3012);
+    assert!(offset_of!(GameToBridge, local_cash) == 3016);
+    assert!(offset_of!(GameToBridge, mirror_npcs_count) == 3024);
+    assert!(offset_of!(GameToBridge, cutscene_hold) == 3025);
+    assert!(offset_of!(GameToBridge, explosion_seq) == 3032);
+    assert!(offset_of!(GameToBridge, explosions) == 3040);
+    assert!(offset_of!(GameToBridge, traffic_seq) == 3168);
+    assert!(offset_of!(GameToBridge, traffic_count) == 3172);
+    assert!(offset_of!(GameToBridge, traffic) == 3176);
+    assert!(offset_of!(GameToBridge, world_npcs_active) == 4328);
+    assert!(offset_of!(GameToBridge, world_vehs_active) == 4329);
+    assert!(offset_of!(GameToBridge, ped_pool_pct) == 4330);
+    assert!(offset_of!(GameToBridge, veh_pool_pct) == 4331);
+    assert!(size_of::<GameToBridge>() == 4336);
 
     assert!(offset_of!(RemoteSlot, age_ms) == 4);
     assert!(offset_of!(RemoteSlot, name) == 8);
@@ -842,28 +871,28 @@ const _: () = {
     assert!(offset_of!(BridgeToGame, mirror_npcs_seq) == 5824);
     assert!(offset_of!(BridgeToGame, npc_hit_seq) == 5828);
     assert!(offset_of!(BridgeToGame, mirror_npcs) == 5832);
-    assert!(offset_of!(BridgeToGame, npc_hits) == 6344);
-    assert!(offset_of!(BridgeToGame, npc_hit_from) == 6408);
-    assert!(offset_of!(BridgeToGame, party_reward_seq) == 6416);
-    assert!(offset_of!(BridgeToGame, party_reward_amount) == 6420);
-    assert!(offset_of!(BridgeToGame, mirror_npcs_count) == 6424);
-    assert!(offset_of!(BridgeToGame, local_vehicle_net_id) == 6426);
-    assert!(offset_of!(BridgeToGame, explosion_seq) == 6432);
-    assert!(offset_of!(BridgeToGame, explosion_from) == 6436);
-    assert!(offset_of!(BridgeToGame, explosions) == 6448);
-    assert!(offset_of!(BridgeToGame, traffic_seq) == 6576);
-    assert!(offset_of!(BridgeToGame, traffic_count) == 6580);
-    assert!(offset_of!(BridgeToGame, party_wanted) == 6581);
-    assert!(offset_of!(BridgeToGame, traffic) == 6584);
-    assert!(size_of::<BridgeToGame>() == 6968);
+    assert!(offset_of!(BridgeToGame, npc_hits) == 7752);
+    assert!(offset_of!(BridgeToGame, npc_hit_from) == 7816);
+    assert!(offset_of!(BridgeToGame, party_reward_seq) == 7824);
+    assert!(offset_of!(BridgeToGame, party_reward_amount) == 7828);
+    assert!(offset_of!(BridgeToGame, mirror_npcs_count) == 7832);
+    assert!(offset_of!(BridgeToGame, local_vehicle_net_id) == 7834);
+    assert!(offset_of!(BridgeToGame, explosion_seq) == 7840);
+    assert!(offset_of!(BridgeToGame, explosion_from) == 7844);
+    assert!(offset_of!(BridgeToGame, explosions) == 7856);
+    assert!(offset_of!(BridgeToGame, traffic_seq) == 7984);
+    assert!(offset_of!(BridgeToGame, traffic_count) == 7988);
+    assert!(offset_of!(BridgeToGame, party_wanted) == 7989);
+    assert!(offset_of!(BridgeToGame, traffic) == 7992);
+    assert!(size_of::<BridgeToGame>() == 9144);
 
     assert!(size_of::<Header>() == 64);
     assert!(size_of::<GameToBridge>().is_multiple_of(8) && size_of::<BridgeToGame>().is_multiple_of(8));
-    assert!(size_of::<Region<GameToBridge>>() == 64 + 2176);
-    assert!(size_of::<Region<BridgeToGame>>() == 64 + 6976);
+    assert!(size_of::<Region<GameToBridge>>() == 64 + 4352);
+    assert!(size_of::<Region<BridgeToGame>>() == 64 + 9152);
     assert!(offset_of!(IpcFile, game_to_bridge) == 64);
-    assert!(offset_of!(IpcFile, bridge_to_game) == 2304);
-    assert!(FILE_SIZE == 9344);
+    assert!(offset_of!(IpcFile, bridge_to_game) == 4480);
+    assert!(FILE_SIZE == 13696);
     assert!(align_of::<IpcFile>() == 64);
 };
 
@@ -1349,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_are_distinct_bits_and_the_v8_layout_is_byte_exact() {
+    fn flags_are_distinct_bits_and_the_v9_layout_is_byte_exact() {
         let all = [
             flags::SPAWN_ENABLED,
             flags::CLOCK_SYNC,
@@ -1362,26 +1391,18 @@ mod tests {
         ];
         assert_eq!(all, [1, 2, 4, 8, 16, 32, 64, 128]);
         assert_eq!(all.iter().fold(0u8, |a, f| a | f).count_ones(), 8);
-        assert_eq!([npc_flag::HOSTILE, npc_flag::DEAD, npc_flag::SHOOTING, npc_flag::AIMING, npc_flag::AMBIENT], [1, 2, 4, 8, 16]);
-        assert_eq!(npc_flag::KNOWN, 0x1f);
+        assert_eq!(
+            [npc_flag::HOSTILE, npc_flag::DEAD, npc_flag::SHOOTING, npc_flag::AIMING, npc_flag::AMBIENT, npc_flag::FLEEING],
+            [1, 2, 4, 8, 16, 32]
+        );
+        assert_eq!(npc_flag::KNOWN, 0x3f);
         assert_eq!([traffic_flag::OCCUPIED, traffic_flag::SIREN, traffic_flag::KNOWN], [1, 2, 3]);
-        // Version 2 appended layered appearance snapshots after the v1 fields;
-        // version 3 doubled their capacity to 64 items (same offsets, larger tails);
-        // version 4 appends a 16-byte map waypoint to GameToBridge and to each RemoteSlot;
-        // version 5 grows each player by 16 bytes (combat and stance; the two old
-        // paddings hold the pose bits and the weapon), appends the name tags and the
-        // revive counter to GameToBridge, and uses BridgeToGame's padding at 28;
-        // version 6 appends the mirrored people, the hits on them, the shared
-        // cash and the cutscene hold to both regions (the bridge region moves to 1600);
-        // version 7 grows each player by 8 bytes (the revive: state and progress in
-        // the old padding at 106, the two ids at 120) and appends the explosion rings
-        // to both regions (the bridge region moves to 1792); version 8 grows the world
-        // to 32 bytes (wind, rain, snow), the people to 16, puts the wanted level in the
-        // player's padding at 122 and appends the street traffic to both regions (the
-        // bridge region moves to 2304).
-        assert_eq!(FILE_SIZE, 9344);
-        assert_eq!(VERSION, 8);
-        assert_eq!((MAX_MIRROR_NPCS, MAX_COMBAT_NPCS, MAX_NPC_HITS, MAX_TRAFFIC), (16, 12, 8, 8));
+        // Version 9 expands the OneSync focus bubble to 48 NPCs (40 B each, with
+        // vehicle_net_id + seat_index) and 24 vehicles, plus 8 B of live bubble &
+        // pool telemetry at the end of GameToBridge (bridge region moves to 4480).
+        assert_eq!(FILE_SIZE, 13696);
+        assert_eq!(VERSION, 9);
+        assert_eq!((MAX_MIRROR_NPCS, MAX_COMBAT_NPCS, MAX_NPC_HITS, MAX_TRAFFIC), (48, 24, 8, 24));
         assert_eq!(MAX_OUTFIT_ITEMS, 64);
         let mut g = GameToBridge { secondary_parked: 1, active_vehicles: 2, blips_active: 3, role_warning: 1, ..GameToBridge::default() };
         g.local_appearance.model = 0x1122_3344_5566_7788;
@@ -1420,7 +1441,7 @@ mod tests {
         assert_eq!(&bytes[tag + 12..tag + 16], &12.0f32.to_le_bytes());
         assert_eq!(&bytes[1008..1012], &0x0102_0304u32.to_le_bytes());
         assert_eq!(bytes[1012], 3);
-        assert_eq!(2152, size_of::<GameToBridge>());
+        assert_eq!(4336, size_of::<GameToBridge>());
         let g = GameToBridge { local_waypoint: WaypointSnapshot::at([1.5, -2.0, 30.0]), ..GameToBridge::default() };
         // SAFETY: as above.
         let bytes = unsafe { std::slice::from_raw_parts((&raw const g).cast::<u8>(), size_of::<GameToBridge>()) };
@@ -1453,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn the_v6_to_v8_tails_are_byte_exact_on_both_sides() {
+    fn the_v6_to_v9_tails_are_byte_exact_on_both_sides() {
         let npc = MirrorNpcSnapshot {
             model: 0x1122_3344_5566_7788,
             position: [1.0, -2.0, 3.5],
@@ -1462,40 +1483,49 @@ mod tests {
             id: 0x4321,
             health_pct: 77,
             flags: npc_flag::HOSTILE | npc_flag::SHOOTING,
+            vehicle_net_id: 19,
+            seat_index: -1,
+            _pad0: [0; 3],
         };
-        let mut g = GameToBridge { mirror_npcs_seq: 9, npc_hit_seq: 3, mirror_npcs_count: 12, cutscene_hold: 1, local_cash: -1, ..GameToBridge::default() };
-        g.mirror_npcs[15] = npc;
+        let mut g = GameToBridge { mirror_npcs_seq: 9, npc_hit_seq: 3, mirror_npcs_count: 48, cutscene_hold: 1, local_cash: -1, ..GameToBridge::default() };
+        g.mirror_npcs[47] = npc;
         g.npc_hits[7] = NpcHitSnapshot { npc_id: 0x0102, damage: 250, weapon: 0x0a0b_0c0d };
         g.party_reward_seq = 4;
         g.party_reward_amount = 0x0010_2030;
         g.explosion_seq = 11;
         g.explosions[7] = ExplosionSnapshot { position: [-5.5, 0.0, 1.0], exp_type: 2 };
         g.traffic_seq = 6;
-        g.traffic_count = 8;
-        g.traffic[7] = TrafficSnapshot { model: 0x0102_0304_0506_0708, id: 0x1234, kind: vehicle_kind::AIR, flags: traffic_flag::OCCUPIED, ..TrafficSnapshot::default() };
+        g.traffic_count = 24;
+        g.traffic[23] = TrafficSnapshot { model: 0x0102_0304_0506_0708, id: 0x1234, kind: vehicle_kind::AIR, flags: traffic_flag::OCCUPIED, ..TrafficSnapshot::default() };
+        g.world_npcs_active = 28;
+        g.world_vehs_active = 14;
+        g.ped_pool_pct = 41;
+        g.veh_pool_pct = 33;
         // SAFETY: reading a plain repr(C) value's bytes.
         let bytes = unsafe { std::slice::from_raw_parts((&raw const g).cast::<u8>(), size_of::<GameToBridge>()) };
         assert_eq!(&bytes[1016..1024], &[9, 0, 0, 0, 3, 0, 0, 0]);
-        let at = 1024 + 15 * 32;
+        let at = 1024 + 47 * 40;
         assert_eq!(&bytes[at..at + 8], &0x1122_3344_5566_7788u64.to_le_bytes());
         assert_eq!(&bytes[at + 20..at + 24], &1.25f32.to_le_bytes());
         assert_eq!(&bytes[at + 28..at + 32], &[0x21, 0x43, 77, 5]);
-        assert_eq!(at + 32, 1536, "the last person ends where the hits begin");
-        assert_eq!(&bytes[1536 + 56..1536 + 64], &[2, 1, 250, 0, 0x0d, 0x0c, 0x0b, 0x0a]);
-        assert_eq!(&bytes[1600..1608], &[4, 0, 0, 0, 0x30, 0x20, 0x10, 0]);
-        assert_eq!(&bytes[1608..1616], &(-1i64).to_le_bytes());
-        assert_eq!(&bytes[1616..1618], &[12, 1]);
+        assert_eq!(&bytes[at + 32..at + 37], &[19, 0, 0, 0, 0xff]);
+        assert_eq!(at + 40, 2944, "the last person ends where the hits begin");
+        assert_eq!(&bytes[2944 + 56..2944 + 64], &[2, 1, 250, 0, 0x0d, 0x0c, 0x0b, 0x0a]);
+        assert_eq!(&bytes[3008..3016], &[4, 0, 0, 0, 0x30, 0x20, 0x10, 0]);
+        assert_eq!(&bytes[3016..3024], &(-1i64).to_le_bytes());
+        assert_eq!(&bytes[3024..3026], &[48, 1]);
         // Version 7: the explosion ring.
-        assert_eq!(&bytes[1624..1628], &11u32.to_le_bytes());
-        let x = 1632 + 7 * 16;
+        assert_eq!(&bytes[3032..3036], &11u32.to_le_bytes());
+        let x = 3040 + 7 * 16;
         assert_eq!(&bytes[x..x + 4], &(-5.5f32).to_le_bytes());
         assert_eq!(&bytes[x + 12..x + 16], &2i32.to_le_bytes());
-        // Version 8: the street traffic ends the game's region.
-        assert_eq!(&bytes[1760..1765], &[6, 0, 0, 0, 8]);
-        let t = 1768 + 7 * 48;
+        // Version 8/9: 24 world vehicles + 8 B bubble/pool telemetry end the game's region.
+        assert_eq!(&bytes[3168..3173], &[6, 0, 0, 0, 24]);
+        let t = 3176 + 23 * 48;
         assert_eq!(&bytes[t..t + 8], &0x0102_0304_0506_0708u64.to_le_bytes());
         assert_eq!(&bytes[t + 44..t + 48], &[0x34, 0x12, 3, 1]);
-        assert_eq!(t + 48, size_of::<GameToBridge>());
+        assert_eq!(&bytes[4328..4332], &[28, 14, 41, 33]);
+        assert_eq!(4336, size_of::<GameToBridge>());
         let mut b = BridgeToGame { mirror_npcs_seq: 0x0102_0304, npc_hit_seq: 5, mirror_npcs_count: 1, ..BridgeToGame::default() };
         b.mirror_npcs[0] = npc;
         b.npc_hits[4] = NpcHitSnapshot { npc_id: 7, damage: 1, weapon: 2 };
@@ -1512,20 +1542,20 @@ mod tests {
         // SAFETY: as above.
         let bytes = unsafe { std::slice::from_raw_parts((&raw const b).cast::<u8>(), size_of::<BridgeToGame>()) };
         assert_eq!(&bytes[5824..5828], &0x0102_0304u32.to_le_bytes());
-        assert_eq!(&bytes[5832 + 28..5832 + 32], &[0x21, 0x43, 77, 5]);
-        assert_eq!(&bytes[6344 + 32..6344 + 40], &[7, 0, 1, 0, 2, 0, 0, 0]);
-        assert_eq!(bytes[6408 + 4], 3);
-        assert_eq!(&bytes[6416..6424], &[2, 0, 0, 0, 0xc0, 0x27, 0x09, 0]);
-        assert_eq!(bytes[6424], 1);
+        assert_eq!(&bytes[5832 + 28..5832 + 37], &[0x21, 0x43, 77, 5, 19, 0, 0, 0, 0xff]);
+        assert_eq!(&bytes[7752 + 32..7752 + 40], &[7, 0, 1, 0, 2, 0, 0, 0]);
+        assert_eq!(bytes[7816 + 4], 3);
+        assert_eq!(&bytes[7824..7832], &[2, 0, 0, 0, 0xc0, 0x27, 0x09, 0]);
+        assert_eq!(bytes[7832], 1);
         // Version 7: the explosion ring.
-        assert_eq!(&bytes[6432..6436], &0x0a0b_0c0du32.to_le_bytes());
-        assert_eq!(bytes[6436 + 7], 4);
-        assert_eq!(&bytes[6448..6452], &1.0f32.to_le_bytes());
-        assert_eq!(&bytes[6448 + 12..6448 + 16], &9i32.to_le_bytes());
-        // Version 8: the street traffic and the party's wanted level end the bridge's region.
-        assert_eq!(&bytes[6576..6582], &[0x0d, 0x0c, 0x0b, 0x0a, 3, 5]);
-        assert_eq!(&bytes[6584 + 44..6584 + 47], &[77, 0, vehicle_kind::BOAT]);
-        assert_eq!(6584 + 8 * 48, size_of::<BridgeToGame>());
+        assert_eq!(&bytes[7840..7844], &0x0a0b_0c0du32.to_le_bytes());
+        assert_eq!(bytes[7844 + 7], 4);
+        assert_eq!(&bytes[7856..7860], &1.0f32.to_le_bytes());
+        assert_eq!(&bytes[7856 + 12..7856 + 16], &9i32.to_le_bytes());
+        // Version 8/9: 24 world vehicles and the party's wanted level end the bridge's region.
+        assert_eq!(&bytes[7984..7990], &[0x0d, 0x0c, 0x0b, 0x0a, 3, 5]);
+        assert_eq!(&bytes[7992 + 44..7992 + 47], &[77, 0, vehicle_kind::BOAT]);
+        assert_eq!(7992 + 24 * 48, size_of::<BridgeToGame>());
     }
 
     #[test]

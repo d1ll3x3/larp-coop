@@ -51,7 +51,18 @@ fn game_payload(k: u64) -> GameToBridge {
     put_str(&mut g.last_error, &format!("error {k}"));
     // The version-6 tail: the last bytes of the payload.
     g.mirror_npcs_seq = k as u32;
-    g.mirror_npcs[MAX_MIRROR_NPCS - 1] = MirrorNpcSnapshot { model: k, position: [f; 3], heading: -f, weapon: k as u32, id: k as u16, health_pct: (k % 101) as u8, flags: (k % 16) as u8 };
+    g.mirror_npcs[MAX_MIRROR_NPCS - 1] = MirrorNpcSnapshot {
+        model: k,
+        position: [f; 3],
+        heading: -f,
+        weapon: k as u32,
+        id: k as u16,
+        health_pct: (k % 101) as u8,
+        flags: (k % 32) as u8,
+        vehicle_net_id: (k % 25) as u32,
+        seat_index: if k.is_multiple_of(2) { -1 } else { 0 },
+        _pad0: [0; 3],
+    };
     g.npc_hits[MAX_NPC_HITS - 1] = NpcHitSnapshot { npc_id: k as u16, damage: (k >> 3) as u16, weapon: !(k as u32) };
     g.party_reward_amount = (k as u32).wrapping_mul(3);
     g.local_cash = k as i64;
@@ -65,6 +76,11 @@ fn game_payload(k: u64) -> GameToBridge {
     g.traffic_seq = k as u32;
     g.traffic_count = (k % 9) as u8;
     g.traffic[MAX_TRAFFIC - 1] = TrafficSnapshot { model: k, position: [f, 0.0, -f], id: k as u16, ..TrafficSnapshot::default() };
+    // The version-9 telemetry tail.
+    g.world_npcs_active = (k % 49) as u8;
+    g.world_vehs_active = (k % 25) as u8;
+    g.ped_pool_pct = (k % 101) as u8;
+    g.veh_pool_pct = ((k * 3) % 101) as u8;
     g
 }
 

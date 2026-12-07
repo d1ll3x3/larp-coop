@@ -404,6 +404,19 @@ impl LauncherApp {
                 }
             });
 
+            if st.game_live {
+                ui.add_space(3.0);
+                let max_pool = st.ped_pool_pct.into_iter().chain(st.veh_pool_pct).max().unwrap_or(0);
+                let bubble_col = if max_pool >= 80 {
+                    ACCENT_RED
+                } else if max_pool >= 65 {
+                    ACCENT_AMBER
+                } else {
+                    TEXT_MUTED
+                };
+                ui.label(RichText::new(ipc_watch::bubble_telemetry_line(&st)).small().color(bubble_col));
+            }
+
             if st.bridge_live {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {

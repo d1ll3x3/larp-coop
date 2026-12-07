@@ -51,6 +51,7 @@ use coop_proto::{
     PlayerState, Protagonist, Refusal, VERSION, WaypointState, WorldState, bot::Bot, flag, npc_flag, pose,
 };
 
+use crate::bubble::{self, BubbleReceiver, BubbleSender};
 use crate::explosion::ExplosionRelay;
 use crate::json::{self, Obj};
 use crate::ownership::{self, VehicleRegistry};
@@ -88,14 +89,6 @@ pub const GAME_FRESH_MS: u64 = 1500;
 pub const WAYPOINT_MOVED_M: f32 = 2.0;
 /// The current waypoint (or its absence) is sent again this often (ms).
 pub const WAYPOINT_RESEND_MS: f64 = 5000.0;
-/// The host sends its people's newest list at most this often (ms, ~7 Hz).
-pub const WORLD_NPCS_MS: f64 = 140.0;
-/// A guest drops the host's list when none came for this long (ms).
-pub const NPCS_STALE_MS: f64 = 2000.0;
-/// Host: the street traffic goes out at most this often (5 Hz).
-pub const WORLD_VEHICLES_MS: f64 = 200.0;
-/// Guest: the host's traffic is dropped when no list came for this long (ms).
-pub const TRAFFIC_STALE_MS: f64 = 2000.0;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -293,27 +286,17 @@ pub struct Session {
     party_sent: Option<u8>,
     /// Guest: the host's clock, moved on to now for the local game.
     host_clock: HostClock,
-    /// Host: the number of the next `WorldVehicles`, the game's list last sent, and when.
-    traffic_seq: u16,
-    traffic_sent_seq: Option<u32>,
-    traffic_sent_ms: f64,
-    /// Guest: the host's newest traffic, its number, when it came, and the
-    /// counter the local game follows.
+    /// Host: OneSync tiered delta-sync planner + MTU chunker; Guest: delta reassembler.
+    bubble_out: BubbleSender,
+    bubble_in: BubbleReceiver,
+    bubble_tick_ms: f64,
+    /// Guest: materialized vehicle list and IPC counter.
     traffic: Vec<coop_proto::TrafficVehicle>,
-    traffic_last_seq: Option<u16>,
-    traffic_heard: f64,
     traffic_counter: u32,
     /// Mission cash shared by the host's game, or taken for a guest's.
     reward: RewardRelay,
-    /// Host: the number of the next `WorldNpcs`, the game's list last sent, and when.
-    npc_seq: u16,
-    npcs_sent_seq: Option<u32>,
-    npcs_sent_ms: f64,
-    /// Guest: the host's newest list, its number, when it came, and the
-    /// counter the local game follows.
+    /// Guest: materialized NPC list and IPC counter.
     npcs: Vec<MirrorNpc>,
-    npcs_last_seq: Option<u16>,
-    npcs_heard: f64,
     npcs_counter: u32,
     /// Guest: the local game's hit counter as last seen, and the hits to send.
     hits_seen: Option<u32>,
@@ -438,20 +421,13 @@ impl Session {
             party: PartyWanted::default(),
             party_sent: None,
             host_clock: HostClock::default(),
-            traffic_seq: 1,
-            traffic_sent_seq: None,
-            traffic_sent_ms: f64::MIN,
+            bubble_out: BubbleSender::default(),
+            bubble_in: BubbleReceiver::default(),
+            bubble_tick_ms: f64::MIN,
             traffic: Vec::new(),
-            traffic_last_seq: None,
-            traffic_heard: f64::MIN,
             traffic_counter: 0,
             reward: RewardRelay::starting_at(seal::new_run()),
-            npc_seq: 1,
-            npcs_sent_seq: None,
-            npcs_sent_ms: f64::MIN,
             npcs: Vec::new(),
-            npcs_last_seq: None,
-            npcs_heard: f64::MIN,
             npcs_counter: 0,
             hits_seen: None,
             hits_out: Vec::new(),
@@ -766,6 +742,8 @@ impl Session {
         for (rid, waypoint) in marked {
             self.send(from, &Message::Waypoint { player: rid, waypoint });
         }
+        // Push the full active focus bubble on the next tick so a newcomer/rejoiner gets it immediately.
+        self.bubble_out.force_refresh();
     }
 
     fn roster(&self) -> Vec<Member> {
@@ -848,15 +826,13 @@ impl Session {
                     self.stats.explosions_recv += 1;
                 }
             }
-            Message::WorldNpcs { seq, npcs } => {
+            Message::WorldNpcs { seq, full, npcs, despawns } => {
                 if !self.config.combat_mirror {
                     return;
                 }
                 self.stats.world_npcs_recv += 1;
-                if newer_list(self.npcs_last_seq, seq) {
-                    self.npcs_last_seq = Some(seq);
-                    self.npcs = npcs;
-                    self.npcs_heard = now;
+                if self.bubble_in.apply_npcs(seq, full, &npcs, &despawns, now) {
+                    self.npcs = self.bubble_in.npcs_list();
                     self.npcs_counter = self.npcs_counter.wrapping_add(1);
                 }
             }
@@ -870,15 +846,13 @@ impl Session {
                 self.world_target = Some(w);
                 self.host_clock.receive(w, now);
             }
-            Message::WorldVehicles { seq, vehicles } => {
+            Message::WorldVehicles { seq, full, vehicles, despawns } => {
                 if !self.config.world_traffic {
                     return;
                 }
                 self.stats.world_vehicles_recv += 1;
-                if newer_list(self.traffic_last_seq, seq) {
-                    self.traffic_last_seq = Some(seq);
-                    self.traffic = vehicles;
-                    self.traffic_heard = now;
+                if self.bubble_in.apply_vehicles(seq, full, &vehicles, &despawns, now) {
+                    self.traffic = self.bubble_in.vehicles_list();
                     self.traffic_counter = self.traffic_counter.wrapping_add(1);
                 }
             }
@@ -900,6 +874,9 @@ impl Session {
                 // Nothing of the host's world is followed any more.
                 self.host_clock.forget();
                 self.world_target = None;
+                self.bubble_in.clear();
+                self.npcs.clear();
+                self.npcs_counter = self.npcs_counter.wrapping_add(1);
                 self.traffic.clear();
                 self.traffic_counter = self.traffic_counter.wrapping_add(1);
             }
@@ -1115,6 +1092,7 @@ impl Session {
             // Alone again: the party is just the host.
             self.party.reset();
             self.party_sent = None;
+            self.bubble_out.reset();
             return;
         }
         if self.state_due(now)
@@ -1167,52 +1145,30 @@ impl Session {
                 self.send(*addr, &msg);
             }
         }
-        if let Some(npcs) = self.npcs_to_send(now) {
-            let msg = Message::WorldNpcs { seq: self.npc_seq, npcs };
-            self.npc_seq = self.npc_seq.wrapping_add(1);
-            for addr in &to {
-                self.send(*addr, &msg);
-                self.stats.world_npcs_sent += 1;
+        if matches!(self.config.source, Source::Game)
+            && Self::due(&mut self.bubble_tick_ms, now, bubble::BUBBLE_TICK_MS)
+            && let Some(g) = self.game.filter(|g| self.game_fresh && g.local_valid != 0)
+        {
+            let focus = g.local.position;
+            if self.config.combat_mirror {
+                let current = snapshots_to_npcs(&g.mirror_npcs[..usize::from(g.mirror_npcs_count).min(MAX_MIRROR_NPCS)]);
+                for msg in self.bubble_out.step_npcs(focus, &current, now) {
+                    for addr in &to {
+                        self.send(*addr, &msg);
+                        self.stats.world_npcs_sent += 1;
+                    }
+                }
+            }
+            if self.config.world_traffic {
+                let current = snapshots_to_traffic(&g.traffic[..usize::from(g.traffic_count).min(coop_proto::MAX_TRAFFIC)]);
+                for msg in self.bubble_out.step_vehicles(focus, &current, now) {
+                    for addr in &to {
+                        self.send(*addr, &msg);
+                        self.stats.world_vehicles_sent += 1;
+                    }
+                }
             }
         }
-        if let Some(vehicles) = self.traffic_to_send(now) {
-            let msg = Message::WorldVehicles { seq: self.traffic_seq, vehicles };
-            self.traffic_seq = self.traffic_seq.wrapping_add(1);
-            for addr in &to {
-                self.send(*addr, &msg);
-                self.stats.world_vehicles_sent += 1;
-            }
-        }
-    }
-
-    /// Host: the game's newest street traffic, when it is to be sent now (a
-    /// new list, at most every [`WORLD_VEHICLES_MS`]).
-    fn traffic_to_send(&mut self, now: f64) -> Option<Vec<coop_proto::TrafficVehicle>> {
-        if !self.config.world_traffic || !matches!(self.config.source, Source::Game) {
-            return None;
-        }
-        let g = self.game.filter(|g| self.game_fresh && g.local_valid != 0)?;
-        if Some(g.traffic_seq) == self.traffic_sent_seq || now - self.traffic_sent_ms < WORLD_VEHICLES_MS {
-            return None;
-        }
-        self.traffic_sent_seq = Some(g.traffic_seq);
-        self.traffic_sent_ms = now;
-        Some(snapshots_to_traffic(&g.traffic[..usize::from(g.traffic_count).min(coop_proto::MAX_TRAFFIC)]))
-    }
-
-    /// Host: the game's newest list of people, when it is to be sent now (a
-    /// new list, at most every [`WORLD_NPCS_MS`]).
-    fn npcs_to_send(&mut self, now: f64) -> Option<Vec<MirrorNpc>> {
-        if !self.config.combat_mirror || !matches!(self.config.source, Source::Game) {
-            return None;
-        }
-        let g = self.game.filter(|g| self.game_fresh && g.local_valid != 0)?;
-        if Some(g.mirror_npcs_seq) == self.npcs_sent_seq || now - self.npcs_sent_ms < WORLD_NPCS_MS {
-            return None;
-        }
-        self.npcs_sent_seq = Some(g.mirror_npcs_seq);
-        self.npcs_sent_ms = now;
-        Some(snapshots_to_npcs(&g.mirror_npcs[..usize::from(g.mirror_npcs_count).min(MAX_MIRROR_NPCS)]))
     }
 
     fn client_timers(&mut self, now: f64) {
@@ -1256,15 +1212,20 @@ impl Session {
             self.send(server, &Message::NpcHit { npc_id: hit.npc_id, damage: hit.damage, weapon: hit.weapon });
             self.stats.npc_hits_sent += 1;
         }
-        if !self.npcs.is_empty() && now - self.npcs_heard > NPCS_STALE_MS {
-            tracing::info!("the host's people are no longer shared: mirrors dropped");
-            self.npcs.clear();
+        let (npcs_expired, vehs_expired) = self.bubble_in.expire(now);
+        if npcs_expired {
+            self.npcs = self.bubble_in.npcs_list();
             self.npcs_counter = self.npcs_counter.wrapping_add(1);
+            if self.npcs.is_empty() {
+                tracing::info!("the host's people are no longer shared: mirrors dropped");
+            }
         }
-        if !self.traffic.is_empty() && now - self.traffic_heard > TRAFFIC_STALE_MS {
-            tracing::info!("the host's street traffic is no longer shared: mirrors dropped");
-            self.traffic.clear();
+        if vehs_expired {
+            self.traffic = self.bubble_in.vehicles_list();
             self.traffic_counter = self.traffic_counter.wrapping_add(1);
+            if self.traffic.is_empty() {
+                tracing::info!("the host's street traffic is no longer shared: mirrors dropped");
+            }
         }
     }
 
@@ -1760,11 +1721,9 @@ pub fn traffic_to_snapshot(t: &coop_proto::TrafficVehicle) -> coop_ipc::TrafficS
     }
 }
 
+#[cfg(test)]
 pub fn newer_list(last: Option<u16>, seq: u16) -> bool {
-    last.is_none_or(|l| {
-        let ahead = seq.wrapping_sub(l);
-        ahead != 0 && ahead < 0x8000
-    })
+    crate::bubble::seq_newer(last, seq)
 }
 
 /// The people the DLL wrote, as the wire takes them: a person with id 0, a
@@ -1782,6 +1741,8 @@ pub fn snapshots_to_npcs(snaps: &[MirrorNpcSnapshot]) -> Vec<MirrorNpc> {
             weapon: n.weapon,
             health_pct: n.health_pct.min(100),
             flags: n.flags & npc_flag::KNOWN,
+            vehicle_net_id: n.vehicle_net_id,
+            seat_index: n.seat_index.clamp(-1, coop_proto::MAX_SEAT_INDEX),
         })
         .collect()
 }
@@ -1795,6 +1756,9 @@ pub fn npc_to_snapshot(n: &MirrorNpc) -> MirrorNpcSnapshot {
         id: n.id,
         health_pct: n.health_pct,
         flags: n.flags,
+        vehicle_net_id: n.vehicle_net_id,
+        seat_index: n.seat_index,
+        _pad0: [0; 3],
     }
 }
 
@@ -1976,9 +1940,14 @@ mod tests {
         let back = traffic_to_snapshot(&sent[0]);
         assert_eq!(back, coop_ipc::TrafficSnapshot { flags: coop_ipc::traffic_flag::OCCUPIED, ..good });
         // What reaches the wire decodes again, and never more than the cap.
-        let many = snapshots_to_traffic(&[good; 20]);
+        let many = snapshots_to_traffic(&[good; 30]);
         assert_eq!(many.len(), coop_proto::MAX_TRAFFIC);
-        let msg = Message::WorldVehicles { seq: 1, vehicles: many };
+        let msg = Message::WorldVehicles {
+            seq: 1,
+            full: false,
+            vehicles: many[..coop_proto::MAX_VEHICLES_PER_CHUNK].to_vec(),
+            despawns: vec![],
+        };
         let (k, b) = msg.encode();
         assert_eq!(Message::decode(k, &b), Some(msg));
     }
@@ -2140,6 +2109,9 @@ mod tests {
             id: 0x4005,
             health_pct: 80,
             flags: npc_flag::HOSTILE | npc_flag::AIMING,
+            vehicle_net_id: 14,
+            seat_index: -1,
+            _pad0: [0; 3],
         };
         let npcs = snapshots_to_npcs(&[good]);
         assert_eq!(npcs.len(), 1);
@@ -2151,10 +2123,17 @@ mod tests {
             MirrorNpcSnapshot { heading: f32::INFINITY, ..good },
         ];
         assert!(snapshots_to_npcs(&bad).is_empty());
-        let odd = snapshots_to_npcs(&[MirrorNpcSnapshot { health_pct: 200, flags: 0xe0 | npc_flag::DEAD, ..good }]);
+        let odd = snapshots_to_npcs(&[MirrorNpcSnapshot { health_pct: 200, flags: 0xc0 | npc_flag::DEAD, ..good }]);
         assert_eq!((odd[0].health_pct, odd[0].flags), (100, npc_flag::DEAD));
         // What reaches the wire decodes again.
-        let msg = Message::WorldNpcs { seq: 3, npcs: snapshots_to_npcs(&[good; 20]) };
+        let many = snapshots_to_npcs(&[good; 60]);
+        assert_eq!(many.len(), MAX_MIRROR_NPCS);
+        let msg = Message::WorldNpcs {
+            seq: 3,
+            full: false,
+            npcs: many[..coop_proto::MAX_NPCS_PER_CHUNK].to_vec(),
+            despawns: vec![],
+        };
         let (kind, body) = msg.encode();
         assert_eq!(Message::decode(kind, &body), Some(msg));
     }

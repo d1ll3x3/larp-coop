@@ -87,6 +87,53 @@ pub fn pool_fill_pct(used: u32, capacity: u32) -> u32 {
     ((u64::from(used) * 100) / u64::from(capacity)).min(100) as u32
 }
 
+/// Pool fill as a byte for IPC telemetry (`0..=100`, or
+/// [`coop_ipc::POOL_PCT_UNKNOWN`] when the pool header cannot be read).
+pub fn pool_pct_byte(fill: Option<(u32, u32)>) -> u8 {
+    match fill {
+        None => coop_ipc::POOL_PCT_UNKNOWN,
+        Some((used, capacity)) => pool_fill_pct(used, capacity).min(100) as u8,
+    }
+}
+
+/// Dynamic person bubble cap under live `PED_POOL` pressure:
+/// `< 55%` -> 48, `55..70%` -> 24, `70..80%` -> 12, `>= 80%` -> 0.
+pub fn ped_bubble_cap(fill: Option<(u32, u32)>) -> usize {
+    match fill {
+        None => coop_ipc::MAX_MIRROR_NPCS,
+        Some((_, 0)) => 0,
+        Some((used, capacity)) => {
+            if !pool_allows_spawn(Some((used, capacity))) {
+                return 0;
+            }
+            match pool_fill_pct(used, capacity) {
+                0..=54 => coop_ipc::MAX_MIRROR_NPCS,
+                55..=69 => 24,
+                _ => 12,
+            }
+        }
+    }
+}
+
+/// Dynamic vehicle bubble cap under live `VEHICLE_POOL` pressure:
+/// `< 55%` -> 24, `55..70%` -> 12, `70..80%` -> 6, `>= 80%` -> 0.
+pub fn veh_bubble_cap(fill: Option<(u32, u32)>) -> usize {
+    match fill {
+        None => coop_ipc::MAX_TRAFFIC,
+        Some((_, 0)) => 0,
+        Some((used, capacity)) => {
+            if !pool_allows_spawn(Some((used, capacity))) {
+                return 0;
+            }
+            match pool_fill_pct(used, capacity) {
+                0..=54 => coop_ipc::MAX_TRAFFIC,
+                55..=69 => 12,
+                _ => 6,
+            }
+        }
+    }
+}
+
 /// Simple cooldown gate for global spawn/retask/log rate limiting.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RateGate {
@@ -202,5 +249,30 @@ mod tests {
         assert!(mirrors_paused(false, true, false));
         assert!(mirrors_paused(false, false, true));
         assert!(mirrors_paused(true, true, true));
+    }
+
+    #[test]
+    fn pool_pressure_auto_scales_npc_and_vehicle_bubble_caps() {
+        assert_eq!(ped_bubble_cap(None), coop_ipc::MAX_MIRROR_NPCS);
+        assert_eq!(ped_bubble_cap(Some((0, 0))), 0);
+        assert_eq!(ped_bubble_cap(Some((54, 100))), 48);
+        assert_eq!(ped_bubble_cap(Some((55, 100))), 24);
+        assert_eq!(ped_bubble_cap(Some((69, 100))), 24);
+        assert_eq!(ped_bubble_cap(Some((70, 100))), 12);
+        assert_eq!(ped_bubble_cap(Some((79, 100))), 12);
+        assert_eq!(ped_bubble_cap(Some((80, 100))), 0);
+
+        assert_eq!(veh_bubble_cap(None), coop_ipc::MAX_TRAFFIC);
+        assert_eq!(veh_bubble_cap(Some((0, 0))), 0);
+        assert_eq!(veh_bubble_cap(Some((54, 100))), 24);
+        assert_eq!(veh_bubble_cap(Some((55, 100))), 12);
+        assert_eq!(veh_bubble_cap(Some((69, 100))), 12);
+        assert_eq!(veh_bubble_cap(Some((70, 100))), 6);
+        assert_eq!(veh_bubble_cap(Some((79, 100))), 6);
+        assert_eq!(veh_bubble_cap(Some((80, 100))), 0);
+
+        assert_eq!(pool_pct_byte(None), coop_ipc::POOL_PCT_UNKNOWN);
+        assert_eq!(pool_pct_byte(Some((41, 100))), 41);
+        assert_eq!(pool_pct_byte(Some((0, 0))), 100);
     }
 }

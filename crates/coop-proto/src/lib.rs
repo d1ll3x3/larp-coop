@@ -38,24 +38,38 @@ pub mod seal;
 /// [`MAX_COMBAT_NPCS`] people in a fight first, then nearby passers-by,
 /// [`npc_flag::AMBIENT`]); [`Message::WorldVehicles`] carries the street
 /// traffic around the host.
-pub const VERSION: u8 = 4;
+/// Version 5: OneSync-style dynamic focus bubble with tiered delta-sync and
+/// MTU-safe chunking (`<= 1100 B` sealed per datagram). Expands the world
+/// bubble to [`MAX_MIRROR_NPCS`] (48) people (adding `vehicle_net_id`,
+/// `seat_index`, and [`npc_flag::FLEEING`]) and [`MAX_TRAFFIC`] (24) vehicles,
+/// sent in delta chunks (`full` flag + explicit `despawns` ids) capped at
+/// [`MAX_NPCS_PER_CHUNK`] / [`MAX_VEHICLES_PER_CHUNK`] per datagram.
+pub const VERSION: u8 = 5;
 /// The largest explosion type [`Message::Explosion`] carries (the title's own numbering).
 pub const MAX_EXPLOSION_TYPE: i32 = 127;
 /// No player (a revive with nobody on the other side).
 pub const NO_PLAYER: u8 = 0xff;
-/// The most people the host shares in one [`Message::WorldNpcs`] ...
-pub const MAX_MIRROR_NPCS: usize = 16;
-/// ... of whom at most this many are in a fight or a mission (the rest are passers-by).
-pub const MAX_COMBAT_NPCS: usize = 12;
-/// The most traffic vehicles the host shares in one [`Message::WorldVehicles`].
-pub const MAX_TRAFFIC: usize = 8;
+/// Maximum people in the host's OneSync focus bubble (protocol v5: 48) ...
+pub const MAX_MIRROR_NPCS: usize = 48;
+/// ... of whom at most this many are high-priority combat/mission/fleeing people.
+pub const MAX_COMBAT_NPCS: usize = 24;
+/// Maximum NPC upserts in a single [`Message::WorldNpcs`] datagram chunk
+/// (`5 + 24 * 37 + 48 * 2 = 989` B body -> `1017` B sealed <= [`MAX_DATAGRAM`]).
+pub const MAX_NPCS_PER_CHUNK: usize = 24;
+/// Maximum vehicles in the host's OneSync focus bubble (protocol v5: 24).
+pub const MAX_TRAFFIC: usize = 24;
+/// Maximum vehicle upserts in a single [`Message::WorldVehicles`] datagram chunk
+/// (`5 + 18 * 48 + 24 * 2 = 917` B body -> `945` B sealed <= [`MAX_DATAGRAM`]).
+pub const MAX_VEHICLES_PER_CHUNK: usize = 18;
+/// Highest valid seat index on a linked vehicle occupant (`-1` = driver, `0..=15` = passenger).
+pub const MAX_SEAT_INDEX: i8 = 15;
 /// The highest wanted level a state or the world carries.
 pub const MAX_WANTED: u8 = 6;
 /// The strongest wind a world carries (m/s).
 pub const MAX_WIND: f32 = 50.0;
-/// No datagram of this protocol is larger (sealed): far under any path MTU,
-/// so nothing is ever fragmented.
-pub const MAX_DATAGRAM: usize = 1150;
+/// No datagram of this protocol is larger (sealed): strictly under 1100 B,
+/// far below any path MTU, so nothing is ever IP-fragmented.
+pub const MAX_DATAGRAM: usize = 1100;
 /// The largest mission cash reward one [`Message::PartyReward`] carries.
 pub const MAX_PARTY_REWARD: u32 = 500_000;
 /// The most remote players one game shows (and one session takes besides the host).
@@ -213,8 +227,10 @@ pub mod npc_flag {
     pub const AIMING: u8 = 1 << 3;
     /// A passer-by (not in a fight nor a mission), shared to fill the street (version 4).
     pub const AMBIENT: u8 = 1 << 4;
+    /// Actively fleeing panic or combat (version 5).
+    pub const FLEEING: u8 = 1 << 5;
     /// Every bit this version knows; others are refused.
-    pub const KNOWN: u8 = HOSTILE | DEAD | SHOOTING | AIMING | AMBIENT;
+    pub const KNOWN: u8 = HOSTILE | DEAD | SHOOTING | AIMING | AMBIENT | FLEEING;
 }
 
 /// What a traffic vehicle is doing, as bits of [`TrafficVehicle::flags`].
@@ -242,7 +258,7 @@ pub struct TrafficVehicle {
     pub velocity: [f32; 3],
 }
 
-/// One combat or mission person of the host's world, for the guests to mirror.
+/// One person in the host's focus bubble, for the guests to mirror (37 bytes on wire, version 5).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MirrorNpc {
     /// The host's number for this person (stable while it lives; never 0).
@@ -258,6 +274,10 @@ pub struct MirrorNpc {
     pub health_pct: u8,
     /// [`npc_flag`] bits.
     pub flags: u8,
+    /// Mirrored world vehicle id this person rides in (`0` = on foot; version 5).
+    pub vehicle_net_id: u32,
+    /// Seat inside `vehicle_net_id` (`-1` = driver, `0..=15` = passenger; version 5).
+    pub seat_index: i8,
 }
 
 impl MirrorNpc {
@@ -578,10 +598,11 @@ pub enum Message {
     /// times; `seq` tells repeats apart from a new revive). The host relays it
     /// to `target`.
     Revive { from: u8, target: u8, seq: u32 },
-    /// The host's combat and mission people near it (at most
-    /// [`MAX_MIRROR_NPCS`]; empty: none any more), numbered `seq` (wrapping)
-    /// so an older list arriving late is told apart.
-    WorldNpcs { seq: u16, npcs: Vec<MirrorNpc> },
+    /// One MTU-safe chunk of the host's OneSync NPC focus bubble (protocol v5).
+    /// When `full` is true, replaces the guest's entire NPC table (e.g. clear);
+    /// when `full` is false, applies `npcs` upserts (at most [`MAX_NPCS_PER_CHUNK`])
+    /// and removes explicit scope-exit `despawns` ids (at most [`MAX_MIRROR_NPCS`]).
+    WorldNpcs { seq: u16, full: bool, npcs: Vec<MirrorNpc>, despawns: Vec<u16> },
     /// A guest hit the host's person `npc_id` for `damage` with `weapon`
     /// (guest to host only; the sender is the shooter).
     NpcHit { npc_id: u16, damage: u16, weapon: u32 },
@@ -593,10 +614,11 @@ pub enum Message {
     /// Sent up to three times (`seq` tells repeats apart); the host relays a
     /// guest's to the other guests.
     Explosion { from: u8, seq: u32, position: [f32; 3], exp_type: i32 },
-    /// The street traffic near the host (at most [`MAX_TRAFFIC`]; empty: none
-    /// any more), numbered `seq` (wrapping) so an older list arriving late is
-    /// told apart (host to guests, version 4).
-    WorldVehicles { seq: u16, vehicles: Vec<TrafficVehicle> },
+    /// One MTU-safe chunk of the host's OneSync vehicle focus bubble (protocol v5).
+    /// When `full` is true, replaces the guest's entire vehicle table (e.g. clear);
+    /// when `full` is false, applies `vehicles` upserts (at most
+    /// [`MAX_VEHICLES_PER_CHUNK`]) and removes explicit scope-exit `despawns` ids.
+    WorldVehicles { seq: u16, full: bool, vehicles: Vec<TrafficVehicle>, despawns: Vec<u16> },
 }
 
 const HELLO: u8 = 1;
@@ -896,10 +918,13 @@ impl Message {
                 w.u32(*seq);
                 REVIVE
             }
-            Message::WorldNpcs { seq, npcs } => {
+            Message::WorldNpcs { seq, full, npcs, despawns } => {
                 w.u16(*seq);
-                let n = npcs.len().min(MAX_MIRROR_NPCS);
+                w.u8(u8::from(*full));
+                let n = npcs.len().min(MAX_NPCS_PER_CHUNK);
+                let d = despawns.len().min(MAX_MIRROR_NPCS);
                 w.u8(n as u8);
+                w.u8(d as u8);
                 for p in &npcs[..n] {
                     w.u16(p.id);
                     w.u64(p.model);
@@ -908,6 +933,11 @@ impl Message {
                     w.u32(p.weapon);
                     w.u8(p.health_pct.min(100));
                     w.u8(p.flags & npc_flag::KNOWN);
+                    w.u32(p.vehicle_net_id);
+                    w.u8(p.seat_index.clamp(-1, MAX_SEAT_INDEX) as u8);
+                }
+                for &id in &despawns[..d] {
+                    w.u16(id);
                 }
                 WORLD_NPCS
             }
@@ -929,10 +959,13 @@ impl Message {
                 w.u32((*exp_type).clamp(0, MAX_EXPLOSION_TYPE) as u32);
                 EXPLOSION
             }
-            Message::WorldVehicles { seq, vehicles } => {
+            Message::WorldVehicles { seq, full, vehicles, despawns } => {
                 w.u16(*seq);
-                let n = vehicles.len().min(MAX_TRAFFIC);
+                w.u8(u8::from(*full));
+                let n = vehicles.len().min(MAX_VEHICLES_PER_CHUNK);
+                let d = despawns.len().min(MAX_TRAFFIC);
                 w.u8(n as u8);
+                w.u8(d as u8);
                 for v in &vehicles[..n] {
                     w.u16(v.id);
                     w.u64(v.model);
@@ -941,6 +974,9 @@ impl Message {
                     w.vector(v.position);
                     w.vector(v.rotation);
                     w.vector(v.velocity);
+                }
+                for &id in &despawns[..d] {
+                    w.u16(id);
                 }
                 WORLD_VEHICLES
             }
@@ -1019,8 +1055,14 @@ impl Message {
             REVIVE => Message::Revive { from: r.u8()?, target: r.u8()?, seq: r.u32()? },
             WORLD_NPCS => {
                 let seq = r.u16()?;
+                let full = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
                 let n = usize::from(r.u8()?);
-                if n > MAX_MIRROR_NPCS {
+                let d = usize::from(r.u8()?);
+                if n > MAX_NPCS_PER_CHUNK || d > MAX_MIRROR_NPCS {
                     return None;
                 }
                 let mut npcs = Vec::with_capacity(n);
@@ -1033,16 +1075,28 @@ impl Message {
                         weapon: r.u32()?,
                         health_pct: r.u8().filter(|p| *p <= 100)?,
                         flags: r.u8().filter(|f| f & !npc_flag::KNOWN == 0)?,
+                        vehicle_net_id: r.u32()?,
+                        seat_index: Some(r.u8()? as i8).filter(|s| (-1..=MAX_SEAT_INDEX).contains(s))?,
                     });
                 }
-                Message::WorldNpcs { seq, npcs }
+                let mut despawns = Vec::with_capacity(d);
+                for _ in 0..d {
+                    despawns.push(r.u16().filter(|id| *id != 0)?);
+                }
+                Message::WorldNpcs { seq, full, npcs, despawns }
             }
             NPC_HIT => Message::NpcHit { npc_id: r.u16().filter(|id| *id != 0)?, damage: r.u16()?, weapon: r.u32()? },
             PARTY_REWARD => Message::PartyReward { seq: r.u32()?, amount: r.u32().filter(|a| (1..=MAX_PARTY_REWARD).contains(a))? },
             WORLD_VEHICLES => {
                 let seq = r.u16()?;
+                let full = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
                 let n = usize::from(r.u8()?);
-                if n > MAX_TRAFFIC {
+                let d = usize::from(r.u8()?);
+                if n > MAX_VEHICLES_PER_CHUNK || d > MAX_TRAFFIC {
                     return None;
                 }
                 let on_map = |v: [f32; 3]| v.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD);
@@ -1058,7 +1112,11 @@ impl Message {
                         velocity: r.vector().filter(|v| v.iter().all(|c| c.is_finite() && c.abs() <= 500.0))?,
                     });
                 }
-                Message::WorldVehicles { seq, vehicles }
+                let mut despawns = Vec::with_capacity(d);
+                for _ in 0..d {
+                    despawns.push(r.u16().filter(|id| *id != 0)?);
+                }
+                Message::WorldVehicles { seq, full, vehicles, despawns }
             }
             EXPLOSION => Message::Explosion {
                 from: r.u8()?,
@@ -1305,7 +1363,7 @@ mod tests {
         // A negative type is clamped by the writer, never sent as such.
         let (k, b) = Message::Explosion { from: 1, seq: 3, position: [0.0; 3], exp_type: -1 }.encode();
         assert!(matches!(Message::decode(k, &b), Some(Message::Explosion { exp_type: 0, .. })));
-        assert_eq!(VERSION, 4);
+        assert_eq!(VERSION, 5);
     }
 
     #[test]
@@ -1478,7 +1536,7 @@ mod tests {
         // A revive is 6 bytes; the version moved with the state's shape.
         let (kind, body) = Message::Revive { from: 1, target: 0, seq: 9 }.encode();
         assert_eq!((kind, body.len()), (REVIVE, 6));
-        assert_eq!(VERSION, 4);
+        assert_eq!(VERSION, 5);
     }
 
     fn hostile(id: u16) -> MirrorNpc {
@@ -1490,51 +1548,73 @@ mod tests {
             weapon: 0x1b06_d571,
             health_pct: 64,
             flags: npc_flag::HOSTILE | npc_flag::SHOOTING | npc_flag::AIMING,
+            vehicle_net_id: 0,
+            seat_index: -1,
         }
     }
 
     #[test]
     fn the_people_around_the_host_travel_compactly_and_are_checked() {
-        roundtrip(Message::WorldNpcs { seq: 0, npcs: vec![] });
-        roundtrip(Message::WorldNpcs { seq: u16::MAX, npcs: vec![hostile(1), MirrorNpc { flags: npc_flag::DEAD, health_pct: 0, ..hostile(2) }] });
-        let full = Message::WorldNpcs { seq: 7, npcs: (1..=MAX_MIRROR_NPCS as u16).map(hostile).collect() };
-        roundtrip(full.clone());
-        // 32 bytes a person: a full list is well inside one datagram.
-        let (kind, body) = full.encode();
-        assert_eq!((kind, body.len()), (WORLD_NPCS, 3 + 32 * MAX_MIRROR_NPCS));
+        roundtrip(Message::WorldNpcs { seq: 0, full: true, npcs: vec![], despawns: vec![] });
+        let driver = MirrorNpc { vehicle_net_id: 12, seat_index: -1, flags: npc_flag::AMBIENT, ..hostile(3) };
+        let fleeing = MirrorNpc { flags: npc_flag::FLEEING, ..hostile(4) };
+        roundtrip(Message::WorldNpcs {
+            seq: u16::MAX,
+            full: false,
+            npcs: vec![hostile(1), MirrorNpc { flags: npc_flag::DEAD, health_pct: 0, ..hostile(2) }, driver, fleeing],
+            despawns: vec![9, 10],
+        });
+        let full_chunk = Message::WorldNpcs {
+            seq: 7,
+            full: false,
+            npcs: (1..=MAX_NPCS_PER_CHUNK as u16).map(hostile).collect(),
+            despawns: (100..100 + MAX_MIRROR_NPCS as u16).collect(),
+        };
+        roundtrip(full_chunk.clone());
+        // 5-byte header + 37 B per NPC + 2 B per despawn: strictly under 1100 B sealed.
+        let (kind, body) = full_chunk.encode();
+        assert_eq!((kind, body.len()), (WORLD_NPCS, 5 + 37 * MAX_NPCS_PER_CHUNK + 2 * MAX_MIRROR_NPCS));
         let key = seal::Key::from_secret("npcs");
         let packet = seal::seal(&key, seal::Header { kind, sender: 0, run: 1, number: 1 }, &body);
-        assert!(packet.len() < 600, "{} bytes", packet.len());
-        // More than the cap is never encoded; a count over it is no message.
-        let (_, body) = Message::WorldNpcs { seq: 1, npcs: (1..=30).map(hostile).collect() }.encode();
-        assert_eq!(body.len(), 3 + 32 * MAX_MIRROR_NPCS);
+        assert!(packet.len() <= MAX_DATAGRAM, "{} bytes", packet.len());
+        // More than the per-chunk cap is never encoded; a count over it is refused.
+        let (_, body) = Message::WorldNpcs { seq: 1, full: false, npcs: (1..=40).map(hostile).collect(), despawns: vec![] }.encode();
+        assert_eq!(body.len(), 5 + 37 * MAX_NPCS_PER_CHUNK);
         let mut bad = body.clone();
-        bad[2] = (MAX_MIRROR_NPCS + 1) as u8;
+        bad[3] = (MAX_NPCS_PER_CHUNK + 1) as u8;
         assert_eq!(Message::decode(WORLD_NPCS, &bad), None);
-        // One person: id(2) model(8) position(12) heading(4) weapon(4) health(1) flags(1).
-        let (_, one) = Message::WorldNpcs { seq: 1, npcs: vec![hostile(5)] }.encode();
+        // Header: seq(2) full(1) n(1) d(1); NPC: id(2) model(8) pos(12) heading(4) weapon(4) health(1) flags(1) veh_net_id(4) seat(1).
+        let (_, one) = Message::WorldNpcs { seq: 1, full: false, npcs: vec![hostile(5)], despawns: vec![99] }.encode();
         let refused = |at: usize, bytes: &[u8]| {
             let mut b = one.clone();
             b[at..at + bytes.len()].copy_from_slice(bytes);
             Message::decode(WORLD_NPCS, &b).is_none()
         };
-        assert!(refused(3, &0u16.to_le_bytes()), "id 0 is no person");
-        assert!(refused(13, &f32::NAN.to_le_bytes()), "non-finite position");
-        assert!(refused(17, &(MAX_COORD * 2.0).to_le_bytes()), "off the map");
-        assert!(refused(25, &f32::INFINITY.to_le_bytes()), "non-finite heading");
-        assert!(refused(33, &[101]), "health over 100");
-        assert!(refused(34, &[0x20]), "an unknown flag");
+        assert!(refused(2, &[2]), "mode byte must be 0 or 1");
+        assert!(refused(5, &0u16.to_le_bytes()), "id 0 is no person");
+        assert!(refused(15, &f32::NAN.to_le_bytes()), "non-finite position");
+        assert!(refused(19, &(MAX_COORD * 2.0).to_le_bytes()), "off the map");
+        assert!(refused(27, &f32::INFINITY.to_le_bytes()), "non-finite heading");
+        assert!(refused(35, &[101]), "health over 100");
+        assert!(refused(36, &[0x40]), "an unknown flag");
+        assert!(refused(41, &[(-2i8) as u8]), "seat below -1");
+        assert!(refused(41, &[(MAX_SEAT_INDEX + 1) as u8]), "seat above max");
+        assert!(refused(42, &0u16.to_le_bytes()), "despawn id 0 refused");
         // The sender's unknown flags are dropped and its health capped.
-        let (k, b) = Message::WorldNpcs { seq: 1, npcs: vec![MirrorNpc { flags: 0xe0 | npc_flag::DEAD, health_pct: 250, ..hostile(9) }] }.encode();
+        let (k, b) = Message::WorldNpcs {
+            seq: 1,
+            full: false,
+            npcs: vec![MirrorNpc { flags: 0xc0 | npc_flag::DEAD, health_pct: 250, ..hostile(9) }],
+            despawns: vec![],
+        }
+        .encode();
         match Message::decode(k, &b) {
             Some(Message::WorldNpcs { npcs, .. }) => assert_eq!((npcs[0].flags, npcs[0].health_pct), (npc_flag::DEAD, 100)),
             other => panic!("{other:?}"),
         }
         assert!(hostile(1).has(npc_flag::SHOOTING) && !hostile(1).has(npc_flag::DEAD));
-        assert_eq!(npc_flag::KNOWN, 0x1f);
-        let passer_by = MirrorNpc { flags: npc_flag::AMBIENT, weapon: 0, ..hostile(3) };
-        roundtrip(Message::WorldNpcs { seq: 2, npcs: vec![passer_by] });
-        assert_eq!(MAX_COMBAT_NPCS, 12);
+        assert_eq!(npc_flag::KNOWN, 0x3f);
+        assert_eq!((MAX_MIRROR_NPCS, MAX_COMBAT_NPCS, MAX_NPCS_PER_CHUNK), (48, 24, 24));
     }
 
     fn car(id: u16) -> TrafficVehicle {
@@ -1551,36 +1631,45 @@ mod tests {
 
     #[test]
     fn street_traffic_travels_compactly_and_is_checked() {
-        roundtrip(Message::WorldVehicles { seq: 0, vehicles: vec![] });
+        roundtrip(Message::WorldVehicles { seq: 0, full: true, vehicles: vec![], despawns: vec![] });
         let boat = TrafficVehicle { kind: VehicleKind::Boat, flags: 0, ..car(2) };
         let siren = TrafficVehicle { flags: traffic_flag::OCCUPIED | traffic_flag::SIREN, ..car(3) };
-        roundtrip(Message::WorldVehicles { seq: u16::MAX, vehicles: vec![car(1), boat, siren] });
-        let full = Message::WorldVehicles { seq: 9, vehicles: (1..=MAX_TRAFFIC as u16).map(car).collect() };
-        roundtrip(full.clone());
-        // 48 bytes a vehicle: a full list is ~390 bytes.
-        let (kind, body) = full.encode();
-        assert_eq!((kind, body.len()), (WORLD_VEHICLES, 3 + 48 * MAX_TRAFFIC));
-        assert!(body.len() < 700);
-        let (_, capped) = Message::WorldVehicles { seq: 1, vehicles: (1..=20).map(car).collect() }.encode();
-        assert_eq!(capped.len(), 3 + 48 * MAX_TRAFFIC, "never more than the cap");
+        roundtrip(Message::WorldVehicles { seq: u16::MAX, full: false, vehicles: vec![car(1), boat, siren], despawns: vec![44] });
+        let full_chunk = Message::WorldVehicles {
+            seq: 9,
+            full: false,
+            vehicles: (1..=MAX_VEHICLES_PER_CHUNK as u16).map(car).collect(),
+            despawns: (100..100 + MAX_TRAFFIC as u16).collect(),
+        };
+        roundtrip(full_chunk.clone());
+        // 5-byte header + 48 B per vehicle + 2 B per despawn: strictly under 1100 B sealed.
+        let (kind, body) = full_chunk.encode();
+        assert_eq!((kind, body.len()), (WORLD_VEHICLES, 5 + 48 * MAX_VEHICLES_PER_CHUNK + 2 * MAX_TRAFFIC));
+        let key = seal::Key::from_secret("vehs");
+        let packet = seal::seal(&key, seal::Header { kind, sender: 0, run: 1, number: 1 }, &body);
+        assert!(packet.len() <= MAX_DATAGRAM, "{} bytes", packet.len());
+        let (_, capped) = Message::WorldVehicles { seq: 1, full: false, vehicles: (1..=30).map(car).collect(), despawns: vec![] }.encode();
+        assert_eq!(capped.len(), 5 + 48 * MAX_VEHICLES_PER_CHUNK, "never more than the per-chunk cap");
         let mut bad = capped.clone();
-        bad[2] = (MAX_TRAFFIC + 1) as u8;
+        bad[3] = (MAX_VEHICLES_PER_CHUNK + 1) as u8;
         assert_eq!(Message::decode(WORLD_VEHICLES, &bad), None);
-        // One vehicle: id(2) model(8) kind(1) flags(1) position(12) rotation(12) velocity(12).
-        let (_, one) = Message::WorldVehicles { seq: 1, vehicles: vec![car(5)] }.encode();
+        // Header(5) + vehicle(48): id(2) model(8) kind(1) flags(1) pos(12) rot(12) vel(12) + despawns(2).
+        let (_, one) = Message::WorldVehicles { seq: 1, full: false, vehicles: vec![car(5)], despawns: vec![88] }.encode();
         let refused = |at: usize, bytes: &[u8]| {
             let mut b = one.clone();
             b[at..at + bytes.len()].copy_from_slice(bytes);
             Message::decode(WORLD_VEHICLES, &b).is_none()
         };
-        assert!(refused(3, &0u16.to_le_bytes()), "id 0 is no vehicle");
-        assert!(refused(5, &0u64.to_le_bytes()), "model 0 is no vehicle");
-        assert!(refused(13, &[4]), "an unknown kind");
-        assert!(refused(14, &[0x04]), "an unknown flag");
-        assert!(refused(15, &f32::NAN.to_le_bytes()), "a non-finite position");
-        assert!(refused(19, &(MAX_COORD * 2.0).to_le_bytes()), "off the map");
-        assert!(refused(27, &100.0f32.to_le_bytes()), "a rotation that is no angle");
-        assert!(refused(39, &1000.0f32.to_le_bytes()), "a velocity no vehicle has");
+        assert!(refused(2, &[2]), "mode byte must be 0 or 1");
+        assert!(refused(5, &0u16.to_le_bytes()), "id 0 is no vehicle");
+        assert!(refused(7, &0u64.to_le_bytes()), "model 0 is no vehicle");
+        assert!(refused(15, &[4]), "an unknown kind");
+        assert!(refused(16, &[0x04]), "an unknown flag");
+        assert!(refused(17, &f32::NAN.to_le_bytes()), "a non-finite position");
+        assert!(refused(21, &(MAX_COORD * 2.0).to_le_bytes()), "off the map");
+        assert!(refused(29, &100.0f32.to_le_bytes()), "a rotation that is no angle");
+        assert!(refused(41, &1000.0f32.to_le_bytes()), "a velocity no vehicle has");
+        assert!(refused(53, &0u16.to_le_bytes()), "despawn id 0 refused");
     }
 
     #[test]
@@ -1654,8 +1743,18 @@ mod tests {
         let key = seal::Key::from_secret("mtu");
         let items = (0..MAX_OUTFIT_ITEMS as u32).map(|k| OutfitItem { item: k + 1, palette: k }).collect::<Vec<_>>();
         let biggest = [
-            Message::WorldVehicles { seq: 1, vehicles: (1..=MAX_TRAFFIC as u16).map(car).collect() },
-            Message::WorldNpcs { seq: 1, npcs: (1..=MAX_MIRROR_NPCS as u16).map(hostile).collect() },
+            Message::WorldVehicles {
+                seq: 1,
+                full: false,
+                vehicles: (1..=MAX_VEHICLES_PER_CHUNK as u16).map(car).collect(),
+                despawns: (100..100 + MAX_TRAFFIC as u16).collect(),
+            },
+            Message::WorldNpcs {
+                seq: 1,
+                full: false,
+                npcs: (1..=MAX_NPCS_PER_CHUNK as u16).map(hostile).collect(),
+                despawns: (100..100 + MAX_MIRROR_NPCS as u16).collect(),
+            },
             Message::Appearance { player: 1, appearance: Appearance { model: 1, hash: appearance_hash(1, &items), items } },
             Message::State {
                 player: 1,
