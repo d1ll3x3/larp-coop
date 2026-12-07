@@ -192,6 +192,8 @@ natives! {
     HasEntityBeenDamagedByEntity = 0xeebc_5379_8491_8413 @ 0x3c0_d1a0;
     ClearEntityLastDamageEntity = 0xb231_02f0_44e6_5382 @ 0x3c0_63a0;
     HasCollisionLoadedAroundEntity = 0xad46_30a3_414e_9ff6 @ 0x3c0_ce60;
+    // (entity, bool): three cells; keeps static world collision streamed around an entity.
+    SetEntityLoadCollisionFlag = 0x12b7_f8d1_6461_1ce5 @ 0x3c1_4600;
     GetGroundZAndNormalFor3dCoord = 0x9ce6_1954_d5d6_3565 @ 0x3e8_5910;
     GetClockSeconds = 0x9d4a_0f7f_49ef_e541 @ 0x3cd_0f00;
     GetCurrWeatherState = 0xcbd0_eb0d_f539_864d @ 0x3e8_89d0;
@@ -521,7 +523,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 158);
+        assert_eq!(NATIVES.len(), 159);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

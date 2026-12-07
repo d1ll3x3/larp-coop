@@ -23,7 +23,7 @@
 //!
 //! The pure parts ([`native`], [`layout`], [`title`], [`walk`], [`stance`], [`combat`], [`down`],
 //! [`vehicle`], [`outfit`], [`protagonist`], [`map`], [`beside`], [`mission`], [`mirror`], [`economy`],
-//! [`tune`], [`wanted`], [`traffic`], [`sky`], [`pause`]) build and are tested on
+//! [`tune`], [`wanted`], [`traffic`], [`sky`], [`pause`], [`shield`]) build and are tested on
 //! Linux; the Win32 parts live in `win` (`cfg(windows)`).
 
 pub mod beside;
@@ -38,6 +38,7 @@ pub mod native;
 pub mod outfit;
 pub mod pause;
 pub mod protagonist;
+pub mod shield;
 pub mod sky;
 pub mod stance;
 pub mod title;

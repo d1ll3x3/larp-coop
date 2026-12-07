@@ -126,8 +126,20 @@ pub const BOARD_GUARD_WIDE_M: f32 = 14.0;
 /// A ground vehicle whose remote one stands (slower than this, m/s) within
 /// [`PARKED_GAP_M`] of it on the map and [`CAR_GROUND_DZ_M`] in height is
 /// held still by its handbrake instead of nudged every tick.
-pub const PARKED_SPEED_MS: f32 = 0.4;
+pub const PARKED_SPEED_MS: f32 = 0.35;
 pub const PARKED_GAP_M: f32 = 0.75;
+/// Safety timeout while waiting for static terrain collision around a newly
+/// spawned remote vehicle before unfreezing it (ms).
+pub const COLLISION_TIMEOUT_MS: f64 = 3_000.0;
+/// Interpolation factor for smooth coordinate gliding while a remote vehicle
+/// is frozen during collision streaming.
+pub const GLIDE_INTERP_ALPHA: f32 = 0.35;
+/// Beyond this gap while frozen for collision streaming, place directly (m).
+pub const GLIDE_SNAP_M: f32 = 15.0;
+/// Downward vertical velocity floor on wheels when the target height is not
+/// significantly below the current road surface (m/s).
+pub const GROUND_VZ_MIN: f32 = -2.0;
+pub const GROUND_VZ_DZ_FLOOR: f32 = -0.5;
 /// A ground vehicle whose middle sank this far below the road (m) is lifted
 /// back onto it; only within [`FLOOR_PROBE_M`] of it, so a road far above
 /// (an overpass) is never taken for the one under it.
@@ -460,7 +472,10 @@ impl Car {
                 let (since, at) = (*since, *at);
                 if let Some((entity, id)) = new_vehicle(w, model, at, before) {
                     w.keep(id);
-                    *self = Car::Here { model, entity, id, held: true, adopted: false };
+                    // Release the script model reference immediately on completion:
+                    // the live vehicle entity holds its own streaming reference.
+                    w.release_model(model);
+                    *self = Car::Here { model, entity, id, held: false, adopted: false };
                 } else if now - since > CAR_WAIT_MS {
                     w.release_model(model);
                     let before = std::mem::take(before);
@@ -593,11 +608,169 @@ pub fn steer(want_position: Vec3, want_velocity: Vec3, here: Vec3, current: Vec3
     }
     let dz = want_position[2] - here[2];
     let z = if on_ground && dz.abs() < CAR_GROUND_DZ_M && current[2].is_finite() {
-        current[2]
+        if dz >= GROUND_VZ_DZ_FLOOR { current[2].max(GROUND_VZ_MIN) } else { current[2] }
     } else {
         (want_velocity[2] + dz * tune.car_pull * CAR_PULL_Z).clamp(-CAR_VZ_MAX, CAR_VZ_MAX)
     };
     [x, y, z]
+}
+
+/// Whether a vehicle should adjust yaw only (`SetEntityHeading`) instead of
+/// writing full 3-axis rotation (`SetEntityRotation`): true for ground and
+/// two-wheeled vehicles on their wheels so suspension owns pitch and roll.
+pub fn use_yaw_only(kind: VehicleKind, on_ground: bool) -> bool {
+    kind.on_wheels() && on_ground
+}
+
+/// Eases heading `current` towards `want` (radians) by [`CAR_EASE`] the short
+/// way round; falls back to `want` if `current` is not finite.
+pub fn ease_yaw(current: f32, want: f32) -> f32 {
+    if !current.is_finite() { want } else { lerp_angle(current, want, CAR_EASE) }
+}
+
+/// Smooth coordinate glide from `here` towards `want` while a remote vehicle is
+/// frozen awaiting static collision streaming.
+pub fn glide_pos(here: Vec3, want: Vec3) -> Vec3 {
+    if !here.iter().all(|c| c.is_finite()) || far(here, want) > GLIDE_SNAP_M {
+        return want;
+    }
+    let a = GLIDE_INTERP_ALPHA;
+    [here[0] + (want[0] - here[0]) * a, here[1] + (want[1] - here[1]) * a, here[2] + (want[2] - here[2]) * a]
+}
+
+/// How a remote vehicle moves under the collision gate this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollisionMode {
+    /// Initial spawn wait: frozen while static terrain bounds stream in.
+    SpawnHold,
+    /// Runtime collision loss (e.g. remote vehicle in an unloaded tile):
+    /// frozen and glided via coordinates so gravity never drops it through the map.
+    RuntimeHold,
+    /// Collision ready and loaded: physics active and normal steering applies.
+    Drive,
+}
+
+/// Actions emitted by [`CollisionGate::step`] for one tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollisionStep {
+    /// First tick for this entity: set `SET_ENTITY_LOAD_COLLISION_FLAG(vid, true)`.
+    pub set_load_flag: bool,
+    /// Call `REQUEST_COLLISION_AT_COORD` at the target position this tick.
+    pub request_collision: bool,
+    /// Transition the entity's frozen state (`Some(true)` freeze, `Some(false)` unfreeze).
+    pub set_frozen: Option<bool>,
+    /// Initial collision gate just cleared: ground wheeled vehicles once via
+    /// `SET_VEHICLE_ON_GROUND_PROPERLY` (subject to [`may_ground`]).
+    pub ground_now: bool,
+    /// Movement mode for this tick.
+    pub mode: CollisionMode,
+}
+
+/// Zero-clipping collision gate for a remote or mirrored vehicle.
+///
+/// Tracks `collision_ready` from spawn through runtime streaming: holds newly
+/// spawned vehicles frozen until static collision loads (with a
+/// [`COLLISION_TIMEOUT_MS`] safety timeout), then unfreezes and triggers a
+/// one-time ground settle; re-freezes and glides smoothly if collision ever
+/// unloads at runtime (e.g. 80–120 m away).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CollisionGate {
+    entity: Option<Entity>,
+    ready: bool,
+    frozen: bool,
+    wait_since: Option<f64>,
+}
+
+impl CollisionGate {
+    /// Advances the gate for vehicle `vid`.
+    ///
+    /// `collision_loaded`: result of `HAS_COLLISION_LOADED_AROUND_ENTITY(vid)`.
+    /// `allow_freeze`: `false` when the local player sits in or is entering the
+    /// vehicle (never freeze under the local player).
+    pub fn step(&mut self, vid: Entity, collision_loaded: bool, allow_freeze: bool, now: f64) -> CollisionStep {
+        let fresh = self.entity != Some(vid);
+        if fresh {
+            self.entity = Some(vid);
+            self.ready = false;
+            self.frozen = false;
+            self.wait_since = None;
+        }
+        if !allow_freeze {
+            self.ready = true;
+            self.wait_since = None;
+            let set_frozen = self.frozen.then_some(false);
+            self.frozen = false;
+            return CollisionStep {
+                set_load_flag: fresh,
+                request_collision: fresh || !collision_loaded,
+                set_frozen,
+                ground_now: false,
+                mode: CollisionMode::Drive,
+            };
+        }
+        if !self.ready {
+            let since = *self.wait_since.get_or_insert(now);
+            let timed_out = now - since >= COLLISION_TIMEOUT_MS;
+            if collision_loaded || timed_out {
+                self.ready = true;
+                self.wait_since = None;
+                let set_frozen = self.frozen.then_some(false);
+                self.frozen = false;
+                return CollisionStep {
+                    set_load_flag: fresh,
+                    request_collision: fresh || !collision_loaded,
+                    set_frozen,
+                    ground_now: true,
+                    mode: CollisionMode::Drive,
+                };
+            }
+            let set_frozen = (!self.frozen).then_some(true);
+            self.frozen = true;
+            return CollisionStep {
+                set_load_flag: fresh,
+                request_collision: true,
+                set_frozen,
+                ground_now: false,
+                mode: CollisionMode::SpawnHold,
+            };
+        }
+        if !collision_loaded {
+            let set_frozen = (!self.frozen).then_some(true);
+            self.frozen = true;
+            return CollisionStep {
+                set_load_flag: false,
+                request_collision: true,
+                set_frozen,
+                ground_now: false,
+                mode: CollisionMode::RuntimeHold,
+            };
+        }
+        let set_frozen = self.frozen.then_some(false);
+        self.frozen = false;
+        CollisionStep {
+            set_load_flag: false,
+            request_collision: false,
+            set_frozen,
+            ground_now: false,
+            mode: CollisionMode::Drive,
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    pub fn entity(&self) -> Option<Entity> {
+        self.entity
+    }
+
+    pub fn reset(&mut self) {
+        *self = CollisionGate::default();
+    }
 }
 
 /// From angle `a` towards `b` (radians), `t` of the way, the short way
@@ -1843,5 +2016,103 @@ mod tests {
         let far_vid = far_copy.here();
         far_copy.release(&mut w, should_preserve_vehicle(far_vid, None, None, Some([0.0; 3]), Some([500.0, 0.0, 0.0])));
         assert_eq!(w.destroyed.len(), 1);
+    }
+
+    #[test]
+    fn collision_gate_freezes_until_loaded_and_recovers_from_runtime_unloads() {
+        let mut gate = CollisionGate::default();
+        let vid = [42, 1];
+        // Fresh vehicle without collision: set load flag, request collision, freeze.
+        let s1 = gate.step(vid, false, true, 100.0);
+        assert_eq!(
+            s1,
+            CollisionStep { set_load_flag: true, request_collision: true, set_frozen: Some(true), ground_now: false, mode: CollisionMode::SpawnHold }
+        );
+        assert!(!gate.is_ready() && gate.is_frozen());
+        // Still waiting: keeps requesting collision, does not re-emit set_frozen or load_flag.
+        let s2 = gate.step(vid, false, true, 500.0);
+        assert_eq!(
+            s2,
+            CollisionStep { set_load_flag: false, request_collision: true, set_frozen: None, ground_now: false, mode: CollisionMode::SpawnHold }
+        );
+        // Collision loads: unfreezes, triggers one-time ground settle, enters Drive.
+        let s3 = gate.step(vid, true, true, 650.0);
+        assert_eq!(
+            s3,
+            CollisionStep { set_load_flag: false, request_collision: false, set_frozen: Some(false), ground_now: true, mode: CollisionMode::Drive }
+        );
+        assert!(gate.is_ready() && !gate.is_frozen());
+        // Normal driving tick: no extra calls.
+        let s4 = gate.step(vid, true, true, 700.0);
+        assert_eq!(
+            s4,
+            CollisionStep { set_load_flag: false, request_collision: false, set_frozen: None, ground_now: false, mode: CollisionMode::Drive }
+        );
+        // Runtime collision loss (e.g. remote vehicle 100 m away in an unloaded tile): freeze & glide!
+        let s5 = gate.step(vid, false, true, 1000.0);
+        assert_eq!(
+            s5,
+            CollisionStep { set_load_flag: false, request_collision: true, set_frozen: Some(true), ground_now: false, mode: CollisionMode::RuntimeHold }
+        );
+        assert!(gate.is_frozen());
+        // Collision reloads: unfreezes back into Drive (does not re-ground).
+        let s6 = gate.step(vid, true, true, 1200.0);
+        assert_eq!(
+            s6,
+            CollisionStep { set_load_flag: false, request_collision: false, set_frozen: Some(false), ground_now: false, mode: CollisionMode::Drive }
+        );
+        assert!(!gate.is_frozen());
+    }
+
+    #[test]
+    fn collision_gate_times_out_after_three_seconds_and_never_freezes_under_local_player() {
+        let mut gate = CollisionGate::default();
+        let vid = [7, 2];
+        assert_eq!(gate.step(vid, false, true, 0.0).mode, CollisionMode::SpawnHold);
+        assert_eq!(gate.step(vid, false, true, COLLISION_TIMEOUT_MS - 1.0).mode, CollisionMode::SpawnHold);
+        // Safety timeout clears spawn wait, unfreezes, and triggers ground settle.
+        let timed = gate.step(vid, false, true, COLLISION_TIMEOUT_MS);
+        assert_eq!(timed.mode, CollisionMode::Drive);
+        assert_eq!(timed.set_frozen, Some(false));
+        assert!(timed.ground_now);
+        assert!(gate.is_ready());
+        // Never freezes while local player is inside/entering (`allow_freeze == false`).
+        let mut g2 = CollisionGate::default();
+        let s = g2.step(vid, false, true, 0.0);
+        assert!(s.set_frozen == Some(true) && g2.is_frozen());
+        let local_in = g2.step(vid, false, false, 100.0);
+        assert_eq!(local_in.set_frozen, Some(false));
+        assert_eq!(local_in.mode, CollisionMode::Drive);
+        assert!(!g2.is_frozen());
+        // New entity resets the gate cleanly.
+        let fresh = g2.step([8, 2], true, true, 200.0);
+        assert!(fresh.set_load_flag && fresh.ground_now && fresh.mode == CollisionMode::Drive);
+        assert_eq!(g2.entity(), Some([8, 2]));
+        g2.reset();
+        assert_eq!(g2.entity(), None);
+    }
+
+    #[test]
+    fn yaw_only_and_glide_and_downward_vz_clamp_protect_ground_vehicles() {
+        assert!(use_yaw_only(VehicleKind::Ground, true));
+        assert!(use_yaw_only(VehicleKind::Bike, true));
+        assert!(!use_yaw_only(VehicleKind::Ground, false), "airborne car blends full 3-axis rotation");
+        assert!(!use_yaw_only(VehicleKind::Boat, true), "boat always keeps 3-axis roll/pitch");
+        assert!(!use_yaw_only(VehicleKind::Air, true), "aircraft always keeps 3-axis pitch/roll");
+        assert!((ease_yaw(0.0, 1.0) - CAR_EASE).abs() < 1e-6);
+        assert_eq!(ease_yaw(f32::NAN, 1.5), 1.5);
+        // Glide interpolates smoothly when close and snaps when far or non-finite.
+        let mid = glide_pos([0.0, 0.0, 10.0], [10.0, 0.0, 10.0]);
+        assert!((mid[0] - 10.0 * GLIDE_INTERP_ALPHA).abs() < 1e-5 && (mid[2] - 10.0).abs() < 1e-5);
+        assert_eq!(glide_pos([0.0; 3], [50.0, 0.0, 0.0]), [50.0, 0.0, 0.0]);
+        assert_eq!(glide_pos([f32::NAN, 0.0, 0.0], [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
+        // Downward vz clamp on wheels when target is at or above road level.
+        let t = Tune::DEFAULT;
+        let v = steer([0.0, 0.0, 10.0], [5.0, 0.0, 0.0], [0.0, 0.0, 10.0], [5.0, 0.0, -9.0], true, &t);
+        assert_eq!(v[2], GROUND_VZ_MIN, "transient downward physics spike clamped on wheels");
+        // Parked threshold is 0.35 m/s.
+        const { assert!(PARKED_SPEED_MS == 0.35) };
+        assert!(steer_typed(VehicleKind::Ground, [0.1, 0.0, 10.0], [0.34, 0.0, 0.0], [0.0, 0.0, 10.0], [0.0; 3], true, None, &t).handbrake);
+        assert!(!steer_typed(VehicleKind::Ground, [0.1, 0.0, 10.0], [0.36, 0.0, 0.0], [0.0, 0.0, 10.0], [0.0; 3], true, None, &t).handbrake);
     }
 }

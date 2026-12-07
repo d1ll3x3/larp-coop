@@ -96,9 +96,10 @@ use crate::protagonist::{self, DedupEvent, LocalRoleSwitch, PedWorld, RoleWatch,
 use crate::stance::{self, MoveGuard, StanceTracker, pose};
 use crate::tune::TuneFile;
 use crate::vehicle::{
-    self, Boarding, Car, CarWorld, DrivePlan, Leave, LeaveTimer, LocalRide, Nearby, Ride, RideGuard, SeatCheck, SeatFix, Seatable, VehicleBook,
-    VehicleKind, Wanted,
+    self, Boarding, Car, CarWorld, CollisionGate, CollisionMode, DrivePlan, Leave, LeaveTimer, LocalRide, Nearby, Ride, RideGuard, SeatCheck, SeatFix,
+    Seatable, VehicleBook, VehicleKind, Wanted,
 };
+use crate::shield::{self, RateGate};
 use crate::sky::{self, Sky, SkyFollow, SkyPlan};
 use crate::traffic::{self, HostTraffic, SeenVehicle, TrafficPlanner};
 use crate::walk::{self, CurbAssist, Foot, ModelFrom, StuckWatch, Tune, Vec3, Walk};
@@ -372,12 +373,21 @@ impl CarWorld for Live {
         unsafe { asks_model(Native::IsModelValid, m) }
     }
     fn request_model(&mut self, m: u64) {
-        unsafe { call(Native::RequestModel, Args::new().cell(m).flag(false)) };
+        unsafe {
+            if !asks_model(Native::HasModelLoaded, m) && rt::begin_model_load(m) {
+                call(Native::RequestModel, Args::new().cell(m).flag(false));
+            }
+        }
     }
     fn model_loaded(&mut self, m: u64) -> bool {
-        unsafe { asks_model(Native::HasModelLoaded, m) }
+        let ok = unsafe { asks_model(Native::HasModelLoaded, m) };
+        if ok {
+            rt::finish_model_load(m);
+        }
+        ok
     }
     fn release_model(&mut self, m: u64) {
+        rt::finish_model_load(m);
         unsafe { call(Native::SetModelAsNoLongerNeeded, Args::new().cell(m)) };
     }
     fn vehicles(&mut self) -> Vec<usize> {
@@ -407,8 +417,9 @@ impl CarWorld for Live {
         }
     }
     fn let_go(&mut self, id: Entity) {
-        // The world's again, as it would be: hurtable, no handbrake left on, gravity on.
+        // The world's again, as it would be: unfrozen, hurtable, no handbrake left on, gravity on.
         unsafe {
+            freeze(id, false);
             call(Native::SetEntityInvincible, Args::new().entity(id).flag(false));
             call(Native::SetVehicleHandbrake, Args::new().entity(id).flag(false));
             call(Native::SetVehicleGravity, Args::new().entity(id).flag(true));
@@ -558,6 +569,26 @@ unsafe fn request_collision(at: Vec3) {
     unsafe { call(Native::RequestCollisionAtCoord, Args::new().vector(at)) };
 }
 
+/// `SET_ENTITY_LOAD_COLLISION_FLAG(vid, on)`: keeps static road collision
+/// streamed around a remote or mirrored vehicle even far from the local camera.
+unsafe fn set_load_collision(vid: Entity, on: bool) {
+    // SAFETY: as the caller's; three cells `(Entity, bool)`.
+    unsafe { call(Native::SetEntityLoadCollisionFlag, Args::new().entity(vid).flag(on)) };
+}
+
+/// `HAS_COLLISION_LOADED_AROUND_ENTITY(e)`.
+unsafe fn collision_loaded(e: Entity) -> bool {
+    // SAFETY: as the caller's.
+    unsafe { call(Native::HasCollisionLoadedAroundEntity, Args::new().entity(e)).is_some_and(|r| r[0] & 1 != 0) }
+}
+
+/// Whether `model` is already loaded in memory or the global in-flight
+/// `RequestModel` cap (`<= 2`) has room to start streaming it now.
+unsafe fn model_ready_or_budget(model: u64) -> bool {
+    // SAFETY: as the caller's.
+    unsafe { asks_model(Native::HasModelLoaded, model) || rt::can_request_model(model) }
+}
+
 /// Whether the wheels of `vid` hold it (`IS_VEHICLE_ON_ALL_WHEELS`, or not in the air).
 unsafe fn wheels_down(vid: Entity) -> bool {
     // SAFETY: as the caller's.
@@ -595,12 +626,17 @@ impl SwitchWorld for Live {
         unsafe { rt::model_number(model) }
     }
     fn request_model(&mut self, model: u64) -> bool {
-        unsafe { ModelHold::ask(model) }.asked()
+        unsafe { ModelHold::ask(model) }.into_raw_asked()
     }
     fn model_loaded(&mut self, model: u64) -> bool {
-        unsafe { ModelHold::from_parts(model, false).loaded() }
+        let ok = unsafe { asks_model(Native::HasModelLoaded, model) };
+        if ok {
+            rt::finish_model_load(model);
+        }
+        ok
     }
     fn release_model(&mut self, model: u64, asked: bool) {
+        rt::finish_model_load(model);
         let mut h = ModelHold::from_parts(model, asked);
         unsafe { h.release() };
     }
@@ -739,6 +775,8 @@ struct Avatar {
     kind: VehicleKind,
     /// The vehicle last put on its wheels (once per vehicle).
     grounded: Option<Entity>,
+    /// Zero-clipping collision streaming gate for this stand-in's vehicle.
+    car_gate: CollisionGate,
     /// The handbrake it set, and whether it was set this tick (else let off).
     handbrake: Option<Entity>,
     handbrake_touched: bool,
@@ -825,6 +863,7 @@ impl Avatar {
             last_ride: None,
             kind: VehicleKind::Ground,
             grounded: None,
+            car_gate: CollisionGate::default(),
             handbrake: None,
             handbrake_touched: false,
             ground_probe: (f64::MIN, None),
@@ -887,6 +926,7 @@ impl Avatar {
         self.ride_guard.reset();
         self.last_ride = None;
         self.grounded = None;
+        self.car_gate.reset();
         self.knock_set = None;
         self.board_said = None;
     }
@@ -905,7 +945,16 @@ impl Avatar {
     /// from the world is always only let go.
     fn let_car_go(&mut self) {
         // SAFETY: on the script thread (every caller is).
-        unsafe { self.let_off_handbrake() };
+        unsafe {
+            self.let_off_handbrake();
+            if self.car_gate.is_frozen()
+                && let Some(vid) = self.car_gate.entity()
+                && exists(vid)
+            {
+                freeze(vid, false);
+            }
+        }
+        self.car_gate.reset();
         let preserve = self.preserve_car();
         if preserve || self.car.adopted() {
             log!("{}: their vehicle is left to the world{}", self.name, if preserve { " (the local player is in it, getting in or beside it)" } else { " (it was the world's)" });
@@ -954,6 +1003,9 @@ impl Avatar {
                         self.stage = Stage::Failed { until: now + 6.0 * RETRY_MS };
                         return;
                     };
+                    if !model_ready_or_budget(self.model) {
+                        return;
+                    }
                     log!("{}: loading model {:#x} ({:?})", self.name, self.model, wanted.2);
                     self.hold = ModelHold::ask(self.model);
                     self.stage = Stage::Loading { number, since: now };
@@ -964,6 +1016,8 @@ impl Avatar {
                             .and_then(|(ped, dress)| Some((ped, dress, rt::script_id(ped)?)))
                         {
                             Some((ped, dress, id)) => {
+                                // Release script model ref immediately on completion: the live ped holds it.
+                                self.hold.release();
                                 keep(id);
                                 rt::set_visible(id, true);
                                 call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
@@ -1666,10 +1720,12 @@ impl Avatar {
             if vehicle::needs_warp(want.position, here, tune, local_inside) {
                 let ground = if kind == VehicleKind::Boat { None } else { ground_z(want.position, 2.0) };
                 let to = vehicle::safe_warp_pos(kind, want.position, ground);
+                request_collision(to);
                 place(vid, to, want.rotation[2]);
-                call(Native::SetEntityRotation, Args::new().entity(vid).vector(want.rotation).int(2).flag(true));
                 if kind.on_wheels() {
                     on_ground_properly(vid);
+                } else {
+                    call(Native::SetEntityRotation, Args::new().entity(vid).vector(want.rotation).int(2).flag(true));
                 }
                 call(Native::SetEntityVelocity, Args::new().entity(vid).vector(want.velocity));
                 return;
@@ -1684,8 +1740,15 @@ impl Avatar {
             } else {
                 None
             };
-            let rotation = call(Native::GetEntityRotation, Args::new().entity(vid).int(2)).map_or([f32::NAN; 3], vector_of);
-            call(Native::SetEntityRotation, Args::new().entity(vid).vector(vehicle::blend_rotation_typed(kind, rotation, want.rotation)).int(2).flag(true));
+            // On wheels on the ground: ease yaw only (`SetEntityHeading`) so wheel
+            // suspension owns pitch, roll and vertical physics without clipping the road.
+            if vehicle::use_yaw_only(kind, on_ground) {
+                let cur_h = heading(vid).unwrap_or(f32::NAN);
+                call(Native::SetEntityHeading, Args::new().entity(vid).float(vehicle::ease_yaw(cur_h, want.rotation[2])));
+            } else {
+                let rotation = call(Native::GetEntityRotation, Args::new().entity(vid).int(2)).map_or([f32::NAN; 3], vector_of);
+                call(Native::SetEntityRotation, Args::new().entity(vid).vector(vehicle::blend_rotation_typed(kind, rotation, want.rotation)).int(2).flag(true));
+            }
             let s = vehicle::steer_typed(kind, want.position, want.velocity, here, current, on_ground, ground, tune);
             if let Some(z) = s.lift_to {
                 put(vid, [here[0], here[1], z]);
@@ -1778,6 +1841,16 @@ impl Avatar {
                     ctx.book.borrow_mut().bind(want.net_id, model, vid);
                     self.ensure_seated(id, vid, seat, now, ctx.protected);
                     if steer && self.seat == -1 {
+                        let cstep = self.car_gate.step(vid, collision_loaded(vid), false, now);
+                        if cstep.set_load_flag {
+                            set_load_collision(vid, true);
+                        }
+                        if cstep.request_collision {
+                            request_collision(want.position);
+                        }
+                        if let Some(f) = cstep.set_frozen {
+                            freeze(vid, f);
+                        }
                         self.steer_vehicle(vid, want, tune, true, now);
                     }
                     return;
@@ -1805,6 +1878,9 @@ impl Avatar {
             if self.car.model().is_some_and(|m| m != model) {
                 self.let_car_go();
             }
+            if matches!(self.car, Car::None) && !model_ready_or_budget(model) {
+                return;
+            }
             let before = self.car.model();
             let Some(vid) = self.car.step(&mut Live, model, want.position, want.rotation[2], now) else {
                 if before.is_some() && self.car.model().is_none() && self.seated_in.is_some() {
@@ -1828,10 +1904,26 @@ impl Avatar {
             if !exists(vid) {
                 self.seated_in = None;
                 self.seat_check.clear();
+                self.car_gate.reset();
                 return;
             }
             ctx.book.borrow_mut().bind(want.net_id, model, vid);
-            self.ground_once(vid);
+            let local_inside = ctx.local_ride.is_some_and(|l| l.id == vid);
+            // The local player walking up to it or getting into it: never run over.
+            let entering = self.guard_boarding(vid, ctx);
+            let cstep = self.car_gate.step(vid, collision_loaded(vid), !local_inside && !entering, now);
+            if cstep.set_load_flag {
+                set_load_collision(vid, true);
+            }
+            if cstep.request_collision {
+                request_collision(want.position);
+            }
+            if let Some(f) = cstep.set_frozen {
+                freeze(vid, f);
+            }
+            if cstep.ground_now {
+                self.ground_once(vid);
+            }
             let first = self.seated_in != Some(vid);
             self.ensure_seated(id, vid, -1, now, ctx.protected);
             if first {
@@ -1848,13 +1940,15 @@ impl Avatar {
                     log!("{}: their vehicle overlaps the local player's: no collision between the two", self.name);
                 }
             }
-            // The local player walking up to it or getting into it: never run over.
-            let entering = self.guard_boarding(vid, ctx);
             if self.seat == -1 {
                 if entering {
                     self.hold_still(vid);
+                } else if cstep.mode != CollisionMode::Drive {
+                    // Frozen while static road bounds stream in: glide smoothly without gravity drop.
+                    let next_pos = coords(vid).map_or(want.position, |h| vehicle::glide_pos(h, want.position));
+                    let next_yaw = vehicle::ease_yaw(heading(vid).unwrap_or(f32::NAN), want.rotation[2]);
+                    place(vid, next_pos, next_yaw);
                 } else {
-                    let local_inside = ctx.local_ride.is_some_and(|l| l.id == vid);
                     self.steer_vehicle(vid, want, tune, local_inside, now);
                 }
             }
@@ -2355,7 +2449,7 @@ unsafe fn step_host_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, s
 
 /// Guest: mirrors the host's combat/mission people, thins ambient people while
 /// mirroring, and traps local player hits to send back to the host.
-unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, slots: &[RemoteSlot], world_settled: bool, now: f64) {
+unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, slots: &[RemoteSlot], world_settled: bool, pause_mirrors: bool, now: f64) {
     if let Some(b) = b.filter(|b| b.is_host == 0) {
         let count = usize::from(b.mirror_npcs_count).min(MAX_MIRROR_NPCS);
         g.guest_mirror.take(b.mirror_npcs_seq, &b.mirror_npcs[..count]);
@@ -2403,17 +2497,32 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
                 }
             });
         }
-        if let Some(idx) = make_idx
+        if !pause_mirrors
+            && let Some(idx) = make_idx
             && let Some(npc) = g.guest_mirror.npcs.get(idx).copied()
+            && g.ped_spawn_gate.ready(now, shield::PED_SPAWN_MIN_MS)
+            && model_ready_or_budget(npc.model)
         {
-            if npc.flags & npc_flag::AMBIENT != 0 {
-                g.ambient_made_ms = now;
-            }
-            match MirroredPed::start(&npc, now) {
-                Ok(m) => g.mirrors.push(m),
-                Err(why) => {
-                    if g.bad_mirror_models.strike(npc.model, 1) {
-                        log!("combat mirror (guest): skipped model {:#x} ({why})", npc.model);
+            let pool_fill = rt::ped_pool_fill();
+            if !shield::pool_allows_spawn(pool_fill) {
+                if let Some((used, cap)) = pool_fill
+                    && g.ped_pool_log.take(now, shield::POOL_LOG_EVERY_MS)
+                {
+                    log!(
+                        "crash shield: ped pool at {}% ({used}/{cap}); pausing new mirrored people",
+                        shield::pool_fill_pct(used, cap)
+                    );
+                }
+            } else {
+                if npc.flags & npc_flag::AMBIENT != 0 {
+                    g.ambient_made_ms = now;
+                }
+                match MirroredPed::start(&npc, now) {
+                    Ok(m) => g.mirrors.push(m),
+                    Err(why) => {
+                        if g.bad_mirror_models.strike(npc.model, 1) {
+                            log!("combat mirror (guest): skipped model {:#x} ({why})", npc.model);
+                        }
                     }
                 }
             }
@@ -2430,10 +2539,18 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
             };
             match m.stage {
                 MirrorStage::Loading { number, since } => {
-                    if m.hold.loaded() && !spawned_this_tick {
+                    if !pause_mirrors
+                        && !spawned_this_tick
+                        && m.hold.loaded()
+                        && g.ped_spawn_gate.ready(now, shield::PED_SPAWN_MIN_MS)
+                        && shield::pool_allows_spawn(rt::ped_pool_fill())
+                    {
                         spawned_this_tick = true;
+                        g.ped_spawn_gate.mark(now);
                         match rt::make_person(number, npc.position, npc.heading, 0, 0).and_then(|(ped, dress)| Some((ped, dress, rt::script_id(ped)?))) {
                             Some((ped, dress, id)) => {
+                                // Release script model ref immediately on completion: the live ped holds it.
+                                m.hold.release();
                                 call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
                                 rt::set_visible(id, true);
                                 let vis = rt::is_visible(id);
@@ -2574,7 +2691,7 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
                                     m.aim_ms = now;
                                     m.standing = false;
                                 }
-                            } else if !m.standing {
+                            } else if !m.standing && now - m.told_ms >= shield::PED_RETASK_MIN_MS {
                                 call(Native::SetPedDesiredHeading, Args::new().entity(id).float(npc.heading));
                                 call(Native::TaskStandStill, Args::new().entity(id).int(-1));
                                 m.standing = true;
@@ -2612,11 +2729,12 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
                 }
             });
         }
-        // Only thin local pedestrians once mirrored people are actually here and drawn.
+        // Only thin local pedestrians once mirrored people are actually here and drawn
+        // (and never while paused for a story mission, cutscene or character switch).
         let live = g.mirrors.iter().filter(|m| matches!(m.stage, MirrorStage::Here { .. })).count();
         let loading = g.mirrors.iter().filter(|m| matches!(m.stage, MirrorStage::Loading { .. })).count();
         let skipped = g.bad_mirror_models.bad().len();
-        let density = mirror::ped_density_for(live);
+        let density = if pause_mirrors { None } else { mirror::ped_density_for(live) };
         if let Some(d) = density {
             for n in [
                 Native::SetPedDensityMultiplierThisFrame,
@@ -2666,31 +2784,46 @@ struct TrafficCar {
     model: u64,
     kind: VehicleKind,
     car: Car,
+    gate: CollisionGate,
     grounded: bool,
+    handbrake: bool,
     failed_counted: bool,
 }
 
 /// Moves `vid` the way the host's traffic vehicle `want` moves, by the rules
-/// of its kind (as a remote driver's, without a handbrake or a stand-in).
-unsafe fn glide(vid: Entity, kind: VehicleKind, want: &TrafficSnapshot, tune: &Tune) {
+/// of its kind (yaw-only on wheels so suspension owns pitch/roll and vertical
+/// physics, handbrake engaged while parked).
+unsafe fn glide(vid: Entity, kind: VehicleKind, want: &TrafficSnapshot, tune: &Tune, handbrake: &mut bool) {
     // SAFETY (whole body): commands of the title on its script thread.
     unsafe {
         let Some(here) = coords(vid) else { return };
         if vehicle::needs_warp(want.position, here, tune, false) {
             let ground = if kind == VehicleKind::Boat { None } else { ground_z(want.position, 2.0) };
-            place(vid, vehicle::safe_warp_pos(kind, want.position, ground), want.rotation[2]);
-            call(Native::SetEntityRotation, Args::new().entity(vid).vector(want.rotation).int(2).flag(true));
+            let to = vehicle::safe_warp_pos(kind, want.position, ground);
+            request_collision(to);
+            place(vid, to, want.rotation[2]);
             if kind.on_wheels() {
                 on_ground_properly(vid);
+            } else {
+                call(Native::SetEntityRotation, Args::new().entity(vid).vector(want.rotation).int(2).flag(true));
             }
             call(Native::SetEntityVelocity, Args::new().entity(vid).vector(want.velocity));
             return;
         }
         let current = velocity_of(vid).unwrap_or([0.0, 0.0, f32::NAN]);
         let on_ground = if kind.on_wheels() { wheels_down(vid) } else { !asks(Native::IsEntityInAir, vid) };
-        let rotation = call(Native::GetEntityRotation, Args::new().entity(vid).int(2)).map_or([f32::NAN; 3], vector_of);
-        call(Native::SetEntityRotation, Args::new().entity(vid).vector(vehicle::blend_rotation_typed(kind, rotation, want.rotation)).int(2).flag(true));
+        if vehicle::use_yaw_only(kind, on_ground) {
+            let cur_h = heading(vid).unwrap_or(f32::NAN);
+            call(Native::SetEntityHeading, Args::new().entity(vid).float(vehicle::ease_yaw(cur_h, want.rotation[2])));
+        } else {
+            let rotation = call(Native::GetEntityRotation, Args::new().entity(vid).int(2)).map_or([f32::NAN; 3], vector_of);
+            call(Native::SetEntityRotation, Args::new().entity(vid).vector(vehicle::blend_rotation_typed(kind, rotation, want.rotation)).int(2).flag(true));
+        }
         let s = vehicle::steer_typed(kind, want.position, want.velocity, here, current, on_ground, None, tune);
+        if kind.on_wheels() && s.handbrake != *handbrake {
+            *handbrake = s.handbrake;
+            call(Native::SetVehicleHandbrake, Args::new().entity(vid).flag(s.handbrake));
+        }
         call(Native::SetEntityVelocity, Args::new().entity(vid).vector(s.velocity));
     }
 }
@@ -2778,7 +2911,8 @@ fn clear_traffic(g: &mut Game) {
 }
 
 /// Guest: near the host, empties its own streets and mirrors the host's traffic.
-unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, slots: &[RemoteSlot], world_settled: bool, tune: &Tune, now: f64) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, slots: &[RemoteSlot], world_settled: bool, pause_mirrors: bool, tune: &Tune, now: f64) {
     let enabled = world_settled && world_traffic_on() && b.is_some_and(|b| b.is_host == 0 && b.flags & ipc_flags::WORLD_TRAFFIC != 0);
     let host_pos = slots.iter().find(|s| s.player_id == 0).map(|s| blip_at(&s.state));
     let on = traffic::suppress(g.suppress_on, enabled, host_pos, g.local.map(|l| l.position));
@@ -2827,9 +2961,35 @@ unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>,
             });
             g.traffic_cars = cars;
         }
-        if let Some(w) = plan.spawn.and_then(|i| wanted.get(i)) {
-            let kind = kind_of(w.model, w.kind, now);
-            g.traffic_cars.push(TrafficCar { id: w.id, model: w.model, kind, car: Car::None, grounded: false, failed_counted: false });
+        if !pause_mirrors
+            && let Some(w) = plan.spawn.and_then(|i| wanted.get(i))
+            && g.veh_spawn_gate.ready(now, shield::VEH_SPAWN_MIN_MS)
+            && model_ready_or_budget(w.model)
+        {
+            let pool_fill = rt::vehicle_pool_fill();
+            if !shield::pool_allows_spawn(pool_fill) {
+                if let Some((used, cap)) = pool_fill
+                    && g.veh_pool_log.take(now, shield::POOL_LOG_EVERY_MS)
+                {
+                    log!(
+                        "crash shield: vehicle pool at {}% ({used}/{cap}); pausing new mirrored street vehicles",
+                        shield::pool_fill_pct(used, cap)
+                    );
+                }
+            } else {
+                let kind = kind_of(w.model, w.kind, now);
+                g.veh_spawn_gate.mark(now);
+                g.traffic_cars.push(TrafficCar {
+                    id: w.id,
+                    model: w.model,
+                    kind,
+                    car: Car::None,
+                    gate: CollisionGate::default(),
+                    grounded: false,
+                    handbrake: false,
+                    failed_counted: false,
+                });
+            }
         }
         let me_at = g.local.map(|l| l.position);
         let on_foot = g.local.is_some_and(|l| l.flags & flag::IN_VEHICLE == 0);
@@ -2837,6 +2997,9 @@ unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>,
         let mut drop_bad: Vec<u16> = Vec::new();
         for t in &mut g.traffic_cars {
             let Some(w) = wanted.iter().find(|w| w.id == t.id) else { continue };
+            if matches!(t.car, Car::None) && (pause_mirrors || !model_ready_or_budget(t.model)) {
+                continue;
+            }
             let Some(vid) = t.car.step(&mut Live, t.model, w.position, w.rotation[2], now) else {
                 if matches!(t.car, Car::Failed { .. }) && !t.failed_counted {
                     t.failed_counted = true;
@@ -2850,15 +3013,27 @@ unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>,
                 continue;
             };
             t.failed_counted = false;
-            if !t.grounded {
+            // The local player beside it or getting into it: no collision, and it holds still.
+            let apart = me_at.zip(coords(vid)).map(|(a, c)| walk::far(a, c));
+            let board = vehicle::boarding(t.kind, on_foot, apart, entering == Some(vid));
+            let local_near = board == Boarding::Entering || g.local_vehicle == Some(vid);
+            let cstep = t.gate.step(vid, collision_loaded(vid), !local_near, now);
+            if cstep.set_load_flag {
+                set_load_collision(vid, true);
+            }
+            if cstep.request_collision {
+                request_collision(w.position);
+            }
+            if let Some(f) = cstep.set_frozen {
+                freeze(vid, f);
+            }
+            if cstep.ground_now && !t.grounded {
                 t.grounded = true;
                 if vehicle::may_ground(t.kind, t.car.adopted(), vid, g.local_vehicle, entering) {
                     on_ground_properly(vid);
                 }
             }
-            // The local player beside it or getting into it: no collision, and it holds still.
-            let apart = me_at.zip(coords(vid)).map(|(a, c)| walk::far(a, c));
-            match vehicle::boarding(t.kind, on_foot, apart, entering == Some(vid)) {
+            match board {
                 Boarding::Entering => {
                     no_collision(me, vid);
                     call(Native::SetEntityVelocity, Args::new().entity(vid).vector([0.0; 3]));
@@ -2867,7 +3042,13 @@ unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>,
                 Boarding::Near => no_collision(me, vid),
                 Boarding::Apart => {}
             }
-            glide(vid, t.kind, w, tune);
+            if cstep.mode != CollisionMode::Drive {
+                let next_pos = coords(vid).map_or(w.position, |h| vehicle::glide_pos(h, w.position));
+                let next_yaw = vehicle::ease_yaw(heading(vid).unwrap_or(f32::NAN), w.rotation[2]);
+                place(vid, next_pos, next_yaw);
+                continue;
+            }
+            glide(vid, t.kind, w, tune, &mut t.handbrake);
         }
         if !drop_bad.is_empty() {
             g.traffic_cars.retain_mut(|t| {
@@ -2880,11 +3061,11 @@ unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>,
             });
         }
         // Only thin local vehicles (never pedestrians: that belongs to step_guest_mirror)
-        // once mirrored street vehicles are actually present.
+        // once mirrored street vehicles are actually present (and never while paused).
         let live = g.traffic_cars.iter().filter(|t| t.car.here().is_some()).count();
         let loading = g.traffic_cars.iter().filter(|t| matches!(t.car, Car::None | Car::Loading { .. } | Car::Asked { .. })).count();
         let skipped = g.bad_traffic_models.bad().len();
-        let density = traffic::vehicle_density_for(live);
+        let density = if pause_mirrors { None } else { traffic::vehicle_density_for(live) };
         if let Some(d) = density {
             for n in [
                 Native::SetVehicleDensityMultiplierThisFrame,
@@ -3054,6 +3235,12 @@ struct Game {
     payout: PayoutWatch,
     grant_queue: GrantQueue,
     local_cash: i64,
+    /// Hard crash shields: global spawn pacing, pool ceiling log throttles, transition pause state.
+    ped_spawn_gate: RateGate,
+    veh_spawn_gate: RateGate,
+    ped_pool_log: RateGate,
+    veh_pool_log: RateGate,
+    mirrors_pause_said: bool,
 }
 
 static GAME: Mutex<Option<Game>> = Mutex::new(None);
@@ -3159,6 +3346,11 @@ impl Game {
             payout: PayoutWatch::default(),
             grant_queue: GrantQueue::default(),
             local_cash: -1,
+            ped_spawn_gate: RateGate::default(),
+            veh_spawn_gate: RateGate::default(),
+            ped_pool_log: RateGate::default(),
+            veh_pool_log: RateGate::default(),
+            mirrors_pause_said: false,
         }
     }
 
@@ -3636,6 +3828,7 @@ unsafe fn tick_inner() {
             clear_traffic(g);
             g.suppress_on = false;
             g.wind_dir_set = None;
+            g.mirrors_pause_said = false;
         }
         g.session_on = b.is_some();
         // Down: the controls are disabled every tick (the command lasts one frame);
@@ -4439,11 +4632,22 @@ unsafe fn tick_inner() {
         }
         g.book = book.into_inner();
 
-        // Combat mirror (host shares up to 12 nearby combat/mission people; guest mirrors and forwards hits).
+        // Combat mirror & street traffic: pause new ambient mirror creation/streaming during
+        // story missions, cutscenes, or character switches so story scripts run undisturbed.
+        let story_now = g.story.story();
+        let player_switching = asks0(Native::IsPlayerSwitchInProgress);
+        let pause_mirrors = shield::mirrors_paused(story_now.in_mission, story_now.in_cutscene, player_switching);
+        if b.is_some() && world_settled && pause_mirrors != g.mirrors_pause_said {
+            g.mirrors_pause_said = pause_mirrors;
+            log!(
+                "crash shield: ambient mirror streaming {}",
+                if pause_mirrors { "paused (mission, cutscene or character switch)" } else { "resumed" }
+            );
+        }
         step_host_mirror(g, me, b.as_ref(), &slots, world_settled, now);
-        step_guest_mirror(g, me, b.as_ref(), &slots, world_settled, now);
+        step_guest_mirror(g, me, b.as_ref(), &slots, world_settled, pause_mirrors, now);
         step_host_traffic(g, b.as_ref(), &slots, world_settled, now);
-        step_guest_traffic(g, me, b.as_ref(), &slots, world_settled, &tune, now);
+        step_guest_traffic(g, me, b.as_ref(), &slots, world_settled, pause_mirrors, &tune, now);
 
         // Never two of one protagonist: park the NPC while a stand-in plays them (never during a mission or cutscene).
         if now - g.dedup_ms >= DEDUP_EVERY_MS {

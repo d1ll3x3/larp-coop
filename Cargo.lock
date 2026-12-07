@@ -436,7 +436,7 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "coop-bridge"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "coop-ipc"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "coop-launcher"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "blake3",
  "coop-ipc",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "coop-proto"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "blake3",
 ]
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "larp-coop-dll"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "coop-ipc",
  "windows-sys 0.61.2",

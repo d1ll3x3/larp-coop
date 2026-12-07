@@ -817,6 +817,13 @@ knows (an unknown one disables nothing); the empty-hands hash (`weapon_unarmed` 
    instead of empty); `street traffic (guest)` mirrors only road vehicles (`Ground`/`Bike`, no boats); climbing
    fences and curbs as host or guest (including as the borrowed secondary protagonist) runs cleanly with zero crash.
 
+15. `v0.3.3` live (zero-clipping vehicles + hard crash shields): startup banner logs `larp_coop.dll 0.3.3 loaded` and
+   159/159 commands (including `SetEntityLoadCollisionFlag` `0x12b7f8d164611ce5` @ `+0x3c14600`); remote cars and
+   mirrored street vehicles hold frozen until terrain collision loads, unfreeze and settle on wheels without falling
+   through the road (including at 80–120 m or on newly streamed tiles), ease yaw without fighting suspension pitch/roll,
+   and engage the handbrake below `0.35 m/s`; long roaming sessions stay within the `<= 2` in-flight model streaming
+   cap, `< 80%` live pool ceilings, 200 ms ped / 300 ms vehicle spawn pacing, and transition pause guard.
+
 ## 9. Reproduce
 ```
 cargo test

@@ -326,6 +326,8 @@ const _: () = {
     assert!(std::mem::align_of::<PedRecord>() == 16);
     assert!(size_of::<Matrix>() == 64);
     assert!(size_of::<OutfitHandle>() == 12);
+    assert!(offset_of!(Pool, capacity) == 0x0c);
+    assert!(offset_of!(Pool, used) == 0x10);
     assert!(offset_of!(Pool, slots) == 0x28);
     assert!(SITES.len() <= 64);
     assert!(size_of::<CashGrantEntry>() == 12);

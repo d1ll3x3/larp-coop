@@ -2,6 +2,8 @@
 //! before use) and the engine functions of [`crate::layout`] (each checked
 //! by its first bytes before use). Only on the title's script thread.
 
+use std::cell::Cell;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use coop_ipc::{AppearanceSnapshot, MAX_OUTFIT_ITEMS, OutfitItemSnapshot};
@@ -16,10 +18,37 @@ use crate::layout::{
 use crate::native::{self, Args, CELLS, Context, Entity, Handler, NATIVES, Native};
 use crate::outfit;
 use crate::protagonist::{self, OutfitProbe, classify_outfit};
+use crate::shield::ModelBudget;
 use crate::vehicle::{self, VehicleKind};
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Global cap on simultaneous in-flight `RequestModel` loads across the DLL.
+static MODEL_BUDGET: Mutex<ModelBudget> = Mutex::new(ModelBudget::new());
+
+thread_local! {
+    /// Non-zero while executing inside [`locked`] on the title's script thread.
+    static SCRIPT_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+fn in_script_thread() -> bool {
+    SCRIPT_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Whether `model` may enter `RequestModel` without exceeding the global cap.
+pub fn can_request_model(model: u64) -> bool {
+    MODEL_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).can_request(model)
+}
+
+/// Reserves a global streaming slot for `model` (`false` if the cap is full).
+pub fn begin_model_load(model: u64) -> bool {
+    MODEL_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).begin(model)
+}
+
+/// Releases `model`'s global streaming slot (on completion, timeout, or drop).
+pub fn finish_model_load(model: u64) {
+    MODEL_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).finish(model);
+}
 /// Room for every command of [`NATIVES`] and the ones later phases add.
 static HANDLERS: [AtomicUsize; 224] = [const { AtomicUsize::new(0) }; 224];
 const _: () = assert!(NATIVES.len() <= 224);
@@ -286,6 +315,14 @@ unsafe fn at<T>(s: Site) -> T {
 /// # Safety
 /// On the script thread.
 pub unsafe fn locked<R>(work: impl FnOnce() -> R) -> R {
+    SCRIPT_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    struct ScriptGuard;
+    impl Drop for ScriptGuard {
+        fn drop(&mut self) {
+            SCRIPT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let _depth = ScriptGuard;
     if !site(Site::LockEnter) || !site(Site::LockLeave) {
         return work();
     }
@@ -554,23 +591,30 @@ pub unsafe fn model_number(key: u64) -> Option<u32> {
     (number & NO_MODEL != NO_MODEL).then_some(number)
 }
 
-/// A character model held in memory for a stand-in or role switch.
+/// A character model held in memory for a stand-in, mirror, or role switch.
 /// Requested through the title's script commands (`RequestModel`,
-/// `HasModelLoaded`, `SetModelAsNoLongerNeeded`), avoiding the internal
-/// `Site::RequestModel` trap when loading the other protagonist.
+/// `HasModelLoaded`, `SetModelAsNoLongerNeeded`), respecting the global
+/// in-flight streaming cap and always releasing on completion, timeout, or drop.
 #[derive(Debug, Default)]
 pub struct ModelHold {
     model: u64,
     asked: bool,
+    tracked: bool,
 }
 
 impl ModelHold {
     pub fn from_parts(model: u64, asked: bool) -> ModelHold {
-        ModelHold { model, asked }
+        ModelHold { model, asked, tracked: false }
     }
 
-    pub fn asked(&self) -> bool {
-        self.asked
+    /// Consumes the hold without running [`Drop`] (used when a state machine
+    /// tracks the raw `(model, asked)` pair and releases explicitly later).
+    pub fn into_raw_asked(mut self) -> bool {
+        let asked = self.asked;
+        self.model = 0;
+        self.asked = false;
+        self.tracked = false;
+        asked
     }
 
     /// # Safety
@@ -579,28 +623,59 @@ impl ModelHold {
         // SAFETY: script commands on the script thread.
         unsafe {
             let loaded = call(Native::HasModelLoaded, Args::new().cell(model)).is_some_and(|r| r[0] as u8 != 0);
-            let asked = !loaded && model != 0;
-            if asked {
-                call(Native::RequestModel, Args::new().cell(model).flag(false));
+            if loaded || model == 0 {
+                return ModelHold { model, asked: false, tracked: false };
             }
-            ModelHold { model, asked }
+            if !begin_model_load(model) {
+                return ModelHold::default();
+            }
+            call(Native::RequestModel, Args::new().cell(model).flag(false));
+            ModelHold { model, asked: true, tracked: true }
         }
     }
 
     /// # Safety
     /// As [`ModelHold::ask`].
-    pub unsafe fn loaded(&self) -> bool {
-        self.model != 0 && unsafe { call(Native::HasModelLoaded, Args::new().cell(self.model)).is_some_and(|r| r[0] as u8 != 0) }
+    pub unsafe fn loaded(&mut self) -> bool {
+        let ok = self.model != 0 && unsafe { call(Native::HasModelLoaded, Args::new().cell(self.model)).is_some_and(|r| r[0] as u8 != 0) };
+        if ok && self.tracked {
+            finish_model_load(self.model);
+            self.tracked = false;
+        }
+        ok
     }
 
     /// # Safety
     /// As [`ModelHold::ask`].
     pub unsafe fn release(&mut self) {
-        if self.asked && self.model != 0 {
+        let model = self.model;
+        let asked = self.asked;
+        let tracked = self.tracked;
+        self.model = 0;
+        self.asked = false;
+        self.tracked = false;
+        if tracked && model != 0 {
+            finish_model_load(model);
+        }
+        if asked && model != 0 {
             // SAFETY: script command on the script thread.
+            unsafe { call(Native::SetModelAsNoLongerNeeded, Args::new().cell(model)) };
+        }
+    }
+}
+
+impl Drop for ModelHold {
+    fn drop(&mut self) {
+        if self.tracked && self.model != 0 {
+            finish_model_load(self.model);
+            self.tracked = false;
+        }
+        if self.asked && self.model != 0 && in_script_thread() {
+            // SAFETY: running inside `locked` on the title's script thread.
             unsafe { call(Native::SetModelAsNoLongerNeeded, Args::new().cell(self.model)) };
         }
-        *self = ModelHold::default();
+        self.model = 0;
+        self.asked = false;
     }
 }
 
@@ -855,6 +930,34 @@ pub unsafe fn ask_vehicle(model: u64, pos: [f32; 3], heading: f32) -> bool {
         });
     }
     status == 5
+}
+
+/// Live `(used, capacity)` of the title's vehicle pool (`VEHICLE_POOL`).
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn vehicle_pool_fill() -> Option<(u32, u32)> {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if VEHICLE_POOL + 8 > size {
+        return None;
+    }
+    let ptr = read::<usize>(base + VEHICLE_POOL)?;
+    let pool = read::<Pool>(ptr)?;
+    pool.sane_for_vehicles().then_some((pool.used, pool.capacity))
+}
+
+/// Live `(used, capacity)` of the title's person pool (`PED_POOL`).
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn ped_pool_fill() -> Option<(u32, u32)> {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if PED_POOL + 8 > size {
+        return None;
+    }
+    let ptr = read::<usize>(base + PED_POOL)?;
+    let pool = read::<Pool>(ptr)?;
+    pool.sane_for_peds().then_some((pool.used, pool.capacity))
 }
 
 /// Every vehicle of the world: (its place in the pool, its record).
