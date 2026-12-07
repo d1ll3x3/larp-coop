@@ -5,10 +5,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod diagnostics;
 mod ipc_watch;
 mod mod_files;
 mod net;
 mod process;
+mod updater;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,6 +25,7 @@ use crate::ipc_watch::{IpcMonitor, OverallStatus};
 use crate::mod_files::DllStatus;
 use crate::net::HostAddresses;
 use crate::process::ProcessManager;
+use crate::updater::{ReleaseInfo, UpdateState, Updater};
 
 // Dark modern color palette
 const BG_WINDOW: Color32 = Color32::from_rgb(16, 19, 26);
@@ -74,6 +77,9 @@ struct LauncherApp {
     toast: Option<(String, Color32, Instant)>,
     dirty_config: bool,
     last_save: Instant,
+    updater: Updater,
+    restarting: bool,
+    last_export_zip: Option<String>,
 }
 
 impl LauncherApp {
@@ -114,6 +120,9 @@ impl LauncherApp {
             toast: None,
             dirty_config: false,
             last_save: Instant::now(),
+            updater: Updater::default(),
+            restarting: false,
+            last_export_zip: None,
         };
         app.refresh_addresses();
         app.refresh_game_log();
@@ -257,8 +266,28 @@ impl LauncherApp {
         }
     }
 
+    fn begin_self_update(&mut self, rel: ReleaseInfo, ipc_game_live: bool) {
+        if updater::is_larp_running(ipc_game_live) {
+            self.updater.set_error("Close larp.exe first");
+            self.set_toast("Close larp.exe first before updating.", ACCENT_AMBER);
+            return;
+        }
+        self.save_if_dirty(true);
+        if self.procs.is_running() {
+            self.procs.stop_all();
+            self.procs.clear_error();
+        }
+        let larp_dir = {
+            let trimmed = self.cfg.larp_folder.trim();
+            if trimmed.is_empty() { None } else { Some(PathBuf::from(trimmed)) }
+        };
+        self.procs.append_info(&format!("starting self-update to v{} ({})", rel.version, rel.asset_name));
+        self.updater.start_update(rel, self.launcher_dir.clone(), larp_dir);
+    }
+
     fn render_header(&mut self, ui: &mut egui::Ui) {
         let st = self.ipc.status().clone();
+        let upd = self.updater.state();
         let dot_color = match st.overall {
             OverallStatus::Offline => STATUS_GRAY,
             OverallStatus::HostingWaiting => ACCENT_BLUE,
@@ -271,6 +300,41 @@ impl LauncherApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("larp-coop").font(FontId::proportional(20.0)).strong().color(TEXT_PRIMARY));
                 ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).small().color(TEXT_MUTED));
+                ui.add_space(6.0);
+
+                if ui.add_enabled(!upd.is_busy(), egui::Button::new(RichText::new("Check Updates").small())).clicked() {
+                    self.updater.check_updates();
+                }
+
+                match &upd {
+                    UpdateState::Idle => {}
+                    UpdateState::Checking => {
+                        ui.label(RichText::new("Checking...").small().color(TEXT_MUTED));
+                    }
+                    UpdateState::UpToDate { version } => {
+                        ui.label(RichText::new(format!("Up to date (v{version})")).small().color(ACCENT_GREEN));
+                    }
+                    UpdateState::Available(rel) => {
+                        ui.label(RichText::new(format!("Update available: v{}", rel.version)).small().strong().color(ACCENT_AMBER));
+                        let btn = egui::Button::new(RichText::new("Update Now").small().strong().color(Color32::BLACK))
+                            .fill(ACCENT_GREEN)
+                            .stroke(Stroke::new(1.0, ACCENT_GREEN))
+                            .corner_radius(CornerRadius::same(5));
+                        if ui.add(btn).clicked() {
+                            self.begin_self_update(rel.clone(), st.game_live);
+                        }
+                    }
+                    UpdateState::Working { stage } => {
+                        ui.label(RichText::new(stage).small().color(ACCENT_BLUE));
+                    }
+                    UpdateState::Restarting { version } => {
+                        ui.label(RichText::new(format!("Restarting to v{version}...")).small().color(ACCENT_GREEN));
+                    }
+                    UpdateState::Error(msg) => {
+                        let short = if msg.len() > 48 { format!("{}...", &msg[..45]) } else { msg.clone() };
+                        ui.label(RichText::new(format!("Error: {short}")).small().color(ACCENT_RED)).on_hover_text(msg);
+                    }
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     egui::Frame::new()
@@ -709,6 +773,45 @@ impl LauncherApp {
         });
     }
 
+    fn export_logs(&mut self, ctx: &egui::Context) {
+        let bridge_logs = self.procs.logs_text();
+        let larp_folder = PathBuf::from(self.cfg.larp_folder.trim());
+        let st = self.ipc.status().clone();
+        let ipc_path = self.ipc.path().to_path_buf();
+        let input = diagnostics::BundleInput {
+            launcher_dir: &self.launcher_dir,
+            larp_folder: &larp_folder,
+            cfg: &self.cfg,
+            dll_status: &self.dll_status,
+            ipc_status: &st,
+            ipc_path: &ipc_path,
+            bridge_logs: &bridge_logs,
+        };
+        match diagnostics::export_log_bundle(&input) {
+            Ok(res) => {
+                let name = res.zip_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "logs.zip".into());
+                self.last_export_zip = Some(name.clone());
+                self.procs.append_info(&format!("exported {} log file(s) to {}", res.files_included, res.zip_path.display()));
+                ctx.copy_text(res.clipboard_summary);
+                diagnostics::reveal_file(&res.zip_path);
+                self.set_toast(format!("Saved {name} ({} files) — ready to share!", res.files_included), ACCENT_GREEN);
+            }
+            Err(e) => {
+                self.procs.append_info(&format!("log export failed: {e}"));
+                self.set_toast(format!("Export failed: {e}"), ACCENT_RED);
+            }
+        }
+    }
+
+    fn report_bug(&mut self, ctx: &egui::Context) {
+        if self.last_export_zip.is_none() {
+            self.export_logs(ctx);
+        }
+        let url = diagnostics::build_issue_url(&self.cfg, self.ipc.status(), self.last_export_zip.as_deref());
+        diagnostics::open_url(&url);
+        self.set_toast("Opened GitHub bug report — drag & drop the .zip archive.", ACCENT_BLUE);
+    }
+
     fn render_logs(&mut self, ui: &mut egui::Ui) {
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -722,6 +825,23 @@ impl LauncherApp {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Report Bug")
+                        .on_hover_text("Exports all sanitized logs (.zip) and opens a pre-filled GitHub issue")
+                        .clicked()
+                    {
+                        self.report_bug(ui.ctx());
+                    }
+                    let exp_btn = egui::Button::new(RichText::new("Export Logs").color(TEXT_PRIMARY))
+                        .stroke(Stroke::new(1.0, ACCENT_BLUE))
+                        .corner_radius(CornerRadius::same(5));
+                    if ui
+                        .add(exp_btn)
+                        .on_hover_text("Bundles game, bridge, IPC and crash logs into a single .zip (session secret redacted)")
+                        .clicked()
+                    {
+                        self.export_logs(ui.ctx());
+                    }
                     if ui.button("Copy Log").clicked() {
                         let text = match self.log_view {
                             LogView::Bridge => self.procs.logs_text(),
@@ -798,6 +918,13 @@ impl eframe::App for LauncherApp {
             self.refresh_game_log();
         }
         self.save_if_dirty(false);
+        if !self.restarting && matches!(self.updater.state(), UpdateState::Restarting { .. }) {
+            self.restarting = true;
+            self.save_if_dirty(true);
+            self.procs.stop_all();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
 
         // Keep live status & logs updating smoothly even when window is unfocused.
         ui.ctx().request_repaint_after(Duration::from_millis(250));

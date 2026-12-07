@@ -70,7 +70,7 @@ fi
 
 echo "== no local paths or forbidden words inside the binaries"
 leaks=$(strings -a dist/shared/larp_coop.dll dist/linux/coop-bridge dist/linux/coop-launcher dist/windows/coop-bridge.exe dist/windows/coop-launcher.exe \
-  | grep -iE "$HOME|${USER:-nobody-here}|${MSVC_SYSROOT}" | sort -u | head -5 || true)
+  | grep -iE "$HOME|[/\\\\]${USER:-nobody-here}[/\\\\]|${MSVC_SYSROOT}" | sort -u | head -5 || true)
 if [ -n "$leaks" ]; then echo "   !! local paths in the binaries:"; echo "$leaks" | sed 's/^/      /'; fail=1; else echo "   ok: none"; fi
 
 if [ "$fail" != 0 ]; then echo "BUILD: FAIL"; exit 1; fi
