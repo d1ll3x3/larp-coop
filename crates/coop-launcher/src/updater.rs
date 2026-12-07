@@ -35,7 +35,9 @@ const LAUNCHER_EXE_NAME: &str = "coop-launcher.exe";
 const LAUNCHER_EXE_NAME: &str = "coop-launcher";
 
 #[cfg(windows)]
-const BRIDGE_EXE_NAME: &str = "coop-bridge.exe";
+const SERVER_EXE_NAME: &str = "coop-server.exe";
+#[cfg(windows)]
+const CLIENT_EXE_NAME: &str = "coop-client.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -306,7 +308,7 @@ fn apply_update_blocking(
     let skip_now: &[&str] = {
         #[cfg(windows)]
         {
-            &[LAUNCHER_EXE_NAME, BRIDGE_EXE_NAME]
+            &[LAUNCHER_EXE_NAME, SERVER_EXE_NAME, CLIENT_EXE_NAME]
         }
         #[cfg(not(windows))]
         {
@@ -417,12 +419,21 @@ fn finish_self_replace(pkg_root: &Path, launcher_dir: &Path, work_dir: &Path) ->
     }
     let current_exe = std::env::current_exe().unwrap_or_else(|_| launcher_dir.join(LAUNCHER_EXE_NAME));
     let target_dir = current_exe.parent().unwrap_or(launcher_dir);
-    let new_bridge = pkg_root.join(BRIDGE_EXE_NAME);
-    let dst_bridge = target_dir.join(BRIDGE_EXE_NAME);
+    let new_server = pkg_root.join(SERVER_EXE_NAME);
+    let dst_server = target_dir.join(SERVER_EXE_NAME);
+    let new_client = pkg_root.join(CLIENT_EXE_NAME);
+    let dst_client = target_dir.join(CLIENT_EXE_NAME);
+    let mut extras: Vec<(&Path, &Path)> = Vec::new();
+    if new_server.is_file() {
+        extras.push((&new_server, &dst_server));
+    }
+    if new_client.is_file() {
+        extras.push((&new_client, &dst_client));
+    }
     let pid = std::process::id();
 
     let script_path = std::env::temp_dir().join(format!("larp-coop-apply-{pid}.cmd"));
-    let script = build_windows_update_script(pid, &new_launcher, &current_exe, new_bridge.is_file().then_some((&new_bridge, &dst_bridge)), work_dir);
+    let script = build_windows_update_script(pid, &new_launcher, &current_exe, &extras, work_dir);
     fs::write(&script_path, script).map_err(|e| format!("Could not write updater script: {e}"))?;
 
     let mut cmd = hidden_command("cmd.exe");
@@ -438,7 +449,7 @@ pub fn build_windows_update_script(
     pid: u32,
     staged_launcher: &Path,
     target_launcher: &Path,
-    bridge_pair: Option<(&Path, &Path)>,
+    extra_pairs: &[(&Path, &Path)],
     work_dir: &Path,
 ) -> String {
     let mut s = String::new();
@@ -453,7 +464,7 @@ pub fn build_windows_update_script(
          )\r\n"
     ));
     s.push_str(&format!("copy /Y \"{}\" \"{}\" >nul\r\n", staged_launcher.display(), target_launcher.display()));
-    if let Some((src_b, dst_b)) = bridge_pair {
+    for (src_b, dst_b) in extra_pairs {
         s.push_str(&format!("copy /Y \"{}\" \"{}\" >nul\r\n", src_b.display(), dst_b.display()));
     }
     s.push_str(&format!("start \"\" \"{}\"\r\n", target_launcher.display()));
@@ -966,12 +977,14 @@ bbc128f6cb986b7a16c79dfc1ca5611f6f0f697efc155677ec27adc11e22a2b1  *larp_coop.dll
 
         fs::write(dst.join(CONFIG_FILE_NAME), b"player_name=KeepMe\nsecret=MySecret\n").unwrap();
         fs::write(dst.join("larp-coop-tune.txt"), b"custom=1\n").unwrap();
-        fs::write(dst.join("coop-bridge"), b"old-bridge").unwrap();
+        fs::write(dst.join("coop-client"), b"old-client").unwrap();
+        fs::write(dst.join("coop-server"), b"old-server").unwrap();
         fs::write(dst.join("mods").join("larp_coop.dll"), b"old-dll").unwrap();
 
         fs::write(src.join(CONFIG_FILE_NAME), b"should_never_overwrite").unwrap();
         fs::write(src.join("larp-coop-tune.txt"), b"should_never_overwrite").unwrap();
-        fs::write(src.join("coop-bridge"), b"new-bridge").unwrap();
+        fs::write(src.join("coop-client"), b"new-client").unwrap();
+        fs::write(src.join("coop-server"), b"new-server").unwrap();
         fs::write(src.join("coop-launcher"), b"new-launcher").unwrap();
         fs::write(src.join("mods").join("larp_coop.dll"), b"new-dll").unwrap();
         fs::write(src.join("README.txt"), b"new-readme").unwrap();
@@ -980,7 +993,8 @@ bbc128f6cb986b7a16c79dfc1ca5611f6f0f697efc155677ec27adc11e22a2b1  *larp_coop.dll
 
         assert_eq!(fs::read_to_string(dst.join(CONFIG_FILE_NAME)).unwrap(), "player_name=KeepMe\nsecret=MySecret\n");
         assert_eq!(fs::read_to_string(dst.join("larp-coop-tune.txt")).unwrap(), "custom=1\n");
-        assert_eq!(fs::read_to_string(dst.join("coop-bridge")).unwrap(), "new-bridge");
+        assert_eq!(fs::read_to_string(dst.join("coop-client")).unwrap(), "new-client");
+        assert_eq!(fs::read_to_string(dst.join("coop-server")).unwrap(), "new-server");
         assert_eq!(fs::read_to_string(dst.join("mods").join("larp_coop.dll")).unwrap(), "new-dll");
         assert_eq!(fs::read_to_string(dst.join("README.txt")).unwrap(), "new-readme");
         assert!(!dst.join("coop-launcher").exists(), "skipped top-level launcher binary");
@@ -994,12 +1008,16 @@ bbc128f6cb986b7a16c79dfc1ca5611f6f0f697efc155677ec27adc11e22a2b1  *larp_coop.dll
             4242,
             Path::new(r"C:\Temp\pkg\coop-launcher.exe"),
             Path::new(r"C:\App\coop-launcher.exe"),
-            Some((Path::new(r"C:\Temp\pkg\coop-bridge.exe"), Path::new(r"C:\App\coop-bridge.exe"))),
+            &[
+                (Path::new(r"C:\Temp\pkg\coop-server.exe"), Path::new(r"C:\App\coop-server.exe")),
+                (Path::new(r"C:\Temp\pkg\coop-client.exe"), Path::new(r"C:\App\coop-client.exe")),
+            ],
             Path::new(r"C:\Temp\pkg"),
         );
         assert!(cmd.contains("PID eq 4242"));
         assert!(cmd.contains(r#"copy /Y "C:\Temp\pkg\coop-launcher.exe" "C:\App\coop-launcher.exe""#));
-        assert!(cmd.contains(r#"copy /Y "C:\Temp\pkg\coop-bridge.exe" "C:\App\coop-bridge.exe""#));
+        assert!(cmd.contains(r#"copy /Y "C:\Temp\pkg\coop-server.exe" "C:\App\coop-server.exe""#));
+        assert!(cmd.contains(r#"copy /Y "C:\Temp\pkg\coop-client.exe" "C:\App\coop-client.exe""#));
         assert!(cmd.contains(r#"start "" "C:\App\coop-launcher.exe""#));
         assert!(cmd.contains("del /F /Q \"%~f0\""));
     }

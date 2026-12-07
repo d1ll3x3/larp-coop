@@ -1,6 +1,6 @@
 [package]
-name = "coop-bridge"
-description = "larp-coop network bridge: UDP session (host/join/bot) <-> coop-ipc shared file."
+name = "coop-client"
+description = "Symmetric co-op client bridge connecting larp_coop.dll (coop-ipc v20) to coop-server over dual-channel BLAKE3 UDP."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,6 @@ coop-proto.workspace = true
 coop-ipc.workspace = true
 clap.workspace = true
 anyhow.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
-
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

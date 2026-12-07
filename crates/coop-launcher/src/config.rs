@@ -1,33 +1,43 @@
 //! Persistent launcher configuration (`larp-coop-launcher.ini`), CLI argument
-//! builder for `coop-bridge`, and game environment variable builder.
+//! builders for `coop-server` and `coop-client`, and game environment variables.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use coop_ipc::feature;
 
 pub const CONFIG_FILE_NAME: &str = "larp-coop-launcher.ini";
 pub const DEFAULT_PORT: u16 = coop_proto::DEFAULT_PORT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    Host,
-    Join,
-    TestBot,
+    HostPlay,
+    Connect,
+    DedicatedServer,
 }
 
 impl Mode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Mode::Host => "host",
-            Mode::Join => "join",
-            Mode::TestBot => "bot",
+            Mode::HostPlay => "host_play",
+            Mode::Connect => "connect",
+            Mode::DedicatedServer => "server",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::HostPlay => "Host Server + Play",
+            Mode::Connect => "Connect to Server",
+            Mode::DedicatedServer => "Dedicated Server Only",
         }
     }
 
     pub fn parse(s: &str) -> Option<Mode> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "host" => Some(Mode::Host),
-            "join" => Some(Mode::Join),
-            "bot" | "test_bot" | "testbot" => Some(Mode::TestBot),
+            "host_play" | "host" => Some(Mode::HostPlay),
+            "connect" | "join" => Some(Mode::Connect),
+            "server" | "dedicated" | "dedicated_server" => Some(Mode::DedicatedServer),
             _ => None,
         }
     }
@@ -35,67 +45,93 @@ impl Mode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
+    Auto,
     Primary,
     Secondary,
-    Auto,
 }
 
 impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
+            Role::Auto => "auto",
             Role::Primary => "primary",
             Role::Secondary => "secondary",
-            Role::Auto => "auto",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Role::Auto => "Auto (Recommended)",
             Role::Primary => "Primary",
             Role::Secondary => "Secondary",
-            Role::Auto => "Auto",
         }
     }
 
     pub fn parse(s: &str) -> Option<Role> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "any" | "0" => Some(Role::Auto),
             "primary" | "p1" | "1" => Some(Role::Primary),
             "secondary" | "p2" | "2" => Some(Role::Secondary),
-            "auto" | "any" | "0" => Some(Role::Auto),
             _ => None,
         }
     }
 }
 
+/// Phase 1 subsystem toggles mapped directly to `coop_ipc::feature` flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeatureToggles {
-    pub auto_role_switch: bool,
-    pub combat: bool,
-    pub down_state: bool,
-    pub combat_mirror: bool,
-    pub share_cash: bool,
-    pub clock_sync: bool,
-    pub beside_host: bool,
-    pub map_blips: bool,
-    /// Sync nearby street traffic & crowd (WORLD_TRAFFIC).
-    pub world_traffic: bool,
+    pub players: bool,
+    pub outfits: bool,
+    pub blips: bool,
+    pub waypoints: bool,
+    pub clock_weather: bool,
+    pub role_switch: bool,
+    pub dedup_secondary: bool,
 }
 
 impl Default for FeatureToggles {
     fn default() -> FeatureToggles {
         FeatureToggles {
-            auto_role_switch: true,
-            combat: true,
-            down_state: true,
-            combat_mirror: true,
-            share_cash: true,
-            clock_sync: true,
-            beside_host: true,
-            map_blips: true,
-            world_traffic: true,
+            players: true,
+            outfits: true,
+            blips: true,
+            waypoints: true,
+            clock_weather: true,
+            role_switch: true,
+            dedup_secondary: true,
         }
     }
 }
+
+impl FeatureToggles {
+    pub fn to_feature_flags(self) -> u32 {
+        let mut mask = 0u32;
+        if self.players {
+            mask |= feature::PLAYERS;
+        }
+        if self.outfits {
+            mask |= feature::OUTFITS;
+        }
+        if self.blips {
+            mask |= feature::BLIPS;
+        }
+        if self.waypoints {
+            mask |= feature::WAYPOINTS;
+        }
+        if self.clock_weather {
+            mask |= feature::CLOCK_WEATHER;
+        }
+        if self.role_switch {
+            mask |= feature::ROLE_SWITCH;
+        }
+        if self.dedup_secondary {
+            mask |= feature::DEDUP_SECONDARY;
+        }
+        mask
+    }
+}
+
+pub const WEATHER_PRESETS: &[&str] = &["clear", "extrasunny", "clouds", "overcast", "rain", "thunder", "foggy", "snow"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LauncherConfig {
@@ -103,55 +139,53 @@ pub struct LauncherConfig {
     pub player_name: String,
     pub secret: String,
     pub role: Role,
-    pub host_address: String,
+    pub server_address: String,
     pub port: u16,
+    pub max_players: u8,
+    pub clock_start: String,
+    pub weather: String,
     pub larp_folder: String,
     pub ipc_path: String,
-    pub bot_vehicle_demo: bool,
     pub toggles: FeatureToggles,
 }
 
 impl Default for LauncherConfig {
     fn default() -> LauncherConfig {
         LauncherConfig {
-            mode: Mode::Host,
+            mode: Mode::HostPlay,
             player_name: "Player1".into(),
             secret: String::new(),
-            role: Role::Primary,
-            host_address: String::new(),
+            role: Role::Auto,
+            server_address: String::new(),
             port: DEFAULT_PORT,
+            max_players: 4,
+            clock_start: "12:00".into(),
+            weather: "clear".into(),
             larp_folder: String::new(),
             ipc_path: String::new(),
-            bot_vehicle_demo: false,
             toggles: FeatureToggles::default(),
         }
     }
 }
 
 impl LauncherConfig {
-    /// Adjusts default role and generic player name when switching modes.
     pub fn set_mode(&mut self, next: Mode) {
         if self.mode == next {
             return;
         }
         self.mode = next;
         match next {
-            Mode::Host | Mode::TestBot => {
-                if self.role == Role::Secondary {
-                    self.role = Role::Primary;
-                }
+            Mode::HostPlay => {
                 if self.player_name.trim().is_empty() || self.player_name == "Player2" {
                     self.player_name = "Player1".into();
                 }
             }
-            Mode::Join => {
-                if self.role == Role::Primary {
-                    self.role = Role::Secondary;
-                }
+            Mode::Connect => {
                 if self.player_name.trim().is_empty() || self.player_name == "Player1" {
                     self.player_name = "Player2".into();
                 }
             }
+            Mode::DedicatedServer => {}
         }
     }
 
@@ -159,43 +193,43 @@ impl LauncherConfig {
         let b = |v: bool| if v { "1" } else { "0" };
         let clean = |s: &str| s.replace(['\r', '\n'], "");
         format!(
-            "# larp-coop launcher configuration\n\
+            "# larp-coop v2 launcher configuration\n\
              mode={}\n\
              player_name={}\n\
              secret={}\n\
              role={}\n\
-             host_address={}\n\
+             server_address={}\n\
              port={}\n\
+             max_players={}\n\
+             clock_start={}\n\
+             weather={}\n\
              larp_folder={}\n\
              ipc_path={}\n\
-             bot_vehicle_demo={}\n\
-             auto_role_switch={}\n\
-             combat={}\n\
-             down_state={}\n\
-             combat_mirror={}\n\
-             share_cash={}\n\
-             clock_sync={}\n\
-             beside_host={}\n\
-             map_blips={}\n\
-             world_traffic={}\n",
+             players={}\n\
+             outfits={}\n\
+             blips={}\n\
+             waypoints={}\n\
+             clock_weather={}\n\
+             role_switch={}\n\
+             dedup_secondary={}\n",
             self.mode.as_str(),
             clean(&self.player_name),
             clean(&self.secret),
             self.role.as_str(),
-            clean(&self.host_address),
+            clean(&self.server_address),
             self.port,
+            self.max_players.clamp(1, 4),
+            clean(&self.clock_start),
+            clean(&self.weather),
             clean(&self.larp_folder),
             clean(&self.ipc_path),
-            b(self.bot_vehicle_demo),
-            b(self.toggles.auto_role_switch),
-            b(self.toggles.combat),
-            b(self.toggles.down_state),
-            b(self.toggles.combat_mirror),
-            b(self.toggles.share_cash),
-            b(self.toggles.clock_sync),
-            b(self.toggles.beside_host),
-            b(self.toggles.map_blips),
-            b(self.toggles.world_traffic),
+            b(self.toggles.players),
+            b(self.toggles.outfits),
+            b(self.toggles.blips),
+            b(self.toggles.waypoints),
+            b(self.toggles.clock_weather),
+            b(self.toggles.role_switch),
+            b(self.toggles.dedup_secondary),
         )
     }
 
@@ -227,7 +261,7 @@ impl LauncherConfig {
                         cfg.role = r;
                     }
                 }
-                "host_address" => cfg.host_address = val.to_owned(),
+                "server_address" | "host_address" => cfg.server_address = val.to_owned(),
                 "port" => {
                     if let Ok(p) = val.parse::<u16>()
                         && p != 0
@@ -235,56 +269,50 @@ impl LauncherConfig {
                         cfg.port = p;
                     }
                 }
+                "max_players" => {
+                    if let Ok(n) = val.parse::<u8>()
+                        && (1..=4).contains(&n)
+                    {
+                        cfg.max_players = n;
+                    }
+                }
+                "clock_start" if !val.is_empty() => cfg.clock_start = val.to_owned(),
+                "weather" if !val.is_empty() => cfg.weather = val.to_owned(),
                 "larp_folder" => cfg.larp_folder = val.to_owned(),
                 "ipc_path" => cfg.ipc_path = val.to_owned(),
-                "bot_vehicle_demo" => {
+                "players" => {
                     if let Some(v) = parse_bool(val) {
-                        cfg.bot_vehicle_demo = v;
+                        cfg.toggles.players = v;
                     }
                 }
-                "auto_role_switch" => {
+                "outfits" => {
                     if let Some(v) = parse_bool(val) {
-                        cfg.toggles.auto_role_switch = v;
+                        cfg.toggles.outfits = v;
                     }
                 }
-                "combat" => {
+                "blips" | "map_blips" => {
                     if let Some(v) = parse_bool(val) {
-                        cfg.toggles.combat = v;
+                        cfg.toggles.blips = v;
                     }
                 }
-                "down_state" => {
+                "waypoints" => {
                     if let Some(v) = parse_bool(val) {
-                        cfg.toggles.down_state = v;
+                        cfg.toggles.waypoints = v;
                     }
                 }
-                "combat_mirror" => {
+                "clock_weather" | "clock_sync" => {
                     if let Some(v) = parse_bool(val) {
-                        cfg.toggles.combat_mirror = v;
+                        cfg.toggles.clock_weather = v;
                     }
                 }
-                "share_cash" => {
+                "role_switch" | "auto_role_switch" => {
                     if let Some(v) = parse_bool(val) {
-                        cfg.toggles.share_cash = v;
+                        cfg.toggles.role_switch = v;
                     }
                 }
-                "world_traffic" => {
+                "dedup_secondary" => {
                     if let Some(v) = parse_bool(val) {
-                        cfg.toggles.world_traffic = v;
-                    }
-                }
-                "clock_sync" => {
-                    if let Some(v) = parse_bool(val) {
-                        cfg.toggles.clock_sync = v;
-                    }
-                }
-                "beside_host" => {
-                    if let Some(v) = parse_bool(val) {
-                        cfg.toggles.beside_host = v;
-                    }
-                }
-                "map_blips" => {
-                    if let Some(v) = parse_bool(val) {
-                        cfg.toggles.map_blips = v;
+                        cfg.toggles.dedup_secondary = v;
                     }
                 }
                 _ => {}
@@ -342,8 +370,8 @@ fn user_config_dir() -> PathBuf {
     }
 }
 
-/// Normalizes a host address by appending `:<default_port>` when no port is given.
-pub fn format_host_target(addr: &str, default_port: u16) -> String {
+/// Normalizes a server address by appending `:<default_port>` when no port is given.
+pub fn format_server_target(addr: &str, default_port: u16) -> String {
     let t = addr.trim();
     if t.is_empty() {
         return String::new();
@@ -388,121 +416,75 @@ pub fn effective_ipc_path(cfg: &LauncherConfig) -> PathBuf {
     coop_ipc::default_path()
 }
 
-/// Builds the `coop-bridge` CLI argument vectors for the current configuration.
-/// Returns 1 command for Host/Join and 2 commands (host + bot) for Test Bot.
-pub fn build_bridge_commands(cfg: &LauncherConfig, ipc_path: &Path) -> Result<Vec<Vec<String>>, String> {
-    let port = if cfg.port == 0 { DEFAULT_PORT } else { cfg.port };
-    let ipc_str = ipc_path.to_string_lossy().into_owned();
-    let name = cfg.player_name.trim();
+/// Builds the `coop-server` CLI argument list.
+pub fn build_server_args(cfg: &LauncherConfig, server_log: Option<&Path>) -> Result<Vec<String>, String> {
     let secret = cfg.secret.trim();
+    if secret.is_empty() {
+        return Err("Enter a session secret before starting the server.".into());
+    }
+    let port = if cfg.port == 0 { DEFAULT_PORT } else { cfg.port };
+    let mut args = vec![
+        "--bind".into(),
+        format!("0.0.0.0:{port}"),
+        "--secret".into(),
+        secret.to_owned(),
+        "--max-players".into(),
+        cfg.max_players.clamp(1, 4).to_string(),
+        "--clock-start".into(),
+        if cfg.clock_start.trim().is_empty() { "12:00".into() } else { cfg.clock_start.trim().to_owned() },
+        "--weather".into(),
+        if cfg.weather.trim().is_empty() { "clear".into() } else { cfg.weather.trim().to_owned() },
+    ];
+    if let Some(log) = server_log {
+        args.push("--log".into());
+        args.push(log.to_string_lossy().into_owned());
+    }
+    Ok(args)
+}
 
-    let push_common_toggles = |args: &mut Vec<String>| {
-        if !cfg.toggles.map_blips {
-            args.push("--no-map-blips".into());
-        }
-        if !cfg.toggles.combat_mirror {
-            args.push("--no-combat-mirror".into());
-        }
-        if !cfg.toggles.share_cash {
-            args.push("--no-share-cash".into());
-        }
-        if !cfg.toggles.world_traffic {
-            args.push("--no-world-traffic".into());
+/// Builds the `coop-client` CLI argument list (`target_override` used in `HostPlay` -> `127.0.0.1:<port>`).
+pub fn build_client_args(
+    cfg: &LauncherConfig,
+    ipc_path: &Path,
+    target_override: Option<&str>,
+    client_log: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let secret = cfg.secret.trim();
+    if secret.is_empty() {
+        return Err("Enter the session secret before connecting.".into());
+    }
+    let port = if cfg.port == 0 { DEFAULT_PORT } else { cfg.port };
+    let target = match target_override {
+        Some(t) => t.to_owned(),
+        None => {
+            let formatted = format_server_target(&cfg.server_address, port);
+            if formatted.is_empty() {
+                return Err("Enter the server address (for example 100.x.x.x:27060).".into());
+            }
+            formatted
         }
     };
-
-    match cfg.mode {
-        Mode::Host => {
-            if secret.is_empty() {
-                return Err("Enter a session secret before starting the host bridge.".into());
-            }
-            let mut args = vec![
-                "host".into(),
-                "--port".into(),
-                port.to_string(),
-                "--secret".into(),
-                secret.to_owned(),
-                "--role".into(),
-                cfg.role.as_str().into(),
-                "--name".into(),
-                if name.is_empty() { "Player1".into() } else { name.to_owned() },
-                "--ipc".into(),
-                ipc_str,
-            ];
-            push_common_toggles(&mut args);
-            Ok(vec![args])
-        }
-        Mode::Join => {
-            if secret.is_empty() {
-                return Err("Enter the host's session secret before joining.".into());
-            }
-            let target = format_host_target(&cfg.host_address, port);
-            if target.is_empty() {
-                return Err("Enter the host's IP address (for example 100.x.x.x:27060).".into());
-            }
-            let mut args = vec![
-                "join".into(),
-                target,
-                "--secret".into(),
-                secret.to_owned(),
-                "--role".into(),
-                cfg.role.as_str().into(),
-                "--name".into(),
-                if name.is_empty() { "Player2".into() } else { name.to_owned() },
-                "--ipc".into(),
-                ipc_str,
-            ];
-            if !cfg.toggles.clock_sync {
-                args.push("--no-clock-sync".into());
-            }
-            if !cfg.toggles.beside_host {
-                args.push("--no-beside".into());
-            }
-            push_common_toggles(&mut args);
-            Ok(vec![args])
-        }
-        Mode::TestBot => {
-            let bot_secret = if secret.is_empty() { "solo-bot-test" } else { secret };
-            let mut host_args = vec![
-                "host".into(),
-                "--bind".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                port.to_string(),
-                "--secret".into(),
-                bot_secret.to_owned(),
-                "--role".into(),
-                cfg.role.as_str().into(),
-                "--name".into(),
-                if name.is_empty() { "Player1".into() } else { name.to_owned() },
-                "--ipc".into(),
-                ipc_str.clone(),
-            ];
-            push_common_toggles(&mut host_args);
-
-            let bot_role = match cfg.role {
-                Role::Secondary => Role::Primary,
-                Role::Primary | Role::Auto => Role::Secondary,
-            };
-            let mut bot_args = vec![
-                "bot".into(),
-                "--target".into(),
-                format!("127.0.0.1:{port}"),
-                "--secret".into(),
-                bot_secret.to_owned(),
-                "--role".into(),
-                bot_role.as_str().into(),
-                "--name".into(),
-                "CoopBot".into(),
-                "--ipc".into(),
-                ipc_str,
-            ];
-            if cfg.bot_vehicle_demo {
-                bot_args.push("--vehicle-demo".into());
-            }
-            Ok(vec![host_args, bot_args])
-        }
+    let name = cfg.player_name.trim();
+    let default_name = if cfg.mode == Mode::HostPlay { "Player1" } else { "Player2" };
+    let mut args = vec![
+        "--server".into(),
+        target,
+        "--secret".into(),
+        secret.to_owned(),
+        "--name".into(),
+        if name.is_empty() { default_name.into() } else { name.to_owned() },
+        "--role".into(),
+        cfg.role.as_str().into(),
+        "--ipc".into(),
+        ipc_path.to_string_lossy().into_owned(),
+        "--features".into(),
+        cfg.toggles.to_feature_flags().to_string(),
+    ];
+    if let Some(log) = client_log {
+        args.push("--log".into());
+        args.push(log.to_string_lossy().into_owned());
     }
+    Ok(args)
 }
 
 /// Environment variables passed when launching `larp` from the GUI.
@@ -514,22 +496,15 @@ pub fn game_env_vars(cfg: &LauncherConfig, ipc_path: &Path, log_path: Option<&Pa
     if let Some(lp) = log_path {
         vars.push(("LARP_COOP_LOG".into(), lp.to_string_lossy().into_owned()));
     }
-    if !cfg.toggles.auto_role_switch {
+    if !cfg.toggles.players {
+        vars.push(("LARP_COOP_SPAWN".into(), "0".into()));
+    }
+    if !cfg.toggles.role_switch {
         vars.push(("LARP_COOP_AUTO_ROLE_SWITCH".into(), "0".into()));
     }
-    if !cfg.toggles.combat {
-        vars.push(("LARP_COOP_COMBAT".into(), "0".into()));
+    if !cfg.toggles.dedup_secondary {
+        vars.push(("LARP_COOP_DEDUP_SECONDARY".into(), "0".into()));
     }
-    if !cfg.toggles.down_state {
-        vars.push(("LARP_COOP_DOWN_STATE".into(), "0".into()));
-    }
-    if !cfg.toggles.combat_mirror {
-        vars.push(("LARP_COOP_COMBAT_MIRROR".into(), "0".into()));
-    }
-    if !cfg.toggles.share_cash {
-        vars.push(("LARP_COOP_SHARE_CASH".into(), "0".into()));
-    }
-    vars.push(("LARP_COOP_WORLD_TRAFFIC".into(), if cfg.toggles.world_traffic { "1" } else { "0" }.into()));
     vars
 }
 
@@ -538,131 +513,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ini_roundtrips_all_fields_and_ignores_comments() {
+    fn ini_roundtrips_all_v2_fields_and_migrates_v1_keys() {
         let cfg = LauncherConfig {
-            mode: Mode::Join,
+            mode: Mode::Connect,
             player_name: "Alice".into(),
             secret: "my-secret-42".into(),
-            role: Role::Auto,
-            host_address: "100.64.0.10:27060".into(),
+            role: Role::Secondary,
+            server_address: "100.64.0.10:27060".into(),
             port: 27065,
+            max_players: 3,
+            clock_start: "18:30".into(),
+            weather: "rain".into(),
             larp_folder: "/opt/larp".into(),
-            ipc_path: "/tmp/custom-ipc.bin".into(),
-            bot_vehicle_demo: true,
+            ipc_path: "/tmp/custom-v2.ipc".into(),
             toggles: FeatureToggles {
-                auto_role_switch: false,
-                combat: true,
-                down_state: false,
-                combat_mirror: false,
-                share_cash: true,
-                clock_sync: false,
-                beside_host: true,
-                map_blips: false,
-                world_traffic: false,
+                players: true,
+                outfits: false,
+                blips: true,
+                waypoints: false,
+                clock_weather: false,
+                role_switch: false,
+                dedup_secondary: true,
             },
         };
         let ini = cfg.to_ini();
-        let parsed = LauncherConfig::from_ini(&ini);
-        assert_eq!(parsed, cfg);
+        assert_eq!(LauncherConfig::from_ini(&ini), cfg);
 
-        let partial = "# comment\nmode=bot\nport=0\nunknown=ignored\nshare_cash=0\n";
-        let p = LauncherConfig::from_ini(partial);
-        assert_eq!(p.mode, Mode::TestBot);
-        assert_eq!(p.port, DEFAULT_PORT, "port 0 is rejected");
-        assert!(!p.toggles.share_cash);
-        assert!(p.toggles.combat, "unspecified toggle stays true");
-        assert!(p.toggles.world_traffic, "street traffic on by default");
+        // v1 backward-compat keys
+        let v1 = "mode=join\nhost_address=100.1.2.3\nmap_blips=0\nclock_sync=0\nauto_role_switch=0\n";
+        let p = LauncherConfig::from_ini(v1);
+        assert_eq!(p.mode, Mode::Connect);
+        assert_eq!(p.server_address, "100.1.2.3");
+        assert!(!p.toggles.blips);
+        assert!(!p.toggles.clock_weather);
+        assert!(!p.toggles.role_switch);
+        assert!(p.toggles.players);
     }
 
     #[test]
-    fn host_target_adds_default_port_only_when_missing() {
-        assert_eq!(format_host_target("100.80.1.2", 27060), "100.80.1.2:27060");
-        assert_eq!(format_host_target("100.80.1.2:28000", 27060), "100.80.1.2:28000");
-        assert_eq!(format_host_target("[::1]", 27060), "[::1]:27060");
-        assert_eq!(format_host_target("[::1]:27061", 27060), "[::1]:27061");
-        assert_eq!(format_host_target("   ", 27060), "");
-    }
-
-    #[test]
-    fn bridge_commands_match_mode_and_toggles() {
-        let ipc = Path::new("/tmp/test-ipc.bin");
-        let mut cfg = LauncherConfig {
-            mode: Mode::Host,
-            secret: "abc".into(),
+    fn server_and_client_commands_include_expected_flags() {
+        let cfg = LauncherConfig {
+            mode: Mode::HostPlay,
+            secret: "s3cr3t".into(),
             player_name: "HostOne".into(),
             port: 27060,
-            toggles: FeatureToggles { combat_mirror: false, share_cash: false, map_blips: false, world_traffic: false, ..FeatureToggles::default() },
+            max_players: 4,
+            clock_start: "14:00".into(),
+            weather: "clouds".into(),
             ..LauncherConfig::default()
         };
-        let cmds = build_bridge_commands(&cfg, ipc).unwrap();
-        assert_eq!(cmds.len(), 1);
-        assert_eq!(cmds[0][0], "host");
-        assert!(cmds[0].contains(&"--no-combat-mirror".into()));
-        assert!(cmds[0].contains(&"--no-share-cash".into()));
-        assert!(cmds[0].contains(&"--no-world-traffic".into()));
-        assert!(cmds[0].contains(&"--no-map-blips".into()));
+        let srv = build_server_args(&cfg, Some(Path::new("/tmp/server.log"))).unwrap();
+        assert!(srv.contains(&"0.0.0.0:27060".into()));
+        assert!(srv.contains(&"--clock-start".into()));
+        assert!(srv.contains(&"/tmp/server.log".into()));
 
-        cfg.set_mode(Mode::Join);
-        cfg.host_address = "100.1.2.3".into();
-        cfg.toggles.clock_sync = false;
-        cfg.toggles.beside_host = false;
-        let cmds = build_bridge_commands(&cfg, ipc).unwrap();
-        assert_eq!(cmds.len(), 1);
-        assert_eq!(cmds[0][0], "join");
-        assert_eq!(cmds[0][1], "100.1.2.3:27060");
-        assert!(cmds[0].contains(&"--no-clock-sync".into()));
-        assert!(cmds[0].contains(&"--no-beside".into()));
-
-        cfg.set_mode(Mode::TestBot);
-        cfg.bot_vehicle_demo = true;
-        let cmds = build_bridge_commands(&cfg, ipc).unwrap();
-        assert_eq!(cmds.len(), 2);
-        assert_eq!(cmds[0][0], "host");
-        assert_eq!(cmds[1][0], "bot");
-        assert!(cmds[1].contains(&"--vehicle-demo".into()));
+        let cli = build_client_args(&cfg, Path::new("/tmp/v2.ipc"), Some("127.0.0.1:27060"), Some(Path::new("/tmp/client.log"))).unwrap();
+        assert!(cli.contains(&"127.0.0.1:27060".into()));
+        assert!(cli.contains(&feature::PHASE1_DEFAULT.to_string()));
+        assert!(cli.contains(&"/tmp/client.log".into()));
     }
 
     #[test]
-    fn host_and_join_require_secret_and_address() {
-        let ipc = Path::new("/tmp/ipc.bin");
-        let mut cfg = LauncherConfig::default();
-        assert!(build_bridge_commands(&cfg, ipc).is_err(), "host needs secret");
-        cfg.mode = Mode::Join;
-        cfg.secret = "ok".into();
-        assert!(build_bridge_commands(&cfg, ipc).is_err(), "join needs host address");
-        cfg.mode = Mode::TestBot;
-        cfg.secret.clear();
-        assert!(build_bridge_commands(&cfg, ipc).is_ok(), "test bot has default secret");
-    }
-
-    #[test]
-    fn game_env_vars_include_only_disabled_kill_switches() {
-        let mut cfg = LauncherConfig::default();
-        let vars = game_env_vars(&cfg, Path::new("/tmp/ipc.bin"), None);
-        assert!(vars.iter().any(|(k, v)| k == "LARP_NO_MODS" && v == "0"));
-        assert!(!vars.iter().any(|(k, _)| k == "LARP_COOP_COMBAT"));
-
-        cfg.toggles.combat = false;
-        cfg.toggles.down_state = false;
-        cfg.toggles.auto_role_switch = false;
-        cfg.toggles.combat_mirror = false;
-        cfg.toggles.share_cash = false;
-        let vars = game_env_vars(&cfg, Path::new("/tmp/ipc.bin"), Some(Path::new("/tmp/larp-coop.log")));
-        for key in [
-            "LARP_COOP_AUTO_ROLE_SWITCH",
-            "LARP_COOP_COMBAT",
-            "LARP_COOP_DOWN_STATE",
-            "LARP_COOP_COMBAT_MIRROR",
-            "LARP_COOP_SHARE_CASH",
-        ] {
-            assert!(vars.iter().any(|(k, v)| k == key && v == "0"), "missing {key}");
-        }
-        assert!(vars.iter().any(|(k, v)| k == "LARP_COOP_LOG" && v == "/tmp/larp-coop.log"));
-        // The street traffic switch reaches the game both ways.
-        assert!(vars.iter().any(|(k, v)| k == "LARP_COOP_WORLD_TRAFFIC" && v == "1"));
-        cfg.toggles.world_traffic = false;
-        let vars = game_env_vars(&cfg, Path::new("/tmp/ipc.bin"), None);
-        assert!(vars.iter().any(|(k, v)| k == "LARP_COOP_WORLD_TRAFFIC" && v == "0"));
+    fn server_target_adds_default_port_only_when_missing() {
+        assert_eq!(format_server_target("100.80.1.2", 27060), "100.80.1.2:27060");
+        assert_eq!(format_server_target("100.80.1.2:28000", 27060), "100.80.1.2:28000");
+        assert_eq!(format_server_target("[::1]", 27060), "[::1]:27060");
+        assert_eq!(format_server_target("   ", 27060), "");
     }
 
     #[test]

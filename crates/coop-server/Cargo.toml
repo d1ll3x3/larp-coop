@@ -1,0 +1,22 @@
+[package]
+name = "coop-server"
+description = "Dedicated authoritative co-op server (30 Hz fixed tick, equal clients, dual-channel BLAKE3 UDP)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+coop-proto.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[lints]
+workspace = true

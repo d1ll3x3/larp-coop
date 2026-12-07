@@ -3,13 +3,14 @@ resolver = "2"
 members = [
     "crates/coop-proto",
     "crates/coop-ipc",
-    "crates/coop-bridge",
+    "crates/coop-server",
+    "crates/coop-client",
     "crates/coop-launcher",
     "crates/larp-coop-dll",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "2.0.0-alpha.1"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"

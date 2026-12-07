@@ -1,5 +1,5 @@
-//! The Win32 side: `DllMain`, the worker thread, the image search, the
-//! ride on the script thread and the work done there.
+//! The Win32 side: `DllMain`, VEH crash logger initialization, worker thread,
+//! title image search, script-thread ride, and v20 IPC publishing.
 
 #[macro_use]
 pub mod log;
@@ -12,29 +12,42 @@ mod tests;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use coop_ipc::{AttachState, GameToBridge, Ipc, put_str};
+use coop_ipc::{AttachState, Ipc, LocalSnapshot, POOL_PCT_UNKNOWN, put_str};
 use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
-use crate::{env, title};
+use crate::{crash, env, title};
 
 static MODULE: AtomicUsize = AtomicUsize::new(0);
 static STARTED: OnceLock<Instant> = OnceLock::new();
 /// The shared file, once mapped.
 pub static IPC: OnceLock<Ipc> = OnceLock::new();
-/// What the DLL tells the bridge; published whole under this lock.
-static STATUS: Mutex<Option<GameToBridge>> = Mutex::new(None);
+/// Current DLL attach state (mirrored to IPC header).
+static ATTACH: AtomicU8 = AtomicU8::new(AttachState::None as u8);
+/// Monotonic game-side heartbeat counter.
+static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+/// Latest local snapshot; published whole under this lock.
+static STATUS: Mutex<Option<LocalSnapshot>> = Mutex::new(None);
 /// When the script thread last read the player (ms of [`clock_ms`]).
 pub static SAMPLED_MS: AtomicU64 = AtomicU64::new(0);
+/// Live pool fill percentages (255 = unknown).
+static PED_POOL_PCT: AtomicU8 = AtomicU8::new(POOL_PCT_UNKNOWN);
+static VEH_POOL_PCT: AtomicU8 = AtomicU8::new(POOL_PCT_UNKNOWN);
 
 /// Ms since the DLL started.
 pub fn clock_ms() -> f64 {
     STARTED.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
+/// Records latest live pool occupancy percentages to be published to IPC header.
+pub fn set_pool_pcts(ped_pct: u8, veh_pct: u8) {
+    PED_POOL_PCT.store(ped_pct, Ordering::Relaxed);
+    VEH_POOL_PCT.store(veh_pct, Ordering::Relaxed);
 }
 
 /// The entry point: keeps the handle, turns off thread notifications,
@@ -68,14 +81,14 @@ fn env_ms(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
-/// Changes the status (blocking) and publishes it with a new heartbeat.
-pub fn publish(edit: impl FnOnce(&mut GameToBridge)) {
+/// Changes the local snapshot (blocking) and publishes it + header atomics.
+pub fn publish(edit: impl FnOnce(&mut LocalSnapshot)) {
     let mut guard = STATUS.lock().unwrap_or_else(|e| e.into_inner());
     publish_locked(&mut guard, edit);
 }
 
 /// As [`publish`], but never waits (the script thread): `false` if busy.
-pub fn try_publish(edit: impl FnOnce(&mut GameToBridge)) -> bool {
+pub fn try_publish(edit: impl FnOnce(&mut LocalSnapshot)) -> bool {
     match STATUS.try_lock() {
         Ok(mut guard) => {
             publish_locked(&mut guard, edit);
@@ -85,19 +98,25 @@ pub fn try_publish(edit: impl FnOnce(&mut GameToBridge)) -> bool {
     }
 }
 
-fn publish_locked(slot: &mut Option<GameToBridge>, edit: impl FnOnce(&mut GameToBridge)) {
-    let s = slot.get_or_insert_with(|| GameToBridge { local_cash: -1, ..GameToBridge::default() });
+fn publish_locked(slot: &mut Option<LocalSnapshot>, edit: impl FnOnce(&mut LocalSnapshot)) {
+    let s = slot.get_or_insert_with(LocalSnapshot::default);
     edit(s);
-    s.game_heartbeat += 1;
-    s.game_pid = std::process::id();
+    let hb = HEARTBEAT.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if let Some(ipc) = IPC.get() {
-        ipc.write_game(s);
+        ipc.write_local(s);
+        let hdr = ipc.header_raw();
+        hdr.game_pid.store(std::process::id(), Ordering::Relaxed);
+        hdr.attach_state.store(ATTACH.load(Ordering::Acquire), Ordering::Release);
+        hdr.ped_pool_pct.store(PED_POOL_PCT.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.veh_pool_pct.store(VEH_POOL_PCT.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.veh_guard_armed.store(u8::from(crash::is_armed()), Ordering::Release);
+        hdr.game_heartbeat.store(hb, Ordering::Release);
     }
 }
 
 pub fn set_state(state: AttachState, error: &str) {
+    ATTACH.store(state as u8, Ordering::Release);
     publish(|s| {
-        s.attach_state = state as u32;
         put_str(&mut s.last_error, error);
     });
 }
@@ -129,13 +148,11 @@ fn idle(ms: u64) {
     let end = Instant::now() + Duration::from_millis(ms);
     loop {
         try_open_ipc();
-        // Samples stopped: a paused game (its pause menu open) keeps its player in the
-        // session, frozen and marked paused; a game that never sampled, or a DLL that no
-        // longer rides the script thread, has no valid player ([`crate::pause`]).
         let sampled = SAMPLED_MS.load(Ordering::Relaxed) as f64;
         let riding = !ride::stopped();
+        let attach = AttachState::from_u8(ATTACH.load(Ordering::Acquire));
         let now = clock_ms();
-        publish(|s| crate::pause::idle_publish(s, now, sampled, riding));
+        publish(|s| crate::pause::idle_publish(s, attach, now, sampled, riding));
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return;
@@ -152,11 +169,23 @@ fn worker_main() {
         .or_else(|| dll_dir().map(|d| d.join("larp-coop.log")))
         .unwrap_or_else(|| PathBuf::from("larp-coop.log"));
     log::init(&log_path);
+
+    let dll_base = MODULE.load(Ordering::Relaxed);
+    let dll_size = mem::image_bytes(dll_base, 0x1000, 0, 0x1000)
+        .and_then(|hdr| title::PeInfo::parse(&hdr))
+        .map_or(0, |info| info.size_of_image as usize);
+    let crash_log_path = log_path.with_file_name("larp-coop-crash.log");
+    let veh_armed = crash::init_veh(&crash_log_path, dll_base, dll_size);
+    crash::push(clock_ms() as u32, crash::phase::INIT, u64::from(veh_armed), dll_base as u64);
+
     log!(
-        "larp_coop.dll {} loaded in pid {} (module {:#x}); target: title binary 1.0.2.1 (BLAKE3 {}, stamp {:#x}, size {:#x})",
+        "larp_coop.dll {} (v2 Phase 1) loaded in pid {} (module {:#x}, size {:#x}); VEH crash guard: {} ({}); target: title binary 1.0.2.1 (BLAKE3 {}, stamp {:#x}, size {:#x})",
         env!("CARGO_PKG_VERSION"),
         std::process::id(),
-        MODULE.load(Ordering::Relaxed),
+        dll_base,
+        dll_size,
+        if veh_armed { "ARMED" } else { "unavailable" },
+        crash_log_path.display(),
         &title::BLAKE3[..16],
         title::TIME_DATE_STAMP,
         title::SIZE_OF_IMAGE
@@ -165,57 +194,28 @@ fn worker_main() {
         log!("{}=1: doing nothing", env::DISABLE);
         return;
     }
+
     let forced = crate::spawn_override(std::env::var(env::SPAWN).ok().as_deref());
     game::set_spawn_override(forced);
-    log!("stand-ins: {}", match forced {
-        Some(true) => "always (LARP_COOP_SPAWN=1)",
-        Some(false) => "never, telemetry only (LARP_COOP_SPAWN=0)",
-        None => "when the bridge asks (--spawn)",
-    });
+    log!(
+        "stand-ins: {}",
+        match forced {
+            Some(true) => "always (LARP_COOP_SPAWN=1)",
+            Some(false) => "never, telemetry only (LARP_COOP_SPAWN=0)",
+            None => "controlled by coop-client feature flags (Phase 1 default: ON)",
+        }
+    );
     let dedup_off = std::env::var(env::DEDUP_SECONDARY).is_ok_and(|v| v.trim() == "0");
     game::set_dedup_off(dedup_off);
-    log!("other protagonist's NPC: {}", if dedup_off { "never parked (LARP_COOP_DEDUP_SECONDARY=0)" } else { "parked while a remote player plays them, when the bridge asks" });
     let exact_remote = std::env::var(env::EXACT_REMOTE_MODEL).is_ok_and(|v| v.trim() == "1");
     game::set_exact_remote_model(exact_remote);
-    if exact_remote {
-        log!("remote stand-in model: exact remote model forced ({}=1)", env::EXACT_REMOTE_MODEL);
-    }
-    let combat_off = std::env::var(env::COMBAT).is_ok_and(|v| v.trim() == "0");
-    game::set_combat_off(combat_off);
-    if combat_off {
-        log!("weapons, aiming and gunfire of remote players not mirrored ({}=0)", env::COMBAT);
-    }
-    let down_off = std::env::var(env::DOWN_STATE).is_ok_and(|v| v.trim() == "0");
-    game::set_down_off(down_off);
-    if down_off {
-        log!("going down and reviving off ({}=0)", env::DOWN_STATE);
-    }
-    let combat_mirror_off = std::env::var(env::COMBAT_MIRROR).is_ok_and(|v| v.trim() == "0");
-    game::set_combat_mirror_off(combat_mirror_off);
-    if combat_mirror_off {
-        log!("combat and mission people not mirrored ({}=0)", env::COMBAT_MIRROR);
-    }
-    let share_cash_off = std::env::var(env::SHARE_CASH).is_ok_and(|v| v.trim() == "0");
-    game::set_share_cash_off(share_cash_off);
-    let world_traffic_off = !crate::world_traffic_allowed(std::env::var(env::WORLD_TRAFFIC).ok().as_deref());
-    game::set_world_traffic_off(world_traffic_off);
-    if world_traffic_off {
-        log!("street traffic and passers-by off ({}=0)", env::WORLD_TRAFFIC);
-    }
-    let climb_sync_off = std::env::var(env::CLIMB_SYNC).is_ok_and(|v| v.trim() == "0");
-    game::set_climb_sync_off(climb_sync_off);
-    if climb_sync_off {
-        log!("stand-in climb orders off ({}=0)", env::CLIMB_SYNC);
-    }
-    if share_cash_off {
-        log!("mission cash sharing off ({}=0)", env::SHARE_CASH);
-    }
     let auto_switch_off = std::env::var(env::AUTO_ROLE_SWITCH).is_ok_and(|v| v.trim() == "0");
     game::set_auto_role_switch_off(auto_switch_off);
     log!(
         "auto local role switch: {}",
-        if auto_switch_off { "disabled (LARP_COOP_AUTO_ROLE_SWITCH=0)" } else { "enabled (switches local ped to match assigned role)" }
+        if auto_switch_off { "disabled (LARP_COOP_AUTO_ROLE_SWITCH=0)" } else { "enabled (matches server assigned_role)" }
     );
+
     let tune_path = std::env::var_os(env::TUNE)
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -224,15 +224,17 @@ fn worker_main() {
         log!("tuning file: {} (read again when it changes)", p.display());
     }
     *game::TUNE_PATH.lock().unwrap_or_else(|e| e.into_inner()) = tune_path;
+
     try_open_ipc();
     set_state(AttachState::Searching, "");
 
-    // 1. The title's image: polled, never assumed.
+    // 1. Locate the title image (polled, never assumed).
     let mut polls = 0u64;
     let mut wrong_reported = false;
     let (base, size, info) = loop {
         match mem::find_title() {
             mem::Search::Title { base, size, how, info } => {
+                crash::set_title_image(base, size);
                 log!("title found at {base:#x} ({size:#x} bytes) by {how} after {} ms", clock_ms() as u64);
                 break (base, size, info);
             }
@@ -251,6 +253,7 @@ fn worker_main() {
         }
         idle(if wrong_reported { 5000 } else { 250 });
     };
+
     // SAFETY: the image of `size` bytes at `base` is mapped (just found).
     let ridden = unsafe { mem::ridden_already(base, size) };
     if !ridden.is_empty() {
@@ -299,7 +302,7 @@ fn worker_main() {
     match unsafe { ride::attach(base, size, info.as_ref()) } {
         Ok(found) => {
             log!(
-                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}, cash {}",
+                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}",
                 found.commands,
                 found.of,
                 found.people,
@@ -308,10 +311,9 @@ fn worker_main() {
                 if found.visibility { "ok" } else { "no" },
                 if found.waypoint { "ok" } else { "no" },
                 if found.role_switch { "ok" } else { "no" },
-                if found.cash { "ok" } else { "no" }
             );
+            ATTACH.store(AttachState::Attached as u8, Ordering::Release);
             publish(|s| {
-                s.attach_state = AttachState::Attached as u32;
                 s.natives_found = found.commands as u16;
                 s.natives_total = found.of as u16;
                 s.engine_ok = u8::from(found.people);
@@ -324,7 +326,7 @@ fn worker_main() {
         }
     }
 
-    // 4. Heartbeat for the bridge, and a word now and then.
+    // 4. Heartbeat for coop-client, and periodic summary in the log.
     let mut last_ticks = 0;
     let mut last_said = Instant::now();
     loop {

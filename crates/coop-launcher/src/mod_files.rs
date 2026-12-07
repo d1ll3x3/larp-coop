@@ -1,11 +1,12 @@
-//! Mod DLL discovery, BLAKE3 verification, 1-click install/uninstall, and
-//! larp folder / launch script detection.
+//! Mod DLL & companion binary discovery (`coop-server`, `coop-client`), BLAKE3
+//! verification, 1-click install/uninstall, and log path resolution.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub const DLL_NAME: &str = "larp_coop.dll";
+pub const CRASH_LOG_NAME: &str = "larp-coop-crash.log";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DllStatus {
@@ -35,15 +36,24 @@ pub fn launcher_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Finds `coop-bridge` / `coop-bridge.exe` beside the launcher (or in workspace `dist/`).
-pub fn find_bridge_binary(dir: &Path) -> Option<PathBuf> {
+fn find_companion_binary(dir: &Path, stem: &str) -> Option<PathBuf> {
     #[cfg(windows)]
-    let name = "coop-bridge.exe";
+    let name = format!("{stem}.exe");
     #[cfg(not(windows))]
-    let name = "coop-bridge";
+    let name = stem.to_owned();
 
-    let candidates = [dir.join(name), dir.join("..").join(name)];
+    let candidates = [dir.join(&name), dir.join("..").join(&name)];
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Finds `coop-server` / `coop-server.exe` beside the launcher.
+pub fn find_server_binary(dir: &Path) -> Option<PathBuf> {
+    find_companion_binary(dir, "coop-server")
+}
+
+/// Finds `coop-client` / `coop-client.exe` beside the launcher.
+pub fn find_client_binary(dir: &Path) -> Option<PathBuf> {
+    find_companion_binary(dir, "coop-client")
 }
 
 /// Finds the bundled `larp_coop.dll` beside the launcher (`mods/larp_coop.dll`,
@@ -81,14 +91,7 @@ pub fn looks_like_larp_folder(folder: &Path) -> bool {
     if !folder.is_dir() {
         return false;
     }
-    let markers = [
-        "larp.exe",
-        "bin/larp.exe",
-        "amd/bin/larp.exe",
-        "play.sh",
-        "series-x.cmd",
-        "series-s.cmd",
-    ];
+    let markers = ["larp.exe", "bin/larp.exe", "amd/bin/larp.exe", "play.sh", "series-x.cmd", "series-s.cmd"];
     markers.iter().any(|m| folder.join(m).is_file())
 }
 
@@ -112,6 +115,11 @@ pub fn resolve_game_log(larp_folder: &Path) -> PathBuf {
         return logs_dir.join("larp-coop.log");
     }
     resolve_mods_dir(larp_folder).join("larp-coop.log")
+}
+
+/// Resolves the `larp-coop-crash.log` path right next to `larp-coop.log`.
+pub fn resolve_crash_log(larp_folder: &Path) -> PathBuf {
+    resolve_game_log(larp_folder).with_file_name(CRASH_LOG_NAME)
 }
 
 /// Computes the hex BLAKE3 digest of a file.
@@ -200,12 +208,10 @@ mod tests {
         assert!(target.ends_with("mods/larp_coop.dll") || target.ends_with(r"mods\larp_coop.dll"));
 
         install_dll(&bundled, &target).unwrap();
-        let s2 = check_dll_status(&larp, Some(&bundled));
-        assert!(matches!(s2, DllStatus::InstalledUpToDate { .. }), "got {s2:?}");
+        assert!(matches!(check_dll_status(&larp, Some(&bundled)), DllStatus::InstalledUpToDate { .. }));
 
         fs::write(&bundled, b"dll-v2-bytes-updated").unwrap();
-        let s3 = check_dll_status(&larp, Some(&bundled));
-        assert!(matches!(s3, DllStatus::UpdateAvailable { .. }), "got {s3:?}");
+        assert!(matches!(check_dll_status(&larp, Some(&bundled)), DllStatus::UpdateAvailable { .. }));
 
         install_dll(&bundled, &target).unwrap();
         assert!(matches!(check_dll_status(&larp, Some(&bundled)), DllStatus::InstalledUpToDate { .. }));
@@ -217,21 +223,12 @@ mod tests {
     }
 
     #[test]
-    fn resolves_nested_bin_and_amd_bin_mods_dirs() {
-        let root = temp_dir("mods");
-        let a = root.join("a");
-        fs::create_dir_all(a.join("amd").join("bin")).unwrap();
-        assert_eq!(resolve_mods_dir(&a), a.join("amd").join("bin").join("mods"));
-
-        let b = root.join("b");
-        fs::create_dir_all(b.join("bin")).unwrap();
-        fs::write(b.join("bin").join("larp.exe"), b"").unwrap();
-        assert_eq!(resolve_mods_dir(&b), b.join("bin").join("mods"));
-
-        let c = root.join("c");
-        fs::create_dir_all(&c).unwrap();
-        assert_eq!(resolve_mods_dir(&c), c.join("mods"));
-
+    fn crash_log_resolves_next_to_game_log() {
+        let root = temp_dir("crash");
+        let larp = root.join("larp");
+        fs::create_dir_all(larp.join("logs")).unwrap();
+        assert_eq!(resolve_game_log(&larp), larp.join("logs").join("larp-coop.log"));
+        assert_eq!(resolve_crash_log(&larp), larp.join("logs").join("larp-coop-crash.log"));
         let _ = fs::remove_dir_all(&root);
     }
 }

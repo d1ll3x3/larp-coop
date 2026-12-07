@@ -67,17 +67,17 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut f = TuneFile::new(path.clone());
         assert_eq!(f.poll(0.0), None, "no file: defaults, nothing new");
-        std::fs::write(&path, "warp_m=22\ncar_pull=3\n").unwrap();
+        std::fs::write(&path, "warp_m=22\nretell_m=1.2\n").unwrap();
         assert_eq!(f.poll(500.0), None, "not looked at again within a second");
         let t = f.poll(1000.0).expect("changed");
-        assert_eq!((t.warp_m, t.car_pull), (22.0, 3.0));
+        assert_eq!((t.warp_m, t.retell_m), (22.0, 1.2));
         assert_eq!(f.poll(2000.0), None, "unchanged");
         // Changed again (a later modification time).
         std::fs::write(&path, "warp_m=30\n").unwrap();
         let later = SystemTime::now() + Duration::from_secs(5);
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
         let t = f.poll(3000.0).expect("changed again");
-        assert_eq!((t.warp_m, t.car_pull), (30.0, Tune::DEFAULT.car_pull));
+        assert_eq!((t.warp_m, t.retell_m), (30.0, Tune::DEFAULT.retell_m));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(f.poll(4000.0), Some(Tune::DEFAULT), "removed: defaults again");
         assert_eq!(f.current(), Tune::DEFAULT);

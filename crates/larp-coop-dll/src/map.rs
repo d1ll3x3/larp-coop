@@ -17,7 +17,7 @@
 //! Adapted from earlier GPL-3.0-or-later co-op implementations
 //! (`name_hash`, `BLIP_STYLES`, `OnMap`, `show_on_map`; shared waypoints).
 
-use coop_ipc::PlayerSnapshot;
+use coop_ipc::RemotePlayerSlot;
 
 use crate::walk::Vec3;
 
@@ -138,9 +138,9 @@ pub fn plan_waypoint_blips(have: &[(u8, Vec3)], want: &[(u8, Vec3)]) -> Vec<Wayp
 // Two styles the title's own code names, as the reference recorded them.
 const _: () = assert!(name_hash("BLIP_STYLE_DEBUG_PINK") == 0x9a7f_b0bf && name_hash("BLIP_STYLE_NORTH") == 0xa41c_8e01);
 
-/// Where a remote player's blip goes: their vehicle's place when in one.
-pub fn blip_at(state: &PlayerSnapshot) -> Vec3 {
-    if state.flags & crate::vehicle::IN_VEHICLE != 0 { state.vehicle.position } else { state.position }
+/// Where a remote player's blip goes.
+pub fn blip_at(slot: &RemotePlayerSlot) -> Vec3 {
+    slot.pos
 }
 
 /// The choice of the script that keeps the blips.
@@ -279,11 +279,8 @@ mod tests {
     }
 
     #[test]
-    fn a_blip_follows_the_vehicle_when_in_one() {
-        let mut s = PlayerSnapshot { position: [1.0, 2.0, 3.0], ..PlayerSnapshot::default() };
+    fn a_blip_follows_the_remote_player_position() {
+        let s = RemotePlayerSlot { pos: [1.0, 2.0, 3.0], ..RemotePlayerSlot::default() };
         assert_eq!(blip_at(&s), [1.0, 2.0, 3.0]);
-        s.flags = crate::vehicle::IN_VEHICLE;
-        s.vehicle.position = [9.0, 9.0, 9.0];
-        assert_eq!(blip_at(&s), [9.0, 9.0, 9.0]);
     }
 }

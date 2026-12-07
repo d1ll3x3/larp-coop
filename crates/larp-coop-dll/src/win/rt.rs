@@ -6,20 +6,18 @@ use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use coop_ipc::{AppearanceSnapshot, MAX_OUTFIT_ITEMS, OutfitItemSnapshot};
+use coop_ipc::{MAX_OUTFIT_ITEMS, OutfitItemSnapshot, OutfitSnapshot};
 
 use super::mem::{read, readable};
+use crate::crash;
 use crate::layout::{
-    self, CASH_CURRENCY, CASH_GRANT_MODE, CASH_GRANT_VTABLE, CASH_ITEM, CashGrantEntry, CashGrantRequest, ENTITY_ID, ENTITY_KIND,
-    ENTITY_MODEL, ENTITY_NUMBER, INVALID_TX_SENTINEL, INVENTORY_QUEUE, KIND_PED, KIND_VEHICLE, METAPED_ITEMS_CHUNKS, METAPED_ITEMS_COUNT,
-    METAPED_LAYER_TYPES, METAPED_LAYERS, MODEL_KEY, MODEL_NUMBER, Matrix, NO_MODEL, OutfitHandle, PED_POOL, PedRecord, Pool, SCRIPT_LOCK,
-    SITES, Site, VEHICLE_POOL, VehicleAsk, WeaponAcqCallbacks, WeaponAcqRequest, Zeroes,
+    self, ENTITY_ID, ENTITY_MODEL, ENTITY_NUMBER, METAPED_ITEMS_CHUNKS, METAPED_ITEMS_COUNT, METAPED_LAYER_TYPES, METAPED_LAYERS,
+    MODEL_KEY, MODEL_NUMBER, Matrix, NO_MODEL, OutfitHandle, PED_POOL, PedRecord, Pool, SCRIPT_LOCK, SITES, Site, VEHICLE_POOL, Zeroes,
 };
 use crate::native::{self, Args, CELLS, Context, Entity, Handler, NATIVES, Native};
 use crate::outfit;
 use crate::protagonist::{self, OutfitProbe, classify_outfit};
 use crate::shield::ModelBudget;
-use crate::vehicle::{self, VehicleKind};
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -171,8 +169,13 @@ pub unsafe fn call_at(handler: usize, cells: &[u64]) -> [u64; 4] {
 /// On the title's script thread; `args` are the cells the handler reads.
 pub unsafe fn call(n: Native, args: Args) -> Option<[u64; 4]> {
     let h = HANDLERS[n as usize].load(Ordering::Relaxed);
+    if h == 0 {
+        return None;
+    }
+    let cells = args.cells();
+    crash::push(super::clock_ms() as u32, crash::phase::NATIVE_CALL, NATIVES[n as usize].1, cells.first().copied().unwrap_or(0));
     // SAFETY: a verified handler; the rest as this function's.
-    (h != 0).then(|| unsafe { call_at(h, args.cells()) })
+    Some(unsafe { call_at(h, cells) })
 }
 
 /// `GET_SECONDARY_PLAYER_PED()`.
@@ -181,8 +184,12 @@ pub unsafe fn call(n: Native, args: Args) -> Option<[u64; 4]> {
 /// On the title's script thread.
 pub unsafe fn secondary_ped() -> Option<Entity> {
     let h = SECONDARY.load(Ordering::Relaxed);
+    if h == 0 {
+        return None;
+    }
+    crash::push(super::clock_ms() as u32, crash::phase::NATIVE_CALL, native::SECONDARY_PLAYER_PED, 0);
     // SAFETY: a verified handler with no arguments.
-    (h != 0).then(|| unsafe { call_at(h, &[]) }).and_then(native::entity_of)
+    native::entity_of(unsafe { call_at(h, &[]) })
 }
 
 /// `SET_ENTITY_VISIBLE(entity, visible)`.
@@ -195,6 +202,7 @@ pub unsafe fn set_visible(id: Entity, visible: bool) -> bool {
         return false;
     }
     let args = Args::new().entity(id).flag(visible);
+    crash::push(super::clock_ms() as u32, crash::phase::NATIVE_CALL, native::SET_ENTITY_VISIBLE, id[0]);
     // SAFETY: a verified handler taking `(Entity, bool)`.
     unsafe { call_at(h, args.cells()) };
     true
@@ -208,6 +216,7 @@ pub unsafe fn is_visible(id: Entity) -> Option<bool> {
     let h = IS_VISIBLE.load(Ordering::Relaxed);
     (h != 0).then(|| {
         let args = Args::new().entity(id);
+        crash::push(super::clock_ms() as u32, crash::phase::NATIVE_CALL, native::IS_ENTITY_VISIBLE, id[0]);
         // SAFETY: a verified handler taking `(Entity)` and returning `bool`.
         let r = unsafe { call_at(h, args.cells()) };
         r[0] as u8 != 0
@@ -224,11 +233,13 @@ pub unsafe fn waypoint() -> Option<[f32; 3]> {
     if active_h == 0 || coords_h == 0 {
         return None;
     }
+    crash::push(super::clock_ms() as u32, crash::phase::NATIVE_CALL, native::IS_WAYPOINT_ACTIVE, 0);
     // SAFETY: verified zero-argument handlers on the script thread.
     let active = unsafe { call_at(active_h, &[]) };
     if active[0] as u8 == 0 {
         return None;
     }
+    crash::push(super::clock_ms() as u32, crash::phase::NATIVE_CALL, native::GET_WAYPOINT_COORDS, 0);
     let v = native::vector_of(unsafe { call_at(coords_h, &[]) });
     (v.iter().all(|c| c.is_finite()) && !(v[0] == 0.0 && v[1] == 0.0)).then_some(v)
 }
@@ -249,6 +260,7 @@ pub unsafe fn change_player_ped(new_ped: Entity) -> bool {
         return false;
     }
     let args = Args::new().int(0).entity(new_ped).flag(false).flag(false).flag(false);
+    crash::push(super::clock_ms() as u32, crash::phase::NATIVE_CALL, native::CHANGE_PLAYER_PED, new_ped[0]);
     // SAFETY: verified 5-arg (6-cell) handler in build 1.0.2.1.
     let r = unsafe { call_at(h, args.cells()) };
     r[0] as u8 != 0
@@ -421,6 +433,7 @@ pub struct MetaPedItems {
     /// Distinct `(item, palette)` pairs, in the title's order (ascending item hash).
     pub items: Vec<(u32, u32)>,
     /// Entries the title lists at `+0x160` (before de-duplication).
+    #[allow(dead_code)]
     pub listed: usize,
     /// Layers at `+0x154` (the title refuses new items past 23).
     pub layers: u32,
@@ -477,16 +490,16 @@ pub unsafe fn metaped_items(ped: usize) -> Option<MetaPedItems> {
 
 /// The appearance snapshot of `items` for `model`: the first
 /// [`MAX_OUTFIT_ITEMS`] distinct items (all of them seen live so far).
-pub fn appearance_of(model: u64, items: &[(u32, u32)]) -> AppearanceSnapshot {
+pub fn appearance_of(model: u64, items: &[(u32, u32)]) -> OutfitSnapshot {
     let kept = &items[..items.len().min(MAX_OUTFIT_ITEMS)];
     if model == 0 || kept.is_empty() {
-        return AppearanceSnapshot::default();
+        return OutfitSnapshot::default();
     }
-    let mut out = AppearanceSnapshot {
+    let mut out = OutfitSnapshot {
         model,
         hash: protagonist::appearance_hash(model, kept),
         count: kept.len() as u8,
-        ..AppearanceSnapshot::default()
+        ..OutfitSnapshot::default()
     };
     for (dst, &(item, palette)) in out.items.iter_mut().zip(kept) {
         *dst = OutfitItemSnapshot { item, palette };
@@ -509,6 +522,7 @@ pub unsafe fn apply_appearance_items(ped: usize, model: u64, items: &[(u32, u32)
     let Some(entity) = read::<u32>(ped + ENTITY_NUMBER) else {
         return (0, items.len(), false);
     };
+    crash::push(super::clock_ms() as u32, crash::phase::ENGINE_CALL, SITES[Site::ApplyOutfit as usize].1 as u64, items.len() as u64);
     // SAFETY: verified engine sites called under the script lock in the exact
     // sequence of build 1.0.2.1's own layered item path.
     unsafe {
@@ -686,6 +700,7 @@ impl Drop for ModelHold {
 /// # Safety
 /// On the script thread; [`can_people`]; the model is loaded.
 pub unsafe fn make_person(number: u32, pos: [f32; 3], heading: f32, outfit: u32, fallback_outfit: u32) -> Option<(usize, DressOutcome)> {
+    crash::push(super::clock_ms() as u32, crash::phase::ENGINE_CALL, SITES[Site::CreatePed as usize].1 as u64, u64::from(number));
     let matrix = Matrix(layout::upright(pos, heading));
     let mut record = PedRecord([0; 0x180]);
     // SAFETY: the title's own functions, each begun as known, called as the
@@ -776,73 +791,12 @@ pub unsafe fn destroy(entity: usize) {
     if !site(Site::Destroy) || !readable(entity, 0x100) {
         return;
     }
+    crash::push(super::clock_ms() as u32, crash::phase::ENGINE_CALL, SITES[Site::Destroy as usize].1 as u64, entity as u64);
     // SAFETY: the title's own function, under the script lock.
     unsafe { locked(|| at::<unsafe extern "system" fn(usize, u8)>(Site::Destroy)(entity, 0)) };
 }
 
-// ---- weapons ----
-
-/// Whether stand-ins can be given a weapon through the title's own
-/// inventory transaction in this build.
-pub fn can_weapon_transactions() -> bool {
-    layout::WEAPONS.iter().all(|s| site(*s)) && INVALID_TX_SENTINEL + 4 <= SIZE.load(Ordering::Relaxed)
-}
-
-/// How asking the title for a weapon went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WeaponTx {
-    /// The title took the transaction (the weapon arrives within a few ticks).
-    Submitted,
-    /// The person has no inventory component (fall back to the collection).
-    NoInventory,
-    /// The title refused it.
-    Refused,
-    /// The sites are missing or the person is unreadable.
-    Unavailable,
-}
-
-/// Asks the title to add `weapon` to the inventory of the person `id`, as
-/// its own weapon-pickup path does (no script command gives one weapon in
-/// build 1.0.2.1). Whether it arrived is told by `HAS_PED_GOT_WEAPON` later.
-///
-/// # Safety
-/// On the script thread; `id` is an existing person.
-pub unsafe fn submit_weapon(id: Entity, weapon: u32) -> WeaponTx {
-    if !can_weapon_transactions() || weapon == 0 {
-        return WeaponTx::Unavailable;
-    }
-    let Some(invalid) = read::<u32>(BASE.load(Ordering::Relaxed) + INVALID_TX_SENTINEL) else {
-        return WeaponTx::Unavailable;
-    };
-    // SAFETY: the title's own lookups and transaction, each begun as known,
-    // called as its weapon-pickup path calls them; the request and the empty
-    // callback storage outlive the call (the title copies what it keeps).
-    unsafe {
-        let Some(ped) = ped_of(id) else { return WeaponTx::Unavailable };
-        let Some(number) = read::<u32>(ped + ENTITY_NUMBER) else { return WeaponTx::Unavailable };
-        let inventory = at::<unsafe extern "system" fn(u32) -> usize>(Site::GetPedInventoryComp)(number);
-        if inventory < 0x1_0000 {
-            return WeaponTx::NoInventory;
-        }
-        let mut request = WeaponAcqRequest::new(weapon);
-        let mut callbacks = WeaponAcqCallbacks::default();
-        let mut tx = invalid;
-        at::<unsafe extern "system" fn(usize, *mut u32, *mut WeaponAcqRequest, *mut WeaponAcqCallbacks)>(Site::SubmitWeaponAcq)(
-            inventory + INVENTORY_QUEUE,
-            &mut tx,
-            &mut request,
-            &mut callbacks,
-        );
-        if tx != invalid { WeaponTx::Submitted } else { WeaponTx::Refused }
-    }
-}
-
-// ---- vehicles and scripts ----
-
-/// Whether vehicles can be asked for in this build.
-pub fn can_vehicles() -> bool {
-    layout::VEHICLES.iter().all(|s| site(*s)) && CAN_ID.load(Ordering::Relaxed) && VEHICLE_POOL + 8 <= SIZE.load(Ordering::Relaxed)
-}
+// ---- scripts & live pool telemetry ----
 
 /// The number of the script whose command is ridden on now.
 ///
@@ -859,77 +813,10 @@ pub unsafe fn script_now() -> Option<u32> {
 }
 
 /// The model key of an entity's model record.
+#[allow(dead_code)]
 pub fn model_key(entity: usize) -> Option<u64> {
     let model: usize = read(entity + ENTITY_MODEL)?;
     read::<u64>(model + MODEL_KEY).filter(|k| *k != 0)
-}
-
-/// The vehicle type field of the model of the vehicle record `entity`
-/// (build 1.0.2.1), when that model is a vehicle's.
-pub fn vehicle_type_of_record(entity: usize) -> Option<u32> {
-    let model: usize = read(entity + ENTITY_MODEL)?;
-    let kind: u8 = read(model + layout::MODEL_KIND_OFFSET)?;
-    if kind & layout::MODEL_KIND_MASK != layout::MODEL_KIND_VEHICLE {
-        return None;
-    }
-    read::<u32>(model + layout::VEHICLE_TYPE_OFFSET)
-}
-
-/// How vehicles of `model` move: the title's own `IS_THIS_MODEL_A_*`
-/// commands first; if none says yes, the vehicle type of a vehicle of that
-/// model in the world ([`vehicle_type_of_record`]); `None` if neither knows.
-///
-/// # Safety
-/// On the script thread.
-pub unsafe fn vehicle_kind_of_model(model: u64) -> Option<VehicleKind> {
-    if model == 0 {
-        return None;
-    }
-    let questions = [
-        (Native::IsThisModelABoat, VehicleKind::Boat),
-        (Native::IsThisModelAHeli, VehicleKind::Air),
-        (Native::IsThisModelAPlane, VehicleKind::Air),
-        (Native::IsThisModelABike, VehicleKind::Bike),
-        (Native::IsThisModelABicycle, VehicleKind::Bike),
-        (Native::IsThisModelAQuadbike, VehicleKind::Ground),
-        (Native::IsThisModelACar, VehicleKind::Ground),
-    ];
-    for (n, kind) in questions {
-        // SAFETY: as this function's; each takes the 64-bit model key alone.
-        if unsafe { call(n, Args::new().cell(model)) }.is_some_and(|r| r[0] as u8 != 0) {
-            return Some(kind);
-        }
-    }
-    let mut found = None;
-    // SAFETY: as this function's.
-    unsafe {
-        each_vehicle(|record| {
-            if found.is_none() && model_key(record) == Some(model) {
-                found = vehicle_type_of_record(record);
-            }
-        });
-    }
-    found.and_then(vehicle::kind_of_vehicle_type)
-}
-
-/// Asks the title for a vehicle of `model` at `pos` facing `heading`
-/// (radians); whether it took the request (status 5).
-///
-/// # Safety
-/// On the script thread; [`can_vehicles`]; the model is loaded.
-pub unsafe fn ask_vehicle(model: u64, pos: [f32; 3], heading: f32) -> bool {
-    let mut ask: VehicleAsk = layout::vehicle_ask(model, pos, heading);
-    ask.parts = ask.parts_inline.as_ptr();
-    let callbacks = [0u8; 0x60];
-    let mut status = 0i32;
-    // SAFETY: the title's own request, begun as known, called as its own
-    // callers do, under the script lock; the callbacks are empty.
-    unsafe {
-        locked(|| {
-            at::<unsafe extern "system" fn(*const VehicleAsk, *const [u8; 0x60], *mut i32) -> u32>(Site::VehicleRequest)(&ask, &callbacks, &mut status)
-        });
-    }
-    status == 5
 }
 
 /// Live `(used, capacity)` of the title's vehicle pool (`VEHICLE_POOL`).
@@ -958,142 +845,4 @@ pub unsafe fn ped_pool_fill() -> Option<(u32, u32)> {
     let ptr = read::<usize>(base + PED_POOL)?;
     let pool = read::<Pool>(ptr)?;
     pool.sane_for_peds().then_some((pool.used, pool.capacity))
-}
-
-/// Every vehicle of the world: (its place in the pool, its record).
-///
-/// # Safety
-/// On the script thread.
-pub unsafe fn each_vehicle_at(mut each: impl FnMut(u16, usize)) {
-    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
-    if VEHICLE_POOL + 8 > size {
-        return;
-    }
-    let Some(pool) = read::<usize>(base + VEHICLE_POOL) else { return };
-    let Some(pool) = read::<Pool>(pool) else { return };
-    if !pool.sane_for_vehicles() || !readable(pool.slots, 4 * pool.capacity as usize) {
-        return;
-    }
-    for i in 0..pool.capacity as usize {
-        let Some(state) = read::<u32>(pool.slots + 4 * i) else { continue };
-        if !pool.in_use(state) {
-            continue;
-        }
-        let record = pool.storage + i * pool.stride as usize;
-        if read::<u8>(record + ENTITY_KIND) == Some(KIND_VEHICLE) {
-            each(i as u16, record);
-        }
-    }
-}
-
-/// Every person of the world: (its place in the pool, the slot's generation,
-/// its record). The pool header is checked first ([`Pool::sane_for_peds`]),
-/// with the record size the title itself reads from it, and the slot states
-/// are checked readable once, as a whole, before the walk (the records too,
-/// when they are one committed block; otherwise each one).
-///
-/// # Safety
-/// On the script thread.
-pub unsafe fn each_ped_at(mut each: impl FnMut(u16, u16, usize)) {
-    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
-    if PED_POOL + 8 > size {
-        return;
-    }
-    let Some(pool) = read::<usize>(base + PED_POOL) else { return };
-    let Some(pool) = read::<Pool>(pool) else { return };
-    let capacity = pool.capacity as usize;
-    let span = capacity.saturating_mul(pool.stride as usize);
-    if !pool.sane_for_peds() || !readable(pool.slots, 4 * capacity) {
-        return;
-    }
-    // Records committed as one block are read directly; otherwise each is checked.
-    let whole = readable(pool.storage, span);
-    for i in 0..capacity {
-        // SAFETY: inside the slot states checked readable above.
-        let state = unsafe { std::ptr::read_unaligned((pool.slots + 4 * i) as *const u32) };
-        if !pool.in_use(state) {
-            continue;
-        }
-        let record = pool.storage + i * pool.stride as usize;
-        let kind = if whole {
-            // SAFETY: inside the records checked readable above.
-            Some(unsafe { std::ptr::read_unaligned((record + ENTITY_KIND) as *const u8) })
-        } else {
-            read::<u8>(record + ENTITY_KIND)
-        };
-        if kind == Some(KIND_PED) {
-            each(i as u16, Pool::generation(state), record);
-        }
-    }
-}
-
-// ---- cash ----
-
-/// Whether the local player's cash can be read and granted through the
-/// title's own transaction in this build.
-pub fn can_cash() -> bool {
-    let size = SIZE.load(Ordering::Relaxed);
-    layout::CASH.iter().all(|s| site(*s)) && INVALID_TX_SENTINEL + 4 <= size && CASH_GRANT_VTABLE + 8 <= size
-}
-
-/// The local player's inventory (the title's own lookup; `None`: none now).
-///
-/// # Safety
-/// On the script thread.
-pub unsafe fn local_inventory() -> Option<usize> {
-    if !can_cash() {
-        return None;
-    }
-    // SAFETY: the title's own lookup, begun as known.
-    let inventory = unsafe { at::<unsafe extern "system" fn() -> usize>(Site::GetLocalPlayerInventory)() };
-    (inventory >= 0x1_0000 && readable(inventory, 8)).then_some(inventory)
-}
-
-/// The local player's cash as the title counts it (`None`: unknown now).
-/// Read only: the title's own balance function.
-///
-/// # Safety
-/// On the script thread.
-pub unsafe fn read_cash_balance() -> Option<i64> {
-    // SAFETY: the title's own lookup and balance, begun as known.
-    unsafe {
-        let inventory = local_inventory()?;
-        let balance = at::<unsafe extern "system" fn(usize, u32, u32) -> i64>(Site::CashBalance)(inventory, CASH_CURRENCY, CASH_ITEM);
-        (balance >= 0).then_some(balance)
-    }
-}
-
-/// Asks the title to grant the local player `amount` of cash through its
-/// own reward transaction (never a write to the inventory's memory):
-/// whether it took the transaction. Whether the cash arrived is told by
-/// [`read_cash_balance`] later.
-///
-/// # Safety
-/// On the script thread.
-pub unsafe fn submit_cash_grant(amount: u32) -> bool {
-    if amount == 0 {
-        return false;
-    }
-    let base = BASE.load(Ordering::Relaxed);
-    let Some(invalid) = read::<u32>(base + INVALID_TX_SENTINEL) else { return false };
-    // SAFETY: the title's own lookup and transaction, each begun as known,
-    // called as its own reward path calls them; the request and its entry
-    // outlive the call (the title copies both before it returns).
-    unsafe {
-        let Some(inventory) = local_inventory() else { return false };
-        let entry: CashGrantEntry = layout::cash_entry(amount);
-        let request = CashGrantRequest::new(base + CASH_GRANT_VTABLE, &entry);
-        let mut tx = invalid;
-        at::<unsafe extern "system" fn(usize, *mut u32, *const CashGrantRequest, u8)>(Site::GrantCash)(inventory, &mut tx, &request, CASH_GRANT_MODE);
-        tx != invalid
-    }
-}
-
-/// Every vehicle of the world (records).
-///
-/// # Safety
-/// On the script thread.
-pub unsafe fn each_vehicle(mut each: impl FnMut(usize)) {
-    // SAFETY: as this function's.
-    unsafe { each_vehicle_at(|_, record| each(record)) }
 }

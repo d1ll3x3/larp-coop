@@ -1,6 +1,11 @@
-//! Cross-platform desktop launcher GUI for `larp-coop` (Linux Wayland/X11 +
-//! Windows x64). Manages `coop-bridge`, verifies/installs `mods/larp_coop.dll`,
-//! displays live `coop-ipc` status, and streams bridge + game logs.
+//! Cross-platform desktop launcher GUI for `larp-coop` v2 (Client–Server
+//! architecture, Linux Wayland/X11 + Windows x64).
+//!
+//! Supports three modes:
+//! - **Host Server + Play**: starts local `coop-server` + local `coop-client`
+//!   in 1 click and shows Tailscale/LAN IP + port + Copy.
+//! - **Connect to Server**: connects `coop-client` to any `coop-server`.
+//! - **Dedicated Server Only**: runs `coop-server` headless without launching a client.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -17,14 +22,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use coop_ipc::{AttachState, SessionPhase};
+use coop_ipc::AttachState;
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Stroke, Vec2};
 
-use crate::config::{FeatureToggles, LauncherConfig, Mode, Role};
+use crate::config::{FeatureToggles, LauncherConfig, Mode, Role, WEATHER_PRESETS};
 use crate::ipc_watch::{IpcMonitor, OverallStatus};
 use crate::mod_files::DllStatus;
 use crate::net::HostAddresses;
-use crate::process::ProcessManager;
+use crate::process::{ProcessManager, SpawnSpec};
 use crate::updater::{ReleaseInfo, UpdateState, Updater};
 
 // Dark modern color palette
@@ -42,37 +47,42 @@ const STATUS_GRAY: Color32 = Color32::from_rgb(113, 124, 146);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogView {
-    Bridge,
+    Session,
     Game,
+    Crash,
 }
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("larp-coop Launcher")
-            .with_inner_size([800.0, 680.0])
-            .with_min_inner_size([660.0, 560.0]),
+            .with_title("larp-coop v2 Launcher")
+            .with_inner_size([840.0, 720.0])
+            .with_min_inner_size([680.0, 580.0]),
         ..Default::default()
     };
-    eframe::run_native("larp-coop Launcher", options, Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))))
+    eframe::run_native("larp-coop v2 Launcher", options, Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))))
 }
 
 struct LauncherApp {
     launcher_dir: PathBuf,
     config_path: PathBuf,
+    server_log_path: PathBuf,
+    client_log_path: PathBuf,
     cfg: LauncherConfig,
     port_text: String,
     show_secret: bool,
     bundled_dll: Option<PathBuf>,
-    bridge_bin: Option<PathBuf>,
+    server_bin: Option<PathBuf>,
+    client_bin: Option<PathBuf>,
     dll_status: DllStatus,
     addrs: Arc<Mutex<HostAddresses>>,
     addrs_busy: Arc<Mutex<bool>>,
     procs: ProcessManager,
     ipc: IpcMonitor,
     last_ipc_poll: Instant,
-    last_game_log_poll: Instant,
+    last_file_log_poll: Instant,
     game_log_cache: String,
+    crash_log_cache: String,
     log_view: LogView,
     toast: Option<(String, Color32, Instant)>,
     dirty_config: bool,
@@ -88,6 +98,8 @@ impl LauncherApp {
 
         let launcher_dir = mod_files::launcher_dir();
         let config_path = config::config_file_path(&launcher_dir);
+        let server_log_path = launcher_dir.join("server.log");
+        let client_log_path = launcher_dir.join("client.log");
         let mut cfg = LauncherConfig::load_or_default(&config_path);
         if cfg.larp_folder.trim().is_empty()
             && let Some(detected) = mod_files::detect_larp_folder(&launcher_dir)
@@ -96,27 +108,32 @@ impl LauncherApp {
         }
         let port_text = cfg.port.to_string();
         let bundled_dll = mod_files::find_bundled_dll(&launcher_dir);
-        let bridge_bin = mod_files::find_bridge_binary(&launcher_dir);
+        let server_bin = mod_files::find_server_binary(&launcher_dir);
+        let client_bin = mod_files::find_client_binary(&launcher_dir);
         let dll_status = mod_files::check_dll_status(Path::new(cfg.larp_folder.trim()), bundled_dll.as_deref());
         let ipc_path = config::effective_ipc_path(&cfg);
 
         let mut app = LauncherApp {
             launcher_dir,
             config_path,
+            server_log_path,
+            client_log_path,
             cfg,
             port_text,
             show_secret: false,
             bundled_dll,
-            bridge_bin,
+            server_bin,
+            client_bin,
             dll_status,
             addrs: Arc::new(Mutex::new(HostAddresses::default())),
             addrs_busy: Arc::new(Mutex::new(false)),
             procs: ProcessManager::default(),
             ipc: IpcMonitor::new(ipc_path),
             last_ipc_poll: Instant::now() - Duration::from_secs(1),
-            last_game_log_poll: Instant::now() - Duration::from_secs(5),
+            last_file_log_poll: Instant::now() - Duration::from_secs(5),
             game_log_cache: String::new(),
-            log_view: LogView::Bridge,
+            crash_log_cache: String::new(),
+            log_view: LogView::Session,
             toast: None,
             dirty_config: false,
             last_save: Instant::now(),
@@ -125,7 +142,7 @@ impl LauncherApp {
             last_export_zip: None,
         };
         app.refresh_addresses();
-        app.refresh_game_log();
+        app.refresh_file_logs();
         app
     }
 
@@ -154,15 +171,19 @@ impl LauncherApp {
         self.dll_status = mod_files::check_dll_status(Path::new(self.cfg.larp_folder.trim()), self.bundled_dll.as_deref());
     }
 
-    fn refresh_game_log(&mut self) {
+    fn refresh_file_logs(&mut self) {
         let larp = Path::new(self.cfg.larp_folder.trim());
-        let log_path = if !self.cfg.larp_folder.trim().is_empty() && larp.is_dir() {
-            mod_files::resolve_game_log(larp)
+        let (log_path, crash_path) = if !self.cfg.larp_folder.trim().is_empty() && larp.is_dir() {
+            (mod_files::resolve_game_log(larp), mod_files::resolve_crash_log(larp))
         } else {
-            self.launcher_dir.join("mods").join("larp-coop.log")
+            (
+                self.launcher_dir.join("mods").join("larp-coop.log"),
+                self.launcher_dir.join("mods").join(mod_files::CRASH_LOG_NAME),
+            )
         };
-        self.game_log_cache = process::read_log_tail(&log_path, 400);
-        self.last_game_log_poll = Instant::now();
+        self.game_log_cache = process::read_log_tail(&log_path, 400, "Waiting for game log (start larp to create it).");
+        self.crash_log_cache = process::read_log_tail(&crash_path, 200, "No crash report recorded — VEH Crash Guard writes here only on a fatal crash.");
+        self.last_file_log_poll = Instant::now();
     }
 
     fn mark_dirty(&mut self) {
@@ -183,31 +204,66 @@ impl LauncherApp {
         self.last_save = Instant::now();
     }
 
-    fn start_bridge(&mut self) {
+    fn start_session(&mut self) {
         self.save_if_dirty(true);
-        let Some(bridge_bin) = self.bridge_bin.clone().or_else(|| mod_files::find_bridge_binary(&self.launcher_dir)) else {
-            self.set_toast("coop-bridge binary not found next to launcher.", ACCENT_RED);
-            return;
-        };
-        self.bridge_bin = Some(bridge_bin.clone());
         let ipc_path = config::effective_ipc_path(&self.cfg);
         self.ipc.set_path(ipc_path.clone());
-        match config::build_bridge_commands(&self.cfg, &ipc_path) {
-            Ok(cmds) => match self.procs.start_bridge(&bridge_bin, &cmds) {
-                Ok(()) => {
-                    self.log_view = LogView::Bridge;
-                    self.set_toast("Bridge started.", ACCENT_GREEN);
+
+        let mut specs: Vec<SpawnSpec> = Vec::new();
+        let needs_server = matches!(self.cfg.mode, Mode::HostPlay | Mode::DedicatedServer);
+        let needs_client = matches!(self.cfg.mode, Mode::HostPlay | Mode::Connect);
+
+        if needs_server {
+            let Some(srv_bin) = self.server_bin.clone().or_else(|| mod_files::find_server_binary(&self.launcher_dir)) else {
+                self.set_toast("coop-server binary not found next to launcher.", ACCENT_RED);
+                return;
+            };
+            self.server_bin = Some(srv_bin.clone());
+            match config::build_server_args(&self.cfg, Some(&self.server_log_path)) {
+                Ok(args) => specs.push(SpawnSpec { label: "server".into(), bin: srv_bin, args }),
+                Err(e) => {
+                    self.set_toast(e, ACCENT_AMBER);
+                    return;
                 }
-                Err(e) => self.set_toast(e, ACCENT_RED),
-            },
-            Err(e) => self.set_toast(e, ACCENT_AMBER),
+            }
+        }
+
+        if needs_client {
+            let Some(cli_bin) = self.client_bin.clone().or_else(|| mod_files::find_client_binary(&self.launcher_dir)) else {
+                self.set_toast("coop-client binary not found next to launcher.", ACCENT_RED);
+                return;
+            };
+            self.client_bin = Some(cli_bin.clone());
+            let port = if self.cfg.port == 0 { config::DEFAULT_PORT } else { self.cfg.port };
+            let local_target = format!("127.0.0.1:{port}");
+            let target_override = if self.cfg.mode == Mode::HostPlay { Some(local_target.as_str()) } else { None };
+            match config::build_client_args(&self.cfg, &ipc_path, target_override, Some(&self.client_log_path)) {
+                Ok(args) => specs.push(SpawnSpec { label: "client".into(), bin: cli_bin, args }),
+                Err(e) => {
+                    self.set_toast(e, ACCENT_AMBER);
+                    return;
+                }
+            }
+        }
+
+        match self.procs.start_specs(&specs) {
+            Ok(()) => {
+                self.log_view = LogView::Session;
+                let msg = match self.cfg.mode {
+                    Mode::HostPlay => "Server + Client started.",
+                    Mode::Connect => "Client connecting to server...",
+                    Mode::DedicatedServer => "Dedicated server started.",
+                };
+                self.set_toast(msg, ACCENT_GREEN);
+            }
+            Err(e) => self.set_toast(e, ACCENT_RED),
         }
     }
 
-    fn stop_bridge(&mut self) {
+    fn stop_session(&mut self) {
         self.procs.stop_all();
         self.procs.clear_error();
-        self.set_toast("Bridge stopped.", STATUS_GRAY);
+        self.set_toast("Stopped.", STATUS_GRAY);
     }
 
     fn launch_larp(&mut self) {
@@ -290,7 +346,7 @@ impl LauncherApp {
         let upd = self.updater.state();
         let dot_color = match st.overall {
             OverallStatus::Offline => STATUS_GRAY,
-            OverallStatus::HostingWaiting => ACCENT_BLUE,
+            OverallStatus::ServerRunning => ACCENT_BLUE,
             OverallStatus::Connecting => ACCENT_AMBER,
             OverallStatus::Connected => ACCENT_GREEN,
             OverallStatus::Error => ACCENT_RED,
@@ -349,10 +405,6 @@ impl LauncherApp {
                                 ui.label(RichText::new(st.overall.label()).strong().color(dot_color));
                             });
                         });
-
-                    if st.bridge_live && st.rtt_ms > 0 {
-                        ui.label(RichText::new(format!("RTT {} ms · delay {} ms", st.rtt_ms, st.interp_delay_ms)).small().color(TEXT_MUTED));
-                    }
                 });
             });
 
@@ -360,7 +412,18 @@ impl LauncherApp {
             ui.separator();
             ui.add_space(4.0);
 
-            // Live game telemetry + connected peers
+            // Live v2 telemetry bar
+            let max_pool = st.ped_pool_pct.into_iter().chain(st.veh_pool_pct).max().unwrap_or(0);
+            let bar_col = if max_pool >= 80 {
+                ACCENT_RED
+            } else if st.server_connected {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            ui.label(RichText::new(ipc_watch::telemetry_bar_line(&st)).small().strong().color(bar_col));
+
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let (game_text, game_col) = if st.game_live {
                     let state_name = match st.attach_state {
@@ -380,63 +443,40 @@ impl LauncherApp {
                     };
                     (format!("Game: {state_name}"), col)
                 } else {
-                    ("Game: Not detected (waiting for larp.exe)".into(), TEXT_MUTED)
+                    ("Game: Waiting for larp.exe".into(), TEXT_MUTED)
                 };
                 ui.label(RichText::new(game_text).small().color(game_col));
 
+                if st.game_live && st.veh_guard_armed {
+                    pill(ui, "Crash Guard: Armed", ACCENT_GREEN);
+                }
                 if st.game_live && st.in_mission {
                     pill(ui, "Mission", ACCENT_BLUE);
                 }
-                if st.game_live && (st.in_cutscene || st.cutscene_hold) {
-                    pill(ui, if st.cutscene_hold { "Cutscene Hold" } else { "Cutscene" }, ACCENT_AMBER);
-                }
-                if st.game_live && st.mirror_npcs_count > 0 {
-                    pill(ui, &format!("{} Mirror NPCs", st.mirror_npcs_count), ACCENT_BLUE);
-                }
-                if st.game_live && st.local_cash >= 0 {
-                    pill(ui, &format!("Cash: {}", st.local_cash), ACCENT_GREEN);
-                }
-                if let Some(line) = st.local_revive.as_deref().filter(|_| st.game_live) {
-                    pill(ui, line, ACCENT_RED);
+                if st.game_live && st.in_cutscene {
+                    pill(ui, "Cutscene", ACCENT_AMBER);
                 }
                 if st.game_live && st.local_paused {
-                    pill(ui, "(Paused)", ACCENT_AMBER);
+                    pill(ui, "Paused", ACCENT_AMBER);
                 }
             });
 
-            if st.game_live {
-                ui.add_space(3.0);
-                let max_pool = st.ped_pool_pct.into_iter().chain(st.veh_pool_pct).max().unwrap_or(0);
-                let bubble_col = if max_pool >= 80 {
-                    ACCENT_RED
-                } else if max_pool >= 65 {
-                    ACCENT_AMBER
-                } else {
-                    TEXT_MUTED
-                };
-                ui.label(RichText::new(ipc_watch::bubble_telemetry_line(&st)).small().color(bubble_col));
-            }
-
-            if st.bridge_live {
+            if st.client_live && st.server_connected {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    let phase_str = match st.phase {
-                        SessionPhase::Hosting => "Hosting",
-                        SessionPhase::Joined => "Joined",
-                        SessionPhase::Connecting => "Connecting",
-                        SessionPhase::Lost => "Reconnecting",
-                        SessionPhase::Refused => "Refused",
-                        SessionPhase::Off => "Off",
-                    };
-                    ui.label(RichText::new(format!("Session: {phase_str} · You: {}", st.local_role)).small().color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new(format!("Player #{} ({}) · delay {} ms", st.local_player_id, st.local_role, st.interp_delay_ms))
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
                     if st.remotes.is_empty() {
-                        ui.label(RichText::new("· No remote players yet").small().color(TEXT_MUTED));
+                        ui.label(RichText::new("· Waiting for other players...").small().color(TEXT_MUTED));
                     } else {
                         for p in &st.remotes {
                             let info = ipc_watch::remote_label(p);
                             let col = if p.paused {
                                 ACCENT_AMBER
-                            } else if p.downed || p.revive.is_some() {
+                            } else if p.dead {
                                 ACCENT_RED
                             } else {
                                 ACCENT_BLUE
@@ -447,25 +487,24 @@ impl LauncherApp {
                 });
             } else if let Some(err) = self.procs.last_error() {
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("Bridge error: {err}")).small().color(ACCENT_RED));
+                ui.label(RichText::new(format!("Process error: {err}")).small().color(ACCENT_RED));
             }
         });
     }
 
     fn render_mode_and_session(&mut self, ui: &mut egui::Ui, running: bool) {
         card_frame().show(ui, |ui| {
-            // Mode selector tabs
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Mode").strong().color(TEXT_PRIMARY));
                 ui.add_space(8.0);
                 ui.add_enabled_ui(!running, |ui| {
-                    for (mode, label) in [(Mode::Host, "Host"), (Mode::Join, "Join"), (Mode::TestBot, "Test Bot")] {
+                    for mode in [Mode::HostPlay, Mode::Connect, Mode::DedicatedServer] {
                         let selected = self.cfg.mode == mode;
-                        let btn = egui::Button::new(RichText::new(label).strong().color(if selected { Color32::BLACK } else { TEXT_PRIMARY }))
+                        let btn = egui::Button::new(RichText::new(mode.label()).strong().color(if selected { Color32::BLACK } else { TEXT_PRIMARY }))
                             .fill(if selected { ACCENT_BLUE } else { BG_WINDOW })
                             .stroke(Stroke::new(1.0, if selected { ACCENT_BLUE } else { BORDER_SUBTLE }))
                             .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(92.0, 28.0));
+                            .min_size(Vec2::new(140.0, 28.0));
                         if ui.add(btn).clicked() {
                             self.cfg.set_mode(mode);
                             self.mark_dirty();
@@ -473,45 +512,45 @@ impl LauncherApp {
                     }
                 });
                 if running {
-                    ui.label(RichText::new("(Stop bridge to switch mode)").small().color(TEXT_MUTED));
+                    ui.label(RichText::new("(Stop to switch mode)").small().color(TEXT_MUTED));
                 }
             });
 
             ui.add_space(8.0);
 
             egui::Grid::new("session_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                // Row 1: Player Name + Role
-                ui.label(RichText::new("Player Name").color(TEXT_MUTED));
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!running, egui::TextEdit::singleline(&mut self.cfg.player_name).desired_width(180.0))
-                        .changed()
-                    {
-                        self.mark_dirty();
-                    }
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Role").color(TEXT_MUTED));
-                    ui.add_enabled_ui(!running, |ui| {
-                        egui::ComboBox::from_id_salt("role_combo")
-                            .selected_text(self.cfg.role.label())
-                            .width(120.0)
-                            .show_ui(ui, |ui| {
-                                for r in [Role::Primary, Role::Secondary, Role::Auto] {
-                                    if ui.selectable_value(&mut self.cfg.role, r, r.label()).changed() {
-                                        self.mark_dirty();
+                if self.cfg.mode != Mode::DedicatedServer {
+                    ui.label(RichText::new("Player Name").color(TEXT_MUTED));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!running, egui::TextEdit::singleline(&mut self.cfg.player_name).desired_width(180.0))
+                            .changed()
+                        {
+                            self.mark_dirty();
+                        }
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Role").color(TEXT_MUTED));
+                        ui.add_enabled_ui(!running, |ui| {
+                            egui::ComboBox::from_id_salt("role_combo")
+                                .selected_text(self.cfg.role.label())
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for r in [Role::Auto, Role::Primary, Role::Secondary] {
+                                        if ui.selectable_value(&mut self.cfg.role, r, r.label()).changed() {
+                                            self.mark_dirty();
+                                        }
                                     }
-                                }
-                            });
+                                });
+                        });
                     });
-                });
-                ui.end_row();
+                    ui.end_row();
+                }
 
-                // Row 2: Session Secret
                 ui.label(RichText::new("Session Secret").color(TEXT_MUTED));
                 ui.horizontal(|ui| {
                     let edit = egui::TextEdit::singleline(&mut self.cfg.secret)
                         .password(!self.show_secret)
-                        .hint_text(if self.cfg.mode == Mode::TestBot { "Optional (default: solo-bot-test)" } else { "Shared secret passphrase" })
+                        .hint_text("Shared BLAKE3 secret passphrase")
                         .desired_width(240.0);
                     if ui.add_enabled(!running, edit).changed() {
                         self.mark_dirty();
@@ -528,13 +567,12 @@ impl LauncherApp {
                 });
                 ui.end_row();
 
-                // Row 3: Mode-specific fields
                 match self.cfg.mode {
-                    Mode::Host => {
-                        ui.label(RichText::new("UDP Port").color(TEXT_MUTED));
+                    Mode::HostPlay | Mode::DedicatedServer => {
+                        ui.label(RichText::new("Server Port & IPs").color(TEXT_MUTED));
                         ui.horizontal(|ui| {
                             if ui
-                                .add_enabled(!running, egui::TextEdit::singleline(&mut self.port_text).desired_width(80.0))
+                                .add_enabled(!running, egui::TextEdit::singleline(&mut self.port_text).desired_width(75.0))
                                 .changed()
                                 && let Ok(p) = self.port_text.trim().parse::<u16>()
                                 && p != 0
@@ -564,15 +602,55 @@ impl LauncherApp {
                             }
                         });
                         ui.end_row();
+
+                        ui.label(RichText::new("Server World").color(TEXT_MUTED));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Clock").small().color(TEXT_MUTED));
+                            if ui
+                                .add_enabled(!running, egui::TextEdit::singleline(&mut self.cfg.clock_start).desired_width(58.0))
+                                .changed()
+                            {
+                                self.mark_dirty();
+                            }
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Weather").small().color(TEXT_MUTED));
+                            ui.add_enabled_ui(!running, |ui| {
+                                egui::ComboBox::from_id_salt("weather_combo")
+                                    .selected_text(&self.cfg.weather)
+                                    .width(105.0)
+                                    .show_ui(ui, |ui| {
+                                        for &w in WEATHER_PRESETS {
+                                            if ui.selectable_value(&mut self.cfg.weather, w.to_owned(), w).changed() {
+                                                self.mark_dirty();
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Max Players").small().color(TEXT_MUTED));
+                            ui.add_enabled_ui(!running, |ui| {
+                                egui::ComboBox::from_id_salt("max_players_combo")
+                                    .selected_text(self.cfg.max_players.to_string())
+                                    .width(48.0)
+                                    .show_ui(ui, |ui| {
+                                        for n in 1u8..=4 {
+                                            if ui.selectable_value(&mut self.cfg.max_players, n, n.to_string()).changed() {
+                                                self.mark_dirty();
+                                            }
+                                        }
+                                    });
+                            });
+                        });
+                        ui.end_row();
                     }
-                    Mode::Join => {
-                        ui.label(RichText::new("Host Address").color(TEXT_MUTED));
+                    Mode::Connect => {
+                        ui.label(RichText::new("Server Address").color(TEXT_MUTED));
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
                                     !running,
-                                    egui::TextEdit::singleline(&mut self.cfg.host_address)
-                                        .hint_text("100.x.x.x:27060 or host IP")
+                                    egui::TextEdit::singleline(&mut self.cfg.server_address)
+                                        .hint_text("100.x.x.x:27060 or server IP:port")
                                         .desired_width(240.0),
                                 )
                                 .changed()
@@ -593,32 +671,15 @@ impl LauncherApp {
                         });
                         ui.end_row();
                     }
-                    Mode::TestBot => {
-                        ui.label(RichText::new("Local Test").color(TEXT_MUTED));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Port").color(TEXT_MUTED));
-                            if ui
-                                .add_enabled(!running, egui::TextEdit::singleline(&mut self.port_text).desired_width(70.0))
-                                .changed()
-                                && let Ok(p) = self.port_text.trim().parse::<u16>()
-                                && p != 0
-                            {
-                                self.cfg.port = p;
-                                self.mark_dirty();
-                            }
-                            ui.add_space(12.0);
-                            if ui.add_enabled(!running, egui::Checkbox::new(&mut self.cfg.bot_vehicle_demo, "Vehicle Demo (walk & drive)")).changed() {
-                                self.mark_dirty();
-                            }
-                        });
-                        ui.end_row();
-                    }
                 }
             });
         });
     }
 
     fn render_mod_card(&mut self, ui: &mut egui::Ui) {
+        if self.cfg.mode == Mode::DedicatedServer {
+            return;
+        }
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("larp Folder & Mod DLL").strong().color(TEXT_PRIMARY));
@@ -692,7 +753,7 @@ impl LauncherApp {
 
     fn render_advanced(&mut self, ui: &mut egui::Ui, running: bool) {
         card_frame().show(ui, |ui| {
-            egui::CollapsingHeader::new(RichText::new("Advanced / Feature Toggles").strong().color(TEXT_PRIMARY))
+            egui::CollapsingHeader::new(RichText::new("Advanced / Phase 1 Subsystem Switches").strong().color(TEXT_PRIMARY))
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.add_space(4.0);
@@ -700,19 +761,16 @@ impl LauncherApp {
                         let t = &mut self.cfg.toggles;
                         let mut changed = false;
                         egui::Grid::new("toggles_grid").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
-                            changed |= ui.checkbox(&mut t.auto_role_switch, "Auto Role Switch").changed();
-                            changed |= ui.checkbox(&mut t.combat, "Combat & Weapons").changed();
+                            changed |= ui.checkbox(&mut t.players, "Remote Player Stand-ins").changed();
+                            changed |= ui.checkbox(&mut t.outfits, "MetaPed Outfit Sync (<= 23 layers)").changed();
                             ui.end_row();
-                            changed |= ui.checkbox(&mut t.down_state, "Down-State Revive").changed();
-                            changed |= ui.checkbox(&mut t.combat_mirror, "Combat Mirror (Missions)").changed();
+                            changed |= ui.checkbox(&mut t.blips, "Friendly Map / Minimap Blips").changed();
+                            changed |= ui.checkbox(&mut t.waypoints, "Shared Map Waypoints").changed();
                             ui.end_row();
-                            changed |= ui.checkbox(&mut t.share_cash, "Shared Mission Cash").changed();
-                            changed |= ui.checkbox(&mut t.clock_sync, "Clock & Weather Sync").changed();
+                            changed |= ui.checkbox(&mut t.clock_weather, "Authoritative Clock & Weather").changed();
+                            changed |= ui.checkbox(&mut t.role_switch, "Auto Role Switch (CHANGE_PLAYER_PED)").changed();
                             ui.end_row();
-                            changed |= ui.checkbox(&mut t.beside_host, "Spawn Beside Host").changed();
-                            changed |= ui.checkbox(&mut t.map_blips, "Map Blips & Waypoints").changed();
-                            ui.end_row();
-                            changed |= ui.checkbox(&mut t.world_traffic, "Sync nearby street traffic & crowd").changed();
+                            changed |= ui.checkbox(&mut t.dedup_secondary, "Park Duplicate Secondary Protagonist").changed();
                             ui.end_row();
                         });
                         ui.add_space(6.0);
@@ -742,37 +800,44 @@ impl LauncherApp {
 
     fn render_actions(&mut self, ui: &mut egui::Ui, running: bool) {
         ui.horizontal(|ui| {
+            let start_label = match self.cfg.mode {
+                Mode::HostPlay => "Start Server + Client",
+                Mode::Connect => "Connect to Server",
+                Mode::DedicatedServer => "Start Dedicated Server",
+            };
             if running {
-                let stop_btn = egui::Button::new(RichText::new("Stop Bridge").strong().color(Color32::WHITE))
+                let stop_btn = egui::Button::new(RichText::new("Stop Session").strong().color(Color32::WHITE))
                     .fill(ACCENT_RED)
                     .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(145.0, 36.0));
+                    .min_size(Vec2::new(165.0, 36.0));
                 if ui.add(stop_btn).clicked() {
-                    self.stop_bridge();
+                    self.stop_session();
                 }
             } else {
-                let start_btn = egui::Button::new(RichText::new("Start Bridge").strong().color(Color32::BLACK))
+                let start_btn = egui::Button::new(RichText::new(start_label).strong().color(Color32::BLACK))
                     .fill(ACCENT_GREEN)
                     .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(145.0, 36.0));
+                    .min_size(Vec2::new(165.0, 36.0));
                 if ui.add(start_btn).clicked() {
-                    self.start_bridge();
+                    self.start_session();
                 }
             }
 
-            let entry = mod_files::find_game_entrypoint(Path::new(self.cfg.larp_folder.trim()));
-            let launch_btn = egui::Button::new(RichText::new("Launch larp").strong().color(TEXT_PRIMARY))
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, ACCENT_BLUE))
-                .corner_radius(CornerRadius::same(7))
-                .min_size(Vec2::new(130.0, 36.0));
-            let resp = ui.add_enabled(entry.is_some(), launch_btn);
-            let resp = match &entry {
-                Some(p) => resp.on_hover_text(format!("Launches {} with active feature toggles", p.display())),
-                None => resp.on_disabled_hover_text("Select a valid larp folder containing play.sh or larp.exe"),
-            };
-            if resp.clicked() {
-                self.launch_larp();
+            if self.cfg.mode != Mode::DedicatedServer {
+                let entry = mod_files::find_game_entrypoint(Path::new(self.cfg.larp_folder.trim()));
+                let launch_btn = egui::Button::new(RichText::new("Launch larp").strong().color(TEXT_PRIMARY))
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, ACCENT_BLUE))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(130.0, 36.0));
+                let resp = ui.add_enabled(entry.is_some(), launch_btn);
+                let resp = match &entry {
+                    Some(p) => resp.on_hover_text(format!("Launches {} with v2 IPC & crash guard", p.display())),
+                    None => resp.on_disabled_hover_text("Select a valid larp folder containing play.sh or larp.exe"),
+                };
+                if resp.clicked() {
+                    self.launch_larp();
+                }
             }
 
             if let Some((msg, col, at)) = &self.toast {
@@ -787,7 +852,7 @@ impl LauncherApp {
     }
 
     fn export_logs(&mut self, ctx: &egui::Context) {
-        let bridge_logs = self.procs.logs_text();
+        let session_logs = self.procs.logs_text();
         let larp_folder = PathBuf::from(self.cfg.larp_folder.trim());
         let st = self.ipc.status().clone();
         let ipc_path = self.ipc.path().to_path_buf();
@@ -798,7 +863,9 @@ impl LauncherApp {
             dll_status: &self.dll_status,
             ipc_status: &st,
             ipc_path: &ipc_path,
-            bridge_logs: &bridge_logs,
+            session_logs: &session_logs,
+            server_log_path: Some(&self.server_log_path),
+            client_log_path: Some(&self.client_log_path),
         };
         match diagnostics::export_log_bundle(&input) {
             Ok(res) => {
@@ -828,19 +895,23 @@ impl LauncherApp {
     fn render_logs(&mut self, ui: &mut egui::Ui) {
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (tab, label) in [(LogView::Bridge, "Bridge Log"), (LogView::Game, "Game Log (larp-coop.log)")] {
+                for (tab, label) in [
+                    (LogView::Session, "Server / Client"),
+                    (LogView::Game, "Game Log"),
+                    (LogView::Crash, "Crash Log"),
+                ] {
                     let selected = self.log_view == tab;
                     if ui.selectable_label(selected, RichText::new(label).strong()).clicked() {
                         self.log_view = tab;
-                        if tab == LogView::Game {
-                            self.refresh_game_log();
+                        if matches!(tab, LogView::Game | LogView::Crash) {
+                            self.refresh_file_logs();
                         }
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button("Report Bug")
-                        .on_hover_text("Exports all sanitized logs (.zip) and opens a pre-filled GitHub issue")
+                        .on_hover_text("Exports sanitized logs (.zip including crash & server logs) and opens a GitHub issue")
                         .clicked()
                     {
                         self.report_bug(ui.ctx());
@@ -850,28 +921,29 @@ impl LauncherApp {
                         .corner_radius(CornerRadius::same(5));
                     if ui
                         .add(exp_btn)
-                        .on_hover_text("Bundles game, bridge, IPC and crash logs into a single .zip (session secret redacted)")
+                        .on_hover_text("Bundles server.log, client.log, larp-coop.log, larp-coop-crash.log, and IPC status into a .zip")
                         .clicked()
                     {
                         self.export_logs(ui.ctx());
                     }
                     if ui.button("Copy Log").clicked() {
                         let text = match self.log_view {
-                            LogView::Bridge => self.procs.logs_text(),
+                            LogView::Session => self.procs.logs_text(),
                             LogView::Game => self.game_log_cache.clone(),
+                            LogView::Crash => self.crash_log_cache.clone(),
                         };
                         ui.ctx().copy_text(text);
                         self.set_toast("Copied log to clipboard.", ACCENT_BLUE);
                     }
                     match self.log_view {
-                        LogView::Bridge => {
+                        LogView::Session => {
                             if ui.button("Clear").clicked() {
                                 self.procs.clear_logs();
                             }
                         }
-                        LogView::Game => {
+                        LogView::Game | LogView::Crash => {
                             if ui.button("Refresh").clicked() {
-                                self.refresh_game_log();
+                                self.refresh_file_logs();
                             }
                         }
                     }
@@ -880,18 +952,16 @@ impl LauncherApp {
 
             ui.add_space(6.0);
             let content = match self.log_view {
-                LogView::Bridge => {
+                LogView::Session => {
                     let t = self.procs.logs_text();
                     if t.is_empty() {
-                        format!(
-                            "Bridge idle. IPC file: {}\nClick 'Start Bridge' to begin.\n",
-                            self.ipc.path().display()
-                        )
+                        format!("Idle. IPC v20 file: {}\nChoose a mode and click Start.\n", self.ipc.path().display())
                     } else {
                         t
                     }
                 }
                 LogView::Game => self.game_log_cache.clone(),
+                LogView::Crash => self.crash_log_cache.clone(),
             };
 
             egui::Frame::new()
@@ -924,11 +994,13 @@ impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let running = self.procs.is_running();
         if self.last_ipc_poll.elapsed() >= Duration::from_millis(200) {
-            self.ipc.poll(running, self.procs.last_error());
+            let client_running = self.procs.has_label("client");
+            let server_running = self.procs.has_label("server");
+            self.ipc.poll(client_running, server_running, self.procs.last_error());
             self.last_ipc_poll = Instant::now();
         }
-        if self.log_view == LogView::Game && self.last_game_log_poll.elapsed() >= Duration::from_secs(1) {
-            self.refresh_game_log();
+        if matches!(self.log_view, LogView::Game | LogView::Crash) && self.last_file_log_poll.elapsed() >= Duration::from_secs(1) {
+            self.refresh_file_logs();
         }
         self.save_if_dirty(false);
         if !self.restarting && matches!(self.updater.state(), UpdateState::Restarting { .. }) {
@@ -939,7 +1011,6 @@ impl eframe::App for LauncherApp {
             return;
         }
 
-        // Keep live status & logs updating smoothly even when window is unfocused.
         ui.ctx().request_repaint_after(Duration::from_millis(250));
 
         egui::CentralPanel::default()
@@ -950,7 +1021,9 @@ impl eframe::App for LauncherApp {
                 self.render_mode_and_session(ui, running);
                 ui.add_space(8.0);
                 self.render_mod_card(ui);
-                ui.add_space(8.0);
+                if self.cfg.mode != Mode::DedicatedServer {
+                    ui.add_space(8.0);
+                }
                 self.render_advanced(ui, running);
                 ui.add_space(10.0);
                 self.render_actions(ui, running);

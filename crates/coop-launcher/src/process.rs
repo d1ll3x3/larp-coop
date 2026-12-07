@@ -1,16 +1,21 @@
-//! Child-process supervision for `coop-bridge` (1 process for Host/Join, 2 for
-//! Test Bot) and optional `larp` launching, with live log capture and clean
-//! termination on stop or window exit.
+//! Child-process supervision for `coop-server` and `coop-client`, plus optional
+//! `larp` launching, live log capture, and clean termination on stop or exit.
 
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 const MAX_LOG_LINES: usize = 1000;
+
+pub struct SpawnSpec {
+    pub label: String,
+    pub bin: PathBuf,
+    pub args: Vec<String>,
+}
 
 struct ManagedChild {
     label: String,
@@ -59,6 +64,10 @@ impl ProcessManager {
     pub fn is_running(&mut self) -> bool {
         self.poll();
         !self.children.is_empty()
+    }
+
+    pub fn has_label(&self, label: &str) -> bool {
+        self.children.iter().any(|c| c.label == label)
     }
 
     pub fn last_error(&self) -> Option<&str> {
@@ -112,19 +121,18 @@ impl ProcessManager {
         }
     }
 
-    /// Starts one or more `coop-bridge` child processes (e.g. host + bot in Test Bot mode).
-    pub fn start_bridge(&mut self, bridge_bin: &Path, command_lists: &[Vec<String>]) -> Result<(), String> {
+    /// Starts one or more child processes (`coop-server` and/or `coop-client`).
+    pub fn start_specs(&mut self, specs: &[SpawnSpec]) -> Result<(), String> {
         self.stop_all();
         self.last_error = None;
 
-        for (idx, args) in command_lists.iter().enumerate() {
+        for (idx, spec) in specs.iter().enumerate() {
             if idx > 0 {
-                // Brief pause so a local host binds UDP before the local bot dials it.
+                // Brief pause so local `coop-server` binds UDP before `coop-client` dials it.
                 thread::sleep(std::time::Duration::from_millis(250));
             }
-            let label = args.first().cloned().unwrap_or_else(|| "bridge".into());
-            let mut cmd = Command::new(bridge_bin);
-            cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut cmd = Command::new(&spec.bin);
+            cmd.args(&spec.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -132,23 +140,23 @@ impl ProcessManager {
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
             let mut child = cmd.spawn().map_err(|e| {
-                let msg = format!("failed to start {} ({}): {e}", bridge_bin.display(), label);
+                let msg = format!("failed to start {} ({}): {e}", spec.bin.display(), spec.label);
                 self.last_error = Some(msg.clone());
                 msg
             })?;
-            push_line(&self.logs, format!("[launcher] started {label}: {} {}", bridge_bin.display(), redact_secret(args)));
+            push_line(&self.logs, format!("[launcher] started {}: {} {}", spec.label, spec.bin.display(), redact_secret(&spec.args)));
             if let Some(out) = child.stdout.take() {
-                spawn_pipe_reader(out, label.clone(), Arc::clone(&self.logs));
+                spawn_pipe_reader(out, spec.label.clone(), Arc::clone(&self.logs));
             }
             if let Some(err) = child.stderr.take() {
-                spawn_pipe_reader(err, label.clone(), Arc::clone(&self.logs));
+                spawn_pipe_reader(err, spec.label.clone(), Arc::clone(&self.logs));
             }
-            self.children.push(ManagedChild { label, child });
+            self.children.push(ManagedChild { label: spec.label.clone(), child });
         }
         Ok(())
     }
 
-    /// Terminates every running `coop-bridge` child cleanly.
+    /// Terminates every running child cleanly.
     pub fn stop_all(&mut self) {
         if self.children.is_empty() {
             return;
@@ -162,7 +170,7 @@ impl ProcessManager {
 }
 
 /// Launches the user's `larp` script or executable detached, passing the
-/// co-op environment variables and feature kill switches.
+/// co-op environment variables.
 pub fn launch_game(entrypoint: &Path, work_dir: &Path, env_vars: &[(String, String)]) -> Result<(), String> {
     let mut cmd = {
         #[cfg(windows)]
@@ -192,13 +200,11 @@ pub fn launch_game(entrypoint: &Path, work_dir: &Path, env_vars: &[(String, Stri
     for (k, v) in env_vars {
         cmd.env(k, v);
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to launch {}: {e}", entrypoint.display()))
+    cmd.spawn().map(|_| ()).map_err(|e| format!("failed to launch {}: {e}", entrypoint.display()))
 }
 
-/// Reads the last `max_lines` lines of `larp-coop.log` for the Game Log tab.
-pub fn read_log_tail(path: &Path, max_lines: usize) -> String {
+/// Reads the last `max_lines` lines of a log file for the UI log tabs.
+pub fn read_log_tail(path: &Path, max_lines: usize, missing_hint: &str) -> String {
     match fs::read_to_string(path) {
         Ok(text) => {
             let lines: Vec<&str> = text.lines().collect();
@@ -209,7 +215,7 @@ pub fn read_log_tail(path: &Path, max_lines: usize) -> String {
             }
             out
         }
-        Err(_) => format!("Waiting for game log at {}\n(Start the game with larp to create it.)", path.display()),
+        Err(_) => format!("{missing_hint}\n({})", path.display()),
     }
 }
 
@@ -237,13 +243,13 @@ mod tests {
 
     #[test]
     fn redact_secret_hides_only_the_secret_value() {
-        let args: Vec<String> = ["host", "--port", "27060", "--secret", "top-secret", "--role", "primary"]
+        let args: Vec<String> = ["--bind", "0.0.0.0:27060", "--secret", "top-secret", "--max-players", "4"]
             .into_iter()
             .map(String::from)
             .collect();
         let line = redact_secret(&args);
         assert!(line.contains("--secret ********"));
         assert!(!line.contains("top-secret"));
-        assert!(line.contains("--role primary"));
+        assert!(line.contains("--max-players 4"));
     }
 }
