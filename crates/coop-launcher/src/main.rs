@@ -258,6 +258,7 @@ struct LauncherApp {
     dll_status: DllStatus,
     conflicting_mods: Vec<PathBuf>,
     disabled_mods: Vec<PathBuf>,
+    auto_disable_conflicts: bool,
     has_solo_backup: bool,
     sync_marker_cache: Option<String>,
     save_sync_note: Option<(String, Color32)>,
@@ -321,6 +322,7 @@ impl LauncherApp {
             dll_status,
             conflicting_mods,
             disabled_mods,
+            auto_disable_conflicts: true,
             has_solo_backup: false,
             sync_marker_cache: None,
             save_sync_note: None,
@@ -729,10 +731,21 @@ impl LauncherApp {
                 .iter()
                 .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .collect();
-            self.procs.append_info(&format!(
-                "warning: conflicting mod DLL(s) detected ({}) — click 'Disable Other Mods' if the game hangs or crashes",
-                names.join(", ")
-            ));
+            if self.auto_disable_conflicts {
+                let list = self.conflicting_mods.clone();
+                if let Ok(n) = mod_files::disable_conflicting_mods(&list) {
+                    self.procs.append_info(&format!(
+                        "auto-disabled {n} conflicting mod(s) ({}) -> .disabled (click 'Restore Disabled Mods' anytime)",
+                        names.join(", ")
+                    ));
+                    self.refresh_dll_status();
+                }
+            } else {
+                self.procs.append_info(&format!(
+                    "warning: conflicting mod DLL(s) left enabled ({}) — disable them if the game hangs or crashes",
+                    names.join(", ")
+                ));
+            }
         }
         if self.cfg.mode == Mode::Connect && self.cfg.auto_sync_save && !self.sync_host_save_now(true) {
             return;
@@ -1283,6 +1296,7 @@ impl LauncherApp {
                     if ui.small_button("Disable Other Mods").clicked() {
                         self.disable_other_mods();
                     }
+                    ui.checkbox(&mut self.auto_disable_conflicts, RichText::new("Auto-disable on Launch").small());
                 });
             } else if !self.disabled_mods.is_empty() {
                 ui.add_space(4.0);

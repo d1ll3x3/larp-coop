@@ -314,6 +314,7 @@ fn worker_main() {
     let (base, size, info) = loop {
         match mem::find_title() {
             mem::Search::Title { base, size, how, info } => {
+                mem::set_verified_image(base, size);
                 crash::set_title_image(base, size);
                 log!("title found at {base:#x} ({size:#x} bytes) by {how} after {} ms", clock_ms() as u64);
                 break (base, size, info);
