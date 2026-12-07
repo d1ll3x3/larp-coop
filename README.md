@@ -29,7 +29,7 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
 > 9344 B). Windows and a real long-distance
 > session are still untested. See the table below, `NOTES.md`, and [`ROADMAP.md`](ROADMAP.md).
 
-> **v2 (`2.0.0-alpha.7` pre-release on branch `v2`):** a dedicated `coop-server` with symmetric `coop-client`s
+> **v2 (`2.0.0-alpha.8` pre-release on branch `v2`):** a dedicated `coop-server` with symmetric `coop-client`s
 > (protocol v22, shared-file version 22, 22 016 B) adds Phase 2 shared vehicles with atomic network ownership
 > (first in empty driver seat drives & owns, street-vehicle adoption, zero-collision 3D boat-deck riding, anti-carjacking),
 > Phase 3 impacts, co-op downed/revive, shared wanted level and held server clock, plus Phase 4 OneSync `128x128 m`

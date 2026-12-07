@@ -95,8 +95,10 @@ fn dll_dir() -> Option<PathBuf> {
     path.parent().map(PathBuf::from)
 }
 
-fn env_ms(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+fn env_ms(primary: &str, alt: &str, default: u64) -> u64 {
+    env::var_any(primary, alt)
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
 }
 
 /// Changes the local snapshot (blocking) and publishes it + header atomics.
@@ -151,17 +153,74 @@ fn worker() {
     }
 }
 
+/// Ordered candidate IPC paths:
+/// 1. Explicit env var (`COOP_IPC_PATH` / `LARP_COOP_IPC`) if set.
+/// 2. Co-located `<dll_dir>/larp-coop-v2.ipc` (next to `larp_coop.dll`, always
+///    writable inside `larp.exe` on Windows without needing env vars).
+/// 3. Platform fallback (`%TEMP%\larp-coop-v2.ipc` or `Z:\tmp\larp-coop-v2.ipc`).
+fn ipc_candidate_paths() -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(3);
+    if let Some(explicit) = coop_ipc::explicit_env_path() {
+        out.push(explicit);
+    }
+    if let Some( beside_dll ) = dll_dir().map(|d| d.join(coop_ipc::FILE_NAME))
+        && !out.contains(&beside_dll)
+    {
+        out.push(beside_dll);
+    }
+    let fallback = coop_ipc::default_path();
+    if !out.contains(&fallback) {
+        out.push(fallback);
+    }
+    out
+}
+
 fn try_open_ipc() {
+    static LAST_ERR_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
     if IPC.get().is_some() {
         return;
     }
-    let path = coop_ipc::default_path();
-    match Ipc::open(&path) {
-        Ok(ipc) => {
-            log!("shared file {} mapped ({:?})", path.display(), ipc.opened());
-            let _ = IPC.set(ipc);
+    let candidates = ipc_candidate_paths();
+
+    // Pass 1: attach immediately to an already-existing IPC file that has a live
+    // or previously-started `coop-client` (`client_heartbeat > 0` or `client_pid > 0`).
+    for path in &candidates {
+        if let Ok(ipc) = Ipc::open_existing(path) {
+            let h = ipc.header();
+            if h.client_heartbeat > 0 || h.client_pid > 0 {
+                log!("shared file {} mapped ({:?}, live client pid {})", path.display(), ipc.opened(), h.client_pid);
+                let _ = IPC.set(ipc);
+                return;
+            }
         }
-        Err(e) => log!("shared file {} not mapped yet: {e}", path.display()),
+    }
+
+    // Pass 2: create or open the highest-priority writable candidate (co-located
+    // `<dll_dir>/larp-coop-v2.ipc` by default, or explicit env path if set).
+    let mut first_err: Option<(PathBuf, std::io::Error)> = None;
+    for path in candidates {
+        match Ipc::open(&path) {
+            Ok(ipc) => {
+                log!("shared file {} mapped ({:?})", path.display(), ipc.opened());
+                let _ = IPC.set(ipc);
+                return;
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some((path, e));
+                }
+            }
+        }
+    }
+
+    if let Some((path, e)) = first_err {
+        let now = clock_ms() as u64;
+        let prev = LAST_ERR_LOG_MS.load(Ordering::Relaxed);
+        if prev == 0 || now.saturating_sub(prev) >= 30_000 {
+            LAST_ERR_LOG_MS.store(now.max(1), Ordering::Relaxed);
+            log!("shared file {} not mapped yet: {e}", path.display());
+        }
     }
 }
 
@@ -186,8 +245,7 @@ fn idle(ms: u64) {
 
 fn worker_main() {
     clock_ms();
-    let log_path = std::env::var_os(env::LOG)
-        .filter(|p| !p.is_empty())
+    let log_path = env::var_os_any(env::LOG, env::LOG_ALT)
         .map(PathBuf::from)
         .or_else(|| dll_dir().map(|d| d.join("larp-coop.log")))
         .unwrap_or_else(|| PathBuf::from("larp-coop.log"));
@@ -213,12 +271,12 @@ fn worker_main() {
         title::TIME_DATE_STAMP,
         title::SIZE_OF_IMAGE
     );
-    if std::env::var(env::DISABLE).is_ok_and(|v| v.trim() == "1") {
+    if env::var_any(env::DISABLE, env::DISABLE_ALT).is_some_and(|v| v.trim() == "1") {
         log!("{}=1: doing nothing", env::DISABLE);
         return;
     }
 
-    let forced = crate::spawn_override(std::env::var(env::SPAWN).ok().as_deref());
+    let forced = crate::spawn_override(env::var_any(env::SPAWN, env::SPAWN_ALT).as_deref());
     game::set_spawn_override(forced);
     log!(
         "stand-ins: {}",
@@ -228,19 +286,18 @@ fn worker_main() {
             None => "controlled by coop-client feature flags (default: ON)",
         }
     );
-    let dedup_off = std::env::var(env::DEDUP_SECONDARY).is_ok_and(|v| v.trim() == "0");
+    let dedup_off = env::var_any(env::DEDUP_SECONDARY, env::DEDUP_SECONDARY_ALT).is_some_and(|v| v.trim() == "0");
     game::set_dedup_off(dedup_off);
-    let exact_remote = std::env::var(env::EXACT_REMOTE_MODEL).is_ok_and(|v| v.trim() == "1");
+    let exact_remote = env::var_any(env::EXACT_REMOTE_MODEL, env::EXACT_REMOTE_MODEL_ALT).is_some_and(|v| v.trim() == "1");
     game::set_exact_remote_model(exact_remote);
-    let auto_switch_off = std::env::var(env::AUTO_ROLE_SWITCH).is_ok_and(|v| v.trim() == "0");
+    let auto_switch_off = env::var_any(env::AUTO_ROLE_SWITCH, env::AUTO_ROLE_SWITCH_ALT).is_some_and(|v| v.trim() == "0");
     game::set_auto_role_switch_off(auto_switch_off);
     log!(
         "auto local role switch: {}",
         if auto_switch_off { "disabled (LARP_COOP_AUTO_ROLE_SWITCH=0)" } else { "enabled (matches server assigned_role)" }
     );
 
-    let tune_path = std::env::var_os(env::TUNE)
-        .filter(|p| !p.is_empty())
+    let tune_path = env::var_os_any(env::TUNE, env::TUNE_ALT)
         .map(PathBuf::from)
         .or_else(|| dll_dir().map(|d| d.join(crate::tune::FILE_NAME)));
     if let Some(p) = &tune_path {
@@ -309,12 +366,12 @@ fn worker_main() {
                 }
                 idle(250);
             }
-            let settle = env_ms(env::SETTLE_MS, env::DEFAULT_SETTLE_MS);
+            let settle = env_ms(env::SETTLE_MS, env::SETTLE_MS_ALT, env::DEFAULT_SETTLE_MS);
             log!("settling {settle} ms before riding");
             idle(settle);
         }
         Err(why) => {
-            let delay = env_ms(env::ATTACH_DELAY_MS, env::DEFAULT_ATTACH_DELAY_MS);
+            let delay = env_ms(env::ATTACH_DELAY_MS, env::ATTACH_DELAY_MS_ALT, env::DEFAULT_ATTACH_DELAY_MS);
             log!("script thread counter not found ({why}); waiting a fixed {delay} ms ({} to change)", env::ATTACH_DELAY_MS);
             idle(delay);
         }

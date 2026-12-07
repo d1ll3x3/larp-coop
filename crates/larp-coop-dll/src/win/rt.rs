@@ -911,16 +911,26 @@ pub unsafe fn each_vehicle(mut each: impl FnMut(usize)) {
     }
     let Some(pool) = read::<usize>(base + VEHICLE_POOL) else { return };
     let Some(pool) = read::<Pool>(pool) else { return };
-    if !pool.sane_for_vehicles() || !readable(pool.slots, 4 * pool.capacity as usize) {
+    let cap = pool.capacity as usize;
+    let stride = pool.stride as usize;
+    if !pool.sane_for_vehicles()
+        || stride <= ENTITY_KIND
+        || !readable(pool.slots, 4usize.saturating_mul(cap))
+        || !readable(pool.storage, stride.saturating_mul(cap))
+    {
         return;
     }
-    for i in 0..pool.capacity as usize {
-        let Some(state) = read::<u32>(pool.slots + 4 * i) else { continue };
+    for i in 0..cap {
+        // SAFETY: `pool.slots` (`4 * cap`) and `pool.storage` (`stride * cap`) were
+        // verified committed & readable above without per-element `VirtualQuery` storms.
+        let state = unsafe { std::ptr::read_unaligned((pool.slots + 4 * i) as *const u32) };
         if !pool.in_use(state) {
             continue;
         }
-        let record = pool.storage + i * pool.stride as usize;
-        if read::<u8>(record + ENTITY_KIND) == Some(KIND_VEHICLE) {
+        let record = pool.storage + i * stride;
+        // SAFETY: `i < cap` and `ENTITY_KIND < stride` within verified `pool.storage`.
+        let kind = unsafe { std::ptr::read_unaligned((record + ENTITY_KIND) as *const u8) };
+        if kind == KIND_VEHICLE {
             each(record);
         }
     }
@@ -976,17 +986,23 @@ pub fn vehicle_controls(veh_ptr: usize) -> (f32, f32) {
     let Some(prop_ptr) = read::<usize>(comp_ptr + 0x20).filter(|p| *p >= 0x1_0000) else {
         return (0.0, 0.0);
     };
+    let prop_len = (prop_count as usize).saturating_mul(16);
+    if prop_len == 0 || !readable(prop_ptr, prop_len) {
+        return (0.0, 0.0);
+    }
     let mut steer = 0.0f32;
     let mut brake = 0.0f32;
     for i in 0..prop_count as usize {
         let entry = prop_ptr.wrapping_add(i * 16);
-        let Some(flags) = read::<u32>(entry + 0x0c) else { break };
-        if flags != 0 {
-            continue;
-        }
-        let Some(key) = read::<u32>(entry + 0x04) else { break };
-        let Some(val) = read::<f32>(entry + 0x08) else { break };
-        if !val.is_finite() {
+        // SAFETY: `entry .. entry + 16` lies inside `[prop_ptr .. prop_ptr + prop_len)` verified readable above.
+        let (flags, key, val) = unsafe {
+            (
+                std::ptr::read_unaligned((entry + 0x0c) as *const u32),
+                std::ptr::read_unaligned((entry + 0x04) as *const u32),
+                std::ptr::read_unaligned((entry + 0x08) as *const f32),
+            )
+        };
+        if flags != 0 || !val.is_finite() {
             continue;
         }
         if key == layout::VEH_PROP_STEERING {
@@ -1054,16 +1070,25 @@ pub unsafe fn each_ped(mut each: impl FnMut(usize)) {
     }
     let Some(pool) = read::<usize>(base + PED_POOL) else { return };
     let Some(pool) = read::<Pool>(pool) else { return };
-    if !pool.sane_for_peds() || !readable(pool.slots, 4 * pool.capacity as usize) {
+    let cap = pool.capacity as usize;
+    let stride = pool.stride as usize;
+    if !pool.sane_for_peds()
+        || stride <= ENTITY_KIND
+        || !readable(pool.slots, 4usize.saturating_mul(cap))
+        || !readable(pool.storage, stride.saturating_mul(cap))
+    {
         return;
     }
-    for i in 0..pool.capacity as usize {
-        let Some(state) = read::<u32>(pool.slots + 4 * i) else { continue };
+    for i in 0..cap {
+        // SAFETY: `pool.slots` and `pool.storage` were verified readable for all `cap` entries above.
+        let state = unsafe { std::ptr::read_unaligned((pool.slots + 4 * i) as *const u32) };
         if !pool.in_use(state) {
             continue;
         }
-        let record = pool.storage + i * pool.stride as usize;
-        if read::<u8>(record + ENTITY_KIND) == Some(layout::KIND_PED) {
+        let record = pool.storage + i * stride;
+        // SAFETY: `i < cap` and `ENTITY_KIND < stride` within verified `pool.storage`.
+        let kind = unsafe { std::ptr::read_unaligned((record + ENTITY_KIND) as *const u8) };
+        if kind == layout::KIND_PED {
             each(record);
         }
     }
@@ -1071,7 +1096,10 @@ pub unsafe fn each_ped(mut each: impl FnMut(usize)) {
 
 /// Read-only streaming range allocator fragmentation probe (build 1.0.2.1).
 ///
-/// Never blocks on engine locks and guards every pointer with `readable()`.
+/// Never blocks on engine locks, validates the entire node buffer once via
+/// `readable(nodes, bytes_needed)` (avoiding 70k per-node `VirtualQuery`
+/// syscalls that contend with Windows VAD shadow page guards), and walks
+/// with bounded step count.
 /// Returns `(frag_pct: 0..=100, list_ok)`, falling back safely to `(0, true)`
 /// if the globals are unreadable.
 pub fn alloc_frag_probe() -> (u8, bool) {
@@ -1115,7 +1143,9 @@ pub fn alloc_frag_probe() -> (u8, bool) {
             continue;
         }
         let node = nodes + i * layout::ALLOC_NODE_STRIDE;
-        if read::<u32>(node + 0x0c).is_some_and(|sz| sz > 0) {
+        // SAFETY: `i < count_usize` and `0x0c + 4 <= ALLOC_NODE_STRIDE` inside `[nodes .. nodes + bytes_needed)` verified readable above.
+        let sz = unsafe { std::ptr::read_unaligned((node + 0x0c) as *const u32) };
+        if sz > 0 {
             free_range_used += 1;
         }
     }
@@ -1133,7 +1163,8 @@ pub fn alloc_frag_probe() -> (u8, bool) {
             break;
         }
         let node = nodes + usize::from(cur) * layout::ALLOC_NODE_STRIDE;
-        let Some(next) = read::<u16>(node + 0x04) else { break };
+        // SAFETY: `cur < count_usize` and `0x04 + 2 <= ALLOC_NODE_STRIDE` inside `[nodes .. nodes + bytes_needed)` verified readable above.
+        let next = unsafe { std::ptr::read_unaligned((node + 0x04) as *const u16) };
         if next == cur {
             break;
         }

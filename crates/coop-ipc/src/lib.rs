@@ -54,6 +54,9 @@ pub const POOL_PCT_UNKNOWN: u8 = 255;
 pub const CONTROL_MUTE_TIMEOUT_MS: u64 = 1_000;
 
 pub const ENV_PATH: &str = "LARP_COOP_IPC";
+/// Secondary env var without the `LARP_` prefix so Windows `launch.ps1`
+/// (`Remove-Item env:LARP_*`) preserves custom IPC paths across `series-x.cmd`.
+pub const ENV_PATH_ALT: &str = "COOP_IPC_PATH";
 pub const FILE_NAME: &str = "larp-coop-v2.ipc";
 
 /// Feature-flag bitmask controlling every DLL subsystem independently.
@@ -1411,9 +1414,24 @@ impl Ipc {
 }
 
 /// Default shared-memory file path (`LARP_COOP_IPC` env var if set, else temp dir).
+/// Returns an explicit IPC file path when configured via [`ENV_PATH_ALT`] or [`ENV_PATH`].
+pub fn explicit_env_path() -> Option<PathBuf> {
+    std::env::var_os(ENV_PATH_ALT)
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os(ENV_PATH).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
 pub fn default_path() -> PathBuf {
-    if let Some(p) = std::env::var_os(ENV_PATH).filter(|v| !v.is_empty()) {
-        return PathBuf::from(p);
+    if let Some(p) = explicit_env_path() {
+        return p;
+    }
+    #[cfg(windows)]
+    {
+        let wine_tmp = Path::new(r"Z:\tmp");
+        if wine_tmp.is_dir() {
+            return wine_tmp.join(FILE_NAME);
+        }
     }
     std::env::temp_dir().join(FILE_NAME)
 }
@@ -1565,7 +1583,10 @@ mod platform {
     use std::os::windows::io::FromRawHandle;
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::{
+        InitializeSecurityDescriptor, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
     };
@@ -1573,6 +1594,8 @@ mod platform {
         CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
         UnmapViewOfFile,
     };
+
+    const SD_REVISION: u32 = 1;
 
     pub struct Mapping {
         ptr: *mut u8,
@@ -1583,20 +1606,49 @@ mod platform {
     impl Mapping {
         pub fn open(path: &Path, len: usize) -> io::Result<Mapping> {
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-            // SAFETY: NUL-terminated UTF-16 path with full sharing flags.
-            let handle = unsafe {
+            // Build a permissive null-DACL security descriptor so `coop-client.exe`,
+            // `coop-launcher.exe`, and `larp.exe` (`larp_coop.dll`) can always share
+            // the IPC mapping even across UAC elevation or restricted token levels.
+            let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+            let sa_opt = unsafe {
+                let sd_ptr = (&raw mut sd).cast();
+                if InitializeSecurityDescriptor(sd_ptr, SD_REVISION) != 0
+                    && SetSecurityDescriptorDacl(sd_ptr, 1, std::ptr::null(), 0) != 0
+                {
+                    Some(SECURITY_ATTRIBUTES {
+                        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                        lpSecurityDescriptor: sd_ptr,
+                        bInheritHandle: 0,
+                    })
+                } else {
+                    None
+                }
+            };
+            let sa_ptr: *const SECURITY_ATTRIBUTES = sa_opt.as_ref().map_or(std::ptr::null(), |sa| &raw const *sa);
+
+            let open_once = || unsafe {
                 CreateFileW(
                     wide.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    std::ptr::null(),
+                    sa_ptr,
                     OPEN_ALWAYS,
                     FILE_ATTRIBUTE_NORMAL,
                     std::ptr::null_mut(),
                 )
             };
+
+            let mut handle = open_once();
             if handle == INVALID_HANDLE_VALUE {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) && std::fs::remove_file(path).is_ok() {
+                    handle = open_once();
+                    if handle == INVALID_HANDLE_VALUE {
+                        return Err(io::Error::last_os_error());
+                    }
+                } else {
+                    return Err(err);
+                }
             }
             // SAFETY: owned file handle.
             let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
@@ -1604,7 +1656,7 @@ mod platform {
                 file.set_len(len as u64)?;
             }
             // SAFETY: file mapping of `len` bytes.
-            let mapping = unsafe { CreateFileMappingW(handle, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null()) };
+            let mapping = unsafe { CreateFileMappingW(handle, sa_ptr, PAGE_READWRITE, 0, len as u32, std::ptr::null()) };
             if mapping.is_null() {
                 return Err(io::Error::last_os_error());
             }

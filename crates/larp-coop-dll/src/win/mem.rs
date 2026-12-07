@@ -28,7 +28,7 @@ pub fn allowed(at: usize, len: usize, write: bool) -> bool {
         // SAFETY: a plain query about an address.
         let region = unsafe {
             let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-            if VirtualQuery(at as _, &mut region, std::mem::size_of_val(&region)) == 0 {
+            if VirtualQuery(at as _, &mut region, std::mem::size_of_val(&region)) == 0 || region.RegionSize == 0 {
                 return false;
             }
             region
@@ -40,7 +40,11 @@ pub fn allowed(at: usize, len: usize, write: bool) -> bool {
         if write && region.Protect & writes == 0 {
             return false;
         }
-        at = region.BaseAddress as usize + region.RegionSize;
+        let next = (region.BaseAddress as usize).saturating_add(region.RegionSize);
+        if next <= at {
+            return false;
+        }
+        at = next;
     }
     true
 }

@@ -199,23 +199,29 @@ fn collect_entries(input: &BundleInput<'_>) -> Vec<(String, Vec<u8>)> {
     let secret = input.cfg.secret.trim();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
 
-    // 1. summary.txt (version, OS, DLL status, sanitized config).
+    // 1. summary.txt (version, OS, DLL status, conflicting mods, sanitized config).
     let mut cfg_copy = input.cfg.clone();
     if !cfg_copy.secret.trim().is_empty() {
         cfg_copy.secret = "<REDACTED>".to_owned();
     }
+    let conflicts: Vec<String> = crate::mod_files::find_conflicting_mods(input.larp_folder)
+        .into_iter()
+        .map(|p| redact_secrets(&p.display().to_string(), secret))
+        .collect();
     let summary = format!(
         "larp-coop v2 diagnostic bundle\n\
          version: {CURRENT_VERSION}\n\
          os: {} ({})\n\
          ipc_path: {}\n\
-         dll_status: {:?}\n\n\
+         dll_status: {:?}\n\
+         conflicting_mods: {:?}\n\n\
          [sanitized config]\n\
          {}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         input.ipc_path.display(),
         input.dll_status,
+        conflicts,
         redact_secrets(&cfg_copy.to_ini(), secret),
     );
     out.push(("summary.txt".into(), summary.into_bytes()));

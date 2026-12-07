@@ -256,6 +256,11 @@ struct LauncherApp {
     server_bin: Option<PathBuf>,
     client_bin: Option<PathBuf>,
     dll_status: DllStatus,
+    conflicting_mods: Vec<PathBuf>,
+    disabled_mods: Vec<PathBuf>,
+    has_solo_backup: bool,
+    sync_marker_cache: Option<String>,
+    save_sync_note: Option<(String, Color32)>,
     addrs: Arc<Mutex<HostAddresses>>,
     addrs_busy: Arc<Mutex<bool>>,
     procs: ProcessManager,
@@ -297,6 +302,8 @@ impl LauncherApp {
         let server_bin = mod_files::find_server_binary(&launcher_dir);
         let client_bin = mod_files::find_client_binary(&launcher_dir);
         let dll_status = mod_files::check_dll_status(Path::new(cfg.larp_folder.trim()), bundled_dll.as_deref());
+        let conflicting_mods = mod_files::find_conflicting_mods(Path::new(cfg.larp_folder.trim()));
+        let disabled_mods = mod_files::find_disabled_mods(Path::new(cfg.larp_folder.trim()));
         let ipc_path = config::effective_ipc_path(&cfg);
 
         let bot = BotController::new(&launcher_dir);
@@ -312,6 +319,11 @@ impl LauncherApp {
             server_bin,
             client_bin,
             dll_status,
+            conflicting_mods,
+            disabled_mods,
+            has_solo_backup: false,
+            sync_marker_cache: None,
+            save_sync_note: None,
             addrs: Arc::new(Mutex::new(HostAddresses::default())),
             addrs_busy: Arc::new(Mutex::new(false)),
             procs: ProcessManager::default(),
@@ -334,6 +346,7 @@ impl LauncherApp {
             activity_memory: ActivityFinishMemory::default(),
         };
         app.refresh_addresses();
+        app.refresh_dll_status();
         app.refresh_file_logs();
         app
     }
@@ -360,7 +373,18 @@ impl LauncherApp {
 
     fn refresh_dll_status(&mut self) {
         self.bundled_dll = mod_files::find_bundled_dll(&self.launcher_dir);
-        self.dll_status = mod_files::check_dll_status(Path::new(self.cfg.larp_folder.trim()), self.bundled_dll.as_deref());
+        let larp = Path::new(self.cfg.larp_folder.trim());
+        self.dll_status = mod_files::check_dll_status(larp, self.bundled_dll.as_deref());
+        self.conflicting_mods = mod_files::find_conflicting_mods(larp);
+        self.disabled_mods = mod_files::find_disabled_mods(larp);
+        if let Some(saves_dir) = mod_files::resolve_saves_dir(larp) {
+            self.has_solo_backup = coop_proto::save_sync::has_solo_backup(&saves_dir);
+            self.sync_marker_cache = coop_proto::save_sync::read_sync_marker(&saves_dir);
+        } else {
+            self.has_solo_backup = false;
+            self.sync_marker_cache = None;
+        }
+        self.ipc.set_path(config::effective_ipc_path(&self.cfg));
     }
 
     fn refresh_file_logs(&mut self) {
@@ -489,14 +513,232 @@ impl LauncherApp {
         }
     }
 
+    fn resolve_remote_server_addr(&self) -> Result<std::net::SocketAddr, String> {
+        use std::net::ToSocketAddrs;
+        let port = if self.cfg.port == 0 { config::DEFAULT_PORT } else { self.cfg.port };
+        let target = match self.cfg.mode {
+            Mode::HostPlay | Mode::DedicatedServer => format!("127.0.0.1:{port}"),
+            Mode::Connect => {
+                let f = config::format_server_target(&self.cfg.server_address, port);
+                if f.is_empty() {
+                    return Err("Enter the server address first.".into());
+                }
+                f
+            }
+        };
+        target
+            .to_socket_addrs()
+            .map_err(|e| format!("Invalid server address '{target}': {e}"))?
+            .next()
+            .ok_or_else(|| format!("Could not resolve server address '{target}'."))
+    }
+
+    fn sync_host_save_now(&mut self, quiet_if_unavailable: bool) -> bool {
+        if updater::is_larp_running(self.ipc.status().game_live) {
+            let msg = "Close larp before syncing campaign saves.";
+            self.save_sync_note = Some((msg.into(), ACCENT_AMBER));
+            self.set_toast(msg, ACCENT_AMBER);
+            return false;
+        }
+        let larp_dir = PathBuf::from(self.cfg.larp_folder.trim());
+        let Some(saves_dir) = mod_files::resolve_saves_dir(&larp_dir) else {
+            let msg = "Select a valid larp folder before syncing saves.";
+            self.save_sync_note = Some((msg.into(), ACCENT_AMBER));
+            self.set_toast(msg, ACCENT_AMBER);
+            return false;
+        };
+        let secret = self.cfg.secret.trim().to_owned();
+        if secret.is_empty() {
+            let msg = "Enter the session secret before syncing saves.";
+            self.save_sync_note = Some((msg.into(), ACCENT_AMBER));
+            self.set_toast(msg, ACCENT_AMBER);
+            return false;
+        }
+        let addr = match self.resolve_remote_server_addr() {
+            Ok(a) => a,
+            Err(e) => {
+                self.save_sync_note = Some((e.clone(), ACCENT_AMBER));
+                self.set_toast(e, ACCENT_AMBER);
+                return false;
+            }
+        };
+        match coop_proto::save_sync::download_remote_save(addr, &secret, Duration::from_secs(6)) {
+            Ok(bundle_bytes) => match coop_proto::save_sync::apply_bundle_to_saves(&saves_dir, &bundle_bytes) {
+                Ok(out) => {
+                    let backup_tag = match out.backup {
+                        coop_proto::save_sync::BackupOutcome::Created(_) => "solo save backed up",
+                        coop_proto::save_sync::BackupOutcome::PreservedExisting(_) => "solo backup preserved",
+                        coop_proto::save_sync::BackupOutcome::NoLocalSave => "no prior solo save",
+                    };
+                    let summary = format!(
+                        "Host save synced ({} KiB, {}, {})",
+                        out.payload_bytes / 1024,
+                        &out.digest_hex[..10],
+                        backup_tag
+                    );
+                    self.procs.append_info(&format!("save-sync: {summary}"));
+                    self.refresh_dll_status();
+                    self.save_sync_note = Some((summary.clone(), ACCENT_GREEN));
+                    self.set_toast(summary, ACCENT_GREEN);
+                    true
+                }
+                Err(e) => {
+                    let msg = format!("Failed to apply Host save: {e}");
+                    self.procs.append_info(&format!("save-sync error: {msg}"));
+                    self.save_sync_note = Some((msg.clone(), ACCENT_RED));
+                    self.set_toast(msg, ACCENT_RED);
+                    false
+                }
+            },
+            Err(e) => {
+                if quiet_if_unavailable && e.kind() != std::io::ErrorKind::PermissionDenied {
+                    let note = format!("Save sync skipped ({e})");
+                    self.procs.append_info(&format!("save-sync: {note}"));
+                    self.save_sync_note = Some((note, STATUS_GRAY));
+                    true
+                } else {
+                    let col = if e.kind() == std::io::ErrorKind::PermissionDenied { ACCENT_RED } else { ACCENT_AMBER };
+                    let msg = format!("Save sync: {e}");
+                    self.procs.append_info(&format!("save-sync: {msg}"));
+                    self.save_sync_note = Some((msg.clone(), col));
+                    self.set_toast(msg, col);
+                    false
+                }
+            }
+        }
+    }
+
+    fn push_host_save_to_server(&mut self) {
+        let larp_dir = PathBuf::from(self.cfg.larp_folder.trim());
+        let Some(saves_dir) = mod_files::resolve_saves_dir(&larp_dir) else {
+            self.set_toast("Select a valid larp folder first.", ACCENT_AMBER);
+            return;
+        };
+        let secret = self.cfg.secret.trim().to_owned();
+        if secret.is_empty() {
+            self.set_toast("Enter the session secret first.", ACCENT_AMBER);
+            return;
+        }
+        let port = if self.cfg.port == 0 { config::DEFAULT_PORT } else { self.cfg.port };
+        let target_str = if self.cfg.mode == Mode::HostPlay {
+            format!("127.0.0.1:{port}")
+        } else {
+            config::format_server_target(&self.cfg.server_address, port)
+        };
+        use std::net::ToSocketAddrs;
+        let Ok(Some(addr)) = target_str.to_socket_addrs().map(|mut it| it.next()) else {
+            self.set_toast("Enter a valid server address first.", ACCENT_AMBER);
+            return;
+        };
+        let bundle = match coop_proto::save_sync::pack_saves_dir(&saves_dir) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("Could not pack local saves: {e}");
+                self.save_sync_note = Some((msg.clone(), ACCENT_AMBER));
+                self.set_toast(msg, ACCENT_AMBER);
+                return;
+            }
+        };
+        match coop_proto::save_sync::upload_remote_save(addr, &secret, &bundle.bytes, Duration::from_secs(6)) {
+            Ok(()) => {
+                let msg = format!(
+                    "Uploaded Host save ({} KiB, {}) to {addr}",
+                    bundle.payload_bytes / 1024,
+                    &bundle.digest_hex[..10]
+                );
+                self.procs.append_info(&format!("save-sync: {msg}"));
+                self.save_sync_note = Some((msg.clone(), ACCENT_GREEN));
+                self.set_toast(msg, ACCENT_GREEN);
+            }
+            Err(e) => {
+                let msg = format!("Upload failed: {e}");
+                self.save_sync_note = Some((msg.clone(), ACCENT_RED));
+                self.set_toast(msg, ACCENT_RED);
+            }
+        }
+    }
+
+    fn restore_solo_save_now(&mut self) {
+        if updater::is_larp_running(self.ipc.status().game_live) {
+            self.set_toast("Close larp before restoring your solo save.", ACCENT_AMBER);
+            return;
+        }
+        let larp_dir = PathBuf::from(self.cfg.larp_folder.trim());
+        let Some(saves_dir) = mod_files::resolve_saves_dir(&larp_dir) else {
+            return;
+        };
+        match coop_proto::save_sync::restore_solo_saves(&saves_dir) {
+            Ok(n) => {
+                let msg = format!("Restored solo save ({n} files); profile settings preserved.");
+                self.procs.append_info(&format!("save-sync: {msg}"));
+                self.refresh_dll_status();
+                self.save_sync_note = Some((msg.clone(), ACCENT_GREEN));
+                self.set_toast(msg, ACCENT_GREEN);
+            }
+            Err(e) => {
+                let msg = format!("Restore failed: {e}");
+                self.save_sync_note = Some((msg.clone(), ACCENT_RED));
+                self.set_toast(msg, ACCENT_RED);
+            }
+        }
+    }
+
+    fn disable_other_mods(&mut self) {
+        if updater::is_larp_running(self.ipc.status().game_live) {
+            self.set_toast("Close larp before disabling conflicting mods.", ACCENT_AMBER);
+            return;
+        }
+        let list = self.conflicting_mods.clone();
+        match mod_files::disable_conflicting_mods(&list) {
+            Ok(n) => {
+                self.procs.append_info(&format!("disabled {n} conflicting mod file(s) (.disabled)"));
+                self.refresh_dll_status();
+                self.set_toast(format!("Disabled {n} conflicting mod(s)."), ACCENT_GREEN);
+            }
+            Err(e) => self.set_toast(format!("Could not disable mod(s): {e}"), ACCENT_RED),
+        }
+    }
+
+    fn restore_other_mods(&mut self) {
+        if updater::is_larp_running(self.ipc.status().game_live) {
+            self.set_toast("Close larp before restoring mods.", ACCENT_AMBER);
+            return;
+        }
+        let list = self.disabled_mods.clone();
+        match mod_files::restore_disabled_mods(&list) {
+            Ok(n) => {
+                self.procs.append_info(&format!("restored {n} disabled mod file(s)"));
+                self.refresh_dll_status();
+                self.set_toast(format!("Restored {n} mod(s)."), ACCENT_BLUE);
+            }
+            Err(e) => self.set_toast(format!("Could not restore mod(s): {e}"), ACCENT_RED),
+        }
+    }
+
     fn launch_larp(&mut self) {
         self.save_if_dirty(true);
+        self.refresh_dll_status();
         let larp_dir = PathBuf::from(self.cfg.larp_folder.trim());
         let Some(entry) = mod_files::find_game_entrypoint(&larp_dir) else {
             self.set_toast("No launch script or larp.exe found in larp Folder.", ACCENT_AMBER);
             return;
         };
+        if !self.conflicting_mods.is_empty() {
+            let names: Vec<String> = self
+                .conflicting_mods
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            self.procs.append_info(&format!(
+                "warning: conflicting mod DLL(s) detected ({}) — click 'Disable Other Mods' if the game hangs or crashes",
+                names.join(", ")
+            ));
+        }
+        if self.cfg.mode == Mode::Connect && self.cfg.auto_sync_save && !self.sync_host_save_now(true) {
+            return;
+        }
         let ipc_path = config::effective_ipc_path(&self.cfg);
+        self.ipc.set_path(ipc_path.clone());
         let log_path = mod_files::resolve_game_log(&larp_dir);
         let mut env_vars = config::game_env_vars(&self.cfg, &ipc_path, Some(&log_path));
         env_vars.push(("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS".into(), "1".into()));
@@ -1020,6 +1262,106 @@ impl LauncherApp {
                     ui.label(RichText::new(format!("Target: {}", target.display())).small().color(TEXT_MUTED));
                 }
             });
+
+            if !self.conflicting_mods.is_empty() {
+                ui.add_space(6.0);
+                let names: Vec<String> = self
+                    .conflicting_mods
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Conflicting mod(s) detected: {} — extra native hooks can hang or crash co-op.",
+                            names.join(", ")
+                        ))
+                        .small()
+                        .strong()
+                        .color(ACCENT_AMBER),
+                    );
+                    if ui.small_button("Disable Other Mods").clicked() {
+                        self.disable_other_mods();
+                    }
+                });
+            } else if !self.disabled_mods.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} third-party mod(s) disabled (.disabled) for clean co-op.", self.disabled_mods.len()))
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                    if ui.small_button("Restore Disabled Mods").clicked() {
+                        self.restore_other_mods();
+                    }
+                });
+            }
+
+            let larp_dir = PathBuf::from(self.cfg.larp_folder.trim());
+            if let Some(saves_dir) = mod_files::resolve_saves_dir(&larp_dir) {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                let game_live = self.ipc.status().game_live;
+                let has_backup = self.has_solo_backup;
+                let marker = self.sync_marker_cache.clone();
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Campaign Save Sync:").small().strong().color(TEXT_PRIMARY));
+                    match self.cfg.mode {
+                        Mode::HostPlay => {
+                            let status_txt = if saves_dir.is_dir() {
+                                "Host save shared automatically with Guests on session port"
+                            } else {
+                                "No local saves folder yet (play once to create)"
+                            };
+                            ui.label(RichText::new(status_txt).small().color(TEXT_MUTED));
+                        }
+                        Mode::Connect => {
+                            if ui
+                                .checkbox(&mut self.cfg.auto_sync_save, "Auto-sync Host Save on Launch")
+                                .on_hover_text("Backs up your solo save once to saves.solo-backup and syncs the Host's campaign progress before starting larp (keeps your own display & control settings).")
+                                .changed()
+                            {
+                                self.mark_dirty();
+                            }
+                            if ui
+                                .add_enabled(!game_live, egui::Button::new("Sync Host Save Now"))
+                                .on_disabled_hover_text("Close larp before syncing saves")
+                                .clicked()
+                            {
+                                self.sync_host_save_now(false);
+                            }
+                            if has_backup
+                                && ui
+                                    .add_enabled(!game_live, egui::Button::new("Restore Solo Save"))
+                                    .on_hover_text("Restores your original singleplayer save from saves.solo-backup")
+                                    .clicked()
+                            {
+                                self.restore_solo_save_now();
+                            }
+                            if ui
+                                .small_button("Push My Save to Server")
+                                .on_hover_text("For headless Dedicated Servers (VPS): uploads your local save as the authoritative Host save")
+                                .clicked()
+                            {
+                                self.push_host_save_to_server();
+                            }
+                        }
+                        Mode::DedicatedServer => {}
+                    }
+                });
+
+                if let Some((note, col)) = &self.save_sync_note {
+                    ui.label(RichText::new(note).small().color(*col));
+                } else if let Some(m) = marker {
+                    let backup_info = if has_backup { "Solo backup protected · " } else { "" };
+                    ui.label(RichText::new(format!("{backup_info}Active synced save: {m}")).small().color(ACCENT_GREEN));
+                } else if has_backup {
+                    ui.label(RichText::new("Solo save backup present (saves.solo-backup).").small().color(ACCENT_BLUE));
+                }
+            }
         });
     }
 
@@ -1072,7 +1414,9 @@ impl LauncherApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("IPC File").small().color(TEXT_MUTED));
-                            let ipc_hint = coop_ipc::default_path().to_string_lossy().into_owned();
+                            let mut default_cfg = self.cfg.clone();
+                            default_cfg.ipc_path.clear();
+                            let ipc_hint = config::effective_ipc_path(&default_cfg).to_string_lossy().into_owned();
                             if ui
                                 .add(egui::TextEdit::singleline(&mut self.cfg.ipc_path).hint_text(ipc_hint).desired_width(340.0))
                                 .changed()

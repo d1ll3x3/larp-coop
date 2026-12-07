@@ -218,6 +218,7 @@ pub struct LauncherConfig {
     pub pop_profile: PopProfile,
     pub larp_folder: String,
     pub ipc_path: String,
+    pub auto_sync_save: bool,
     pub toggles: FeatureToggles,
 }
 
@@ -236,6 +237,7 @@ impl Default for LauncherConfig {
             pop_profile: PopProfile::Light,
             larp_folder: String::new(),
             ipc_path: String::new(),
+            auto_sync_save: true,
             toggles: FeatureToggles::default(),
         }
     }
@@ -279,6 +281,7 @@ impl LauncherConfig {
              pop_profile={}\n\
              larp_folder={}\n\
              ipc_path={}\n\
+             auto_sync_save={}\n\
              players={}\n\
              outfits={}\n\
              blips={}\n\
@@ -305,6 +308,7 @@ impl LauncherConfig {
             self.pop_profile.name(),
             clean(&self.larp_folder),
             clean(&self.ipc_path),
+            b(self.auto_sync_save),
             b(self.toggles.players),
             b(self.toggles.outfits),
             b(self.toggles.blips),
@@ -374,6 +378,11 @@ impl LauncherConfig {
                 }
                 "larp_folder" => cfg.larp_folder = val.to_owned(),
                 "ipc_path" => cfg.ipc_path = val.to_owned(),
+                "auto_sync_save" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.auto_sync_save = v;
+                    }
+                }
                 "players" => {
                     if let Some(v) = parse_bool(val) {
                         cfg.toggles.players = v;
@@ -536,11 +545,23 @@ pub fn generate_secret() -> String {
         .collect()
 }
 
-/// Resolves the effective IPC file path from config, env var, or platform default.
+/// Resolves the effective IPC file path from config, env var, co-located `mods/`
+/// folder (next to `larp_coop.dll`, avoiding Windows `%TEMP%` ACL/elevation blocks
+/// and `launch.ps1` `LARP_*` environment clearing), or platform default.
 pub fn effective_ipc_path(cfg: &LauncherConfig) -> PathBuf {
     let custom = cfg.ipc_path.trim();
     if !custom.is_empty() {
         return PathBuf::from(custom);
+    }
+    if let Some(env_p) = coop_ipc::explicit_env_path() {
+        return env_p;
+    }
+    let larp_trimmed = cfg.larp_folder.trim();
+    if !larp_trimmed.is_empty() {
+        let larp_dir = Path::new(larp_trimmed);
+        if crate::mod_files::looks_like_larp_folder(larp_dir) {
+            return crate::mod_files::resolve_mods_dir(larp_dir).join(coop_ipc::FILE_NAME);
+        }
     }
     coop_ipc::default_path()
 }
@@ -569,6 +590,13 @@ pub fn build_server_args(cfg: &LauncherConfig, server_log: Option<&Path>) -> Res
     if let Some(log) = server_log {
         args.push("--log".into());
         args.push(log.to_string_lossy().into_owned());
+    }
+    let larp_trimmed = cfg.larp_folder.trim();
+    if !larp_trimmed.is_empty()
+        && let Some(saves_dir) = crate::mod_files::resolve_saves_dir(Path::new(larp_trimmed))
+    {
+        args.push("--save-dir".into());
+        args.push(saves_dir.to_string_lossy().into_owned());
     }
     Ok(args)
 }
@@ -619,22 +647,32 @@ pub fn build_client_args(
 }
 
 /// Environment variables passed when launching `larp` from the GUI.
+///
+/// Both `LARP_COOP_*` and `COOP_*` (non-`LARP_` prefix) variables are emitted
+/// because Windows `series-x.cmd` / `launch.ps1` clears `env:LARP_*`.
 pub fn game_env_vars(cfg: &LauncherConfig, ipc_path: &Path, log_path: Option<&Path>) -> Vec<(String, String)> {
+    let ipc_str = ipc_path.to_string_lossy().into_owned();
     let mut vars = vec![
         ("LARP_NO_MODS".into(), "0".into()),
-        ("LARP_COOP_IPC".into(), ipc_path.to_string_lossy().into_owned()),
+        ("LARP_COOP_IPC".into(), ipc_str.clone()),
+        ("COOP_IPC_PATH".into(), ipc_str),
     ];
     if let Some(lp) = log_path {
-        vars.push(("LARP_COOP_LOG".into(), lp.to_string_lossy().into_owned()));
+        let lp_str = lp.to_string_lossy().into_owned();
+        vars.push(("LARP_COOP_LOG".into(), lp_str.clone()));
+        vars.push(("COOP_LOG_PATH".into(), lp_str));
     }
     if !cfg.toggles.players {
         vars.push(("LARP_COOP_SPAWN".into(), "0".into()));
+        vars.push(("COOP_SPAWN".into(), "0".into()));
     }
     if !cfg.toggles.role_switch {
         vars.push(("LARP_COOP_AUTO_ROLE_SWITCH".into(), "0".into()));
+        vars.push(("COOP_AUTO_ROLE_SWITCH".into(), "0".into()));
     }
     if !cfg.toggles.dedup_secondary {
         vars.push(("LARP_COOP_DEDUP_SECONDARY".into(), "0".into()));
+        vars.push(("COOP_DEDUP_SECONDARY".into(), "0".into()));
     }
     vars
 }
@@ -658,6 +696,7 @@ mod tests {
             pop_profile: PopProfile::Medium,
             larp_folder: "/opt/larp".into(),
             ipc_path: "/tmp/custom-v2.ipc".into(),
+            auto_sync_save: false,
             toggles: FeatureToggles {
                 players: true,
                 outfits: false,

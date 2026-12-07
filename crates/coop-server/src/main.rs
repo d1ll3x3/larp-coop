@@ -4,6 +4,7 @@ mod activities;
 mod clock;
 mod combat;
 mod revive;
+mod save_srv;
 mod server;
 mod vehicles;
 mod wanted;
@@ -57,6 +58,10 @@ struct Cli {
     #[arg(long)]
     log: Option<PathBuf>,
 
+    /// Optional Host `data/7952987A/saves` directory served over authenticated TCP for pre-launch Guest Save Sync.
+    #[arg(long)]
+    save_dir: Option<PathBuf>,
+
     /// Optional auto-stop duration in seconds (for automated QA).
     #[arg(long)]
     duration: Option<u64>,
@@ -102,6 +107,7 @@ fn main() -> Result<()> {
     };
     install_signal_handler();
 
+    let save_handle = save_srv::spawn_save_sync_listener(cli.bind, cli.secret.clone(), cli.save_dir, &STOP);
     let cfg = ServerConfig {
         bind: cli.bind,
         secret: cli.secret,
@@ -115,5 +121,9 @@ fn main() -> Result<()> {
     };
     let mut srv = Server::bind(&cfg)?;
     srv.run(&STOP, cli.duration);
+    STOP.store(true, Ordering::Relaxed);
+    if let Some(h) = save_handle {
+        let _ = h.join();
+    }
     Ok(())
 }

@@ -40,18 +40,48 @@ pub mod walk;
 mod win;
 
 /// Environment switches read by the worker thread.
+///
+/// Every `LARP_COOP_*` variable also has a `COOP_*` alias without the `LARP_`
+/// prefix because Windows `launch.ps1` (`series-x.cmd` / `series-s.cmd`) runs
+/// `Remove-Item env:LARP_*` before starting `larp.exe`.
 pub mod env {
+    use std::ffi::OsString;
+
     pub const LOG: &str = "LARP_COOP_LOG";
+    pub const LOG_ALT: &str = "COOP_LOG_PATH";
     pub const SPAWN: &str = "LARP_COOP_SPAWN";
+    pub const SPAWN_ALT: &str = "COOP_SPAWN";
     pub const ATTACH_DELAY_MS: &str = "LARP_COOP_ATTACH_DELAY_MS";
+    pub const ATTACH_DELAY_MS_ALT: &str = "COOP_ATTACH_DELAY_MS";
     pub const SETTLE_MS: &str = "LARP_COOP_SETTLE_MS";
+    pub const SETTLE_MS_ALT: &str = "COOP_SETTLE_MS";
     pub const DISABLE: &str = "LARP_COOP_DISABLE";
+    pub const DISABLE_ALT: &str = "COOP_DISABLE";
     pub const DEDUP_SECONDARY: &str = "LARP_COOP_DEDUP_SECONDARY";
+    pub const DEDUP_SECONDARY_ALT: &str = "COOP_DEDUP_SECONDARY";
     pub const EXACT_REMOTE_MODEL: &str = "LARP_COOP_EXACT_REMOTE_MODEL";
+    pub const EXACT_REMOTE_MODEL_ALT: &str = "COOP_EXACT_REMOTE_MODEL";
     pub const AUTO_ROLE_SWITCH: &str = "LARP_COOP_AUTO_ROLE_SWITCH";
+    pub const AUTO_ROLE_SWITCH_ALT: &str = "COOP_AUTO_ROLE_SWITCH";
     pub const TUNE: &str = "LARP_COOP_TUNE";
+    pub const TUNE_ALT: &str = "COOP_TUNE_PATH";
     pub const DEFAULT_ATTACH_DELAY_MS: u64 = 20_000;
     pub const DEFAULT_SETTLE_MS: u64 = 1_500;
+
+    /// Reads `alt` (`COOP_*`) first, falling back to `primary` (`LARP_COOP_*`).
+    pub fn var_any(primary: &str, alt: &str) -> Option<String> {
+        std::env::var(alt)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var(primary).ok().filter(|v| !v.is_empty()))
+    }
+
+    /// OS-string variant of [`var_any`] for filesystem paths.
+    pub fn var_os_any(primary: &str, alt: &str) -> Option<OsString> {
+        std::env::var_os(alt)
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os(primary).filter(|v| !v.is_empty()))
+    }
 }
 
 pub fn spawn_override(value: Option<&str>) -> Option<bool> {

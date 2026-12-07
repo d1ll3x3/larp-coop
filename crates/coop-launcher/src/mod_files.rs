@@ -109,12 +109,161 @@ pub fn resolve_mods_dir(larp_folder: &Path) -> PathBuf {
 }
 
 /// Resolves the `larp-coop.log` path to watch in the Game Log tab.
+///
+/// Prefers whichever of `<larp_folder>/logs/larp-coop.log` or
+/// `<mods_dir>/larp-coop.log` was modified most recently so logs remain
+/// visible even if the game was started outside the launcher via `series-x.cmd`.
 pub fn resolve_game_log(larp_folder: &Path) -> PathBuf {
     let logs_dir = larp_folder.join("logs");
-    if logs_dir.is_dir() {
-        return logs_dir.join("larp-coop.log");
+    let logs_candidate = logs_dir.join("larp-coop.log");
+    let mods_candidate = resolve_mods_dir(larp_folder).join("larp-coop.log");
+
+    match (fs::metadata(&logs_candidate), fs::metadata(&mods_candidate)) {
+        (Ok(lm), Ok(mm)) => {
+            if mm.modified().ok() > lm.modified().ok() {
+                mods_candidate
+            } else {
+                logs_candidate
+            }
+        }
+        (Err(_), Ok(_)) => mods_candidate,
+        (Ok(_), Err(_)) => logs_candidate,
+        (Err(_), Err(_)) => {
+            if logs_dir.is_dir() {
+                logs_candidate
+            } else {
+                mods_candidate
+            }
+        }
     }
-    resolve_mods_dir(larp_folder).join("larp-coop.log")
+}
+
+/// Resolves the `data/7952987A/saves` directory inside a `larp` installation.
+pub fn resolve_saves_dir(larp_folder: &Path) -> Option<PathBuf> {
+    if larp_folder.as_os_str().is_empty() || !larp_folder.is_dir() {
+        return None;
+    }
+    let primary = larp_folder.join("data").join("7952987A");
+    if primary.is_dir() {
+        return Some(primary.join("saves"));
+    }
+    let amd = larp_folder.join("amd").join("data").join("7952987A");
+    if amd.is_dir() {
+        return Some(amd.join("saves"));
+    }
+    Some(primary.join("saves"))
+}
+
+/// All directories scanned by `larp`'s built-in `mods\` loader.
+pub fn all_mod_scan_dirs(larp_folder: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if !larp_folder.as_os_str().is_empty() && larp_folder.is_dir() {
+        for cand in [
+            larp_folder.join("mods"),
+            larp_folder.join("bin").join("mods"),
+            larp_folder.join("amd").join("bin").join("mods"),
+        ] {
+            if !dirs.contains(&cand) {
+                dirs.push(cand);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let appdata_mods = PathBuf::from(local).join("larp").join("mods");
+        if !dirs.contains(&appdata_mods) {
+            dirs.push(appdata_mods);
+        }
+    }
+    dirs
+}
+
+/// Finds third-party `.dll` / `.asi` mod files (or duplicate `larp_coop.dll` copies
+/// in secondary mod folders) that `larp` would load alongside `larp_coop.dll`.
+pub fn find_conflicting_mods(larp_folder: &Path) -> Vec<PathBuf> {
+    if larp_folder.as_os_str().is_empty() || !larp_folder.is_dir() {
+        return Vec::new();
+    }
+    let canonical_target = resolve_mods_dir(larp_folder).join(DLL_NAME);
+    let mut out = Vec::new();
+    for dir in all_mod_scan_dirs(larp_folder) {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let lower = name.to_ascii_lowercase();
+            if !(lower.ends_with(".dll") || lower.ends_with(".asi")) {
+                continue;
+            }
+            if lower == DLL_NAME && path == canonical_target {
+                continue;
+            }
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Renames conflicting `.dll` / `.asi` files to `<filename>.disabled` so `larp`
+/// skips loading them without deleting user files.
+pub fn disable_conflicting_mods(paths: &[PathBuf]) -> io::Result<usize> {
+    let mut count = 0;
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let disabled = path.with_file_name(format!("{name}.disabled"));
+        fs::rename(path, disabled)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Finds previously disabled `<name>.dll.disabled` / `<name>.asi.disabled` files.
+pub fn find_disabled_mods(larp_folder: &Path) -> Vec<PathBuf> {
+    if larp_folder.as_os_str().is_empty() || !larp_folder.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for dir in all_mod_scan_dirs(larp_folder) {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".dll.disabled") || lower.ends_with(".asi.disabled") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Restores `<filename>.disabled` mod files back to their original `.dll` / `.asi` names.
+pub fn restore_disabled_mods(paths: &[PathBuf]) -> io::Result<usize> {
+    let mut count = 0;
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(restored_name) = name.strip_suffix(".disabled") else { continue };
+        let restored = path.with_file_name(restored_name);
+        if !restored.exists() {
+            fs::rename(path, restored)?;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// Resolves the `larp-coop-crash.log` path right next to `larp-coop.log`.
@@ -229,6 +378,31 @@ mod tests {
         fs::create_dir_all(larp.join("logs")).unwrap();
         assert_eq!(resolve_game_log(&larp), larp.join("logs").join("larp-coop.log"));
         assert_eq!(resolve_crash_log(&larp), larp.join("logs").join("larp-coop-crash.log"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conflicting_mods_detects_disable_and_restores_third_party_dlls() {
+        let root = temp_dir("conflicts");
+        let larp = root.join("larp");
+        fs::create_dir_all(larp.join("bin").join("mods")).unwrap();
+        fs::create_dir_all(larp.join("mods")).unwrap();
+        fs::write(larp.join("bin").join("larp.exe"), b"stub").unwrap();
+        fs::write(larp.join("bin").join("mods").join(DLL_NAME), b"coop").unwrap();
+        let trainer = larp.join("mods").join("other_trainer.dll");
+        fs::write(&trainer, b"trainer").unwrap();
+
+        let conflicts = find_conflicting_mods(&larp);
+        assert_eq!(conflicts, vec![trainer.clone()]);
+
+        assert_eq!(disable_conflicting_mods(&conflicts).unwrap(), 1);
+        assert!(find_conflicting_mods(&larp).is_empty());
+
+        let disabled = find_disabled_mods(&larp);
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(restore_disabled_mods(&disabled).unwrap(), 1);
+        assert_eq!(find_conflicting_mods(&larp), vec![trainer]);
+
         let _ = fs::remove_dir_all(&root);
     }
 }
