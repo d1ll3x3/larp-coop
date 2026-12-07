@@ -24,11 +24,38 @@ pub mod seal;
 /// Version 2: combat and stance in every state (weapon, shot counter, health
 /// percentage, pose bits, aim point while aiming) and [`Message::Revive`].
 /// [`Message::WorldNpcs`], [`Message::NpcHit`] and [`Message::PartyReward`]
-/// were added later as new kinds: an older peer drops them as unknown, so the
-/// version stays 2.
-pub const VERSION: u8 = 2;
-/// The most combat and mission people the host shares in one [`Message::WorldNpcs`].
-pub const MAX_MIRROR_NPCS: usize = 12;
+/// were added later as new kinds: an older peer drops them as unknown.
+///
+/// Version 3: [`pose::MELEE`], the revive of every player
+/// ([`RevivePhase`], its progress and who revives whom, sent only while a
+/// revive goes on) and [`Message::Explosion`]. An older peer would refuse
+/// the new pose bit, so the version moved.
+///
+/// Version 4: the open world. Every state may carry its wanted level
+/// ([`flag::WANTED_META`]); [`WorldState`] carries wind, rain, the party's
+/// shared wanted level and whether street traffic is shared;
+/// [`Message::WorldNpcs`] holds up to [`MAX_MIRROR_NPCS`] (16: up to
+/// [`MAX_COMBAT_NPCS`] people in a fight first, then nearby passers-by,
+/// [`npc_flag::AMBIENT`]); [`Message::WorldVehicles`] carries the street
+/// traffic around the host.
+pub const VERSION: u8 = 4;
+/// The largest explosion type [`Message::Explosion`] carries (the title's own numbering).
+pub const MAX_EXPLOSION_TYPE: i32 = 127;
+/// No player (a revive with nobody on the other side).
+pub const NO_PLAYER: u8 = 0xff;
+/// The most people the host shares in one [`Message::WorldNpcs`] ...
+pub const MAX_MIRROR_NPCS: usize = 16;
+/// ... of whom at most this many are in a fight or a mission (the rest are passers-by).
+pub const MAX_COMBAT_NPCS: usize = 12;
+/// The most traffic vehicles the host shares in one [`Message::WorldVehicles`].
+pub const MAX_TRAFFIC: usize = 8;
+/// The highest wanted level a state or the world carries.
+pub const MAX_WANTED: u8 = 6;
+/// The strongest wind a world carries (m/s).
+pub const MAX_WIND: f32 = 50.0;
+/// No datagram of this protocol is larger (sealed): far under any path MTU,
+/// so nothing is ever fragmented.
+pub const MAX_DATAGRAM: usize = 1150;
 /// The largest mission cash reward one [`Message::PartyReward`] carries.
 pub const MAX_PARTY_REWARD: u32 = 500_000;
 /// The most remote players one game shows (and one session takes besides the host).
@@ -143,6 +170,11 @@ pub mod flag {
     pub const DEAD: u16 = 1 << 5;
     /// Carries extended vehicle ownership metadata (`net_id`, `kind`) while `IN_VEHICLE`.
     pub const VEHICLE_META: u16 = 1 << 6;
+    /// Carries the revive (state, progress, who revives whom): on the wire only,
+    /// set by the writer while a revive goes on.
+    pub const REVIVE_META: u16 = 1 << 7;
+    /// Carries the wanted level: on the wire only, set by the writer while it is above 0.
+    pub const WANTED_META: u16 = 1 << 8;
     /// A synthetic state (bot or `--fake-pos`), not read from a game.
     pub const SYNTHETIC: u16 = 1 << 15;
 }
@@ -163,8 +195,13 @@ pub mod pose {
     pub const IN_MISSION: u16 = 1 << 6;
     /// In a cutscene, a scripted camera, a fade or a loading screen.
     pub const IN_CUTSCENE: u16 = 1 << 7;
+    /// Fighting hand to hand (fists or a melee weapon; version 3).
+    pub const MELEE: u16 = 1 << 8;
+    /// The game is paused (its pause menu is open): the player stands where
+    /// they were, still in the session (version 4).
+    pub const PAUSED: u16 = 1 << 9;
     /// Every bit this version knows; others are refused.
-    pub const KNOWN: u16 = DUCKING | CLIMBING | VAULTING | DIVING | AIMING | DOWNED | IN_MISSION | IN_CUTSCENE;
+    pub const KNOWN: u16 = DUCKING | CLIMBING | VAULTING | DIVING | AIMING | DOWNED | IN_MISSION | IN_CUTSCENE | MELEE | PAUSED;
 }
 
 /// What a mirrored person is doing, as bits of [`MirrorNpc::flags`].
@@ -174,8 +211,35 @@ pub mod npc_flag {
     pub const DEAD: u8 = 1 << 1;
     pub const SHOOTING: u8 = 1 << 2;
     pub const AIMING: u8 = 1 << 3;
+    /// A passer-by (not in a fight nor a mission), shared to fill the street (version 4).
+    pub const AMBIENT: u8 = 1 << 4;
     /// Every bit this version knows; others are refused.
-    pub const KNOWN: u8 = HOSTILE | DEAD | SHOOTING | AIMING;
+    pub const KNOWN: u8 = HOSTILE | DEAD | SHOOTING | AIMING | AMBIENT;
+}
+
+/// What a traffic vehicle is doing, as bits of [`TrafficVehicle::flags`].
+pub mod traffic_flag {
+    /// Somebody drives it.
+    pub const OCCUPIED: u8 = 1 << 0;
+    /// Its siren is on (police, ambulance).
+    pub const SIREN: u8 = 1 << 1;
+    /// Every bit this version knows; others are refused.
+    pub const KNOWN: u8 = OCCUPIED | SIREN;
+}
+
+/// One vehicle of the street traffic around the host (version 4).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TrafficVehicle {
+    /// The host's number for it (stable while it lives; never 0).
+    pub id: u16,
+    pub model: u64,
+    pub kind: VehicleKind,
+    /// [`traffic_flag`] bits.
+    pub flags: u8,
+    pub position: [f32; 3],
+    /// Radians: pitch, roll, yaw.
+    pub rotation: [f32; 3],
+    pub velocity: [f32; 3],
 }
 
 /// One combat or mission person of the host's world, for the guests to mirror.
@@ -256,6 +320,46 @@ impl VehicleKind {
     }
 }
 
+/// Where a player is in being downed and revived (version 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum RevivePhase {
+    #[default]
+    Alive = 0,
+    /// Down, bleeding out, waiting for a partner.
+    Downed = 1,
+    /// Down, a partner kneels beside them: the bleed-out is paused.
+    BeingRevived = 2,
+    /// Just got up: a short grace before anything can put them down again.
+    Revived = 3,
+}
+
+impl RevivePhase {
+    pub fn from_u8(b: u8) -> Option<RevivePhase> {
+        match b {
+            0 => Some(RevivePhase::Alive),
+            1 => Some(RevivePhase::Downed),
+            2 => Some(RevivePhase::BeingRevived),
+            3 => Some(RevivePhase::Revived),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RevivePhase::Alive => "alive",
+            RevivePhase::Downed => "downed",
+            RevivePhase::BeingRevived => "being revived",
+            RevivePhase::Revived => "revived",
+        }
+    }
+
+    /// Down (waiting for a revive, or being revived).
+    pub fn is_down(self) -> bool {
+        matches!(self, RevivePhase::Downed | RevivePhase::BeingRevived)
+    }
+}
+
 /// The vehicle a player is in.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VehicleState {
@@ -302,6 +406,17 @@ pub struct PlayerState {
     pub pose: u16,
     /// Where they aim, with [`pose::AIMING`] (otherwise zero).
     pub aim_at: [f32; 3],
+    /// Their own revive state (version 3).
+    pub revive_state: RevivePhase,
+    /// 0..=100: of their own revive while [`RevivePhase::BeingRevived`], or of
+    /// the revive they give `reviving`.
+    pub revive_progress: u8,
+    /// Who revives them (while [`RevivePhase::BeingRevived`]).
+    pub reviver: Option<u8>,
+    /// Whom they revive (while up).
+    pub reviving: Option<u8>,
+    /// Their wanted level, 0..=[`MAX_WANTED`] (version 4).
+    pub wanted: u8,
 }
 
 impl PlayerState {
@@ -315,7 +430,8 @@ impl PlayerState {
 }
 
 /// The host's world: clock and weather (two weather-type hashes and the mix
-/// from the first to the second, 0..1).
+/// from the first to the second, 0..1), and (version 4) the sky's motion,
+/// the party's shared wanted level and whether street traffic is shared.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WorldState {
     pub hour: u8,
@@ -324,6 +440,17 @@ pub struct WorldState {
     pub weather: u32,
     pub weather_next: u32,
     pub weather_mix: f32,
+    /// m/s, 0..=[`MAX_WIND`].
+    pub wind_speed: f32,
+    /// Radians, 0..TAU (the host's: this build has no command to read it, so
+    /// the host derives it from its clock and weather and sets it on both sides).
+    pub wind_dir: f32,
+    /// -1..=1: below 0 the weather drives the rain; at or above 0 it is set.
+    pub rain_level: f32,
+    /// The party's shared wanted level, 0..=[`MAX_WANTED`].
+    pub party_wanted: u8,
+    /// The host shares its street traffic and passers-by.
+    pub traffic_enabled: bool,
 }
 
 impl WorldState {
@@ -461,6 +588,15 @@ pub enum Message {
     /// The host earned `amount` of mission cash, shared (host to guests; sent
     /// up to three times, `seq` tells repeats apart).
     PartyReward { seq: u32, amount: u32 },
+    /// An explosion the local game of player `from` saw (version 3): every
+    /// other game shows it with zero damage (the damage stays the owner's).
+    /// Sent up to three times (`seq` tells repeats apart); the host relays a
+    /// guest's to the other guests.
+    Explosion { from: u8, seq: u32, position: [f32; 3], exp_type: i32 },
+    /// The street traffic near the host (at most [`MAX_TRAFFIC`]; empty: none
+    /// any more), numbered `seq` (wrapping) so an older list arriving late is
+    /// told apart (host to guests, version 4).
+    WorldVehicles { seq: u16, vehicles: Vec<TrafficVehicle> },
 }
 
 const HELLO: u8 = 1;
@@ -478,6 +614,8 @@ const REVIVE: u8 = 12;
 const WORLD_NPCS: u8 = 13;
 const NPC_HIT: u8 = 14;
 const PARTY_REWARD: u8 = 15;
+const EXPLOSION: u8 = 16;
+const WORLD_VEHICLES: u8 = 17;
 
 struct Writer(Vec<u8>);
 
@@ -508,7 +646,18 @@ impl Writer {
     fn state(&mut self, s: &PlayerState) {
         let has_veh = s.has(flag::IN_VEHICLE);
         let has_meta = has_veh && (s.vehicle.net_id != 0 || s.vehicle.kind != VehicleKind::Ground);
-        let flags = if has_meta { s.flags | flag::VEHICLE_META } else { s.flags & !flag::VEHICLE_META };
+        let has_revive = s.revive_state != RevivePhase::Alive || s.reviving.is_some();
+        let has_wanted = s.wanted > 0;
+        let mut flags = s.flags & !(flag::VEHICLE_META | flag::REVIVE_META | flag::WANTED_META);
+        if has_wanted {
+            flags |= flag::WANTED_META;
+        }
+        if has_meta {
+            flags |= flag::VEHICLE_META;
+        }
+        if has_revive {
+            flags |= flag::REVIVE_META;
+        }
         self.u32(s.time_ms);
         self.u8(s.role as u8);
         self.u16(flags);
@@ -536,6 +685,15 @@ impl Writer {
         if has_meta {
             self.u16(s.vehicle.net_id);
             self.u8(s.vehicle.kind as u8);
+        }
+        if has_revive {
+            self.u8(s.revive_state as u8);
+            self.u8(s.revive_progress.min(100));
+            self.u8(s.reviver.unwrap_or(NO_PLAYER));
+            self.u8(s.reviving.unwrap_or(NO_PLAYER));
+        }
+        if has_wanted {
+            self.u8(s.wanted.min(MAX_WANTED));
         }
     }
 }
@@ -619,6 +777,18 @@ impl Reader<'_> {
             s.vehicle.kind = VehicleKind::from_u8(self.u8()?)?;
             s.flags &= !flag::VEHICLE_META;
         }
+        if s.has(flag::REVIVE_META) {
+            s.revive_state = RevivePhase::from_u8(self.u8()?)?;
+            s.revive_progress = self.u8().filter(|p| *p <= 100)?;
+            let player = |b: u8| (b != NO_PLAYER).then_some(b);
+            s.reviver = player(self.u8()?);
+            s.reviving = player(self.u8()?);
+            s.flags &= !flag::REVIVE_META;
+        }
+        if s.has(flag::WANTED_META) {
+            s.wanted = self.u8().filter(|w| (1..=MAX_WANTED).contains(w))?;
+            s.flags &= !flag::WANTED_META;
+        }
         Some(s)
     }
 }
@@ -662,12 +832,19 @@ impl Message {
                 STATE
             }
             Message::World(world) => {
+                let clean = |v: f32, lo: f32, hi: f32, none: f32| if v.is_finite() { v.clamp(lo, hi) } else { none };
                 w.u8(world.hour);
                 w.u8(world.minute);
                 w.u8(world.second);
                 w.u32(world.weather);
                 w.u32(world.weather_next);
-                w.f32(world.weather_mix);
+                w.f32(clean(world.weather_mix, 0.0, 1.0, 0.0));
+                w.f32(clean(world.wind_speed, 0.0, MAX_WIND, 0.0));
+                // An angle wraps round; it is never clamped.
+                w.f32(if world.wind_dir.is_finite() { world.wind_dir.rem_euclid(std::f32::consts::TAU) } else { 0.0 });
+                w.f32(clean(world.rain_level, -1.0, 1.0, -1.0));
+                w.u8(world.party_wanted.min(MAX_WANTED));
+                w.u8(u8::from(world.traffic_enabled));
                 WORLD
             }
             Message::Ping(t) => {
@@ -745,6 +922,28 @@ impl Message {
                 w.u32((*amount).min(MAX_PARTY_REWARD));
                 PARTY_REWARD
             }
+            Message::Explosion { from, seq, position, exp_type } => {
+                w.u8(*from);
+                w.u32(*seq);
+                w.vector(*position);
+                w.u32((*exp_type).clamp(0, MAX_EXPLOSION_TYPE) as u32);
+                EXPLOSION
+            }
+            Message::WorldVehicles { seq, vehicles } => {
+                w.u16(*seq);
+                let n = vehicles.len().min(MAX_TRAFFIC);
+                w.u8(n as u8);
+                for v in &vehicles[..n] {
+                    w.u16(v.id);
+                    w.u64(v.model);
+                    w.u8(v.kind as u8);
+                    w.u8(v.flags & traffic_flag::KNOWN);
+                    w.vector(v.position);
+                    w.vector(v.rotation);
+                    w.vector(v.velocity);
+                }
+                WORLD_VEHICLES
+            }
         };
         (kind, w.0)
     }
@@ -768,7 +967,16 @@ impl Message {
                 second: r.u8().filter(|s| *s < 60)?,
                 weather: r.u32()?,
                 weather_next: r.u32()?,
-                weather_mix: r.f32()?.clamp(0.0, 1.0),
+                weather_mix: r.f32().filter(|v| v.is_finite())?.clamp(0.0, 1.0),
+                wind_speed: r.f32().filter(|v| v.is_finite())?.clamp(0.0, MAX_WIND),
+                wind_dir: r.f32().filter(|v| v.is_finite())?.rem_euclid(std::f32::consts::TAU),
+                rain_level: r.f32().filter(|v| v.is_finite())?.clamp(-1.0, 1.0),
+                party_wanted: r.u8().filter(|w| *w <= MAX_WANTED)?,
+                traffic_enabled: match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                },
             }),
             PING => Message::Ping(r.u32()?),
             PONG => Message::Pong(r.u32()?),
@@ -831,6 +1039,33 @@ impl Message {
             }
             NPC_HIT => Message::NpcHit { npc_id: r.u16().filter(|id| *id != 0)?, damage: r.u16()?, weapon: r.u32()? },
             PARTY_REWARD => Message::PartyReward { seq: r.u32()?, amount: r.u32().filter(|a| (1..=MAX_PARTY_REWARD).contains(a))? },
+            WORLD_VEHICLES => {
+                let seq = r.u16()?;
+                let n = usize::from(r.u8()?);
+                if n > MAX_TRAFFIC {
+                    return None;
+                }
+                let on_map = |v: [f32; 3]| v.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD);
+                let mut vehicles = Vec::with_capacity(n);
+                for _ in 0..n {
+                    vehicles.push(TrafficVehicle {
+                        id: r.u16().filter(|id| *id != 0)?,
+                        model: r.u64().filter(|m| *m != 0)?,
+                        kind: VehicleKind::from_u8(r.u8()?)?,
+                        flags: r.u8().filter(|f| f & !traffic_flag::KNOWN == 0)?,
+                        position: r.vector().filter(|v| on_map(*v))?,
+                        rotation: r.vector().filter(|v| v.iter().all(|c| c.is_finite() && c.abs() <= 10.0))?,
+                        velocity: r.vector().filter(|v| v.iter().all(|c| c.is_finite() && c.abs() <= 500.0))?,
+                    });
+                }
+                Message::WorldVehicles { seq, vehicles }
+            }
+            EXPLOSION => Message::Explosion {
+                from: r.u8()?,
+                seq: r.u32()?,
+                position: r.vector().filter(|v| v.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD))?,
+                exp_type: r.u32().filter(|t| *t <= MAX_EXPLOSION_TYPE as u32)? as i32,
+            },
             _ => return None,
         };
         r.0.is_empty().then_some(message)
@@ -859,6 +1094,11 @@ mod tests {
             health_pct: 87,
             pose: pose::DUCKING,
             aim_at: [0.0; 3],
+            revive_state: RevivePhase::Alive,
+            revive_progress: 0,
+            reviver: None,
+            reviving: None,
+            wanted: 0,
         }
     }
 
@@ -918,7 +1158,13 @@ mod tests {
             weather: 0xaabb_ccdd,
             weather_next: 7,
             weather_mix: 0.25,
+            wind_speed: 12.5,
+            wind_dir: 4.0,
+            rain_level: 0.75,
+            party_wanted: 3,
+            traffic_enabled: true,
         }));
+        roundtrip(Message::World(WorldState { rain_level: -1.0, ..WorldState::default() }));
         roundtrip(Message::Ping(u32::MAX));
         roundtrip(Message::Pong(17));
         roundtrip(Message::Roster(vec![
@@ -981,6 +1227,85 @@ mod tests {
         let stray = PlayerState { flags: driving().flags | flag::VEHICLE_META, ..driving() };
         let (k, body) = Message::State { player: 1, state: stray }.encode();
         assert_eq!(Message::decode(k, &body), Some(Message::State { player: 1, state: driving() }));
+    }
+
+    #[test]
+    fn revive_state_crosses_the_wire_only_while_a_revive_goes_on() {
+        let (_, plain) = Message::State { player: 1, state: walking() }.encode();
+        // Up and reviving nobody: not one byte more.
+        let up = PlayerState { revive_progress: 0, ..walking() };
+        assert_eq!(Message::State { player: 1, state: up }.encode().1, plain);
+        let cases = [
+            PlayerState { revive_state: RevivePhase::Downed, ..walking() },
+            PlayerState { revive_state: RevivePhase::BeingRevived, revive_progress: 42, reviver: Some(0), ..walking() },
+            PlayerState { revive_state: RevivePhase::Revived, ..walking() },
+            PlayerState { revive_progress: 100, reviving: Some(3), ..driving() },
+            PlayerState { revive_state: RevivePhase::BeingRevived, revive_progress: 1, reviver: Some(HOST_ID), ..aiming() },
+        ];
+        for s in cases {
+            let (k, body) = Message::State { player: 2, state: s }.encode();
+            assert!(body.len() <= plain.len() + 4 + 60, "{} bytes", body.len());
+            assert!(body.len() < 120 || s.has(flag::IN_VEHICLE), "{} bytes", body.len());
+            let Some(Message::State { state: back, .. }) = Message::decode(k, &body) else { panic!("{s:?}") };
+            assert_eq!(back, s);
+            assert_eq!(back.flags & flag::REVIVE_META, 0, "the wire-only bit never reaches the caller");
+            roundtrip(Message::State { player: 2, state: s });
+        }
+        // Host id 0 is a player, not "nobody".
+        let by_host = PlayerState { revive_state: RevivePhase::BeingRevived, reviver: Some(0), ..walking() };
+        let (k, b) = Message::State { player: 1, state: by_host }.encode();
+        assert!(matches!(Message::decode(k, &b), Some(Message::State { state, .. }) if state.reviver == Some(0)));
+        assert_eq!([RevivePhase::Downed.name(), RevivePhase::BeingRevived.name()], ["downed", "being revived"]);
+        assert!(RevivePhase::BeingRevived.is_down() && !RevivePhase::Revived.is_down());
+        // A revive happens on foot (nobody is down, nor revives, in a vehicle):
+        // the largest revive state (a reviver aiming) stays far under 120 bytes.
+        let reviver = PlayerState { revive_progress: 99, reviving: Some(1), pose: pose::AIMING | pose::MELEE, aim_at: [1.0; 3], ..walking() };
+        let (_, b) = Message::State { player: 1, state: reviver }.encode();
+        assert!(b.len() < 120, "{} bytes", b.len());
+        // And a state in a vehicle with every option still fits one datagram with room to spare.
+        let veh = PlayerState { vehicle: VehicleState { kind: VehicleKind::Air, net_id: 7, ..driving().vehicle }, pose: pose::AIMING, ..driving() };
+        assert!(Message::State { player: 1, state: veh }.encode().1.len() < 120);
+    }
+
+    #[test]
+    fn malformed_revive_metadata_is_rejected() {
+        let s = PlayerState { revive_state: RevivePhase::BeingRevived, revive_progress: 50, reviver: Some(1), ..walking() };
+        let (k, body) = Message::State { player: 2, state: s }.encode();
+        let n = body.len();
+        // State (four bytes from the end) beyond Revived, progress beyond 100: refused.
+        let mut b = body.clone();
+        b[n - 4] = 4;
+        assert_eq!(Message::decode(k, &b), None);
+        let mut b = body.clone();
+        b[n - 3] = 101;
+        assert_eq!(Message::decode(k, &b), None);
+        assert_eq!(Message::decode(k, &body[..n - 1]), None, "cut short");
+        // Melee is a known pose bit now; an unknown one still is not.
+        let melee = PlayerState { pose: pose::MELEE, ..walking() };
+        roundtrip(Message::State { player: 2, state: melee });
+        let (k, mut b) = Message::State { player: 2, state: walking() }.encode();
+        let at = b.len() - 2;
+        b[at..].copy_from_slice(&(1u16 << 12).to_le_bytes());
+        assert_eq!(Message::decode(k, &b), None);
+    }
+
+    #[test]
+    fn explosions_off_the_map_or_of_unknown_types_are_refused() {
+        let (k, body) = Message::Explosion { from: 1, seq: 3, position: [1.0, 2.0, 3.0], exp_type: 4 }.encode();
+        let mut b = body.clone();
+        // from (1) + seq (4) + position (12): the type is at 17.
+        b[17..21].copy_from_slice(&(MAX_EXPLOSION_TYPE as u32 + 1).to_le_bytes());
+        assert_eq!(Message::decode(k, &b), None);
+        let mut b = body.clone();
+        b[5..9].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(Message::decode(k, &b), None);
+        let mut b = body.clone();
+        b[5..9].copy_from_slice(&(MAX_COORD * 2.0).to_le_bytes());
+        assert_eq!(Message::decode(k, &b), None);
+        // A negative type is clamped by the writer, never sent as such.
+        let (k, b) = Message::Explosion { from: 1, seq: 3, position: [0.0; 3], exp_type: -1 }.encode();
+        assert!(matches!(Message::decode(k, &b), Some(Message::Explosion { exp_type: 0, .. })));
+        assert_eq!(VERSION, 4);
     }
 
     #[test]
@@ -1140,19 +1465,20 @@ mod tests {
             assert_eq!(Message::decode(kind, &bad), None, "{v}");
         }
         // The sender's health percentage is capped and its unknown pose bits dropped.
-        let (k, b) = Message::State { player: 1, state: PlayerState { health_pct: 250, pose: 0xff00 | pose::DIVING, ..walking() } }.encode();
+        let (k, b) = Message::State { player: 1, state: PlayerState { health_pct: 250, pose: 0xfc00 | pose::DIVING, ..walking() } }.encode();
         match Message::decode(k, &b) {
             Some(Message::State { state, .. }) => assert_eq!((state.health_pct, state.pose), (100, pose::DIVING)),
             other => panic!("{other:?}"),
         }
         // Pose bits are distinct, and the reserved ones are kept for later.
-        let all = [pose::DUCKING, pose::CLIMBING, pose::VAULTING, pose::DIVING, pose::AIMING, pose::DOWNED, pose::IN_MISSION, pose::IN_CUTSCENE];
+        let all = [pose::DUCKING, pose::CLIMBING, pose::VAULTING, pose::DIVING, pose::AIMING, pose::DOWNED, pose::IN_MISSION, pose::IN_CUTSCENE, pose::MELEE, pose::PAUSED];
         assert_eq!(all.iter().fold(0, |a, b| a | b), pose::KNOWN);
-        assert_eq!(pose::KNOWN.count_ones(), 8);
+        assert_eq!(pose::KNOWN.count_ones(), 10);
+        roundtrip(Message::State { player: 1, state: PlayerState { pose: pose::PAUSED, ..walking() } });
         // A revive is 6 bytes; the version moved with the state's shape.
         let (kind, body) = Message::Revive { from: 1, target: 0, seq: 9 }.encode();
         assert_eq!((kind, body.len()), (REVIVE, 6));
-        assert_eq!(VERSION, 2);
+        assert_eq!(VERSION, 4);
     }
 
     fn hostile(id: u16) -> MirrorNpc {
@@ -1178,9 +1504,9 @@ mod tests {
         assert_eq!((kind, body.len()), (WORLD_NPCS, 3 + 32 * MAX_MIRROR_NPCS));
         let key = seal::Key::from_secret("npcs");
         let packet = seal::seal(&key, seal::Header { kind, sender: 0, run: 1, number: 1 }, &body);
-        assert!(packet.len() < 450, "{} bytes", packet.len());
+        assert!(packet.len() < 600, "{} bytes", packet.len());
         // More than the cap is never encoded; a count over it is no message.
-        let (_, body) = Message::WorldNpcs { seq: 1, npcs: (1..=20).map(hostile).collect() }.encode();
+        let (_, body) = Message::WorldNpcs { seq: 1, npcs: (1..=30).map(hostile).collect() }.encode();
         assert_eq!(body.len(), 3 + 32 * MAX_MIRROR_NPCS);
         let mut bad = body.clone();
         bad[2] = (MAX_MIRROR_NPCS + 1) as u8;
@@ -1197,15 +1523,160 @@ mod tests {
         assert!(refused(17, &(MAX_COORD * 2.0).to_le_bytes()), "off the map");
         assert!(refused(25, &f32::INFINITY.to_le_bytes()), "non-finite heading");
         assert!(refused(33, &[101]), "health over 100");
-        assert!(refused(34, &[0x10]), "an unknown flag");
+        assert!(refused(34, &[0x20]), "an unknown flag");
         // The sender's unknown flags are dropped and its health capped.
-        let (k, b) = Message::WorldNpcs { seq: 1, npcs: vec![MirrorNpc { flags: 0xf0 | npc_flag::DEAD, health_pct: 250, ..hostile(9) }] }.encode();
+        let (k, b) = Message::WorldNpcs { seq: 1, npcs: vec![MirrorNpc { flags: 0xe0 | npc_flag::DEAD, health_pct: 250, ..hostile(9) }] }.encode();
         match Message::decode(k, &b) {
             Some(Message::WorldNpcs { npcs, .. }) => assert_eq!((npcs[0].flags, npcs[0].health_pct), (npc_flag::DEAD, 100)),
             other => panic!("{other:?}"),
         }
         assert!(hostile(1).has(npc_flag::SHOOTING) && !hostile(1).has(npc_flag::DEAD));
-        assert_eq!(npc_flag::KNOWN, 0x0f);
+        assert_eq!(npc_flag::KNOWN, 0x1f);
+        let passer_by = MirrorNpc { flags: npc_flag::AMBIENT, weapon: 0, ..hostile(3) };
+        roundtrip(Message::WorldNpcs { seq: 2, npcs: vec![passer_by] });
+        assert_eq!(MAX_COMBAT_NPCS, 12);
+    }
+
+    fn car(id: u16) -> TrafficVehicle {
+        TrafficVehicle {
+            id,
+            model: 0x1234_5678_9abc_def0,
+            kind: VehicleKind::Ground,
+            flags: traffic_flag::OCCUPIED,
+            position: [-1200.0 + f32::from(id), 3300.0, 31.0],
+            rotation: [0.01, -0.02, 2.5],
+            velocity: [12.0, -3.0, 0.1],
+        }
+    }
+
+    #[test]
+    fn street_traffic_travels_compactly_and_is_checked() {
+        roundtrip(Message::WorldVehicles { seq: 0, vehicles: vec![] });
+        let boat = TrafficVehicle { kind: VehicleKind::Boat, flags: 0, ..car(2) };
+        let siren = TrafficVehicle { flags: traffic_flag::OCCUPIED | traffic_flag::SIREN, ..car(3) };
+        roundtrip(Message::WorldVehicles { seq: u16::MAX, vehicles: vec![car(1), boat, siren] });
+        let full = Message::WorldVehicles { seq: 9, vehicles: (1..=MAX_TRAFFIC as u16).map(car).collect() };
+        roundtrip(full.clone());
+        // 48 bytes a vehicle: a full list is ~390 bytes.
+        let (kind, body) = full.encode();
+        assert_eq!((kind, body.len()), (WORLD_VEHICLES, 3 + 48 * MAX_TRAFFIC));
+        assert!(body.len() < 700);
+        let (_, capped) = Message::WorldVehicles { seq: 1, vehicles: (1..=20).map(car).collect() }.encode();
+        assert_eq!(capped.len(), 3 + 48 * MAX_TRAFFIC, "never more than the cap");
+        let mut bad = capped.clone();
+        bad[2] = (MAX_TRAFFIC + 1) as u8;
+        assert_eq!(Message::decode(WORLD_VEHICLES, &bad), None);
+        // One vehicle: id(2) model(8) kind(1) flags(1) position(12) rotation(12) velocity(12).
+        let (_, one) = Message::WorldVehicles { seq: 1, vehicles: vec![car(5)] }.encode();
+        let refused = |at: usize, bytes: &[u8]| {
+            let mut b = one.clone();
+            b[at..at + bytes.len()].copy_from_slice(bytes);
+            Message::decode(WORLD_VEHICLES, &b).is_none()
+        };
+        assert!(refused(3, &0u16.to_le_bytes()), "id 0 is no vehicle");
+        assert!(refused(5, &0u64.to_le_bytes()), "model 0 is no vehicle");
+        assert!(refused(13, &[4]), "an unknown kind");
+        assert!(refused(14, &[0x04]), "an unknown flag");
+        assert!(refused(15, &f32::NAN.to_le_bytes()), "a non-finite position");
+        assert!(refused(19, &(MAX_COORD * 2.0).to_le_bytes()), "off the map");
+        assert!(refused(27, &100.0f32.to_le_bytes()), "a rotation that is no angle");
+        assert!(refused(39, &1000.0f32.to_le_bytes()), "a velocity no vehicle has");
+    }
+
+    #[test]
+    fn the_wanted_level_crosses_the_wire_only_when_above_zero() {
+        let (_, plain) = Message::State { player: 1, state: walking() }.encode();
+        for level in 1..=MAX_WANTED {
+            let s = PlayerState { wanted: level, ..walking() };
+            let (k, b) = Message::State { player: 1, state: s }.encode();
+            assert_eq!(b.len(), plain.len() + 1);
+            assert_eq!(Message::decode(k, &b), Some(Message::State { player: 1, state: s }));
+        }
+        // With every other option on, the state is still small.
+        let all = PlayerState { wanted: 5, revive_state: RevivePhase::Downed, ..driving() };
+        assert!(Message::State { player: 1, state: all }.encode().1.len() < 140);
+        // Over the top is capped by the writer; a 0 or over-the-top byte on the wire is refused.
+        let (k, b) = Message::State { player: 1, state: PlayerState { wanted: 200, ..walking() } }.encode();
+        assert!(matches!(Message::decode(k, &b), Some(Message::State { state, .. }) if state.wanted == MAX_WANTED));
+        for bad in [0u8, MAX_WANTED + 1] {
+            let mut b = b.clone();
+            *b.last_mut().unwrap() = bad;
+            assert_eq!(Message::decode(k, &b), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_world_carries_the_sky_the_wanted_level_and_the_traffic_switch() {
+        let w = WorldState {
+            hour: 6,
+            minute: 30,
+            second: 0,
+            weather: 1,
+            weather_next: 2,
+            weather_mix: 0.5,
+            wind_speed: 7.5,
+            wind_dir: 1.0,
+            rain_level: 0.3,
+            party_wanted: 2,
+            traffic_enabled: true,
+        };
+        roundtrip(Message::World(w));
+        // Out-of-range or non-finite numbers from a sender are made safe by the writer.
+        let wild = WorldState { wind_speed: 900.0, wind_dir: -1.0, rain_level: f32::NAN, weather_mix: f32::INFINITY, party_wanted: 9, ..w };
+        let (k, b) = Message::World(wild).encode();
+        let Some(Message::World(got)) = Message::decode(k, &b) else { panic!() };
+        assert_eq!((got.wind_speed, got.rain_level, got.weather_mix, got.party_wanted), (MAX_WIND, -1.0, 0.0, MAX_WANTED));
+        assert!((got.wind_dir - (std::f32::consts::TAU - 1.0)).abs() < 1e-5, "{}", got.wind_dir);
+        // On the wire: non-finite numbers, an over-the-top wanted level or a traffic byte other than 0/1 are refused.
+        let (k, body) = Message::World(w).encode();
+        let refused = |at: usize, bytes: &[u8]| {
+            let mut b = body.clone();
+            b[at..at + bytes.len()].copy_from_slice(bytes);
+            Message::decode(k, &b).is_none()
+        };
+        // hour(1) minute(1) second(1) weather(4) next(4) mix(4) wind(4) dir(4) rain(4) wanted(1) traffic(1).
+        assert_eq!(body.len(), 29);
+        assert!(refused(15, &f32::NAN.to_le_bytes()), "wind");
+        assert!(refused(19, &f32::INFINITY.to_le_bytes()), "direction");
+        assert!(refused(23, &f32::NAN.to_le_bytes()), "rain");
+        assert!(refused(27, &[MAX_WANTED + 1]), "wanted");
+        assert!(refused(28, &[2]), "traffic switch");
+        // A decoded world is always in range.
+        let mut b = body.clone();
+        b[11..15].copy_from_slice(&2.0f32.to_le_bytes());
+        b[23..27].copy_from_slice(&(-5.0f32).to_le_bytes());
+        let Some(Message::World(got)) = Message::decode(k, &b) else { panic!() };
+        assert_eq!((got.weather_mix, got.rain_level), (1.0, -1.0));
+    }
+
+    #[test]
+    fn no_message_ever_needs_ip_fragmentation() {
+        let key = seal::Key::from_secret("mtu");
+        let items = (0..MAX_OUTFIT_ITEMS as u32).map(|k| OutfitItem { item: k + 1, palette: k }).collect::<Vec<_>>();
+        let biggest = [
+            Message::WorldVehicles { seq: 1, vehicles: (1..=MAX_TRAFFIC as u16).map(car).collect() },
+            Message::WorldNpcs { seq: 1, npcs: (1..=MAX_MIRROR_NPCS as u16).map(hostile).collect() },
+            Message::Appearance { player: 1, appearance: Appearance { model: 1, hash: appearance_hash(1, &items), items } },
+            Message::State {
+                player: 1,
+                state: PlayerState {
+                    wanted: 5,
+                    revive_state: RevivePhase::BeingRevived,
+                    reviver: Some(0),
+                    pose: pose::AIMING,
+                    aim_at: [1.0; 3],
+                    vehicle: VehicleState { kind: VehicleKind::Air, net_id: 9, ..driving().vehicle },
+                    ..driving()
+                },
+            },
+            Message::World(WorldState { party_wanted: 6, traffic_enabled: true, ..WorldState::default() }),
+            Message::Roster((0..=MAX_REMOTES as u8).map(|id| Member { id, role: Protagonist::Any, name: "x".repeat(MAX_NAME) }).collect()),
+        ];
+        for m in biggest {
+            let (kind, body) = m.encode();
+            let packet = seal::seal(&key, seal::Header { kind, sender: 0, run: 1, number: 1 }, &body);
+            assert!(packet.len() < MAX_DATAGRAM, "{kind}: {} bytes", packet.len());
+        }
     }
 
     #[test]
@@ -1218,6 +1689,8 @@ mod tests {
         zero[0..2].copy_from_slice(&0u16.to_le_bytes());
         assert_eq!(Message::decode(kind, &zero), None, "no person 0");
         roundtrip(Message::PartyReward { seq: 1, amount: 1 });
+        roundtrip(Message::Explosion { from: 2, seq: 7, position: [-1200.5, 3301.25, 31.0], exp_type: 0 });
+        roundtrip(Message::Explosion { from: 0, seq: u32::MAX, position: [0.0; 3], exp_type: MAX_EXPLOSION_TYPE });
         roundtrip(Message::PartyReward { seq: u32::MAX, amount: MAX_PARTY_REWARD });
         let (kind, body) = Message::PartyReward { seq: 4, amount: 250 }.encode();
         assert_eq!((kind, body.len()), (PARTY_REWARD, 8));

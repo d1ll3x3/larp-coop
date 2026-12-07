@@ -12,12 +12,15 @@
 //! coop-bridge inspect [--ipc PATH] [--once] [--json]
 //! ```
 
+mod explosion;
 mod json;
 mod ownership;
 mod revive;
 mod reward;
 mod session;
 mod tools;
+mod wanted;
+mod world;
 
 use std::path::PathBuf;
 
@@ -84,6 +87,11 @@ struct SessionArgs {
     /// game's own transaction and checked by reading the balance back).
     #[arg(long)]
     no_share_cash: bool,
+    /// Do not share the host's street traffic and passers-by with the guests,
+    /// nor mirror them on a guest (WORLD_TRAFFIC is on by default; also off
+    /// with the environment variable LARP_COOP_WORLD_TRAFFIC=0).
+    #[arg(long)]
+    no_world_traffic: bool,
     /// Write counters as JSON to this file (every 500 ms and on exit).
     #[arg(long)]
     status_json: Option<PathBuf>,
@@ -244,6 +252,7 @@ fn main() -> Result<()> {
                 dedup_secondary: !s.no_dedup_secondary,
                 combat_mirror: !s.no_combat_mirror,
                 share_cash: !s.no_share_cash,
+                world_traffic: !s.no_world_traffic && world_traffic_env(),
                 status_json: s.status_json.clone(),
                 track_log: s.track_log.clone(),
                 delay: delay_mode(s.interp_delay_ms),
@@ -271,6 +280,7 @@ fn main() -> Result<()> {
                 dedup_secondary: !s.no_dedup_secondary,
                 combat_mirror: !s.no_combat_mirror,
                 share_cash: !s.no_share_cash,
+                world_traffic: !s.no_world_traffic && world_traffic_env(),
                 status_json: s.status_json.clone(),
                 track_log: s.track_log.clone(),
                 delay: delay_mode(s.interp_delay_ms),
@@ -315,6 +325,7 @@ fn main() -> Result<()> {
                 dedup_secondary: false,
                 combat_mirror: false,
                 share_cash: false,
+                world_traffic: false,
                 status_json: a.status_json.clone(),
                 track_log: None,
                 delay: coop_proto::interp::DelayMode::Adaptive,
@@ -329,6 +340,15 @@ fn main() -> Result<()> {
 }
 
 /// `--interp-delay-ms N`: fixed; left out: adaptive.
+/// `LARP_COOP_WORLD_TRAFFIC`: `0`, `false` or `off` turns the street traffic off.
+fn world_traffic_env() -> bool {
+    world_traffic_allowed(std::env::var("LARP_COOP_WORLD_TRAFFIC").ok().as_deref())
+}
+
+fn world_traffic_allowed(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "false" | "off"))
+}
+
 fn delay_mode(fixed: Option<f64>) -> coop_proto::interp::DelayMode {
     match fixed {
         Some(ms) if ms.is_finite() => coop_proto::interp::DelayMode::Fixed(ms.clamp(0.0, 2000.0)),
@@ -357,6 +377,15 @@ fn resolve(target: &str) -> Result<std::net::SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_world_traffic_switch_is_on_unless_turned_off() {
+        assert!(world_traffic_allowed(None));
+        assert!(world_traffic_allowed(Some("1")));
+        for off in ["0", " 0 ", "false", "off"] {
+            assert!(!world_traffic_allowed(Some(off)), "{off}");
+        }
+    }
 
     #[test]
     fn arguments_parse() {

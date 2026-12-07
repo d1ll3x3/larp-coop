@@ -26,7 +26,17 @@
 //!   (read only: never set or cleared here);
 //! - `BESIDE_HOST` (joined): put beside the host once, safely, after any
 //!   automatic character switch and its camera settled ([`crate::beside`]);
-//! - `CLOCK_SYNC` (joined): clock and weather follow the host;
+//! - `CLOCK_SYNC` (joined): clock (within 5 game seconds), weather, wind and
+//!   rain follow the host ([`crate::sky`]); the host sets its derived wind
+//!   direction on itself too, so the volumetric clouds drift alike;
+//! - the party's wanted level ([`crate::wanted`]): read every 250 ms and sent;
+//!   a rise of the party's level raises this player's, the party clearing
+//!   clears it; a guest near the host makes no police of its own;
+//! - `WORLD_TRAFFIC` ([`crate::traffic`], unless `LARP_COOP_WORLD_TRAFFIC=0`):
+//!   the host shares its 8 nearest street vehicles at 5 Hz and fills the
+//!   people mirror with passers-by; a guest near the host empties its own
+//!   streets and mirrors them (a vehicle at most every 300 ms, a passer-by
+//!   every 200 ms), and a mirrored vehicle it gets into becomes its own;
 //! - combat ([`crate::combat`], unless `LARP_COOP_COMBAT=0`): the local
 //!   player's weapon, shots (counted every tick) and aim point go out with
 //!   their state; each stand-in is given the remote player's weapon, aims with
@@ -35,8 +45,15 @@
 //!   sent as pose bits and copied by the stand-ins;
 //! - going down ([`crate::down`], unless `LARP_COOP_DOWN_STATE=0`): with a
 //!   partner up, low health puts the local player down instead of dying; a
-//!   partner standing beside them for 2 s revives them (the revive crosses the
-//!   bridge both ways through the shared file's counters);
+//!   partner kneeling beside them fills the revive over 3 s (`Alive ->
+//!   Downed -> BeingRevived -> Revived -> Alive`, every game seeing the state
+//!   and the progress; moving away, a vehicle, a shot or a cutscene interrupts
+//!   it cleanly), and the revive crosses the bridge through the shared
+//!   file's counters;
+//! - hand to hand and explosions ([`crate::combat`]): fists or a melee weapon
+//!   in a melee fight send the `MELEE` pose bit (the stand-in keeps that
+//!   weapon and faces where they face); an explosion the local player causes
+//!   is found and sent, and every other game shows it with zero damage;
 //! - every 33 ms: each stand-in's name tag as the local screen shows it
 //!   (on screen, where, how far, health, down) into the shared file for an
 //!   external overlay (the title has no verified text-drawing command);
@@ -59,7 +76,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use coop_ipc::{
-    AppearanceSnapshot, BridgeToGame, Liveness, MAX_MIRROR_NPCS, MAX_NPC_HITS, MAX_OUTFIT_ITEMS, MAX_REMOTES, MirrorNpcSnapshot, NameTagSnapshot,
+    AppearanceSnapshot, BridgeToGame, ExplosionSnapshot, MAX_EXPLOSIONS, MAX_TRAFFIC, TrafficSnapshot, explosion_slot, new_explosions, Liveness, MAX_MIRROR_NPCS, MAX_NPC_HITS, MAX_OUTFIT_ITEMS, MAX_REMOTES, MirrorNpcSnapshot, NameTagSnapshot,
     NpcHitSnapshot, PlayerSnapshot, RemoteSlot, VehicleSnapshot, WaypointSnapshot, WorldSnapshot, flags as ipc_flags, get_str, hit_slot,
     new_hits, npc_flag,
 };
@@ -67,8 +84,8 @@ use coop_ipc::{
 use super::rt::{self, ModelHold, WeaponTx, call};
 use super::{SAMPLED_MS, clock_ms, try_publish};
 use crate::beside::{self, Beside, BesideAction, Me, Readiness};
-use crate::combat::{self, AimOrder, GunfirePacer, ShotCounter, WeaponStep, WeaponSync};
-use crate::down::{self, DownInput, DownState, DownStep, Partner, ReviveWatch};
+use crate::combat::{self, AimOrder, ExplosionWatch, GunfirePacer, ShotCounter, WeaponClass, WeaponStep, WeaponSync};
+use crate::down::{self, DownInput, DownState, DownStep, Partner, Rescuer, RevivedBy, Reviver, ReviverInput};
 use crate::economy::{GrantQueue, GrantStep, PayoutWatch};
 use crate::map::{BLIP_STYLES, BLIPS_EVERY_MS, Keeper, OnKeeper, STYLES_AGAIN_MS, WaypointBlip, blip_at, plan_waypoint_blips, waypoint_styles};
 use crate::mirror::{self, GuestMirror, HitQueue, HitTrap, HostMirror, MirrorMove, Seen};
@@ -82,7 +99,10 @@ use crate::vehicle::{
     self, Boarding, Car, CarWorld, DrivePlan, Leave, LeaveTimer, LocalRide, Nearby, Ride, RideGuard, SeatCheck, SeatFix, Seatable, VehicleBook,
     VehicleKind, Wanted,
 };
-use crate::walk::{self, Foot, ModelFrom, StuckWatch, Tune, Vec3, Walk};
+use crate::sky::{self, Sky, SkyFollow, SkyPlan};
+use crate::traffic::{self, HostTraffic, SeenVehicle, TrafficPlanner};
+use crate::walk::{self, CurbAssist, Foot, ModelFrom, StuckWatch, Tune, Vec3, Walk};
+use crate::wanted::{self, CopsGate, WantedAction, WantedApplier};
 
 const SAMPLE_EVERY_MS: f64 = 33.0;
 const SLOW_EVERY_MS: f64 = 1000.0;
@@ -95,7 +115,6 @@ const TELEMETRY_EVERY_MS: f64 = 30_000.0;
 const WORLD_SETTLE_MS: f64 = 2_000.0;
 /// The bridge counts as alive while its heartbeat moved within this long.
 const BRIDGE_FRESH_MS: u64 = 2000;
-const CLOCK_SLACK_S: i32 = 90;
 /// The local map waypoint is read this often (ms), and logged when it moves this far (m).
 const WAYPOINT_EVERY_MS: f64 = 500.0;
 const WAYPOINT_LOG_MOVE_M: f32 = 2.0;
@@ -112,6 +131,10 @@ const NET_ID_SETTLE_MS: f64 = 400.0;
 const GROUND_PROBE_MS: f64 = 250.0;
 /// A model whose kind no command nor record could tell is asked again after this (ms).
 const KIND_RETRY_MS: f64 = 2_000.0;
+/// The bridge's player number before it has one (the protocol's newcomer byte).
+const NO_PLAYER_ID: u8 = 0xfe;
+/// The explosion types asked about where an explosion was found (0..=this).
+const EXPLOSION_TYPES_ASKED: i32 = 40;
 /// A name tag sits this high above a stand-in's feet (m).
 const NAMETAG_HEAD_M: f32 = 1.1;
 
@@ -133,6 +156,7 @@ static DEDUP_OFF: AtomicU8 = AtomicU8::new(0);
 /// `LARP_COOP_EXACT_REMOTE_MODEL=1`: 1.
 static EXACT_REMOTE_MODEL: AtomicU8 = AtomicU8::new(0);
 /// `LARP_COOP_AUTO_ROLE_SWITCH=0`: 1.
+static WORLD_TRAFFIC_OFF: AtomicU8 = AtomicU8::new(0);
 static AUTO_ROLE_SWITCH_OFF: AtomicU8 = AtomicU8::new(0);
 /// `LARP_COOP_COMBAT=0`: 1.
 static COMBAT_OFF: AtomicU8 = AtomicU8::new(0);
@@ -179,6 +203,14 @@ pub fn set_down_off(off: bool) {
 
 pub fn set_combat_mirror_off(off: bool) {
     COMBAT_MIRROR_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+pub fn set_world_traffic_off(off: bool) {
+    WORLD_TRAFFIC_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+fn world_traffic_on() -> bool {
+    WORLD_TRAFFIC_OFF.load(Ordering::Relaxed) == 0
 }
 
 pub fn set_share_cash_off(off: bool) {
@@ -366,7 +398,12 @@ impl CarWorld for Live {
         }
     }
     fn let_go(&mut self, id: Entity) {
-        unsafe { call(Native::SetEntityInvincible, Args::new().entity(id).flag(false)) };
+        // The world's again, as it would be: hurtable, no handbrake left on, gravity on.
+        unsafe {
+            call(Native::SetEntityInvincible, Args::new().entity(id).flag(false));
+            call(Native::SetVehicleHandbrake, Args::new().entity(id).flag(false));
+            call(Native::SetVehicleGravity, Args::new().entity(id).flag(true));
+        }
     }
     fn destroy(&mut self, record: usize, _id: Entity) {
         unsafe { rt::destroy(record) };
@@ -428,6 +465,54 @@ unsafe fn kind_of(model: u64, reported: u8, now: f64) -> VehicleKind {
         }
     };
     known.unwrap_or_else(|| VehicleKind::from_u8(reported))
+}
+
+/// Weapon classes by weapon hash (asked of the title once per weapon).
+static CLASSES: Mutex<Vec<(u32, WeaponClass)>> = Mutex::new(Vec::new());
+
+/// What `weapon` is: fists, a melee weapon, a firearm, a throwable or other
+/// (`IS_WEAPON_MELEE_WEAPON`, `_IS_WEAPON_THROWABLE`, `IS_WEAPON_A_GUN`, each
+/// one cell: the hash; `GET_WEAPONTYPE_GROUP` against empty hands' group).
+unsafe fn class_of(weapon: u32) -> WeaponClass {
+    if weapon == 0 || weapon == combat::UNARMED {
+        return WeaponClass::Unarmed;
+    }
+    let mut classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = classes.iter().find(|c| c.0 == weapon) {
+        return c.1;
+    }
+    // SAFETY: as the caller's.
+    let class = unsafe {
+        let ask = |n| call(n, Args::new().cell(u64::from(weapon))).is_some_and(|r| r[0] as u8 != 0);
+        let group = |w: u32| call(Native::GetWeaponTypeGroup, Args::new().cell(u64::from(w))).map_or(0, |r| r[0] as u32);
+        combat::weapon_class(
+            weapon,
+            ask(Native::IsWeaponMeleeWeapon),
+            ask(Native::IsWeaponThrowable),
+            is_gun(weapon),
+            group(weapon),
+            group(combat::UNARMED),
+        )
+    };
+    if classes.len() >= 256 {
+        classes.remove(0);
+    }
+    classes.push((weapon, class));
+    log!("weapon {weapon:#x} is {class:?}");
+    class
+}
+
+/// `IS_EXPLOSION_IN_SPHERE(-1 any, at, radius)`: four cells.
+unsafe fn explosion_near(exp_type: i32, at: Vec3, radius: f32) -> bool {
+    // SAFETY: as the caller's.
+    unsafe { call(Native::IsExplosionInSphere, Args::new().int(exp_type).vector(at).float(radius)) }.is_some_and(|r| r[0] as u8 != 0)
+}
+
+/// The type of the explosion found at `at` (the first of the title's types
+/// that answers there; 0 when none does).
+unsafe fn explosion_type_at(at: Vec3) -> i32 {
+    // SAFETY: as the caller's.
+    (0..=EXPLOSION_TYPES_ASKED).find(|t| unsafe { explosion_near(*t, at, 3.0) }).unwrap_or(0)
 }
 
 /// The ground under `at`, probed from `above` metres over it.
@@ -613,8 +698,11 @@ struct Avatar {
     seat_check: SeatCheck,
     /// The seat it sits in (or should).
     seat: i8,
-    /// The vehicle the local player sits in (any seat), as of this tick.
+    /// The vehicle the local player sits in (any seat), the one they are
+    /// getting into, and where they are, as of this tick.
     local_vehicle: Option<Entity>,
+    entering: Option<Entity>,
+    local_pos: Option<Vec3>,
     /// The last vehicle plan logged (by kind).
     plan_said: Option<u8>,
     /// Whether overlapping vehicles were already made not to collide (logged once).
@@ -651,6 +739,11 @@ struct Avatar {
     knock_set: Option<Entity>,
     /// The boarding guard was logged for this vehicle.
     board_said: Option<Entity>,
+    /// A climb order for a stand-in stalled at a curb, and whether one was logged.
+    curb: CurbAssist,
+    curb_said: bool,
+    /// The remote player fights hand to hand (logged once per fight).
+    melee_said: bool,
 }
 
 /// What every stand-in needs to know of this tick.
@@ -704,6 +797,8 @@ impl Avatar {
             seat_check: SeatCheck::default(),
             seat: -1,
             local_vehicle: None,
+            entering: None,
+            local_pos: None,
             plan_said: None,
             overlap_said: false,
             weapons: WeaponSync::default(),
@@ -726,6 +821,9 @@ impl Avatar {
             ground_probe: (f64::MIN, None),
             knock_set: None,
             board_said: None,
+            curb: CurbAssist::default(),
+            curb_said: false,
+            melee_said: false,
         }
     }
 
@@ -784,16 +882,26 @@ impl Avatar {
         self.board_said = None;
     }
 
-    /// Its own vehicle goes; if the local player sits in it, it stays theirs.
+    /// Whether its own vehicle must stay in the world (the local player sits
+    /// in it, is getting into it, or stands by it).
+    fn preserve_car(&self) -> bool {
+        let here = self.car.here();
+        // SAFETY: on the script thread (every caller is).
+        let at = here.and_then(|v| unsafe { coords(v) });
+        vehicle::should_preserve_vehicle(here, self.local_vehicle, self.entering, self.local_pos, at)
+    }
+
+    /// Its own vehicle goes; if the local player sits in it, is getting into
+    /// it or stands by it, it is left to them (never destroyed); one adopted
+    /// from the world is always only let go.
     fn let_car_go(&mut self) {
         // SAFETY: on the script thread (every caller is).
         unsafe { self.let_off_handbrake() };
-        if self.car.here().is_some() && self.car.here() == self.local_vehicle {
-            log!("{}: their vehicle is left to the local player, who sits in it", self.name);
-            self.car.detach(&mut Live);
-        } else {
-            self.car.drop_in(&mut Live);
+        let preserve = self.preserve_car();
+        if preserve || self.car.adopted() {
+            log!("{}: their vehicle is left to the world{}", self.name, if preserve { " (the local player is in it, getting in or beside it)" } else { " (it was the world's)" });
         }
+        self.car.release(&mut Live, preserve);
     }
 
     unsafe fn update(&mut self, slot: &RemoteSlot, wanted: (u64, u32, ModelFrom), fallback_outfit: u32, now: f64, tune: &Tune, ctx: &Ctx) {
@@ -801,6 +909,8 @@ impl Avatar {
         let local_pos = ctx.local_pos;
         self.role = slot.role;
         self.local_vehicle = ctx.local_ride.map(|l| l.id);
+        self.entering = ctx.entering;
+        self.local_pos = ctx.local_pos;
         // SAFETY (whole body): on the script thread; entities touched only while there.
         unsafe {
             if wanted.0 != 0 && wanted.0 != self.model {
@@ -995,16 +1105,19 @@ impl Avatar {
                                     hold = true;
                                 }
                             }
-                            match self.leave.step(has_car, local_inside, hold, now) {
+                            let preserve = hold || self.preserve_car();
+                            match self.leave.step(has_car, local_inside, preserve, now) {
                                 Leave::Detach => {
-                                    log!("{}: got out; the local player sits in their vehicle, so it is left to them", self.name);
+                                    log!("{}: got out; the local player is in, getting into or beside their vehicle, so it is left to them", self.name);
+                                    self.let_off_handbrake();
                                     self.car.detach(&mut Live);
                                 }
                                 Leave::Destroy => {
                                     if self.car.here().is_some() {
                                         log!("{}: got out {} ms ago; their vehicle is removed", self.name, vehicle::CAR_LEAVE_GRACE_MS as u64);
                                     }
-                                    self.car.drop_in(&mut Live);
+                                    // Never under the local player, never one of the world's.
+                                    self.let_car_go();
                                 }
                                 Leave::Wait | Leave::Nothing => {}
                             }
@@ -1112,6 +1225,29 @@ impl Avatar {
             // Aiming with them: the aim order walks it too.
             if combat && self.aiming(id, state, here, now) {
                 self.stuck.reset();
+                return;
+            }
+            // Hand to hand: the weapon is kept like theirs (fists stay fists); it
+            // faces where they face. No swing is ordered: this build's melee
+            // tasks take a parameter block nobody has read.
+            if state.pose_flags & pose::MELEE != 0 {
+                call(Native::SetPedDesiredHeading, Args::new().entity(id).float(state.heading));
+                if !self.melee_said {
+                    self.melee_said = true;
+                    log!("{}: the remote player fights hand to hand (weapon {:#x}): facing with them", self.name, state.weapon);
+                }
+            } else {
+                self.melee_said = false;
+            }
+            // A curb or a low ledge it walked up to: climbed before it counts as stuck.
+            let speed = velocity_of(id).map_or(0.0, |v| v[0].hypot(v[1]));
+            if self.curb.step(here, state.position, speed, self.walk.is_some(), now) {
+                call(Native::TaskClimb, Args::new().entity(id));
+                self.forget_orders();
+                if !self.curb_said {
+                    self.curb_said = true;
+                    log!("{}: stalled at a curb or ledge ({:+.2} m): climbs it", self.name, state.position[2] - here[2]);
+                }
                 return;
             }
             // Walking into something only this game has: put where it should be.
@@ -1480,12 +1616,17 @@ impl Avatar {
         }
     }
 
-    /// Puts a vehicle on wheels this stand-in has (a new one) on the road, once.
+    /// Puts a vehicle on wheels this stand-in made (a new one) on the road,
+    /// once: never one adopted from the world, nor one the local player sits
+    /// in or is getting into.
     unsafe fn ground_once(&mut self, vid: Entity) {
-        if self.kind.on_wheels() && self.grounded != Some(vid) {
+        if self.grounded == Some(vid) {
+            return;
+        }
+        self.grounded = Some(vid);
+        if vehicle::may_ground(self.kind, self.car.adopted(), vid, self.local_vehicle, self.entering) {
             // SAFETY: as `update`.
             unsafe { on_ground_properly(vid) };
-            self.grounded = Some(vid);
         }
     }
 
@@ -1598,8 +1739,8 @@ impl Avatar {
                 }
                 DrivePlan::Share { id: vid, seat, steer } => {
                     if self.car.here().is_some() && self.car.here() != Some(vid) {
-                        log!("{}: the local player sits in the {model:#x} they drive: their duplicate is removed", self.name);
-                        self.car.drop_in(&mut Live);
+                        log!("{}: the local player sits in the {model:#x} they drive: their duplicate goes", self.name);
+                        self.let_car_go();
                     }
                     if !said {
                         log!(
@@ -1623,8 +1764,8 @@ impl Avatar {
                     if self.seated_in.is_some() && self.seated_in != Some(vid) {
                         self.get_out(id, want.position, state.heading);
                     }
-                    if self.car.here().is_some() && self.car.here() == self.local_vehicle {
-                        // Never destroyed with the local player inside: theirs now.
+                    if self.car.model().is_some() && self.car.here() != Some(vid) {
+                        // Its old one goes first, guarded (never under or beside the local player).
                         self.let_car_go();
                     }
                     self.car.adopt(&mut Live, model, record, vid);
@@ -1636,9 +1777,9 @@ impl Avatar {
             if self.seated_in.is_some() && self.seated_in != self.car.here() {
                 self.get_out(id, want.position, state.heading);
             }
-            // Another model now, while the local player rides in the old one:
-            // that one is left to them, never destroyed under them.
-            if self.car.model().is_some_and(|m| m != model) && self.car.here().is_some() && self.car.here() == self.local_vehicle {
+            // Another model now: the old one goes, guarded (left to the local player
+            // if they are in it, getting into it or beside it; the world's if adopted).
+            if self.car.model().is_some_and(|m| m != model) {
                 self.let_car_go();
             }
             let before = self.car.model();
@@ -2110,6 +2251,8 @@ unsafe fn step_host_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, s
         }
         skip.extend(g.avatars.iter().filter_map(Avatar::here));
 
+        // Passers-by too, while the street traffic is shared.
+        let ambient = world_traffic_on() && b.is_some_and(|b| b.flags & ipc_flags::WORLD_TRAFFIC != 0);
         let mut records: Vec<(u16, u16, usize)> = Vec::with_capacity(128);
         rt::each_ped_at(|slot, generation, record| records.push((slot, generation, record)));
 
@@ -2133,7 +2276,8 @@ unsafe fn step_host_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, s
             let in_combat = call(Native::IsPedInCombat, Args::new().entity(id).entity([0, 0])).is_some_and(|r| r[0] as u8 != 0);
             let mission = asks(Native::IsEntityAMissionEntity, id);
             let relationship = call(Native::GetRelationshipBetweenPeds, Args::new().entity(id).entity(me)).map_or(255, |r| r[0] as u32);
-            if !(in_combat || mission || mirror::hostile_relationship(relationship)) {
+            let fights = in_combat || mission || mirror::hostile_relationship(relationship);
+            if !fights && !(ambient && walk::far(at, me_pos) <= mirror::AMBIENT_RANGE_M) {
                 continue;
             }
             let m = {
@@ -2166,7 +2310,7 @@ unsafe fn step_host_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, s
                 aiming,
             });
         }
-        let list = g.host_mirror.select(me_pos, &seen, now);
+        let list = g.host_mirror.select(me_pos, &seen, ambient, now);
         g.mirror_out = [MirrorNpcSnapshot::default(); MAX_MIRROR_NPCS];
         for (dst, src) in g.mirror_out.iter_mut().zip(&list) {
             *dst = *src;
@@ -2175,7 +2319,11 @@ unsafe fn step_host_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, s
         g.mirror_out_seq = g.host_mirror.seq();
         if (list.is_empty()) != (g.mirror_host_said == 0) {
             g.mirror_host_said = list.len();
-            log!("combat mirror (host): sharing {} nearby combat/mission person(s)", list.len());
+            log!(
+                "combat mirror (host): sharing {} nearby person(s) ({} passer(s)-by)",
+                list.len(),
+                list.iter().filter(|n| n.flags & npc_flag::AMBIENT != 0).count()
+            );
         }
     }
 }
@@ -2219,7 +2367,13 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
         }
 
         let existing: Vec<(u16, u64)> = g.mirrors.iter().map(|m| (m.npc_id, m.model)).collect();
-        let (remove_ids, make_idx) = mirror::plan_mirrors(&existing, &g.guest_mirror.npcs);
+        // Passers-by only with the street traffic on here too, one per AMBIENT_EVERY_MS.
+        let traffic_here = world_traffic_on() && b.is_some_and(|b| b.flags & ipc_flags::WORLD_TRAFFIC != 0);
+        if !traffic_here {
+            g.guest_mirror.npcs.retain(|n| n.flags & npc_flag::AMBIENT == 0);
+        }
+        let ambient_ready = now - g.ambient_made_ms >= mirror::AMBIENT_EVERY_MS;
+        let (remove_ids, make_idx) = mirror::plan_mirrors(&existing, &g.guest_mirror.npcs, ambient_ready);
         if !remove_ids.is_empty() {
             g.mirrors.retain_mut(|m| {
                 if remove_ids.contains(&m.npc_id) {
@@ -2233,6 +2387,9 @@ unsafe fn step_guest_mirror(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, 
         if let Some(idx) = make_idx
             && let Some(npc) = g.guest_mirror.npcs.get(idx).copied()
         {
+            if npc.flags & npc_flag::AMBIENT != 0 {
+                g.ambient_made_ms = now;
+            }
             g.mirrors.push(MirroredPed::start(&npc, now));
         }
 
@@ -2425,6 +2582,230 @@ unsafe fn release_cutscene_hold(g: &mut Game, me: Entity, why: &str) {
 
 // ---- the whole ----
 
+/// A guest's copy of one of the host's street vehicles.
+struct TrafficCar {
+    id: u16,
+    model: u64,
+    kind: VehicleKind,
+    car: Car,
+    grounded: bool,
+}
+
+/// Moves `vid` the way the host's traffic vehicle `want` moves, by the rules
+/// of its kind (as a remote driver's, without a handbrake or a stand-in).
+unsafe fn glide(vid: Entity, kind: VehicleKind, want: &TrafficSnapshot, tune: &Tune) {
+    // SAFETY (whole body): commands of the title on its script thread.
+    unsafe {
+        let Some(here) = coords(vid) else { return };
+        if vehicle::needs_warp(want.position, here, tune, false) {
+            let ground = if kind == VehicleKind::Boat { None } else { ground_z(want.position, 2.0) };
+            place(vid, vehicle::safe_warp_pos(kind, want.position, ground), want.rotation[2]);
+            call(Native::SetEntityRotation, Args::new().entity(vid).vector(want.rotation).int(2).flag(true));
+            if kind.on_wheels() {
+                on_ground_properly(vid);
+            }
+            call(Native::SetEntityVelocity, Args::new().entity(vid).vector(want.velocity));
+            return;
+        }
+        let current = velocity_of(vid).unwrap_or([0.0, 0.0, f32::NAN]);
+        let on_ground = if kind.on_wheels() { wheels_down(vid) } else { !asks(Native::IsEntityInAir, vid) };
+        let rotation = call(Native::GetEntityRotation, Args::new().entity(vid).int(2)).map_or([f32::NAN; 3], vector_of);
+        call(Native::SetEntityRotation, Args::new().entity(vid).vector(vehicle::blend_rotation_typed(kind, rotation, want.rotation)).int(2).flag(true));
+        let s = vehicle::steer_typed(kind, want.position, want.velocity, here, current, on_ground, None, tune);
+        call(Native::SetEntityVelocity, Args::new().entity(vid).vector(s.velocity));
+    }
+}
+
+/// Host: shares its street traffic (the nearest 8 vehicles, never a player's) at 5 Hz.
+unsafe fn step_host_traffic(g: &mut Game, b: Option<&BridgeToGame>, slots: &[RemoteSlot], world_settled: bool, now: f64) {
+    let active = world_settled
+        && world_traffic_on()
+        && b.is_some_and(|b| b.is_host != 0 && b.flags & ipc_flags::WORLD_TRAFFIC != 0)
+        && !slots.is_empty();
+    if !active {
+        if g.host_traffic.clear(now) {
+            g.traffic_out_count = 0;
+            g.traffic_out_seq = g.host_traffic.seq();
+            log!("street traffic (host): no longer shared");
+        }
+        return;
+    }
+    if !g.host_traffic.due(now) {
+        return;
+    }
+    let Some(me_pos) = g.local.map(|l| l.position) else { return };
+    // The players' own vehicles: never shared as traffic.
+    let mut players: Vec<Entity> = g.local_vehicle.into_iter().collect();
+    for a in &g.avatars {
+        players.extend(a.car.here());
+        players.extend(a.seated_in);
+    }
+    // SAFETY (whole body): pool reads and commands on the script thread.
+    unsafe {
+        let mut records: Vec<(u16, usize)> = Vec::with_capacity(256);
+        rt::each_vehicle_at(|slot, record| records.push((slot, record)));
+        let mut seen = Vec::new();
+        for (slot, record) in records {
+            let Some(model) = rt::model_key(record) else { continue };
+            let Some(id) = rt::script_id(record) else { continue };
+            let Some(at) = coords(id).filter(|c| walk::far(*c, me_pos) <= traffic::TRAFFIC_RANGE_M) else { continue };
+            let driver = in_seat(id, -1);
+            let player_driven = driver.is_some_and(|d| asks(Native::IsPedAPlayer, d) || g.avatars.iter().any(|a| a.here() == Some(d)));
+            let Some(rotation) = call(Native::GetEntityRotation, Args::new().entity(id).int(2)).map(vector_of).filter(|r| r.iter().all(|c| c.is_finite())) else { continue };
+            seen.push(SeenVehicle {
+                key: (slot, model),
+                entity: id,
+                kind: kind_of(model, 0, now),
+                at,
+                rotation,
+                velocity: velocity_of(id).unwrap_or([0.0; 3]),
+                occupied: driver.is_some(),
+                siren: false,
+                players: players.contains(&id) || player_driven,
+            });
+        }
+        let list = g.host_traffic.select(me_pos, &seen, now);
+        g.traffic_out = [TrafficSnapshot::default(); MAX_TRAFFIC];
+        for (dst, src) in g.traffic_out.iter_mut().zip(&list) {
+            *dst = *src;
+        }
+        g.traffic_out_count = list.len() as u8;
+        g.traffic_out_seq = g.host_traffic.seq();
+        if list.is_empty() != (g.traffic_said == 0) {
+            g.traffic_said = list.len();
+            log!("street traffic (host): sharing {} nearby vehicle(s)", list.len());
+        }
+    }
+}
+
+/// Whether a traffic copy must stay in the world (the local player is in it,
+/// getting into it or beside it).
+fn preserve_traffic(g: &Game, t: &TrafficCar) -> bool {
+    let here = t.car.here();
+    // SAFETY: on the script thread (every caller is).
+    let at = here.and_then(|v| unsafe { coords(v) });
+    vehicle::should_preserve_vehicle(here, g.local_vehicle, g.entering, g.local.map(|l| l.position), at)
+}
+
+/// Removes every traffic copy: destroyed, but the ones the local player is
+/// in, getting into or beside are let go to the world.
+fn clear_traffic(g: &mut Game) {
+    let mut cars = std::mem::take(&mut g.traffic_cars);
+    for t in &mut cars {
+        let preserve = preserve_traffic(g, t);
+        t.car.release(&mut Live, preserve);
+    }
+    g.traffic_planner.reset();
+}
+
+/// Guest: near the host, empties its own streets and mirrors the host's traffic.
+unsafe fn step_guest_traffic(g: &mut Game, me: Entity, b: Option<&BridgeToGame>, slots: &[RemoteSlot], world_settled: bool, tune: &Tune, now: f64) {
+    let enabled = world_settled && world_traffic_on() && b.is_some_and(|b| b.is_host == 0 && b.flags & ipc_flags::WORLD_TRAFFIC != 0);
+    let host_pos = slots.iter().find(|s| s.player_id == 0).map(|s| blip_at(&s.state));
+    let on = traffic::suppress(g.suppress_on, enabled, host_pos, g.local.map(|l| l.position));
+    if on != g.suppress_on {
+        g.suppress_on = on;
+        log!("street traffic (guest): {}", if on { "near the host: own streets emptied, the host's traffic mirrored" } else { "streets are the game's own again" });
+    }
+    if !on {
+        if !g.traffic_cars.is_empty() {
+            clear_traffic(g);
+        }
+        return;
+    }
+    let Some(b) = b else { return };
+    // SAFETY (whole body): commands of the title on its script thread.
+    unsafe {
+        // The six density multipliers, every frame (each lasts one frame).
+        for n in [
+            Native::SetPedDensityMultiplierThisFrame,
+            Native::SetScenarioPedDensityMultiplierThisFrame,
+            Native::SetAmbientPedDensityMultiplierThisFrame,
+            Native::SetVehicleDensityMultiplierThisFrame,
+            Native::SetRandomVehicleDensityMultiplierThisFrame,
+            Native::SetParkedVehicleDensityMultiplierThisFrame,
+        ] {
+            call(n, Args::new().float(0.0));
+        }
+        let wanted: Vec<TrafficSnapshot> = b.traffic[..usize::from(b.traffic_count).min(MAX_TRAFFIC)].to_vec();
+        // A copy the local player got into is theirs now: let go, never made again while listed.
+        if let Some(v) = g.local_vehicle
+            && let Some(k) = g.traffic_cars.iter().position(|t| t.car.here() == Some(v))
+        {
+            let mut t = g.traffic_cars.remove(k);
+            t.car.detach(&mut Live);
+            g.traffic_planner.release(t.id);
+            log!("street traffic (guest): the local player got into mirrored vehicle #{}: it is theirs now", t.id);
+        }
+        let existing: Vec<(u16, u64)> = g.traffic_cars.iter().map(|t| (t.id, t.model)).collect();
+        let busy = g.traffic_cars.iter().any(|t| matches!(t.car, Car::None | Car::Loading { .. } | Car::Asked { .. }));
+        let plan = g.traffic_planner.plan(&existing, busy, &wanted, now);
+        if !plan.remove.is_empty() {
+            let mut cars = std::mem::take(&mut g.traffic_cars);
+            cars.retain_mut(|t| {
+                if !plan.remove.contains(&t.id) {
+                    return true;
+                }
+                // Never taken away under, into or beside the local player: let go to the world.
+                if preserve_traffic(g, t) {
+                    g.traffic_planner.release(t.id);
+                    log!("street traffic (guest): mirrored vehicle #{} is left to the world (the local player is at it)", t.id);
+                    t.car.detach(&mut Live);
+                } else {
+                    t.car.drop_in(&mut Live);
+                }
+                false
+            });
+            g.traffic_cars = cars;
+        }
+        if let Some(w) = plan.spawn.and_then(|i| wanted.get(i)) {
+            let kind = kind_of(w.model, w.kind, now);
+            g.traffic_cars.push(TrafficCar { id: w.id, model: w.model, kind, car: Car::None, grounded: false });
+        }
+        let me_at = g.local.map(|l| l.position);
+        let on_foot = g.local.is_some_and(|l| l.flags & flag::IN_VEHICLE == 0);
+        let entering = g.entering;
+        for t in &mut g.traffic_cars {
+            let Some(w) = wanted.iter().find(|w| w.id == t.id) else { continue };
+            let Some(vid) = t.car.step(&mut Live, t.model, w.position, w.rotation[2], now) else { continue };
+            if !t.grounded {
+                t.grounded = true;
+                if vehicle::may_ground(t.kind, t.car.adopted(), vid, g.local_vehicle, entering) {
+                    on_ground_properly(vid);
+                }
+            }
+            // The local player beside it or getting into it: no collision, and it holds still.
+            let apart = me_at.zip(coords(vid)).map(|(a, c)| walk::far(a, c));
+            match vehicle::boarding(t.kind, on_foot, apart, entering == Some(vid)) {
+                Boarding::Entering => {
+                    no_collision(me, vid);
+                    call(Native::SetEntityVelocity, Args::new().entity(vid).vector([0.0; 3]));
+                    continue;
+                }
+                Boarding::Near => no_collision(me, vid),
+                Boarding::Apart => {}
+            }
+            glide(vid, t.kind, w, tune);
+        }
+    }
+}
+
+/// Sets what the sky plan says (a guest following the host, or giving it back).
+unsafe fn apply_sky(p: SkyPlan) {
+    // SAFETY (whole body): commands of the title on its script thread; one cell each.
+    unsafe {
+        if let Some(w) = p.wind_speed {
+            call(Native::SetWindSpeed, Args::new().float(w));
+        }
+        if let Some(d) = p.wind_dir {
+            call(Native::SetWindDirection, Args::new().float(d));
+        }
+        if let Some(r) = p.rain {
+            call(Native::SetRain, Args::new().float(r));
+        }
+    }
+}
+
 struct Game {
     avatars: Vec<Avatar>,
     sampled_ms: f64,
@@ -2434,8 +2815,10 @@ struct Game {
     car_was: Option<(f64, Vec3)>,
     local: Option<PlayerSnapshot>,
     /// The vehicle the local player sits in, in any seat (protected from
-    /// removal and never duplicated), and that seat (-1 the driver's).
+    /// removal and never duplicated), and that seat (-1 the driver's); the one
+    /// they are getting into, as of this tick.
     local_vehicle: Option<Entity>,
+    entering: Option<Entity>,
     local_seat: i8,
     local_last_vehicle: u64,
     /// The network id of the local vehicle: (that vehicle, since when it was
@@ -2480,9 +2863,22 @@ struct Game {
     /// The local player's health and most health, as last read.
     local_health: i32,
     local_max_health: i32,
-    /// Down instead of dead, and reviving downed partners.
+    /// Down instead of dead, and reviving downed partners: the local revive
+    /// state, the revive this player gives, who revives them, and the shot
+    /// counter as the reviver last saw it.
     down: DownState,
-    revive: ReviveWatch,
+    reviver: Reviver,
+    revived_by: RevivedBy,
+    reviving: Option<(u8, u8)>,
+    revive_shots: u8,
+    /// Explosions this player causes (found, numbered, put in the ring for the
+    /// bridge), and those of the other games as last shown.
+    explosion_watch: ExplosionWatch,
+    explosion_seq: u32,
+    explosion_ring: [ExplosionSnapshot; MAX_EXPLOSIONS],
+    explosions_seen: Option<u32>,
+    explosion_shots: u8,
+    explosion_said: bool,
     /// Revives the local player gave (the counter for the bridge) and to whom.
     revive_seq: u32,
     revive_target: u8,
@@ -2509,6 +2905,27 @@ struct Game {
     hit_ring: [NpcHitSnapshot; MAX_NPC_HITS],
     hit_seq: u32,
     guest_hit_said: bool,
+    /// The local wanted level as last read, and when; the party's level applied
+    /// here; whether this game makes police of its own.
+    wanted_level: u8,
+    wanted_ms: f64,
+    wanted_apply: WantedApplier,
+    cops: CopsGate,
+    /// Host: the street traffic shared (the list for the bridge).
+    host_traffic: HostTraffic,
+    traffic_out: [TrafficSnapshot; MAX_TRAFFIC],
+    traffic_out_count: u8,
+    traffic_out_seq: u32,
+    traffic_said: usize,
+    /// Guest: the host's traffic kept here, what is made next, and whether the
+    /// local streets are emptied; when a passer-by was last made.
+    traffic_cars: Vec<TrafficCar>,
+    traffic_planner: TrafficPlanner,
+    suppress_on: bool,
+    ambient_made_ms: f64,
+    /// The sky: a guest following the host's; the host's own wind direction as set.
+    sky: SkyFollow,
+    wind_dir_set: Option<f32>,
     /// Shared mission cash (host payout watch + guest grant queue + balance read).
     payout: PayoutWatch,
     grant_queue: GrantQueue,
@@ -2529,6 +2946,7 @@ impl Game {
             car_was: None,
             local: None,
             local_vehicle: None,
+            entering: None,
             local_seat: -1,
             local_last_vehicle: 0,
             local_net: (None, 0.0, 0),
@@ -2562,7 +2980,31 @@ impl Game {
             local_health: 0,
             local_max_health: 0,
             down: DownState::default(),
-            revive: ReviveWatch::default(),
+            reviver: Reviver::default(),
+            revived_by: RevivedBy::default(),
+            reviving: None,
+            revive_shots: 0,
+            explosion_watch: ExplosionWatch::default(),
+            explosion_seq: 0,
+            explosion_ring: [ExplosionSnapshot::default(); MAX_EXPLOSIONS],
+            explosions_seen: None,
+            explosion_shots: 0,
+            explosion_said: false,
+            wanted_level: 0,
+            wanted_ms: f64::MIN,
+            wanted_apply: WantedApplier::default(),
+            cops: CopsGate::default(),
+            host_traffic: HostTraffic::default(),
+            traffic_out: [TrafficSnapshot::default(); MAX_TRAFFIC],
+            traffic_out_count: 0,
+            traffic_out_seq: 0,
+            traffic_said: 0,
+            traffic_cars: Vec::new(),
+            traffic_planner: TrafficPlanner::default(),
+            suppress_on: false,
+            ambient_made_ms: f64::MIN,
+            sky: SkyFollow::default(),
+            wind_dir_set: None,
             revive_seq: 0,
             revive_target: 0,
             revive_seen: None,
@@ -2686,6 +3128,27 @@ unsafe fn sample(g: &mut Game, me: Entity, now: f64) -> Option<PlayerSnapshot> {
             s.pose_flags |= pose::DOWNED;
         }
         aim_now(g, me, &mut s);
+        // The wanted level: GET_PLAYER_WANTED_LEVEL (ped, two cells), every 250 ms.
+        if now - g.wanted_ms >= wanted::READ_EVERY_MS {
+            g.wanted_ms = now;
+            if let Some(level) = call(Native::GetPlayerWantedLevel, Args::new().entity(me)).map(|r| (r[0] as i32).clamp(0, i32::from(wanted::MAX_WANTED)) as u8) {
+                if level != g.wanted_level {
+                    log!("local wanted level {} -> {level}", g.wanted_level);
+                }
+                g.wanted_level = level;
+            }
+        }
+        s.wanted_level = g.wanted_level;
+        // Hand to hand: IS_PED_IN_MELEE_COMBAT (ped) or IS_PED_PERFORMING_MELEE_ACTION
+        // (ped, any action 0, flags 0: four cells), with fists or a melee weapon.
+        let class = class_of(s.weapon);
+        if class.hand_to_hand() {
+            let fighting = asks(Native::IsPedInMeleeCombat, me);
+            let acting = !fighting && call(Native::IsPedPerformingMeleeAction, Args::new().entity(me).int(0).cell(0)).is_some_and(|r| r[0] as u8 != 0);
+            if combat::melee_pose(class, fighting, acting) {
+                s.pose_flags |= pose::MELEE;
+            }
+        }
         let seated = call(Native::IsPedInAnyVehicle, Args::new().entity(me).flag(false).flag(false).flag(false)).is_some_and(|r| r[0] as u8 != 0);
         let vehicle = call(Native::GetVehiclePedIsUsing, Args::new().entity(me).flag(false)).and_then(entity_of).filter(|_| seated);
         g.local_vehicle = None;
@@ -2838,7 +3301,10 @@ unsafe fn world_now() -> Option<WorldSnapshot> {
         let (h, m, s) = (clock(Native::GetClockHours)?, clock(Native::GetClockMinutes)?, clock(Native::GetClockSeconds)?);
         let (mut weather, mut next, mut mix) = (0u32, 0u32, 0f32);
         call(Native::GetCurrWeatherState, Args::new().cell(&raw mut weather as u64).cell(&raw mut next as u64).cell(&raw mut mix as u64))?;
-        ((0..24).contains(&h) && (0..60).contains(&m) && (0..60).contains(&s) && mix.is_finite()).then_some(WorldSnapshot {
+        // The sky: GET_WIND_SPEED, GET_RAIN_LEVEL, GET_SNOW_LEVEL (no cells). No command
+        // reads the wind's direction: it is derived from the clock and weather.
+        let level = |n| call(n, Args::new()).map(float_of).filter(|v| v.is_finite());
+        ((0..24).contains(&h) && (0..60).contains(&m) && (0..60).contains(&s) && mix.is_finite()).then(|| WorldSnapshot {
             hour: h as u8,
             minute: m as u8,
             second: s as u8,
@@ -2846,6 +3312,10 @@ unsafe fn world_now() -> Option<WorldSnapshot> {
             weather,
             weather_next: next,
             weather_mix: mix.clamp(0.0, 1.0),
+            wind_speed: level(Native::GetWindSpeed).map_or(0.0, |w| w.clamp(0.0, 50.0)),
+            wind_dir: sky::wind_dir(h as u8, m as u8, weather),
+            rain_level: level(Native::GetRainLevel).map_or(-1.0, |r| r.clamp(0.0, 1.0)),
+            snow_level: level(Native::GetSnowLevel).unwrap_or(0.0),
         })
     }
 }
@@ -2888,10 +3358,15 @@ unsafe fn follow_world(g: &mut Game, host: &WorldSnapshot) {
     let Some(here) = g.world else { return };
     // SAFETY (whole body): commands of the title on its script thread.
     unsafe {
-        let apart = (seconds(&here) - seconds(host)).rem_euclid(86_400);
-        if apart.min(86_400 - apart) > CLOCK_SLACK_S {
+        if sky::clock_off(seconds(&here), seconds(host)) {
             call(Native::SetClockTime, Args::new().int(i32::from(host.hour)).int(i32::from(host.minute)).int(i32::from(host.second)).flag(false));
         }
+        // Wind and rain: what the clouds are drawn from, with the clock and the weather.
+        let plan = g.sky.plan(
+            Sky { wind_speed: here.wind_speed, wind_dir: f32::NAN, rain: here.rain_level },
+            Sky { wind_speed: host.wind_speed, wind_dir: host.wind_dir, rain: host.rain_level },
+        );
+        apply_sky(plan);
         let differs = here.weather != host.weather || here.weather_next != host.weather_next || (here.weather_mix - host.weather_mix).abs() > WEATHER_SLACK;
         if differs || !g.weather_held {
             if !g.weather_held {
@@ -2912,7 +3387,10 @@ unsafe fn let_weather_go(g: &mut Game) {
         // SAFETY: a command of the title on its script thread.
         unsafe { call(Native::SetCurrWeatherState, Args::new().cell(u64::from(w.weather)).cell(u64::from(w.weather_next)).float(w.weather_mix).flag(false)) };
     }
-    log!("clock and weather are the game's own again");
+    // The rain back to the weather, the wind to what it was.
+    // SAFETY: commands of the title on its script thread.
+    unsafe { apply_sky(g.sky.release()) };
+    log!("clock, weather, wind and rain are the game's own again");
 }
 
 fn log_dedup(e: DedupEvent) {
@@ -3014,12 +3492,29 @@ unsafe fn tick_inner() {
                 log!("down: the bridge is gone: up again");
             }
             g.down = DownState::default();
-            g.revive = ReviveWatch::default();
+            g.reviver = Reviver::default();
+            g.revived_by = RevivedBy::default();
+            g.reviving = None;
+            g.explosions_seen = None;
+            // The police, the streets and the street traffic are the game's own again.
+            if let Some(on) = g.cops.release() {
+                call(Native::SetCreateRandomCops, Args::new().flag(on));
+                log!("the local game makes its own police again");
+            }
+            g.wanted_apply.reset();
+            clear_traffic(g);
+            g.suppress_on = false;
+            g.wind_dir_set = None;
         }
         g.session_on = b.is_some();
-        // Down: the controls are disabled every tick (the command lasts one frame).
+        // Down: the controls are disabled every tick (the command lasts one frame);
+        // reviving a partner: no shot and no sprint while kneeling.
         if g.down.is_down() {
             for action in down::DOWN_CONTROLS {
+                call(Native::DisableControlAction, Args::new().int(0).cell(u64::from(action)).flag(true));
+            }
+        } else if g.reviving.is_some() {
+            for action in down::REVIVER_CONTROLS {
                 call(Native::DisableControlAction, Args::new().int(0).cell(u64::from(action)).flag(true));
             }
         }
@@ -3028,7 +3523,6 @@ unsafe fn tick_inner() {
         let slow = now - g.slow_ms >= SLOW_EVERY_MS;
         if slow {
             g.slow_ms = now;
-            g.world = world_now();
             let seen = secondary(me);
             g.secondary = seen.map(|(_, m, o, _)| (m, o));
             if let Some((_, m, o, _)) = seen {
@@ -3124,6 +3618,8 @@ unsafe fn tick_inner() {
         if now - g.sampled_ms >= SAMPLE_EVERY_MS {
             g.sampled_ms = now;
             g.local = sample(g, me, now);
+            // The clock every sample: the host's goes out fresh, a guest compares a fresh one.
+            g.world = world_now();
             let signals = Signals {
                 mission_flag: asks0(Native::GetMissionFlag),
                 gameplay_cam: asks0(Native::IsGameplayCamRendering),
@@ -3184,10 +3680,22 @@ unsafe fn tick_inner() {
                 log!("down: a partner's revive arrived while not down: nothing to do");
             }
             let down_on = world_settled && b.is_some() && DOWN_OFF.load(Ordering::Relaxed) == 0 && !g.cutscene_hold.holding();
+            let me_id = b.map(|b| b.local_player_id).filter(|id| *id != NO_PLAYER_ID);
+            let downed_slot = |s: &RemoteSlot| {
+                s.state.flags & flag::DEAD == 0
+                    && (s.state.pose_flags & pose::DOWNED != 0 || down::RevivePhase::from_u8(s.state.revive_state).is_down())
+            };
+            g.reviving = None;
             match g.local.filter(|_| down_on) {
                 Some(l) => {
                     let dead = l.flags & flag::DEAD != 0 || asks(Native::IsPedDeadOrDying, me);
-                    let up = slots.iter().filter(|s| s.state.flags & flag::DEAD == 0 && s.state.pose_flags & pose::DOWNED == 0).count();
+                    let up = slots.iter().filter(|s| s.state.flags & flag::DEAD == 0 && !downed_slot(s)).count();
+                    // Who kneels beside the local player, as their states say.
+                    let rescuers: Vec<Rescuer> = slots
+                        .iter()
+                        .map(|s| Rescuer { player: s.player_id, reviving: s.state.reviving(), progress: s.state.revive_progress, age_ms: f64::from(s.age_ms) })
+                        .collect();
+                    let being_revived = if g.down.is_down() { g.revived_by.step(me_id, &rescuers, now) } else { None };
                     let step = g.down.step(&DownInput {
                         health: g.local_health,
                         max_health: g.local_max_health,
@@ -3196,24 +3704,42 @@ unsafe fn tick_inner() {
                         partners: slots.len(),
                         partners_up: up,
                         revived,
+                        being_revived,
                         now,
                     });
                     apply_down(me, step, g.local_max_health);
                     let partners: Vec<Partner> = slots
                         .iter()
-                        .map(|s| Partner {
-                            player: s.player_id,
-                            at: s.state.position,
-                            downed: s.state.pose_flags & pose::DOWNED != 0 && s.state.flags & flag::DEAD == 0,
-                        })
+                        .map(|s| Partner { player: s.player_id, at: s.state.position, downed: downed_slot(s), reviver: s.state.reviver() })
                         .collect();
-                    let able = !g.down.is_down() && !dead && l.flags & flag::IN_VEHICLE == 0;
-                    if let Some(target) = g.revive.step(able, l.position, &partners, now) {
+                    let shots = g.shots.shots();
+                    let fired = shots != g.revive_shots;
+                    g.revive_shots = shots;
+                    let r = g.reviver.step(&ReviverInput {
+                        me_id,
+                        able: !g.down.is_down() && !dead && !story.in_cutscene,
+                        in_vehicle: l.flags & flag::IN_VEHICLE != 0,
+                        fired,
+                        me: l.position,
+                        partners: &partners,
+                        now,
+                    });
+                    let name_of = |p: u8| slots.iter().find(|s| s.player_id == p).map_or_else(|| format!("player {p}"), |s| get_str(&s.name));
+                    if let Some(p) = r.started {
+                        log!("reviving {} (player {p}): kneeling beside them for {} s", name_of(p), down::REVIVE_MS / 1000.0);
+                    }
+                    if let Some((p, why)) = r.interrupted {
+                        log!("revive of {} (player {p}) interrupted: {why}", name_of(p));
+                    }
+                    if r.duck {
+                        call(Native::TaskDuck, Args::new().entity(me).int(down::REVIVER_DUCK_MS));
+                    }
+                    if let Some(target) = r.completed {
                         g.revive_seq = g.revive_seq.wrapping_add(1);
                         g.revive_target = target;
-                        let name = slots.iter().find(|s| s.player_id == target).map_or_else(String::new, |s| get_str(&s.name));
-                        log!("revived {name} (player {target}) by standing beside them for {} s", down::REVIVE_HOLD_MS / 1000.0);
+                        log!("revived {} (player {target})", name_of(target));
                     }
+                    g.reviving = r.reviving;
                 }
                 None => {
                     if g.down.is_down() {
@@ -3229,16 +3755,84 @@ unsafe fn tick_inner() {
                 } else {
                     l.pose_flags &= !pose::DOWNED;
                 }
+                // The revive, as every game sees it.
+                l.revive_state = g.down.phase().as_u8();
+                l.set_reviver(g.down.revived_by().map(|r| r.0));
+                l.set_reviving(g.reviving.map(|r| r.0));
+                l.revive_progress = g.down.revived_by().or(g.reviving).map_or(0, |r| r.1);
+            }
+            // Explosions: the local player's, found and put in the ring for the bridge
+            // (after a throw or a shot); the other games', shown here with zero damage.
+            if world_settled && b.is_some() && let Some(l) = g.local {
+                let shots = g.shots.shots();
+                if shots != g.explosion_shots {
+                    g.explosion_shots = shots;
+                    g.explosion_watch.arm(class_of(l.weapon), now);
+                }
+                if g.explosion_watch.watching(now) {
+                    let center = if l.pose_flags & pose::AIMING != 0 && walk::far(l.aim_at, l.position) <= combat::EXPLOSION_PROBE_M {
+                        l.aim_at
+                    } else {
+                        l.position
+                    };
+                    if let Some(at) = combat::locate_explosion(|c, r| explosion_near(-1, c, r), center, combat::EXPLOSION_PROBE_M, combat::LOCATE_LEVELS)
+                        && g.explosion_watch.found(at, now)
+                    {
+                        let exp_type = explosion_type_at(at);
+                        g.explosion_seq = g.explosion_seq.wrapping_add(1);
+                        g.explosion_ring[explosion_slot(g.explosion_seq)] = ExplosionSnapshot { position: at, exp_type };
+                        if !g.explosion_said {
+                            g.explosion_said = true;
+                            log!("an explosion the local player caused (type {exp_type}) at {at:.1?}: shown to the other players with zero damage");
+                        }
+                    }
+                }
+            }
+            match b.filter(|_| world_settled) {
+                Some(b) => {
+                    let fresh = new_explosions(g.explosions_seen, b.explosion_seq);
+                    g.explosions_seen = Some(b.explosion_seq);
+                    let me_at = g.local.map(|l| l.position);
+                    for (_, slot) in fresh.into_iter().rev().take(combat::SHOWN_PER_TICK) {
+                        let e = b.explosions[slot];
+                        if me_at.is_some_and(|m| walk::far(m, e.position) > combat::SHOWN_WITHIN_M) {
+                            continue;
+                        }
+                        // ADD_EXPLOSION (vector, type, damage scale, audible, invisible, camera shake): 7 cells.
+                        call(
+                            Native::AddExplosion,
+                            Args::new()
+                                .vector(e.position)
+                                .int(e.exp_type)
+                                .float(combat::SHOWN_DAMAGE_SCALE)
+                                .flag(true)
+                                .flag(false)
+                                .float(combat::SHOWN_CAM_SHAKE),
+                        );
+                        g.explosion_watch.shown(e.position, now);
+                        log!("shows player {}'s explosion (type {}) at {:.1?} with zero damage", b.explosion_from[slot], e.exp_type, e.position);
+                    }
+                }
+                None => g.explosions_seen = None,
             }
             // Automatically switch the local ped to the assigned protagonist role
             // (e.g. secondary protagonist when joining as `secondary` from a primary save)
             // via CHANGE_PLAYER_PED, yielding whenever a story mission or cutscene plays.
             let switch_enabled = world_settled && b.is_some() && AUTO_ROLE_SWITCH_OFF.load(Ordering::Relaxed) == 0;
             if let Some(l) = g.local {
-                let busy = l.flags & (flag::IN_VEHICLE | flag::DEAD | flag::RAGDOLL) != 0
-                    || g.down.is_down()
-                    || matches!(g.beside, Beside::Held { .. })
-                    || g.cutscene_hold.holding();
+                // Never mid-death, behind a black screen, in a cutscene or a switch: after a
+                // death the switch back comes SWITCH_RESPAWN_MS after all of it is over.
+                let busy = protagonist::switch_busy(&protagonist::SwitchBusy {
+                    in_vehicle: l.flags & flag::IN_VEHICLE != 0,
+                    dead: l.flags & flag::DEAD != 0 || asks(Native::IsPedDeadOrDying, me),
+                    ragdoll: l.flags & flag::RAGDOLL != 0,
+                    down: g.down.is_down(),
+                    held: matches!(g.beside, Beside::Held { .. }) || g.cutscene_hold.holding(),
+                    faded: asks0(Native::IsScreenFadedOut) || asks0(Native::IsScreenFadingOut),
+                    in_cutscene: story.in_cutscene,
+                    player_switching: asks0(Native::IsPlayerSwitchInProgress),
+                    unsettled: !world_settled,
+                });
                 let target_m = protagonist::known_model_for_role(local_role);
                 let fb_outfit = g.fallback_outfit(target_m);
                 let ev = match mission::role_switch_gate(switch_enabled, story, g.role_switch.is_active()) {
@@ -3501,6 +4095,8 @@ unsafe fn tick_inner() {
             let (hit_seq, hit_ring) = (g.hit_seq, g.hit_ring);
             let local_cash = g.local_cash;
             let cutscene_hold = u8::from(g.cutscene_hold.holding());
+            let (explosion_seq, explosions) = (g.explosion_seq, g.explosion_ring);
+            let (traffic_seq, traffic_count, traffic_list) = (g.traffic_out_seq, g.traffic_out_count, g.traffic_out);
             STAND_INS.store(count, Ordering::Relaxed);
             try_publish(|s| {
                 s.local_valid = u8::from(world_settled && local.is_some());
@@ -3538,6 +4134,11 @@ unsafe fn tick_inner() {
                 s.party_reward_amount = reward_amount;
                 s.local_cash = local_cash;
                 s.cutscene_hold = cutscene_hold;
+                s.explosion_seq = explosion_seq;
+                s.explosions = explosions;
+                s.traffic_seq = traffic_seq;
+                s.traffic_count = traffic_count;
+                s.traffic = traffic_list;
             });
         }
 
@@ -3548,6 +4149,47 @@ unsafe fn tick_inner() {
             Some(b) if slow => follow_world(g, &b.world_target),
             Some(_) => {}
             None => let_weather_go(g),
+        }
+        // The host sets its own derived wind direction too: the clouds drift alike everywhere.
+        if slow
+            && world_settled
+            && b.is_some_and(|b| b.is_host != 0)
+            && let Some(w) = g.world
+            && g.wind_dir_set.is_none_or(|d| sky::angle_apart(d, w.wind_dir) > sky::DIR_SLACK)
+        {
+            g.wind_dir_set = Some(w.wind_dir);
+            call(Native::SetWindDirection, Args::new().float(w.wind_dir));
+        }
+
+        // The party's wanted level, and a guest's police near the host.
+        let host_at = slots.iter().find(|s| s.player_id == 0).map(|s| blip_at(&s.state));
+        match (b.filter(|_| world_settled), g.local) {
+            (Some(b), Some(l)) => {
+                let included = wanted::in_party(b.is_host != 0, Some(l.position), host_at);
+                match g.wanted_apply.step(included, g.wanted_level, b.party_wanted, now) {
+                    Some(WantedAction::Raise(level)) => {
+                        // RAISE_PLAYER_WANTED_LEVEL (ped, level): three cells.
+                        call(Native::RaisePlayerWantedLevel, Args::new().entity(me).int(i32::from(level)));
+                        log!("the party is wanted ({level}): raised to it");
+                    }
+                    Some(WantedAction::Clear) => {
+                        call(Native::ClearPlayerWantedLevel, Args::new().entity(me));
+                        log!("the party lost the police: wanted level cleared");
+                    }
+                    None => {}
+                }
+                let to_host = host_at.map(|h| walk::far(h, l.position));
+                if let Some(on) = g.cops.step(b.is_host == 0, to_host) {
+                    call(Native::SetCreateRandomCops, Args::new().flag(on));
+                    log!("{}", if on { "away from the host: the local game makes its own police again" } else { "near the host: no police of this game's own (the host's are the party's)" });
+                }
+            }
+            _ => {
+                g.wanted_apply.reset();
+                if let Some(on) = g.cops.release() {
+                    call(Native::SetCreateRandomCops, Args::new().flag(on));
+                }
+            }
         }
 
         // Blips (on every ride: the keeper is chosen by how often each script is ridden on).
@@ -3564,8 +4206,20 @@ unsafe fn tick_inner() {
         }
         let slots = if enabled { slots } else { Vec::new() };
         let local_vehicle = g.local_vehicle;
+        // The vehicle the local player is getting into (IS_PED_GETTING_INTO_A_VEHICLE (ped),
+        // GET_VEHICLE_PED_IS_ENTERING (ped, false)), if any: never taken away under them.
+        g.entering = if (slots.is_empty() && g.traffic_cars.is_empty())
+            || call(Native::IsPedGettingIntoAVehicle, Args::new().entity(me)).is_some_and(|r| r[0] as u8 == 0)
+        {
+            None
+        } else {
+            call(Native::GetVehiclePedIsEntering, Args::new().entity(me).flag(false)).and_then(entity_of)
+        };
+        let (entering, local_pos) = (g.entering, g.local.map(|l| l.position));
         g.avatars.retain_mut(|a| {
             a.local_vehicle = local_vehicle;
+            a.entering = entering;
+            a.local_pos = local_pos;
             let stays = slots.iter().any(|s| s.player_id == a.player);
             if !stays {
                 log!("{}: gone; stand-in and vehicle removed", a.name);
@@ -3620,13 +4274,8 @@ unsafe fn tick_inner() {
         protected.extend(g.avatars.iter().filter_map(Avatar::here));
         let mut taken: Vec<Entity> = local_ride.map(|l| l.id).into_iter().collect();
         taken.extend(g.avatars.iter().filter_map(|a| a.car.here()));
-        // The vehicle the local player is getting into (IS_PED_GETTING_INTO_A_VEHICLE (ped),
-        // GET_VEHICLE_PED_IS_ENTERING (ped, false)), if any.
-        let entering = if slots.is_empty() || call(Native::IsPedGettingIntoAVehicle, Args::new().entity(me)).is_some_and(|r| r[0] as u8 == 0) {
-            None
-        } else {
-            call(Native::GetVehiclePedIsEntering, Args::new().entity(me).flag(false)).and_then(entity_of)
-        };
+        taken.extend(g.traffic_cars.iter().filter_map(|t| t.car.here()));
+        let entering = g.entering;
         let book = RefCell::new(std::mem::take(&mut g.book));
         let ctx = Ctx {
             local_pos: g.local.map(|l| l.position),
@@ -3658,6 +4307,8 @@ unsafe fn tick_inner() {
         // Combat mirror (host shares up to 12 nearby combat/mission people; guest mirrors and forwards hits).
         step_host_mirror(g, me, b.as_ref(), &slots, world_settled, now);
         step_guest_mirror(g, me, b.as_ref(), &slots, world_settled, now);
+        step_host_traffic(g, b.as_ref(), &slots, world_settled, now);
+        step_guest_traffic(g, me, b.as_ref(), &slots, world_settled, &tune, now);
 
         // Never two of one protagonist: park the NPC while a stand-in plays them (never during a mission or cutscene).
         if now - g.dedup_ms >= DEDUP_EVERY_MS {

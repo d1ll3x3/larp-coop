@@ -128,8 +128,9 @@ up and attach_state Attached, the DLL is working inside the game.
   damage only ever comes from each player's own game.
 - Crouching, climbing and vaulting are copied by the stand-in.
 - Going down: while a partner is up, low health puts you down instead of
-  killing you. Your partner revives you by standing next to you for 2
-  seconds (no key to press). Nobody comes within 3 minutes, or every partner
+  killing you. Your partner revives you by kneeling next to you for 3
+  seconds (no key to press; the launcher shows the progress). They must
+  stay within 3 m and not shoot, or the revive starts over. Nobody comes within 3 minutes, or every partner
   is down too: the game's own death goes ahead. Turn it off with the
   environment variable LARP_COOP_DOWN_STATE=0 (and the weapon mirroring with
   LARP_COOP_COMBAT=0), set before starting the game.
@@ -145,9 +146,20 @@ up and attach_state Attached, the DLL is working inside the game.
   * Positive mission cash payouts on the host are shared with guests through
     the game's own grant transaction (never raw memory writes). Turn off with
     --no-share-cash (bridge) or LARP_COOP_SHARE_CASH=0 (game).
+- Street traffic, the police and the sky:
+  * Near the host, your streets are emptied and the host's 8 nearest
+    vehicles and nearby passers-by are shown instead; get into one of those
+    cars and it is yours. Turn off with the launcher's "Sync nearby street
+    traffic & crowd", --no-world-traffic (bridge) or
+    LARP_COOP_WORLD_TRAFFIC=0 (game).
+  * The party shares one wanted level: when one of you gets the police on
+    them, the others within 150 m get the same level; lose them all and it
+    clears everywhere. Near the host your game makes no police of its own.
+  * The clock (within a few game seconds), weather, wind and rain follow the
+    host, so the clouds look the same on both screens.
 - After updating, close every coop-bridge.exe window and start it again: the
-  DLL and coop-bridge.exe of this package speak shared-file version 6 (7936 B)
-  and protocol version 2 (both players need this same release).
+  DLL and coop-bridge.exe of this package speak shared-file version 8 (9344 B)
+  and protocol version 4 (both players need this same release).
 
 
 7. LIVE TUNING (OPTIONAL)

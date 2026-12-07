@@ -129,13 +129,13 @@ fn idle(ms: u64) {
     let end = Instant::now() + Duration::from_millis(ms);
     loop {
         try_open_ipc();
-        let stale = clock_ms() - SAMPLED_MS.load(Ordering::Relaxed) as f64 > 1500.0;
-        publish(|s| {
-            if stale {
-                s.local_valid = 0;
-                s.world_valid = 0;
-            }
-        });
+        // Samples stopped: a paused game (its pause menu open) keeps its player in the
+        // session, frozen and marked paused; a game that never sampled, or a DLL that no
+        // longer rides the script thread, has no valid player ([`crate::pause`]).
+        let sampled = SAMPLED_MS.load(Ordering::Relaxed) as f64;
+        let riding = !ride::stopped();
+        let now = clock_ms();
+        publish(|s| crate::pause::idle_publish(s, now, sampled, riding));
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return;
@@ -197,6 +197,11 @@ fn worker_main() {
     }
     let share_cash_off = std::env::var(env::SHARE_CASH).is_ok_and(|v| v.trim() == "0");
     game::set_share_cash_off(share_cash_off);
+    let world_traffic_off = !crate::world_traffic_allowed(std::env::var(env::WORLD_TRAFFIC).ok().as_deref());
+    game::set_world_traffic_off(world_traffic_off);
+    if world_traffic_off {
+        log!("street traffic and passers-by off ({}=0)", env::WORLD_TRAFFIC);
+    }
     if share_cash_off {
         log!("mission cash sharing off ({}=0)", env::SHARE_CASH);
     }

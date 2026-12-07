@@ -20,7 +20,13 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
 > crouch/climb/vault, going down with proximity revive, name-tag screen positions; protocol v2, shared-file
 > version 5) and Block 3 (mission/cutscene detection and story-script guards, guest cutscene hold & regroup,
 > lightweight host-to-guest combat mirror of up to 12 nearby combat/mission people with hit forwarding, and shared
-> mission cash via official grant transactions; shared-file version 6, 7936 B). Windows and a real long-distance
+> mission cash via official grant transactions; shared-file version 6, 7936 B), and Phase 3 (fists, melee weapons and
+> throwables told apart, the `MELEE` pose bit, explosions shown in every game with zero damage, a 4-state revive with
+> a shared 0-100 % progress and clean interruption, curb climb assist; protocol v3, shared-file version 7, 8320 B), and
+> Phases 4 & 5 (the party's shared wanted level with no doubled police near the host, the host's 8 nearest street
+> vehicles at 5 Hz and up to 16 shared people with passers-by, guest streets emptied near the host, the clock within
+> 5 game seconds and the host's wind, wind direction and rain on every guest; protocol v4, shared-file version 8,
+> 9344 B). Windows and a real long-distance
 > session are still untested. See the table below, `NOTES.md`, and [`ROADMAP.md`](ROADMAP.md).
 
 ## Architecture
@@ -44,7 +50,7 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
   stand-ins (on foot, copying their jumps, climbs, vaults and crouches, driving, as passengers, holding their
   weapon, aiming with them and showing their shots as zero-damage bullets), with map blips and a marker for each
   remote player's map waypoint, appearing beside the host, shared clock/weather; it puts the local player down
-  instead of dying while a partner can revive them (by standing beside them), publishes each stand-in's name-tag
+  instead of dying while a partner can revive them (kneeling beside them for 3 s, the progress shown in every game), publishes each stand-in's name-tag
   screen position for an external overlay, yields role switches and companion hiding to active story missions and
   cutscenes (holding nearby guests through the host's cutscene and regrouping them behind the host afterwards),
   mirrors up to 12 nearby host combat/mission people to nearby guests with hit forwarding back to the host, shares
@@ -59,8 +65,10 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
 - **`coop-launcher`** (`crates/coop-launcher`): cross-platform desktop GUI (`eframe`/`egui`, Linux Wayland/X11 +
   Windows x64) to host, join, or test with a bot, install/verify `mods/larp_coop.dll` in one click, copy Tailscale/LAN
   addresses, toggle features, monitor live `coop-ipc` status, and stream bridge/game logs.
-- **`coop-proto`**: messages (protocol version 2: combat, stance and mission/cutscene bits in every state, `Revive`,
-  `WorldNpcs`, `NpcHit`, `PartyReward`), sealing, interpolation and the test bot (deterministic by wall clock).
+- **`coop-proto`**: messages (protocol version 4: combat, stance, melee and mission/cutscene bits, the revive and the
+  wanted level in every state; the world with clock, weather, wind, rain, the party's wanted level and the traffic
+  switch; `Revive`, `WorldNpcs` (16), `NpcHit`, `PartyReward`, `Explosion`, `WorldVehicles` (8); no datagram over
+  1150 B), sealing, interpolation and the test bot (deterministic by wall clock).
 
 ## Build, test, package
 
@@ -108,9 +116,13 @@ session's `larp-coop.log` (summary in `NOTES.md`, "Live run 1").
 | Beside the host, clock/weather | Pure logic | — | Live (needs a real `join`) |
 | Weapons, aim, gunfire (Block 2) | 34 new script commands and 2 engine sites byte-checked against the binary; `WeaponSync` (transaction → collection fallback → equip, back-off), aim point from the camera in radians, shot counting and 90 ms pacing, aim orders, 12/13-cell layouts; combat fields end to end through UDP, chaos and Linux↔Wine | — | Whether a stand-in has an inventory for the transaction; the aim task and zero-damage bullets as seen and heard |
 | Stance (Block 2) | Climb/vault copied once with the walk held 1.2 s, still crouch re-ordered every second, dive and level checks | — | `TASK_DUCK`/`TASK_CLIMB` as seen |
-| Down and revive (Block 2) | `DownState` (15 %, 180 s bleed-out, team wipe, 5 s death undo) and `ReviveWatch` (2.5 m for 2 s); a revive crossing a real host/join session both ways, counted once | — | Everything live: the hold, the revive, the one-shot-death undo, which control hashes the build knows |
+| Down and revive (Block 2, Phase 3) | `DownState` (15 %, 180 s bleed-out paused while being revived, team wipe, 5 s death undo, 2 s revived grace), `Reviver` (2.5 m to start, 3 m to keep, 3 s, interrupted by distance, vehicle, shot, cutscene), `RevivedBy` (1.5 s stall); a revive crossing a real host/join session both ways, counted once; the revive state crossing three bridges | — | Everything live: the hold, the kneel, the progress on both screens, the one-shot-death undo, which control hashes the build knows |
+| Melee, throwables, explosions (Phase 3) | 8 new script commands byte-checked; `WeaponClass`, `melee_pose`, `ExplosionWatch` (arming, cooldown, dedup, no echo), half-space `locate_explosion`; `Explosion` relayed once to every other game across three bridges | — | Which explosion types the build has; how a zero-damage explosion looks and sounds; the melee bit in a real fight |
 | Name tags (Block 2) | Shared-file layout (v5/v6), `inspect` output | — | Screen positions live (no overlay ships yet) |
 | Missions & cutscenes (Block 3) | 7 story/cutscene commands byte-checked; `StoryWatch` debouncing, `role_switch_gate`, `dedup_allowed`, `CutsceneHold` (freeze/warp/collision/release) | — | Live mission entry, cutscene hold and post-cutscene regroup |
+| Wanted level (Phase 4A) | 4 police commands byte-checked (the player's person, two cells); `PartyWanted` (150 m, 1.5 s fall grace), `WantedApplier` (raise once per level so a party can escape, clear on the party's drop to 0, 500 ms), `CopsGate` (120/150 m, always given back); the party's level crossing real bridges both ways | — | How `RAISE_PLAYER_WANTED_LEVEL` and the police react live; whether turning a guest's own police off near the host feels right |
+| Street traffic & passers-by (Phase 4B) | `HostTraffic` (8 nearest within 65 m, moving first, stable ids, never a player's vehicle), `TrafficPlanner` (1 vehicle per 300 ms, one at a time, handoff when the local player gets in), ambient fill to 16 (45 m, 1 per 200 ms), `suppress` (120/140 m); `WorldVehicles` (387 B) end-to-end with the kill switch | — | The pool walk's cost at 5 Hz, driverless mirrored cars as seen, empty streets near the host |
+| Sky (Phase 5) | 6 wind/rain/snow commands byte-checked; deterministic `wind_dir`, `SkyFollow` (set only what changed, given back), `HostClock` (pace measured, moved on by age and half the round trip), `CLOCK_SLACK_S` 5 | — | Whether matched clock, weather, wind and rain make the volumetric clouds look the same on both screens |
 | Combat mirror (Block 3) | 10 pool/combat/damage commands byte-checked; `HostMirror` (<= 12 NPCs, stable IDs, 3 s dead window), `GuestMirror` (`plan_mirrors`, 1 spawn/tick, `HitTrap`, `HitQueue`); `WorldNpcs` & `NpcHit` end-to-end across two bridges and Linux↔Wine | — | Live pool walk, mirrored enemies, ambient thinning, hit forwarding |
 | Shared mission cash (Block 3) | 3 cash engine sites byte-checked; `CashGrantRequest` (0x40 B) layout; `PayoutWatch` (mission-only positive deltas <= 500 000, no self-grant loop) & `GrantQueue` (<= 100 000 batches, balance readback); `PartyReward` 3× retry counted once across two bridges | — | Live `CashBalance` read and `GrantCash` transaction confirmation |
 | Packages | Exact contents, the same DLL by SHA-256, `.bat`/`.sh` run (Wine/bash) | — | Double-click on real Windows (Defender/Firewall) |
@@ -156,9 +168,10 @@ A clean exit with code 0 on close was reported by the tester (it is not in `larp
 
 | Limitation | Detail |
 |---|---|
-| Independent worlds | Each game still runs its own story scripts, traffic and police; story globals are never modified. While near the host during a fight, up to 12 combat/mission people are mirrored to guests (ambient pedestrians thinned) with guest hits forwarded back to the host, and host mission cash payouts are shared via official grant transactions. Turn off with `--no-combat-mirror` / `LARP_COOP_COMBAT_MIRROR=0` and `--no-share-cash` / `LARP_COOP_SHARE_CASH=0`. |
+| Independent worlds | Each game still runs its own story scripts and simulates its own traffic and police; story globals are never modified. Near the host, up to 12 combat/mission people plus passers-by (16 in all) and the host's 8 nearest street vehicles are mirrored to guests (whose own streets are emptied), guest hits are forwarded back to the host, the party shares one wanted level, and host mission cash payouts are shared via official grant transactions. Mirrored street vehicles carry no driver person (the budget). Turn off with `--no-combat-mirror` / `LARP_COOP_COMBAT_MIRROR=0`, `--no-world-traffic` / `LARP_COOP_WORLD_TRAFFIC=0` (launcher: "Sync nearby street traffic & crowd") and `--no-share-cash` / `LARP_COOP_SHARE_CASH=0`. |
+| Clouds | Build 1.0.2.1 draws volumetric clouds from the weather, the time of day and the wind; it has no cloud-hat commands and no command to read the wind's direction. The host derives a direction from its clock and weather and sets it on itself; guests follow the clock (within 5 game seconds), weather, wind speed, direction and rain. Snow is shown in `inspect` only (no verified command sets it). |
 | Combat & damage | Partner stand-in bullets do zero damage (no friendly fire). On mirrored combat people, guest hits are trapped and forwarded to the host, whose world applies the real health loss and death. Turn off player combat mirroring with `LARP_COOP_COMBAT=0`. |
-| Going down | While a partner is up, low health puts a player down (invincible, held in place, crouched, controls disabled) instead of dying; a partner standing within 2.5 m for 2 s revives them. Build 1.0.2.1 has no verified command to take control away or ragdoll, so being down is approximated. Turn off with `LARP_COOP_DOWN_STATE=0`. |
+| Going down | While a partner is up, low health puts a player down (invincible, held in place, crouched, controls disabled) instead of dying; a partner kneeling within 2.5 m fills the revive over 3 s (moving beyond 3 m, a vehicle, a shot or a cutscene interrupts it, and the bleed-out goes on). Build 1.0.2.1 has no verified command to take control away or ragdoll, so being down is approximated. Turn off with `LARP_COOP_DOWN_STATE=0`. |
 | Moves | Jumps, climbs, vaults and still crouches are copied; crouch-walking, ragdolls, cover and swimming animations are not (no verified command, or an empty one in this build). |
 | Name tags | The DLL writes each stand-in's screen position, distance, health and down state into the shared file (`coop-bridge inspect` shows them); the title has no verified text-drawing command, and no overlay ships yet. |
 | One build only | Only 1.0.2.1 under `larp`; with another one the DLL changes nothing and says so in `larp-coop.log`. |

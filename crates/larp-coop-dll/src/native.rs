@@ -334,6 +334,49 @@ natives! {
     IsThisModelABike = 0xdeda_3388_8cce_42e0 @ 0x4a8_9780;
     IsThisModelABicycle = 0xd7ca_5ae9_d45f_5198 @ 0x4a8_9720;
     IsThisModelABoat = 0xa48b_c4ea_8663_0383 @ 0x4a8_97e0;
+    // Weapons of every kind, hand to hand, and explosions shown with zero
+    // damage (build 1.0.2.1; every id checked against its handler's bytes).
+    // The two melee tasks of this build take one cell (a pointer to a
+    // parameter block), not a ped and a target: neither is used here.
+    // (weapon hash) -> group hash: one cell.
+    GetWeaponTypeGroup = 0xae66_00da_1235_eb35 @ 0x4a8_7c60;
+    // (weapon hash) -> bool: one cell.
+    IsWeaponMeleeWeapon = 0x2bdf_bf25_6a6c_7c23 @ 0x4a8_b250;
+    // (weapon hash) -> bool: one cell.
+    IsWeaponThrowable = 0xed25_7dee_cf18_3e94 @ 0x4a8_b9d0;
+    // (ped) -> bool.
+    IsPedInMeleeCombat = 0xe152_aea6_b1df_64d3 @ 0x4bd_0af0;
+    // (ped, action type, flags) -> bool: four cells.
+    IsPedPerformingMeleeAction = 0x0667_f028_2335_e6e2 @ 0x4bd_1300;
+    // (ped) -> entity.
+    GetMeleeTargetForPed = 0xed68_02c6_e75c_1611 @ 0x4bc_b5b0;
+    // (vector, type, damage scale, audible, invisible, camera shake): seven cells.
+    AddExplosion = 0x6256_dacf_8290_a709 @ 0x3c0_4930;
+    // (type or -1, vector, radius) -> bool: four cells.
+    IsExplosionInSphere = 0x27d3_446f_29d2_27b9 @ 0x3c0_e9d0;
+    // The police and the sky (build 1.0.2.1; every id checked against its
+    // handler's bytes). The wanted commands take the player's person (an
+    // entity, two cells), not a player number.
+    // (ped) -> level 0..=6.
+    GetPlayerWantedLevel = 0xf674_0262_543a_cd06 @ 0x3e8_85a0;
+    // (ped, level): 0 clears, 1..=5 raises at once; three cells.
+    RaisePlayerWantedLevel = 0x88c9_7e5e_37d8_2c5f @ 0x3e9_1db0;
+    // (ped).
+    ClearPlayerWantedLevel = 0x6d73_8559_b1b4_6693 @ 0x3e8_3400;
+    // (bool): one cell.
+    SetCreateRandomCops = 0xfdb2_ac92_efd1_974d @ 0x4bd_5f60;
+    // () -> m/s.
+    GetWindSpeed = 0xfbee_af5b_0048_18b1 @ 0x3e8_8b10;
+    // (m/s): one cell.
+    SetWindSpeed = 0x23fb_5660_2ff3_d27d @ 0x3e9_21a0;
+    // (radians): one cell.
+    SetWindDirection = 0xa0a8_2dd5_d52b_bf6e @ 0x3e9_2150;
+    // () -> level.
+    GetRainLevel = 0x3ecf_ddb4_6ce4_a0b3 @ 0x3e8_7050;
+    // (level; -1 gives it back to the weather): one cell.
+    SetRain = 0xd97c_f029_e6c2_03fa @ 0x3e9_13f0;
+    // () -> level.
+    GetSnowLevel = 0xbe41_e8f6_e1a2_8d8f @ 0x3e8_7bd0;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -478,7 +521,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 140);
+        assert_eq!(NATIVES.len(), 158);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

@@ -332,6 +332,12 @@ impl LauncherApp {
                 if st.game_live && st.local_cash >= 0 {
                     pill(ui, &format!("Cash: {}", st.local_cash), ACCENT_GREEN);
                 }
+                if let Some(line) = st.local_revive.as_deref().filter(|_| st.game_live) {
+                    pill(ui, line, ACCENT_RED);
+                }
+                if st.game_live && st.local_paused {
+                    pill(ui, "(Paused)", ACCENT_AMBER);
+                }
             });
 
             if st.bridge_live {
@@ -350,13 +356,14 @@ impl LauncherApp {
                         ui.label(RichText::new("· No remote players yet").small().color(TEXT_MUTED));
                     } else {
                         for p in &st.remotes {
-                            let mut info = format!("{} [{} · {}%]", p.name, p.role, p.health_pct);
-                            if p.downed {
-                                info.push_str(" DOWN");
-                            } else if p.in_vehicle {
-                                info.push_str(" VEH");
-                            }
-                            let col = if p.downed { ACCENT_RED } else { ACCENT_BLUE };
+                            let info = ipc_watch::remote_label(p);
+                            let col = if p.paused {
+                                ACCENT_AMBER
+                            } else if p.downed || p.revive.is_some() {
+                                ACCENT_RED
+                            } else {
+                                ACCENT_BLUE
+                            };
                             pill(ui, &info, col);
                         }
                     }
@@ -627,6 +634,8 @@ impl LauncherApp {
                             ui.end_row();
                             changed |= ui.checkbox(&mut t.beside_host, "Spawn Beside Host").changed();
                             changed |= ui.checkbox(&mut t.map_blips, "Map Blips & Waypoints").changed();
+                            ui.end_row();
+                            changed |= ui.checkbox(&mut t.world_traffic, "Sync nearby street traffic & crowd").changed();
                             ui.end_row();
                         });
                         ui.add_space(6.0);

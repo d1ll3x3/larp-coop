@@ -77,6 +77,8 @@ pub struct FeatureToggles {
     pub clock_sync: bool,
     pub beside_host: bool,
     pub map_blips: bool,
+    /// Sync nearby street traffic & crowd (WORLD_TRAFFIC).
+    pub world_traffic: bool,
 }
 
 impl Default for FeatureToggles {
@@ -90,6 +92,7 @@ impl Default for FeatureToggles {
             clock_sync: true,
             beside_host: true,
             map_blips: true,
+            world_traffic: true,
         }
     }
 }
@@ -173,7 +176,8 @@ impl LauncherConfig {
              share_cash={}\n\
              clock_sync={}\n\
              beside_host={}\n\
-             map_blips={}\n",
+             map_blips={}\n\
+             world_traffic={}\n",
             self.mode.as_str(),
             clean(&self.player_name),
             clean(&self.secret),
@@ -191,6 +195,7 @@ impl LauncherConfig {
             b(self.toggles.clock_sync),
             b(self.toggles.beside_host),
             b(self.toggles.map_blips),
+            b(self.toggles.world_traffic),
         )
     }
 
@@ -260,6 +265,11 @@ impl LauncherConfig {
                 "share_cash" => {
                     if let Some(v) = parse_bool(val) {
                         cfg.toggles.share_cash = v;
+                    }
+                }
+                "world_traffic" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.toggles.world_traffic = v;
                     }
                 }
                 "clock_sync" => {
@@ -396,6 +406,9 @@ pub fn build_bridge_commands(cfg: &LauncherConfig, ipc_path: &Path) -> Result<Ve
         if !cfg.toggles.share_cash {
             args.push("--no-share-cash".into());
         }
+        if !cfg.toggles.world_traffic {
+            args.push("--no-world-traffic".into());
+        }
     };
 
     match cfg.mode {
@@ -516,6 +529,7 @@ pub fn game_env_vars(cfg: &LauncherConfig, ipc_path: &Path, log_path: Option<&Pa
     if !cfg.toggles.share_cash {
         vars.push(("LARP_COOP_SHARE_CASH".into(), "0".into()));
     }
+    vars.push(("LARP_COOP_WORLD_TRAFFIC".into(), if cfg.toggles.world_traffic { "1" } else { "0" }.into()));
     vars
 }
 
@@ -544,6 +558,7 @@ mod tests {
                 clock_sync: false,
                 beside_host: true,
                 map_blips: false,
+                world_traffic: false,
             },
         };
         let ini = cfg.to_ini();
@@ -556,6 +571,7 @@ mod tests {
         assert_eq!(p.port, DEFAULT_PORT, "port 0 is rejected");
         assert!(!p.toggles.share_cash);
         assert!(p.toggles.combat, "unspecified toggle stays true");
+        assert!(p.toggles.world_traffic, "street traffic on by default");
     }
 
     #[test]
@@ -575,7 +591,7 @@ mod tests {
             secret: "abc".into(),
             player_name: "HostOne".into(),
             port: 27060,
-            toggles: FeatureToggles { combat_mirror: false, share_cash: false, map_blips: false, ..FeatureToggles::default() },
+            toggles: FeatureToggles { combat_mirror: false, share_cash: false, map_blips: false, world_traffic: false, ..FeatureToggles::default() },
             ..LauncherConfig::default()
         };
         let cmds = build_bridge_commands(&cfg, ipc).unwrap();
@@ -583,6 +599,7 @@ mod tests {
         assert_eq!(cmds[0][0], "host");
         assert!(cmds[0].contains(&"--no-combat-mirror".into()));
         assert!(cmds[0].contains(&"--no-share-cash".into()));
+        assert!(cmds[0].contains(&"--no-world-traffic".into()));
         assert!(cmds[0].contains(&"--no-map-blips".into()));
 
         cfg.set_mode(Mode::Join);
@@ -641,6 +658,11 @@ mod tests {
             assert!(vars.iter().any(|(k, v)| k == key && v == "0"), "missing {key}");
         }
         assert!(vars.iter().any(|(k, v)| k == "LARP_COOP_LOG" && v == "/tmp/larp-coop.log"));
+        // The street traffic switch reaches the game both ways.
+        assert!(vars.iter().any(|(k, v)| k == "LARP_COOP_WORLD_TRAFFIC" && v == "1"));
+        cfg.toggles.world_traffic = false;
+        let vars = game_env_vars(&cfg, Path::new("/tmp/ipc.bin"), None);
+        assert!(vars.iter().any(|(k, v)| k == "LARP_COOP_WORLD_TRAFFIC" && v == "0"));
     }
 
     #[test]

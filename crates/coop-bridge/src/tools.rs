@@ -41,7 +41,61 @@ fn player_json(s: &PlayerSnapshot) -> String {
         .int("vehicle_seat", s.vehicle.seat)
         .str("vehicle_kind", vehicle_kind_name(s.vehicle.kind))
         .int("vehicle_net_id", s.vehicle.net_id)
+        .str("revive_state", revive_state_name(s.revive_state))
+        .int("revive_progress", s.revive_progress)
+        .raw("reviver", s.reviver().map_or("null".into(), |p| p.to_string()))
+        .raw("reviving", s.reviving().map_or("null".into(), |p| p.to_string()))
+        .int("wanted", s.wanted_level)
+        .bool("paused", s.pose_flags & coop_proto::pose::PAUSED != 0)
         .finish()
+}
+
+/// The sky of a world snapshot as JSON.
+fn sky_json(w: &coop_ipc::WorldSnapshot) -> String {
+    Obj::new()
+        .float("wind_speed", f64::from(w.wind_speed))
+        .float("wind_dir", f64::from(w.wind_dir))
+        .float("rain_level", f64::from(w.rain_level))
+        .float("snow_level", f64::from(w.snow_level))
+        .finish()
+}
+
+/// A traffic list as JSON.
+fn traffic_json(list: &[coop_ipc::TrafficSnapshot], count: u8) -> String {
+    json::array(list.iter().take(usize::from(count).min(coop_ipc::MAX_TRAFFIC)).map(|t| {
+        Obj::new()
+            .int("id", t.id)
+            .str("model", &format!("{:#x}", t.model))
+            .str("kind", vehicle_kind_name(t.kind))
+            .raw("pos", json::vec3(t.position))
+            .raw("vel", json::vec3(t.velocity))
+            .int("flags", t.flags)
+            .finish()
+    }))
+}
+
+/// A revive state byte as words.
+pub fn revive_state_name(state: u8) -> &'static str {
+    coop_proto::RevivePhase::from_u8(state).map_or("unknown", coop_proto::RevivePhase::name)
+}
+
+/// A ring of explosions as JSON (the newest `seq`, at most the ring's length).
+fn explosions_json(seq: u32, ring: &[coop_ipc::ExplosionSnapshot; coop_ipc::MAX_EXPLOSIONS], from: Option<&[u8; coop_ipc::MAX_EXPLOSIONS]>) -> String {
+    let shown = (seq as usize).min(coop_ipc::MAX_EXPLOSIONS) as u32;
+    let items: Vec<String> = (0..shown)
+        .rev()
+        .map(|k| seq.wrapping_sub(k))
+        .map(|n| {
+            let slot = coop_ipc::explosion_slot(n);
+            let e = ring[slot];
+            let o = Obj::new().int("n", n).raw("pos", json::vec3(e.position)).int("type", e.exp_type);
+            match from {
+                Some(f) => o.int("from", f[slot]).finish(),
+                None => o.finish(),
+            }
+        })
+        .collect();
+    json::array(items)
 }
 
 /// A vehicle kind byte as a word (`unknown` for a value no build writes).
@@ -61,6 +115,8 @@ pub fn pose_text(bits: u16) -> String {
         (pose::DOWNED, "down"),
         (pose::IN_MISSION, "mission"),
         (pose::IN_CUTSCENE, "cutscene"),
+        (pose::MELEE, "melee"),
+        (pose::PAUSED, "paused"),
     ];
     let words: Vec<&str> = names.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n).collect();
     if words.is_empty() { "-".into() } else { words.join("+") }
@@ -132,6 +188,10 @@ fn game_json(g: &GameToBridge) -> String {
         .raw("local", player_json(&g.local))
         .bool("world_valid", g.world_valid != 0)
         .str("clock", &format!("{:02}:{:02}:{:02}", g.world.hour, g.world.minute, g.world.second))
+        .raw("sky", sky_json(&g.world))
+        .int("traffic_seq", g.traffic_seq)
+        .int("traffic_count", g.traffic_count)
+        .raw("traffic", traffic_json(&g.traffic, g.traffic_count))
         .bool("secondary_ped_present", g.secondary_ped_present != 0)
         .bool("secondary_parked", g.secondary_parked != 0)
         .int("active_vehicles", g.active_vehicles)
@@ -154,6 +214,9 @@ fn game_json(g: &GameToBridge) -> String {
         .int("npc_hit_seq", g.npc_hit_seq)
         .int("party_reward_seq", g.party_reward_seq)
         .int("party_reward_amount", g.party_reward_amount)
+        .raw("local_revive", coop_ipc::revive_text(&g.local, true).map_or("null".into(), |t| json::escape(&t)))
+        .int("explosion_seq", g.explosion_seq)
+        .raw("explosions", explosions_json(g.explosion_seq, &g.explosions, None))
         .raw("local_cash", cash_json(g.local_cash))
         .str("last_error", &get_str(&g.last_error))
         .finish()
@@ -184,6 +247,11 @@ fn bridge_json(b: &BridgeToGame) -> String {
                 .int("vehicle_seat", r.state.vehicle.seat)
                 .str("vehicle_kind", vehicle_kind_name(r.state.vehicle.kind))
                 .int("vehicle_net_id", r.state.vehicle.net_id)
+                .str("revive_state", revive_state_name(r.state.revive_state))
+                .int("revive_progress", r.state.revive_progress)
+                .int("wanted", r.state.wanted_level)
+                .bool("paused", r.state.pose_flags & coop_proto::pose::PAUSED != 0)
+                .raw("revive", coop_ipc::revive_text(&r.state, false).map_or("null".into(), |t| json::escape(&t)))
                 .int("appearance_items", r.appearance.count)
                 .str("appearance_hash", &format!("{:#x}", r.appearance.hash))
                 .raw("waypoint", waypoint_json(&r.waypoint))
@@ -209,6 +277,14 @@ fn bridge_json(b: &BridgeToGame) -> String {
         .int("party_reward_seq", b.party_reward_seq)
         .int("party_reward_amount", b.party_reward_amount)
         .int("local_vehicle_net_id", b.local_vehicle_net_id)
+        .int("party_wanted", b.party_wanted)
+        .bool("world_traffic", b.flags & coop_ipc::flags::WORLD_TRAFFIC != 0)
+        .raw("world_target_sky", sky_json(&b.world_target))
+        .int("traffic_seq", b.traffic_seq)
+        .int("traffic_count", b.traffic_count)
+        .raw("traffic", traffic_json(&b.traffic, b.traffic_count))
+        .int("explosion_seq", b.explosion_seq)
+        .raw("explosions", explosions_json(b.explosion_seq, &b.explosions, Some(&b.explosion_from)))
         .int("remote_count", b.remote_count)
         .raw("remotes", json::array(remotes))
         .finish()
@@ -275,6 +351,20 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                         );
                     }
                     println!("  local waypoint: {}", waypoint_text(&g.local_waypoint));
+                    if let Some(line) = coop_ipc::revive_text(&g.local, true) {
+                        println!("  revive: {line}");
+                    }
+                    println!("  explosions seen by this game: {}", g.explosion_seq);
+                    println!(
+                        "  wanted {}; sky: wind {:.1} m/s toward {:.2} rad, rain {:.2}, snow {:.2}; street traffic shared: {} (list #{})",
+                        g.local.wanted_level,
+                        g.world.wind_speed,
+                        g.world.wind_dir,
+                        g.world.rain_level,
+                        g.world.snow_level,
+                        g.traffic_count,
+                        g.traffic_seq
+                    );
                     for t in g.nametags.iter().filter(|t| t.visible != 0 || t.downed != 0) {
                         println!(
                             "  name tag #{}: {} at ({:.3}, {:.3}) {:.0} m, health {}%{}",
@@ -361,7 +451,11 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                             r.state.health_pct,
                             pose_text(r.state.pose_flags),
                             waypoint_text(&r.waypoint),
-                            if r.state.flags & coop_proto::flag::IN_VEHICLE != 0 {
+                            if r.state.pose_flags & coop_proto::pose::PAUSED != 0 {
+                                " (Paused)".to_string()
+                            } else if let Some(line) = coop_ipc::revive_text(&r.state, false) {
+                                format!(" ({line})")
+                            } else if r.state.flags & coop_proto::flag::IN_VEHICLE != 0 {
                                 format!(
                                     " in vehicle {:#x} seat {} kind {} net id {}",
                                     r.state.vehicle.model,

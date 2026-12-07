@@ -54,9 +54,9 @@ Flow: `larp.exe` (no network) ⇄ `larp_coop.dll` ⇄ **shared file** ⇄ `coop-
 - Bot: deterministic by Unix time; on foot (walk 5 s, run 4 s, still 2 s) or `vehicle_demo` (walk 2 s, run 2 s,
   drive 4 s, driver's seat); `Follow` re-centres the orbit on a wandering player (> 25 m, 4 m/s).
 
-### 2.2 coop-ipc (version 6, 7936 bytes, offsets pinned by `const` asserts)
-`Header` (64 B: `"LARPCOOP"`, version 6, size) · `Region<GameToBridge>` at 64 (written by the DLL only) ·
-`Region<BridgeToGame>` at 1600 (written by the bridge only). Seqlock: CAS even→odd, `fence(Release)`, word copies with
+### 2.2 coop-ipc (version 8, 9344 bytes, offsets pinned by `const` asserts)
+`Header` (64 B: `"LARPCOOP"`, version 8, size) · `Region<GameToBridge>` at 64 (written by the DLL only) ·
+`Region<BridgeToGame>` at 2304 (written by the bridge only). Seqlock: CAS even→odd, `fence(Release)`, word copies with
 relaxed `AtomicU64`, even store with `Release`; readers retry 64 times and never block; a writer that finds an odd
 sequence left by a dead writer takes it over. Flags: `SPAWN_ENABLED` 1, `CLOCK_SYNC` 2, `BESIDE_HOST` 4,
 `MAP_BLIPS` 8, `DEDUP_SECONDARY` 16, `COMBAT_MIRROR` 32, `SHARE_CASH` 64. Version 6 (Block 3) appends to
@@ -118,7 +118,65 @@ both revive counters; `--status-json` the remotes' combat fields and `revives_re
 - **Public release preparation**: English everywhere, neutral role names (primary/secondary), no third-party or
   personal names in sources or binaries, `LICENSE`/`NOTICE.md`, `MSVC_SYSROOT`/`CHAOS_PY` instead of fixed paths.
 
-## 5. Latest verification (2026-12-07, Phase 1 polish + Phase 2: vehicle ownership, all vehicle kinds, start-up camera)
+## 5. Latest verification (2026-12-07, live-session hotfixes: vehicles kept, pause kept, fast re-switch)
+
+| Gate | Result |
+|---|---|
+| `cargo test --offline --locked` | **290 tests, 0 failures** (bridge 36 + `revive`, `block3`, `phase3`, `phase45` and the new `pause` real-session tests, ipc 10 + 8, proto 48, dll 172, launcher 11; 1 ignored as before) |
+| `cargo clippy --offline --locked --all-targets -- -D warnings`, Linux and `x86_64-pc-windows-msvc` | 0 warnings |
+| `MSVC_SYSROOT=… ./build-all.sh` / `./package-all.sh` | `BUILD: OK` / `PACKAGE: OK` |
+| `CHAOS_PY=… ./test-chaos.sh` | `RESULT: PASS`, 6/6 phases |
+| `MSVC_SYSROOT=… ./test-wine.sh` | `WINE: PASS` (dll 176+1 under Wine; the pause bit read across the boundary) |
+| Zero-leak audit | repository text: **0**; `strings -a` on `coop-bridge`, `coop-bridge.exe`, `larp_coop.dll`: **0**; reference repositories (3): **0 dirty** |
+
+## 5a. Previous verification (2026-12-07, Phases 4 & 5: shared wanted level, street traffic & passers-by, the sky)
+
+| Gate | Result |
+|---|---|
+| `cargo test --offline --locked` | **281 tests, 0 failures** (bridge 35 + `revive`, `block3`, `phase3` and the new `phase45` real-session tests, ipc 10 + 8, proto 48, dll 165, launcher 11; 1 ignored as before) |
+| `cargo clippy --offline --locked --all-targets -- -D warnings`, Linux and `x86_64-pc-windows-msvc` | 0 warnings |
+| `MSVC_SYSROOT=… ./build-all.sh` | `BUILD: OK` |
+| `MSVC_SYSROOT=… ./package-all.sh` | `PACKAGE: OK` |
+| `CHAOS_PY=… ./test-chaos.sh` | `RESULT: PASS`, 6/6 phases (26 corrupted packets rejected in the bit-flip phase) |
+| `MSVC_SYSROOT=… ./test-wine.sh` | `WINE: PASS` (Windows tests under Wine: ipc 10+8, proto 48, dll 169+1; Linux↔Wine v8 header 9344 bytes; host flags `0b11111001`, join `0b11111111` with `WORLD_TRAFFIC`; v8 sky/traffic/party fields read across; a v4 wanted level crossed UDP into the Wine-written file) |
+| Zero-leak audit | repository text: **0 matches**; the reference naming prefix (any case) anywhere in the repository text: **0**; `strings -a` on `coop-bridge`, `coop-bridge.exe`, `larp_coop.dll`: **0 matches**; adjacent `Native` variant names (158): 0 matches; reference repositories (3): **0 dirty** |
+| Datagram size | every message at its largest, sealed, under 1150 B (`no_message_ever_needs_ip_fragmentation`): `WorldVehicles` 387 B body, `WorldNpcs` (16) 515 B, `Appearance` (64 items) 527 B |
+
+Chaos phases (host's view; BotTest on foot, CarBot walking and driving at 8 m/s):
+
+| Phase | Dropped by the relay | Adaptive delay | BotTest median / p90 error | CarBot median / p90 error |
+|---|---|---|---|---|
+| high_latency_130ms | 20 | 151 ms | 0.004 / 0.014 m | 0.019 / 0.088 m |
+| transatlantic | 9 | 143 ms | 0.001 / 0.007 m | 0.009 / 0.021 m |
+| bad_wifi | 63 (33 burst) | 214 ms | 0.004 / 0.080 m | 0.042 / 0.082 m |
+| 5 % bit flips | — | — | 26 packets rejected, session intact | |
+| 3 s outage | 430 (411 by the cut) | 145 ms | 0.007 / 0.032 m | 0.023 / 0.183 m |
+| 9 s outage | 1107 (1080 by the cut) | 149 ms | 0.010 / 0.035 m | 0.006 / 0.030 m |
+
+## 5a. Previous verification (2026-12-07, Phase 3: weapons of every kind, 4-state revive, curb climb)
+
+| Gate | Result |
+|---|---|
+| `cargo test --offline --locked` | **254 tests, 0 failures** (bridge 28 + `revive`, `block3` and the new three-bridge `phase3` tests, ipc 10 + 8, proto 44, dll 150, launcher 11; 1 ignored as before) |
+| `cargo clippy --offline --locked --all-targets -- -D warnings`, Linux and `x86_64-pc-windows-msvc` | 0 warnings |
+| `MSVC_SYSROOT=… ./build-all.sh` | `BUILD: OK` |
+| `MSVC_SYSROOT=… ./package-all.sh` | `PACKAGE: OK` |
+| `CHAOS_PY=… ./test-chaos.sh` | `RESULT: PASS`, 6/6 phases (24 corrupted packets rejected in the bit-flip phase) |
+| `MSVC_SYSROOT=… ./test-wine.sh` | `WINE: PASS` (Windows tests under Wine: ipc 10+8, proto 44, dll 154+1; Linux↔Wine v7 header 8320 bytes; v7 revive and explosion fields read across; a v3 revive state crossed UDP into the Wine-written file) |
+| Zero-leak audit | repository text: **0 matches**; `strings -a` on `coop-bridge`, `coop-bridge.exe`, `larp_coop.dll`: **0 matches**; adjacent `Native` variant names (148): 0 matches; no melee task command in the table; reference repositories (3): **0 dirty** |
+
+Chaos phases (host's view; BotTest on foot, CarBot walking and driving at 8 m/s):
+
+| Phase | Dropped by the relay | Adaptive delay | BotTest median / p90 error | CarBot median / p90 error |
+|---|---|---|---|---|
+| high_latency_130ms | 20 | 151 ms | 0.005 / 0.051 m | 0.006 / 0.055 m |
+| transatlantic | 9 | 141 ms | 0.007 / 0.016 m | 0.005 / 0.013 m |
+| bad_wifi | 61 (31 burst) | 214 ms | 0.008 / 0.021 m | 0.035 / 0.118 m |
+| 5 % bit flips | — | — | 24 packets rejected, session intact | |
+| 3 s outage | 433 (413 by the cut) | 154 ms | 0.002 / 0.016 m | 0.008 / 0.072 m |
+| 9 s outage | 1113 (1086 by the cut) | 147 ms | 0.003 / 0.024 m | 0.025 / 0.081 m |
+
+## 5a. Previous verification (2026-12-07, Phase 1 polish + Phase 2: vehicle ownership, all vehicle kinds, start-up camera)
 
 | Gate | Result |
 |---|---|
@@ -559,6 +617,129 @@ knows (an unknown one disables nothing); the empty-hands hash (`weapon_unarmed` 
 - That `SetVehicleOnGroundProperly` and the handbrake behave on stand-in vehicles as on script vehicles.
 - The real cadence of the local player's states with the game attached (`packets_sent` per second in the status file).
 
+## 7g. Phase 3 — weapons of every kind, the 4-state revive, curb climb (tests only; not yet run live)
+
+### Read in build 1.0.2.1 before use (read only; from the byte-verified native reference)
+- 8 new script commands, each checked by `is_handler` before any call (148 in all): `GetWeaponTypeGroup`,
+  `IsWeaponMeleeWeapon`, `IsWeaponThrowable` (one cell each: the hash), `IsPedInMeleeCombat`,
+  `IsPedPerformingMeleeAction` (4 cells), `GetMeleeTargetForPed`, `AddExplosion` (7 cells), `IsExplosionInSphere`
+  (4 cells). The two melee tasks take one cell (a pointer to an unread parameter block): never added, never called.
+- **Not done, on purpose**: the plan's stand-in swing through `TASK_COMBAT_PED` (called "already verified, 8 cells").
+  No id or handler offset for it exists in this repository, the native reference or the plan (only another title's
+  names, whose ids differ), so it cannot be checked with `is_handler`; calling a guessed handler with entity cells is
+  exactly the crash the melee-task warning describes. The stand-in keeps the melee weapon and faces with the player;
+  the swing waits for a verified id and offset.
+
+### What changed
+- Protocol 3 (`coop-proto`): `pose::MELEE`; the revive in every state (`RevivePhase`, progress, reviver, reviving;
+  4 bytes behind the wire-only `REVIVE_META` flag, only while a revive goes on); `Message::Explosion { from, seq,
+  position, exp_type }` (types 0..=127, positions on the map). Older peers are refused by version.
+- Shared file 7 (`coop-ipc`): every player grows 8 bytes (state and progress in the old padding at 106, reviver and
+  reviving at 120 as id + 1 so a zeroed record never names the host); both regions end with an explosion ring of 8
+  (`explosion_seq`, `explosions`, and `explosion_from` on the bridge side); `revive_text` gives the HUD lines
+  ("Reviving partner... 40%", "Being revived... 40%", "Partner downed - move close to revive"), shown by the launcher
+  and `inspect`.
+- `coop-bridge`: `ExplosionRelay` (each local explosion numbered and sent 3 × 250 ms; `(from, seq)` taken once; the
+  host relays a guest's to the other guests, never back to its sender; queue bounded). The revive travels in the
+  state (30 Hz), its completion in the existing `Revive` counter.
+- `combat.rs`: `WeaponClass` (unarmed, melee, firearm, throwable, other; thrown before melee before gun, the empty
+  hands' group as a melee fallback), `melee_pose`; `ExplosionWatch` armed only by a local throw (7 s) or shot (3 s),
+  400 ms cooldown, one explosion per 6 m / 1.5 s, and an explosion shown from another game is never sent back;
+  `locate_explosion` uses the yes-or-no sphere test as half-spaces (8 km spheres), 3 × 6 halvings + 1 tests, within a
+  metre; the receiving game calls `ADD_EXPLOSION` with damage scale 0 (at most 4 per tick, within 400 m).
+- `down.rs`: `DownState` is `Alive -> Downed -> BeingRevived -> Revived (2 s grace) -> Alive`, the bleed-out paused
+  while being revived and resumed where it stopped; `Reviver` starts within 2.5 m, kneels every 500 ms, fills 0..100
+  % over 3 s, keeps showing 100 % until the partner is up (no false interruption while the revive lands), and is
+  interrupted by > 3 m, a vehicle, a shot, going down or a cutscene, the partner leaving or getting up, or another
+  partner already reviving them; `RevivedBy` takes the furthest-along reviver and drops one whose progress or states
+  stall for 1.5 s. While reviving, attack and sprint are disabled; while down, the weapon wheel too.
+- `walk.rs` + `win/game.rs`: `CurbAssist` — under a walk order, within 1.5 m on the map, 0.25..=1.2 m up, slower than
+  0.4 m/s: one `TASK_CLIMB` per 1.5 s before `StuckWatch` would teleport. Jump and climb/vault rising edges were
+  already copied.
+
+### Unknown until a live run
+- Which explosion types the build numbers (the found type is the first of 0..=40 the sphere test confirms; 0 if
+  none), and how a zero-damage `ADD_EXPLOSION` looks and sounds; the cost of the 19 sphere tests per explosion.
+- Whether `IS_PED_IN_MELEE_COMBAT` / `IS_PED_PERFORMING_MELEE_ACTION (ped, 0, 0)` light up in a fist fight, and
+  whether `input_select_weapon` is a control name this build knows (unknown names do nothing).
+
+## 7h. Phases 4 & 5 — the party's wanted level, street traffic & passers-by, the sky (tests only; not yet run live)
+
+### Read in build 1.0.2.1 before use (read only; from the byte-verified native reference)
+- 10 new script commands, each checked by `is_handler` before any call (158 in all): `GetPlayerWantedLevel`,
+  `RaisePlayerWantedLevel`, `ClearPlayerWantedLevel` (the player's person: an entity, two cells, never a player
+  number), `SetCreateRandomCops` (one cell), `GetWindSpeed`, `SetWindSpeed`, `SetWindDirection`, `GetRainLevel`,
+  `SetRain`, `GetSnowLevel`. No variant name carries any prefix of the reference's naming.
+- **Honest limits**: no cloud-hat commands exist in this build (volumetric clouds come from weather, time of day and
+  wind) and no command reads the wind's direction, so the host derives one (`sky::wind_dir`, from its clock and
+  weather, a quarter turn a day) and sets it on itself and every guest; snow is read and shown, never set (no
+  verified setter); no verified siren query (the traffic `SIREN` bit is on the wire, never set yet); mirrored traffic
+  carries no driver person.
+
+### What changed
+- Protocol 4 / shared file 8: every state may carry its wanted level (1 byte behind `WANTED_META`); `WorldState`
+  carries wind speed (0..=50), direction (wrapped round), rain (-1..=1), the party's level and the traffic switch
+  (writer sanitises, reader refuses non-finite numbers); `WorldNpcs` holds 16 (12 in a fight, then
+  `npc_flag::AMBIENT` passers-by); `WorldVehicles` carries up to 8 street vehicles (48 B each); `BridgeToGame`
+  gains the traffic list, `party_wanted` and the `WORLD_TRAFFIC` flag (bit 7); `WorldSnapshot` grows to 32 B
+  (wind, direction, rain, snow); the player's wanted level sits in the old padding at 122.
+- `coop-bridge`: `PartyWanted` (the host's own and the guests' within 150 m; a fall only after 1.5 s) sent in every
+  `World` and at once when it changes; `HostClock` measures the host's clock pace between `World`s and moves the host
+  clock on by its age plus half the round trip before a guest's game compares it; `WorldVehicles` at most 5 Hz,
+  dropped after 2 s of silence; `--no-world-traffic` / `LARP_COOP_WORLD_TRAFFIC=0`; a guest's switch is its own
+  and the host's together.
+- DLL: `wanted.rs` (`WantedApplier`: a rise of the party's level raises once per level, so a player who loses the
+  police is never pulled back to the same level and the party can escape; the party's drop to 0 clears; 500 ms;
+  guests beyond 150 m keep their own chase; `CopsGate`: no police of its own within 120 m of the host until 150 m,
+  always given back on disconnect); `traffic.rs` (`HostTraffic`: 8 nearest within 65 m, moving first, stable
+  numbers, never a player's or a stand-in's vehicle; `TrafficPlanner`: one request at a time and at most one per
+  300 ms, removal when unlisted, a copy the local player gets into let go at once and never asked for again while
+  listed; `suppress`: the six density multipliers at 0 within 120 m until 140 m); mirrored traffic glides by the
+  Phase 2 steering of its kind, never collides with the local player beside or boarding it; `mirror.rs` fills with
+  passers-by within 45 m after the fight, made at most one per 200 ms; `sky.rs` (`CLOCK_SLACK_S` 5, `SkyFollow`
+  sets only what changed and gives rain and wind speed back on disconnect). The world is read every 33 ms sample
+  (was 1 s) so the clock the host sends is fresh.
+- Launcher: "Sync nearby street traffic & crowd" (persisted; `--no-world-traffic` to the bridge and
+  `LARP_COOP_WORLD_TRAFFIC` to the game).
+
+### Unknown until a live run
+- That `RAISE_PLAYER_WANTED_LEVEL` dispatches police at once and `SET_CREATE_RANDOM_COPS(false)` stops a guest's own.
+- The cost of the 5 Hz vehicle pool walk on the host and of steering 8 copies on a guest; how driverless copies look.
+- Whether `SET_RAIN(-1)` gives the rain back to the weather in this build, and that matched clock, weather, wind and
+  rain make the clouds look alike.
+
+## 7i. Live-session hotfixes (from a real transatlantic 20+ minute session on v0.2.2; tests only since)
+
+### 1. Vehicles disappearing when boarding a car (critical)
+- Cause: `Car::adopt` kept a vehicle of the world as `Here { held: false }`, and `Car::drop_in` destroyed it like one
+  this side made (partner got out, model swap, `DrivePlan::Share`); the guards before removal only looked at the
+  vehicle the local player already sat in, not at one they were getting into or standing by.
+- Fix: `Car::Here { adopted }`: an adopted vehicle is never destroyed, only let go. One guard,
+  `vehicle::should_preserve_vehicle` (the local player sits in it, is getting into it, or stands within 6 m),
+  decides every release through `Car::release` / `let_car_go`: the leave grace (`Leave::Detach` when it ends with
+  the player beside it), `DrivePlan::Share` and `Adopt`, a model swap, a stand-in removed or dead, and the street
+  traffic copies (removal and teardown let a copy at the player go, and never make it again while listed).
+  `Live::let_go` also lets off the handbrake and turns gravity back on. `SET_VEHICLE_ON_GROUND_PROPERLY` only on a
+  vehicle this side made, never adopted, never one the local player sits in or is getting into
+  (`vehicle::may_ground`).
+
+### 2. A player vanishing from the others' maps while their pause menu is open
+- Cause: the pause stops the script thread; the worker's `idle()` saw no sample for 1.5 s and cleared `local_valid`,
+  so the bridge stopped sending the player and the others dropped the stand-in and the blip.
+- Fix: `pause::idle_publish`: attached, still riding, sampled before and valid: the player stays valid, frozen
+  (no speed, gait still, no jump, aim, fight, climb, vault or dive) with the new `pose::PAUSED` bit and a clock
+  that moves on with each 500 ms heartbeat (a repeated sample time would only refresh liveness, never show the
+  pause); otherwise invalid as before. The bridge sends a paused player at 3 Hz (`PAUSED_STATE_MS`); a game that
+  is gone stops its heartbeat and is dropped as before. `(Paused)` in the launcher, `inspect` and the status file.
+  `PAUSED` joins protocol 4 (not released yet: no version change).
+
+### 3. Ten seconds as the wrong protagonist after a respawn
+- Cause: the borrowed character's death put the switch in the 10 s failure cooldown.
+- Fix: `SwitchState::Respawn`: the switch back comes `SWITCH_RESPAWN_MS` (500 ms) after the player stopped being
+  busy; `protagonist::switch_busy` is true while in a vehicle, dead or dying, ragdolled, down, held, the screen
+  faded or fading, in a cutscene, during the title's own switch, or before the world settled. Real failures still
+  back off 10 s (30 s when the game took control).
+
 ## 8. Still to confirm in `larp.exe`
 1. Run 2c live: `p1` visually seeing `p2` as the secondary protagonist on the same floor (`Beside` Z fix + `RoleOverride`
    + `DressOutcome` + `vis=Some(true)`), and `p2` seeing `p1`.
@@ -593,6 +774,21 @@ knows (an unknown one disables nothing); the empty-hands hash (`weapon_unarmed` 
    drop; walking up to and getting into a remote player's car without being run over or dragged; a boat and a
    helicopter followed without sinking or falling; the guest's start-up: role switch first, then `put beside the
    host (… heading … kept)` and `let go just above the ground`, with no camera jerk.
+
+11. Phase 3 live: `weapon … is Melee/Throwable/Firearm` lines; a grenade on one side seen and heard on the other with
+   nobody hurt there (`an explosion the local player caused …`, `shows player N's explosion …`); `reviving … kneeling
+   beside them`, the launcher's "Being revived... N%" on the downed side, an interruption by walking off, then
+   `revived …` and the 2 s grace; a stand-in climbing a curb (`stalled at a curb or ledge … climbs it`).
+
+12. Phases 4 & 5 live: `the party is wanted (N): raised to it` on the partner within 150 m, `the party lost the
+   police: wanted level cleared`, `near the host: no police of this game's own`; `street traffic (host): sharing N
+   nearby vehicle(s)` and `street traffic (guest): near the host: own streets emptied`, a mirrored car got into
+   (`it is theirs now`), passers-by in `combat mirror (host): … passer(s)-by`; `clock, weather, wind and rain are the
+   game's own again` after disconnecting; the clouds alike on both screens.
+
+13. The hotfixes live: getting into a partner's parked or abandoned car never makes it vanish (`their vehicle is
+   left to the world`); opening the pause menu keeps the stand-in and blip on the partner's screen, shown
+   `(Paused)`; after a death as the borrowed protagonist, the switch back half a second after the hospital fade-in.
 
 ## 9. Reproduce
 ```

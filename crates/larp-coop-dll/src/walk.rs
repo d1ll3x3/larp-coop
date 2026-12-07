@@ -243,6 +243,42 @@ impl StuckWatch {
     }
 }
 
+/// A stand-in walking up to a curb or a low ledge it cannot step onto
+/// climbs it ([`CurbAssist`]) before [`StuckWatch`] would put it there: the
+/// player is this near on the map (m), this much higher (m), and the
+/// stand-in nearly still (m/s); at most once per [`CURB_COOLDOWN_MS`].
+pub const CURB_NEAR_M: f32 = 1.5;
+pub const CURB_DZ_MIN_M: f32 = 0.25;
+pub const CURB_DZ_MAX_M: f32 = 1.2;
+pub const CURB_STALL_SPEED: f32 = 0.4;
+pub const CURB_COOLDOWN_MS: f64 = 1500.0;
+
+/// One climb order for a stand-in stalled at a curb (see [`CURB_NEAR_M`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CurbAssist {
+    last_ms: Option<f64>,
+}
+
+impl CurbAssist {
+    /// `here`: the stand-in, `speed` its speed on the map; `target`: where the
+    /// player is; `walking`: it is under a walk order (a stand-in left
+    /// standing beside a player on a curb never climbs). Whether to climb now.
+    pub fn step(&mut self, here: Vec3, target: Vec3, speed: f32, walking: bool, now: f64) -> bool {
+        let flat = (target[0] - here[0]).hypot(target[1] - here[1]);
+        let dz = target[2] - here[2];
+        let stalled = walking && flat < CURB_NEAR_M && (CURB_DZ_MIN_M..=CURB_DZ_MAX_M).contains(&dz) && speed < CURB_STALL_SPEED;
+        if !stalled || self.last_ms.is_some_and(|t| now - t < CURB_COOLDOWN_MS) {
+            return false;
+        }
+        self.last_ms = Some(now);
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.last_ms = None;
+    }
+}
+
 /// Whether `next` differs enough from the walk last told to tell it again.
 pub fn worth_telling(last: Option<&Walk>, next: &Walk, tune: &Tune) -> bool {
     let Some(last) = last else { return true };
@@ -594,5 +630,30 @@ mod tests {
         assert_eq!(death_transition(false, true), DeathAction::Kill);
         assert_eq!(death_transition(true, true), DeathAction::None);
         assert_eq!(death_transition(true, false), DeathAction::Respawn);
+    }
+
+    #[test]
+    fn a_stand_in_stalled_at_a_curb_climbs_it_once_per_cooldown() {
+        let here = [0.0, 0.0, 10.0];
+        let curb = [1.0, 0.3, 10.4];
+        let mut c = CurbAssist::default();
+        assert!(c.step(here, curb, 0.1, true, 0.0), "0.4 m up, 1 m away, stalled: climb");
+        assert!(!c.step(here, curb, 0.1, true, CURB_COOLDOWN_MS - 1.0), "cooldown");
+        assert!(c.step(here, curb, 0.1, true, CURB_COOLDOWN_MS), "still stuck after the cooldown: again");
+        // Low wall up to 1.2 m: climbed; anything taller is a wall for StuckWatch.
+        let mut c = CurbAssist::default();
+        assert!(c.step(here, [0.5, 0.0, 11.2], 0.0, true, 0.0));
+        let mut c = CurbAssist::default();
+        assert!(!c.step(here, [0.5, 0.0, 11.3], 0.0, true, 0.0), "too tall");
+        // Flat ground, a small step it walks up by itself, or a drop: never.
+        assert!(!c.step(here, [1.0, 0.0, 10.0], 0.0, true, 0.0), "flat");
+        assert!(!c.step(here, [1.0, 0.0, 10.2], 0.0, true, 0.0), "a step the walk takes");
+        assert!(!c.step(here, [1.0, 0.0, 9.0], 0.0, true, 0.0), "a drop");
+        // Still moving (walking up a slope), too far, or not trying to get there: never.
+        assert!(!c.step(here, curb, 0.5, true, 0.0), "moving");
+        assert!(!c.step(here, [1.6, 0.0, 10.4], 0.0, true, 0.0), "too far on the map");
+        assert!(!c.step(here, curb, 0.0, false, 0.0), "standing beside a player on a curb");
+        c.reset();
+        assert!(c.step(here, curb, 0.0, true, 0.0));
     }
 }

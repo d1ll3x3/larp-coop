@@ -311,6 +311,10 @@ pub fn should_dedup(enabled: bool, local_role: u8, local_model: u64, stand_ins: 
 /// retrying (ms).
 pub const SWITCH_MODEL_WAIT_MS: f64 = 15_000.0;
 pub const SWITCH_RETRY_MS: f64 = 10_000.0;
+/// After the borrowed character died, the switch back comes this long (ms)
+/// after the player is no longer busy (alive, the screen faded in, no
+/// cutscene nor switch under way): not the 10 s of a failure.
+pub const SWITCH_RESPAWN_MS: f64 = 500.0;
 pub const SWITCH_YIELD_MS: f64 = 30_000.0;
 
 /// What [`LocalRoleSwitch`] needs of the title.
@@ -354,6 +358,11 @@ pub enum SwitchState {
     Cooldown {
         until: f64,
     },
+    /// The borrowed character died: switched again [`SWITCH_RESPAWN_MS`]
+    /// after the player stopped being busy (`calm_since`).
+    Respawn {
+        calm_since: Option<f64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -363,6 +372,32 @@ pub enum SwitchEvent {
     Switched { role: u8, model: u64, orig_id: Entity, borrowed_id: Entity },
     Restored { reason: &'static str, orig_id: Entity },
     Failed { reason: &'static str },
+}
+
+/// What keeps the automatic character switch waiting this tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SwitchBusy {
+    pub in_vehicle: bool,
+    /// Dead or dying (also the game's own death and respawn).
+    pub dead: bool,
+    pub ragdoll: bool,
+    /// Down, waiting for a revive.
+    pub down: bool,
+    /// Held beside the host, or held for the host's cutscene.
+    pub held: bool,
+    /// The screen faded out or fading out (a death, a respawn, a load).
+    pub faded: bool,
+    /// The player's own cutscene or scripted camera.
+    pub in_cutscene: bool,
+    /// The title's own character switch (and its camera) is under way.
+    pub player_switching: bool,
+    /// The world not settled yet (just loaded, just respawned).
+    pub unsettled: bool,
+}
+
+/// Whether the switch waits: any of [`SwitchBusy`].
+pub fn switch_busy(b: &SwitchBusy) -> bool {
+    b.in_vehicle || b.dead || b.ragdoll || b.down || b.held || b.faded || b.in_cutscene || b.player_switching || b.unsettled
 }
 
 /// Automatically switches the local player ped to match their assigned co-op
@@ -394,7 +429,7 @@ impl LocalRoleSwitch {
         match self.state {
             SwitchState::Loading { .. } => true,
             SwitchState::Active { .. } => false,
-            SwitchState::Idle | SwitchState::Cooldown { .. } => {
+            SwitchState::Idle | SwitchState::Cooldown { .. } | SwitchState::Respawn { .. } => {
                 enabled && role_mismatch(local_role, local_model) && known_model_for_role(local_role) != 0
             }
         }
@@ -433,7 +468,7 @@ impl LocalRoleSwitch {
                 self.state = SwitchState::Idle;
                 SwitchEvent::Restored { reason, orig_id }
             }
-            SwitchState::Idle | SwitchState::Cooldown { .. } => {
+            SwitchState::Idle | SwitchState::Cooldown { .. } | SwitchState::Respawn { .. } => {
                 self.state = SwitchState::Idle;
                 SwitchEvent::Nothing
             }
@@ -482,7 +517,8 @@ impl LocalRoleSwitch {
                 }
                 if w.dead(borrowed_id) {
                     let ev = self.restore(w, Some(pos), "borrowed ped died");
-                    self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
+                    // A death, not a failure: back as soon as the respawn settled.
+                    self.state = SwitchState::Respawn { calm_since: None };
                     return ev;
                 }
                 SwitchEvent::Nothing
@@ -530,6 +566,21 @@ impl LocalRoleSwitch {
                     self.state = SwitchState::Idle;
                 }
                 SwitchEvent::Nothing
+            }
+            SwitchState::Respawn { calm_since } => {
+                // Dead, faded out, in a cutscene or a switch, or the world not settled:
+                // the calm starts over; SWITCH_RESPAWN_MS of it, then the switch.
+                if busy || !enabled {
+                    self.state = SwitchState::Respawn { calm_since: None };
+                    return SwitchEvent::Nothing;
+                }
+                let calm = calm_since.unwrap_or(now);
+                if now - calm < SWITCH_RESPAWN_MS {
+                    self.state = SwitchState::Respawn { calm_since: Some(calm) };
+                    return SwitchEvent::Nothing;
+                }
+                self.state = SwitchState::Idle;
+                self.step(w, enabled, local_role, local_model, me, pos, heading, busy, fallback_outfit, now)
             }
             SwitchState::Idle => {
                 if !enabled || busy || !w.can_switch() || !role_mismatch(local_role, local_model) {
@@ -1032,11 +1083,12 @@ mod tests {
         assert_eq!(w.released, vec![MODEL_SECONDARY]);
         assert!(!sw.is_active());
 
-        // After cooldown, switches again and restores cleanly on session disconnect.
-        let t = 500.0 + SWITCH_RETRY_MS + 1.0;
-        sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, t);
+        // Once the respawn settled (SWITCH_RESPAWN_MS not busy), switches again; restores cleanly on disconnect.
+        assert_eq!(sw.state(), SwitchState::Respawn { calm_since: None });
+        sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, 600.0);
+        let t = 600.0 + SWITCH_RESPAWN_MS;
         assert_eq!(
-            sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, t + 10.0),
+            sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 0.0, false, 0, t),
             SwitchEvent::Loading { role: ROLE_SECONDARY, model: MODEL_SECONDARY }
         );
         w.dead.clear();
@@ -1142,6 +1194,68 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_eq!(a, appearance_hash(MODEL_PRIMARY, &[(0x1122_3344, 0x5566_7788), (0x99aa_bbcc, 0)]));
+    }
+
+    #[test]
+    fn after_a_death_the_switch_comes_back_500_ms_after_the_respawn_not_10_s() {
+        let orig = ME;
+        let mut w = MockSwitch { can: true, loaded: true, accept_swap: true, current: orig, alive: vec![orig], ..MockSwitch::default() };
+        let mut sw = LocalRoleSwitch::default();
+        let pos = [1.0, 2.0, 3.0];
+        let step = |sw: &mut LocalRoleSwitch, w: &mut MockSwitch, me: Entity, busy: bool, now: f64| {
+            sw.step(w, true, ROLE_SECONDARY, MODEL_PRIMARY, me, pos, 0.0, busy, 0, now)
+        };
+        step(&mut sw, &mut w, orig, false, 0.0);
+        assert!(matches!(step(&mut sw, &mut w, orig, false, 10.0), SwitchEvent::Switched { .. }));
+        // The borrowed character dies at 1 s: the original back.
+        w.dead.push([99, 0]);
+        assert!(matches!(step(&mut sw, &mut w, [99, 0], false, 1000.0), SwitchEvent::Restored { reason: "borrowed ped died", .. }));
+        w.dead.clear();
+        // Dead, the screen black, the hospital fade-in: busy for 6 s. Never a switch meanwhile.
+        for t in (1..60).map(|k| 1000.0 + f64::from(k) * 100.0) {
+            assert_eq!(step(&mut sw, &mut w, orig, true, t), SwitchEvent::Nothing, "{t}");
+        }
+        // Faded in at 7 s: 500 ms of calm, then the switch (not at 11 s).
+        assert_eq!(step(&mut sw, &mut w, orig, false, 7000.0), SwitchEvent::Nothing);
+        assert_eq!(step(&mut sw, &mut w, orig, false, 7000.0 + SWITCH_RESPAWN_MS - 1.0), SwitchEvent::Nothing);
+        assert!(matches!(step(&mut sw, &mut w, orig, false, 7000.0 + SWITCH_RESPAWN_MS), SwitchEvent::Loading { .. }));
+        assert!(matches!(step(&mut sw, &mut w, orig, false, 7000.0 + SWITCH_RESPAWN_MS + 33.0), SwitchEvent::Switched { .. }), "one tick later");
+        // A busy moment within the calm starts it over.
+        let mut sw = LocalRoleSwitch { state: SwitchState::Respawn { calm_since: None } };
+        step(&mut sw, &mut w, orig, false, 0.0);
+        step(&mut sw, &mut w, orig, true, 300.0);
+        assert_eq!(step(&mut sw, &mut w, orig, false, 600.0), SwitchEvent::Nothing);
+        assert_eq!(step(&mut sw, &mut w, orig, false, 600.0 + SWITCH_RESPAWN_MS - 1.0), SwitchEvent::Nothing);
+        // A real failure still backs off 10 s.
+        let mut w = MockSwitch { can: true, loaded: true, accept_swap: false, current: orig, alive: vec![orig], ..MockSwitch::default() };
+        let mut sw = LocalRoleSwitch::default();
+        step(&mut sw, &mut w, orig, false, 0.0);
+        assert!(matches!(step(&mut sw, &mut w, orig, false, 10.0), SwitchEvent::Failed { .. }));
+        assert!(matches!(sw.state(), SwitchState::Cooldown { until } if until >= 10.0 + SWITCH_RETRY_MS.min(SWITCH_YIELD_MS)));
+        // A restore (session over) from the respawn wait is clean.
+        let mut sw = LocalRoleSwitch { state: SwitchState::Respawn { calm_since: Some(1.0) } };
+        assert_eq!(sw.restore(&mut w, None, "bridge disconnected"), SwitchEvent::Nothing);
+        assert_eq!(sw.state(), SwitchState::Idle);
+        const { assert!(SWITCH_RESPAWN_MS == 500.0 && SWITCH_RETRY_MS == 10_000.0) };
+    }
+
+    #[test]
+    fn the_switch_waits_while_dead_faded_in_a_cutscene_or_switching() {
+        assert!(!switch_busy(&SwitchBusy::default()));
+        let each = [
+            SwitchBusy { in_vehicle: true, ..SwitchBusy::default() },
+            SwitchBusy { dead: true, ..SwitchBusy::default() },
+            SwitchBusy { ragdoll: true, ..SwitchBusy::default() },
+            SwitchBusy { down: true, ..SwitchBusy::default() },
+            SwitchBusy { held: true, ..SwitchBusy::default() },
+            SwitchBusy { faded: true, ..SwitchBusy::default() },
+            SwitchBusy { in_cutscene: true, ..SwitchBusy::default() },
+            SwitchBusy { player_switching: true, ..SwitchBusy::default() },
+            SwitchBusy { unsettled: true, ..SwitchBusy::default() },
+        ];
+        for b in each {
+            assert!(switch_busy(&b), "{b:?}");
+        }
     }
 
     #[test]

@@ -23,7 +23,7 @@
 //!
 //! The pure parts ([`native`], [`layout`], [`title`], [`walk`], [`stance`], [`combat`], [`down`],
 //! [`vehicle`], [`outfit`], [`protagonist`], [`map`], [`beside`], [`mission`], [`mirror`], [`economy`],
-//! [`tune`]) build and are tested on
+//! [`tune`], [`wanted`], [`traffic`], [`sky`], [`pause`]) build and are tested on
 //! Linux; the Win32 parts live in `win` (`cfg(windows)`).
 
 pub mod beside;
@@ -36,12 +36,16 @@ pub mod mirror;
 pub mod mission;
 pub mod native;
 pub mod outfit;
+pub mod pause;
 pub mod protagonist;
+pub mod sky;
 pub mod stance;
 pub mod title;
+pub mod traffic;
 pub mod tune;
 pub mod vehicle;
 pub mod walk;
+pub mod wanted;
 
 #[cfg(windows)]
 mod win;
@@ -74,6 +78,9 @@ pub mod env {
     pub const COMBAT_MIRROR: &str = "LARP_COOP_COMBAT_MIRROR";
     /// `0`: never share mission cash nor grant any, whatever the bridge asks (default: on).
     pub const SHARE_CASH: &str = "LARP_COOP_SHARE_CASH";
+    /// `0`: never share or mirror street traffic and passers-by, nor empty the
+    /// local streets near the host, whatever the bridge asks (default: on).
+    pub const WORLD_TRAFFIC: &str = "LARP_COOP_WORLD_TRAFFIC";
     /// Tuning file (default: `larp-coop-tune.txt` beside the DLL).
     pub const TUNE: &str = "LARP_COOP_TUNE";
     /// Defaults.
@@ -90,6 +97,12 @@ pub fn spawn_override(value: Option<&str>) -> Option<bool> {
     }
 }
 
+/// `LARP_COOP_WORLD_TRAFFIC`: `0`, `false` or `off` keeps street traffic
+/// and passers-by unshared and the local streets full (default: allowed).
+pub fn world_traffic_allowed(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "false" | "off"))
+}
+
 /// Whether stand-ins are made: the environment forces it either way,
 /// otherwise the bridge's `SPAWN_ENABLED` flag decides (only while the
 /// bridge is alive).
@@ -103,6 +116,15 @@ pub fn spawn_enabled(forced: Option<bool>, bridge_alive: bool, bridge_flags: u8)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_world_traffic_kill_switch_turns_it_off() {
+        assert!(world_traffic_allowed(None));
+        assert!(world_traffic_allowed(Some("1")));
+        assert!(!world_traffic_allowed(Some("0")));
+        assert!(!world_traffic_allowed(Some(" off ")));
+        assert!(!world_traffic_allowed(Some("false")));
+    }
 
     #[test]
     fn the_spawn_switch_follows_env_then_bridge() {

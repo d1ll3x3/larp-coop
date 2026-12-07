@@ -37,6 +37,27 @@ pub struct RemotePeer {
     pub in_vehicle: bool,
     pub downed: bool,
     pub age_ms: u32,
+    /// Their revive as a line ("Partner downed - move close to revive", ...).
+    pub revive: Option<String>,
+    /// Their game is paused (its pause menu open): still in the session.
+    pub paused: bool,
+}
+
+/// A remote player as one line: name, role and health, then what they are doing.
+pub fn remote_label(p: &RemotePeer) -> String {
+    let mut info = format!("{} [{} · {}%]", p.name, p.role, p.health_pct);
+    if p.paused {
+        info.push_str(" (Paused)");
+    } else if p.downed {
+        info.push_str(" DOWN");
+    } else if p.in_vehicle {
+        info.push_str(" VEH");
+    }
+    if let Some(line) = p.revive.as_ref().filter(|_| !p.paused) {
+        info.push_str(" · ");
+        info.push_str(line);
+    }
+    info
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +79,10 @@ pub struct LiveStatus {
     pub cutscene_hold: bool,
     pub mirror_npcs_count: u8,
     pub local_cash: i64,
+    /// The local player's revive as a line ("Being revived... 40%", ...).
+    pub local_revive: Option<String>,
+    /// The local game is paused.
+    pub local_paused: bool,
     pub last_error: String,
     pub remotes: Vec<RemotePeer>,
 }
@@ -82,6 +107,8 @@ impl Default for LiveStatus {
             cutscene_hold: false,
             mirror_npcs_count: 0,
             local_cash: -1,
+            local_revive: None,
+            local_paused: false,
             last_error: String::new(),
             remotes: Vec::new(),
         }
@@ -150,6 +177,8 @@ impl IpcMonitor {
                             in_vehicle: slot.state.flags & 1 != 0,
                             downed: slot.state.pose_flags & pose::DOWNED != 0,
                             age_ms: slot.age_ms,
+                            revive: coop_ipc::revive_text(&slot.state, false),
+                            paused: slot.state.pose_flags & pose::PAUSED != 0,
                         });
                     }
                 }
@@ -166,6 +195,8 @@ impl IpcMonitor {
                     st.cutscene_hold = g.cutscene_hold != 0;
                     st.mirror_npcs_count = g.mirror_npcs_count;
                     st.local_cash = g.local_cash;
+                    st.local_revive = coop_ipc::revive_text(&g.local, true);
+                    st.local_paused = g.local.pose_flags & pose::PAUSED != 0;
                     st.last_error = get_str(&g.last_error);
                 }
             }
@@ -238,7 +269,10 @@ mod tests {
             in_vehicle: false,
             downed: false,
             age_ms: 10,
+            revive: None,
+            paused: true,
         });
+        assert_eq!(remote_label(&st.remotes[0]), "Player2 [Secondary · 100%] (Paused)");
         assert_eq!(classify_status(&st, true, None), OverallStatus::Connected);
 
         st.phase = SessionPhase::Refused;

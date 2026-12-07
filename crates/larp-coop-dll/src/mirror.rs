@@ -7,8 +7,12 @@
 //! mission script, or disliking or hating the host ([`wanted`]). Never the
 //! players, their stand-ins, the other protagonist, nor anyone not human or
 //! in a vehicle; the dead only for [`DEAD_KEEP_MS`] (the guests see them
-//! fall). The nearest [`MAX_MIRROR_NPCS`] go out, each under a number of its
-//! own ([`IdBook`]) that stays the same while the person lives. A guest's hit
+//! fall). The nearest [`MAX_COMBAT_NPCS`] go out, each under a number of its
+//! own ([`IdBook`]) that stays the same while the person lives. With street
+//! traffic shared, the list is filled up to [`MAX_MIRROR_NPCS`] with the
+//! nearest living passers-by within [`AMBIENT_RANGE_M`] (`npc_flag::AMBIENT`),
+//! always after the people in a fight; a guest makes at most one of them per
+//! [`AMBIENT_EVERY_MS`]. A guest's hit
 //! on a mirrored person comes back as `(number, damage)` and is dealt to the
 //! real one ([`damaged_health`]), from the shooter's stand-in.
 //!
@@ -25,7 +29,7 @@
 //!
 //! Adapted from an earlier GPL-3.0-or-later co-op implementation.
 
-use coop_ipc::{MAX_MIRROR_NPCS, MirrorNpcSnapshot, NpcHitSnapshot, npc_flag};
+use coop_ipc::{MAX_COMBAT_NPCS, MAX_MIRROR_NPCS, MirrorNpcSnapshot, NpcHitSnapshot, npc_flag};
 
 use crate::native::Entity;
 use crate::walk::{Vec3, far};
@@ -34,6 +38,10 @@ use crate::walk::{Vec3, far};
 pub const MIRROR_EVERY_MS: f64 = 150.0;
 /// ...within this distance of the host (m).
 pub const HOST_RANGE_M: f32 = 75.0;
+/// Passers-by are shared within this distance of the host (m) ...
+pub const AMBIENT_RANGE_M: f32 = 45.0;
+/// ... and a guest makes at most one of them this often (ms).
+pub const AMBIENT_EVERY_MS: f64 = 200.0;
 /// The dead are still shared this long after they died (ms).
 pub const DEAD_KEEP_MS: f64 = 3000.0;
 /// `GET_RELATIONSHIP_BETWEEN_PEDS`: dislike and hate (255 is "none").
@@ -174,17 +182,25 @@ impl HostMirror {
         self.published.len()
     }
 
-    /// The new list from what the pool walk `seen` around the host at `me`.
-    pub fn select(&mut self, me: Vec3, seen: &[Seen], now: f64) -> Vec<MirrorNpcSnapshot> {
+    /// The new list from what the pool walk `seen` around the host at `me`;
+    /// `ambient`: fill it up with passers-by (street traffic shared).
+    pub fn select(&mut self, me: Vec3, seen: &[Seen], ambient: bool, now: f64) -> Vec<MirrorNpcSnapshot> {
         self.looked_ms = Some(now);
         self.dead_since.retain(|(key, _)| seen.iter().any(|s| s.key == *key && s.dead));
         let mut keep: Vec<(f32, &Seen)> = Vec::new();
+        let mut passers: Vec<(f32, &Seen)> = Vec::new();
         for s in seen {
-            if s.in_vehicle || !wanted(s) {
+            if s.in_vehicle {
                 continue;
             }
             let d = far(s.at, me);
             if !d.is_finite() || d > HOST_RANGE_M {
+                continue;
+            }
+            if !wanted(s) {
+                if ambient && !s.dead && d <= AMBIENT_RANGE_M {
+                    passers.push((d, s));
+                }
                 continue;
             }
             if s.dead {
@@ -202,10 +218,13 @@ impl HostMirror {
             keep.push((d, s));
         }
         keep.sort_by(|a, b| a.0.total_cmp(&b.0));
-        keep.truncate(MAX_MIRROR_NPCS);
+        keep.truncate(MAX_COMBAT_NPCS);
+        let fights = keep.len();
+        passers.sort_by(|a, b| a.0.total_cmp(&b.0));
+        keep.extend(passers.into_iter().take(MAX_MIRROR_NPCS - fights));
         let mut out = Vec::with_capacity(keep.len());
         self.published.clear();
-        for (_, s) in keep {
+        for (k, (_, s)) in keep.into_iter().enumerate() {
             let id = self.book.id(s.key, now);
             self.published.push((id, s.entity));
             out.push(MirrorNpcSnapshot {
@@ -215,7 +234,7 @@ impl HostMirror {
                 weapon: s.weapon,
                 id,
                 health_pct: s.health_pct.min(100),
-                flags: flags_of(s),
+                flags: if k < fights { flags_of(s) } else { flags_of(s) | npc_flag::AMBIENT },
             });
         }
         self.seq = self.seq.wrapping_add(1);
@@ -253,16 +272,21 @@ pub fn guest_active(was: bool, enabled: bool, host: Option<Vec3>, me: Option<Vec
 
 /// What to do with the guest's mirrors this tick: the numbers to remove (no
 /// longer listed, or another model under that number), and the index in
-/// `wanted` of the one person to make now (none dead, at most one a tick).
-pub fn plan_mirrors(existing: &[(u16, u64)], wanted: &[MirrorNpcSnapshot]) -> (Vec<u16>, Option<usize>) {
+/// `wanted` of the one person to make now (none dead, at most one a tick;
+/// a passer-by only when `ambient_ready`: one per [`AMBIENT_EVERY_MS`]).
+pub fn plan_mirrors(existing: &[(u16, u64)], wanted: &[MirrorNpcSnapshot], ambient_ready: bool) -> (Vec<u16>, Option<usize>) {
     let remove: Vec<u16> = existing
         .iter()
         .filter(|(id, model)| !wanted.iter().any(|w| w.id == *id && w.model == *model))
         .map(|(id, _)| *id)
         .collect();
-    let make = wanted
-        .iter()
-        .position(|w| w.id != 0 && w.model != 0 && w.flags & npc_flag::DEAD == 0 && !existing.iter().any(|(id, model)| *id == w.id && *model == w.model));
+    let make = wanted.iter().position(|w| {
+        w.id != 0
+            && w.model != 0
+            && w.flags & npc_flag::DEAD == 0
+            && (ambient_ready || w.flags & npc_flag::AMBIENT == 0)
+            && !existing.iter().any(|(id, model)| *id == w.id && *model == w.model)
+    });
     (remove, make)
 }
 
@@ -444,8 +468,8 @@ mod tests {
         seen.push(person(30, [HOST_RANGE_M + 1.0, 0.0, 0.0]));
         seen.push(Seen { in_vehicle: true, ..person(31, [1.0, 0.0, 0.0]) });
         seen.push(Seen { in_combat: false, ..person(32, [1.0, 0.0, 0.0]) });
-        let list = m.select([0.0; 3], &seen, 0.0);
-        assert_eq!(list.len(), MAX_MIRROR_NPCS);
+        let list = m.select([0.0; 3], &seen, false, 0.0);
+        assert_eq!(list.len(), MAX_COMBAT_NPCS, "at most 12 people in a fight");
         assert!(list.windows(2).all(|w| w[0].position[0] <= w[1].position[0]), "nearest first");
         assert_eq!(list[0].model, 0xaaa1);
         assert!(list.iter().all(|n| n.id != 0));
@@ -454,15 +478,15 @@ mod tests {
         // The same people keep their numbers whatever the order they are walked in.
         let first: Vec<(u64, u16)> = list.iter().map(|n| (n.model, n.id)).collect();
         seen.reverse();
-        let again = m.select([0.0; 3], &seen, 150.0);
+        let again = m.select([0.0; 3], &seen, false, 150.0);
         let second: Vec<(u64, u16)> = again.iter().map(|n| (n.model, n.id)).collect();
         assert_eq!(first, second);
         assert_eq!(m.entity_of(list[0].id), Some([101, 0]));
         assert_eq!(m.entity_of(0xffff), None);
-        assert_eq!(m.published(), MAX_MIRROR_NPCS);
+        assert_eq!(m.published(), MAX_COMBAT_NPCS);
         // A new life in the same slot is someone else: another number.
         let reborn = Seen { key: (1, 2), ..person(1, [3.0, 0.0, 0.0]) };
-        let list = m.select([0.0; 3], &[reborn], 300.0);
+        let list = m.select([0.0; 3], &[reborn], false, 300.0);
         assert_ne!(list[0].id, first[0].1);
     }
 
@@ -470,21 +494,21 @@ mod tests {
     fn the_dead_are_shared_for_three_seconds() {
         let mut m = HostMirror::default();
         let dead = Seen { dead: true, health_pct: 0, ..person(1, [1.0, 0.0, 0.0]) };
-        let list = m.select([0.0; 3], &[dead], 0.0);
+        let list = m.select([0.0; 3], &[dead], false, 0.0);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].flags & npc_flag::DEAD, npc_flag::DEAD);
-        assert_eq!(m.select([0.0; 3], &[dead], DEAD_KEEP_MS).len(), 1);
-        assert!(m.select([0.0; 3], &[dead], DEAD_KEEP_MS + 1.0).is_empty());
+        assert_eq!(m.select([0.0; 3], &[dead], false, DEAD_KEEP_MS).len(), 1);
+        assert!(m.select([0.0; 3], &[dead], false, DEAD_KEEP_MS + 1.0).is_empty());
         // Up again (or the slot reused alive) and dead once more: three more seconds.
-        m.select([0.0; 3], &[person(1, [1.0, 0.0, 0.0])], 5000.0);
-        assert_eq!(m.select([0.0; 3], &[dead], 6000.0).len(), 1);
+        m.select([0.0; 3], &[person(1, [1.0, 0.0, 0.0])], false, 5000.0);
+        assert_eq!(m.select([0.0; 3], &[dead], false, 6000.0).len(), 1);
     }
 
     #[test]
     fn an_empty_list_is_sent_once_when_nobody_is_left() {
         let mut m = HostMirror::default();
         assert!(!m.clear(0.0), "nothing was shared");
-        m.select([0.0; 3], &[person(1, [1.0; 3])], 0.0);
+        m.select([0.0; 3], &[person(1, [1.0; 3])], false, 0.0);
         let seq = m.seq();
         assert!(m.clear(10.0));
         assert_eq!(m.seq(), seq + 1);
@@ -539,12 +563,12 @@ mod tests {
     #[test]
     fn mirrors_are_made_one_a_tick_and_removed_when_gone() {
         let wanted = [npc(1, 10, 0), npc(2, 20, npc_flag::DEAD), npc(3, 30, npc_flag::HOSTILE)];
-        assert_eq!(plan_mirrors(&[], &wanted), (vec![], Some(0)));
-        assert_eq!(plan_mirrors(&[(1, 10)], &wanted), (vec![], Some(2)), "never made dead");
-        assert_eq!(plan_mirrors(&[(1, 10), (3, 30)], &wanted), (vec![], None));
+        assert_eq!(plan_mirrors(&[], &wanted, true), (vec![], Some(0)));
+        assert_eq!(plan_mirrors(&[(1, 10)], &wanted, true), (vec![], Some(2)), "never made dead");
+        assert_eq!(plan_mirrors(&[(1, 10), (3, 30)], &wanted, true), (vec![], None));
         // Gone from the list, or another model under the same number.
-        assert_eq!(plan_mirrors(&[(1, 10), (3, 31), (9, 90)], &wanted), (vec![3, 9], Some(2)));
-        assert_eq!(plan_mirrors(&[(1, 10)], &[]), (vec![1], None));
+        assert_eq!(plan_mirrors(&[(1, 10), (3, 31), (9, 90)], &wanted, true), (vec![3, 9], Some(2)));
+        assert_eq!(plan_mirrors(&[(1, 10)], &[], true), (vec![1], None));
     }
 
     #[test]
@@ -604,5 +628,46 @@ mod tests {
         assert!(g.npcs.is_empty());
         g.reset();
         assert_eq!(g.seq, None);
+    }
+
+    fn passer_by(slot: u16, at: Vec3) -> Seen {
+        Seen { in_combat: false, weapon: 0, aiming: false, ..person(slot, at) }
+    }
+
+    #[test]
+    fn passers_by_fill_the_list_after_the_fight_only_with_traffic_on() {
+        let mut m = HostMirror::default();
+        let mut seen: Vec<Seen> = (1..=3).map(|k| person(k, [f32::from(k) * 10.0, 0.0, 0.0])).collect();
+        // Passers-by nearer than the fighters, one beyond 45 m, one dead, one in a car.
+        seen.extend((10..=30).map(|k| passer_by(k, [1.0 + f32::from(k) * 0.1, 0.0, 0.0])));
+        seen.push(passer_by(40, [46.0, 0.0, 0.0]));
+        seen.push(Seen { dead: true, ..passer_by(41, [2.0, 0.0, 0.0]) });
+        seen.push(Seen { in_vehicle: true, ..passer_by(42, [2.0, 0.0, 0.0]) });
+        // Traffic off: the fight only.
+        assert_eq!(m.select([0.0; 3], &seen, false, 0.0).len(), 3);
+        // Traffic on: the fight first, then the nearest passers-by up to 16.
+        let list = m.select([0.0; 3], &seen, true, 150.0);
+        assert_eq!(list.len(), MAX_MIRROR_NPCS);
+        assert!(list[..3].iter().all(|n| n.flags & npc_flag::AMBIENT == 0), "the fight comes first");
+        assert!(list[3..].iter().all(|n| n.flags & npc_flag::AMBIENT != 0 && n.flags & npc_flag::DEAD == 0));
+        assert!(!list.iter().any(|n| n.model == 0xaaa0 + 40), "beyond 45 m");
+        assert!(!list.iter().any(|n| n.model == 0xaaa0 + 41 || n.model == 0xaaa0 + 42), "never dead or in a vehicle");
+        // A crowded fight (12) leaves room for 4 passers-by, never more than 16.
+        let mut crowd: Vec<Seen> = (1..=15).map(|k| person(k, [f32::from(k), 0.0, 0.0])).collect();
+        crowd.extend((50..=60).map(|k| passer_by(k, [1.0, 0.0, 0.0])));
+        let list = m.select([0.0; 3], &crowd, true, 300.0);
+        assert_eq!(list.len(), MAX_MIRROR_NPCS);
+        assert_eq!(list.iter().filter(|n| n.flags & npc_flag::AMBIENT == 0).count(), MAX_COMBAT_NPCS);
+    }
+
+    #[test]
+    fn a_guest_makes_at_most_one_passer_by_per_200_ms() {
+        let fight = MirrorNpcSnapshot { id: 1, model: 10, ..MirrorNpcSnapshot::default() };
+        let walker = MirrorNpcSnapshot { id: 2, model: 20, flags: npc_flag::AMBIENT, ..MirrorNpcSnapshot::default() };
+        // Not ready: a passer-by waits, a fighter does not.
+        assert_eq!(plan_mirrors(&[], &[walker, fight], false), (vec![], Some(1)));
+        assert_eq!(plan_mirrors(&[], &[walker], false), (vec![], None));
+        assert_eq!(plan_mirrors(&[], &[walker], true), (vec![], Some(0)));
+        const { assert!(AMBIENT_EVERY_MS <= 200.0) };
     }
 }

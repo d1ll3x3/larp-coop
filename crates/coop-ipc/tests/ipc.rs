@@ -29,6 +29,10 @@ fn game_payload(k: u64) -> GameToBridge {
         local: PlayerSnapshot {
             time_ms: k as u32,
             vehicle: coop_ipc::VehicleSnapshot { seat: -1, kind: (k % 4) as u8, net_id: !(k as u16), ..Default::default() },
+            revive_state: (k % 4) as u8,
+            revive_progress: (k % 101) as u8,
+            reviver_id: (k % 9) as u8,
+            reviving_id: (k % 7) as u8,
             position: [f, f + 1.0, f + 2.0],
             velocity: [f; 3],
             heading: f,
@@ -52,6 +56,15 @@ fn game_payload(k: u64) -> GameToBridge {
     g.party_reward_amount = (k as u32).wrapping_mul(3);
     g.local_cash = k as i64;
     g.cutscene_hold = (k % 2) as u8;
+    // The version-7 tail: the last bytes of the payload.
+    g.explosion_seq = !(k as u32);
+    g.explosions[MAX_EXPLOSIONS - 1] = ExplosionSnapshot { position: [f, -f, 2.0], exp_type: (k % 128) as i32 };
+    // The version-8 tail.
+    g.world.wind_speed = f;
+    g.local.wanted_level = (k % 7) as u8;
+    g.traffic_seq = k as u32;
+    g.traffic_count = (k % 9) as u8;
+    g.traffic[MAX_TRAFFIC - 1] = TrafficSnapshot { model: k, position: [f, 0.0, -f], id: k as u16, ..TrafficSnapshot::default() };
     g
 }
 
@@ -84,6 +97,19 @@ fn bridge_payload(k: u64) -> BridgeToGame {
     b.mirror_npcs_count = (k % 13) as u8;
     // The very last bytes of the payload: a torn read of the tail shows here.
     b.local_vehicle_net_id = (k as u16) ^ 0xa5a5;
+    // The version-7 tail.
+    b.explosion_seq = k as u32;
+    b.explosion_from[MAX_EXPLOSIONS - 1] = (k % 9) as u8;
+    b.explosions[MAX_EXPLOSIONS - 1] = ExplosionSnapshot { position: [k as f32, 1.0, -(k as f32)], exp_type: (k % 128) as i32 };
+    // The version-8 tail.
+    b.world_target.rain_level = k as f32;
+    b.party_wanted = (k % 7) as u8;
+    b.traffic_seq = !(k as u32);
+    b.traffic[MAX_TRAFFIC - 1] = TrafficSnapshot { model: !k, velocity: [k as f32; 3], id: (k as u16) | 1, ..TrafficSnapshot::default() };
+    for slot in b.remotes.iter_mut() {
+        slot.state.revive_progress = (k % 101) as u8;
+        slot.state.reviver_id = (k % 9) as u8;
+    }
     b
 }
 

@@ -13,6 +13,19 @@
 //! sound, tracer and impact are seen and heard, while damage only ever comes
 //! from the shooter's own game.
 //!
+//! Every weapon is one [`WeaponClass`] (asked of the title once per weapon):
+//! only firearms' shots are shown as bullets; fists and melee weapons fight
+//! hand to hand ([`melee_pose`]: the `MELEE` pose bit, the stand-in keeps
+//! that weapon and faces where they face; this build's melee tasks take a
+//! parameter block nobody has read, so no swing is ordered); a throwable or
+//! a fired explosive arms an [`ExplosionWatch`]: an explosion the local game
+//! then sees near the player is found ([`locate_explosion`]: the title's
+//! yes-or-no sphere test used as half-spaces, each axis halved until it is
+//! within about a metre) and sent,
+//! and every other game shows it with zero damage: the fireball, the sound
+//! and the shake everywhere, the damage only in the game of the player who
+//! caused it.
+//!
 //! Adapted from an earlier GPL-3.0-or-later co-op implementation.
 
 use crate::native::{Args, Entity};
@@ -23,6 +36,158 @@ pub const AIM_DIST_M: f32 = 50.0;
 /// A locked or free-aim target this near the player is themselves (their
 /// vehicle, their horse): the camera is used instead (m).
 pub const AIM_SELF_M: f32 = 1.5;
+/// What a weapon is, for what of it is mirrored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaponClass {
+    /// Empty hands (fists).
+    Unarmed,
+    /// Knives, bats and the like.
+    Melee,
+    /// Pistols, rifles, shotguns, launchers.
+    Firearm,
+    /// Grenades, fire bottles, anything thrown.
+    Throwable,
+    /// Anything else (a tool, a camera): nothing mirrored but the weapon.
+    Other,
+}
+
+impl WeaponClass {
+    /// Fought with hand to hand.
+    pub fn hand_to_hand(self) -> bool {
+        matches!(self, WeaponClass::Unarmed | WeaponClass::Melee)
+    }
+}
+
+/// A weapon's class from what the title says of it (`melee`:
+/// `IS_WEAPON_MELEE_WEAPON`, `throwable`: `_IS_WEAPON_THROWABLE`, `gun`:
+/// `IS_WEAPON_A_GUN`; `group` / `unarmed_group`: `GET_WEAPONTYPE_GROUP` of it
+/// and of empty hands, 0 when unknown). Thrown before melee before gun: a
+/// thrown knife is thrown.
+pub fn weapon_class(weapon: u32, melee: bool, throwable: bool, gun: bool, group: u32, unarmed_group: u32) -> WeaponClass {
+    if weapon == 0 || weapon == UNARMED {
+        WeaponClass::Unarmed
+    } else if throwable {
+        WeaponClass::Throwable
+    } else if melee || (group != 0 && group == unarmed_group) {
+        WeaponClass::Melee
+    } else if gun {
+        WeaponClass::Firearm
+    } else {
+        WeaponClass::Other
+    }
+}
+
+/// Whether the local player fights hand to hand now: fists or a melee weapon
+/// in hand, and the title says they are in melee combat or performing a
+/// melee action.
+pub fn melee_pose(class: WeaponClass, in_melee_combat: bool, performing: bool) -> bool {
+    class.hand_to_hand() && (in_melee_combat || performing)
+}
+
+/// After a throw, explosions near the player are looked for this long (ms):
+/// a fuse and the flight; after a shot (a launcher), this long.
+pub const EXPLOSION_WATCH_THROWN_MS: f64 = 7000.0;
+pub const EXPLOSION_WATCH_FIRED_MS: f64 = 3000.0;
+/// Explosions are looked for this far around the player or their aim (m).
+pub const EXPLOSION_PROBE_M: f32 = 40.0;
+/// Two sent explosions are at least this far apart in time (ms).
+pub const EXPLOSION_COOLDOWN_MS: f64 = 400.0;
+/// An explosion this near (m) one sent or shown this recently (ms) is that one.
+pub const EXPLOSION_SAME_M: f32 = 6.0;
+pub const EXPLOSION_SAME_MS: f64 = 1500.0;
+/// Each axis of the search is halved this many times (80 m to 1.25 m).
+pub const LOCATE_LEVELS: u32 = 6;
+/// How an explosion from another game is shown: no damage, heard, seen, a light shake.
+pub const SHOWN_DAMAGE_SCALE: f32 = 0.0;
+pub const SHOWN_CAM_SHAKE: f32 = 0.45;
+/// Explosions from other games farther than this from the local player are not shown (m).
+pub const SHOWN_WITHIN_M: f32 = 400.0;
+/// At most this many explosions from other games are shown in one tick.
+pub const SHOWN_PER_TICK: usize = 4;
+
+/// Watches for the explosions the local player causes, and tells apart the
+/// ones already sent or shown (never sent twice, never echoed back).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExplosionWatch {
+    armed_until: f64,
+    sent_ms: Option<f64>,
+    /// Explosions sent or shown lately: (where, when).
+    known: Vec<(Vec3, f64)>,
+}
+
+impl ExplosionWatch {
+    /// The local player threw or fired `class` at `now`.
+    pub fn arm(&mut self, class: WeaponClass, now: f64) {
+        let until = match class {
+            WeaponClass::Throwable => now + EXPLOSION_WATCH_THROWN_MS,
+            WeaponClass::Firearm => now + EXPLOSION_WATCH_FIRED_MS,
+            _ => return,
+        };
+        self.armed_until = self.armed_until.max(until);
+    }
+
+    /// Whether explosions are looked for now (and the cooldown is over).
+    pub fn watching(&self, now: f64) -> bool {
+        now < self.armed_until && self.sent_ms.is_none_or(|t| now - t >= EXPLOSION_COOLDOWN_MS)
+    }
+
+    /// An explosion from another game was shown at `at`: if the local game
+    /// sees it, it is not this player's.
+    pub fn shown(&mut self, at: Vec3, now: f64) {
+        self.forget_old(now);
+        self.known.push((at, now));
+    }
+
+    /// An explosion was found at `at`: whether it is a new one to send.
+    pub fn found(&mut self, at: Vec3, now: f64) -> bool {
+        self.forget_old(now);
+        if !self.watching(now) || self.known.iter().any(|(p, _)| far(*p, at) <= EXPLOSION_SAME_M) {
+            return false;
+        }
+        self.sent_ms = Some(now);
+        self.known.push((at, now));
+        true
+    }
+
+    fn forget_old(&mut self, now: f64) {
+        self.known.retain(|(_, t)| now - t < EXPLOSION_SAME_MS);
+    }
+}
+
+/// The radius of the spheres used as half-spaces by [`locate_explosion`] (m):
+/// within 40 m of the centre their surface strays from the plane by under
+/// 0.2 m.
+pub const HALF_SPACE_M: f32 = 8000.0;
+
+/// Where an explosion is, from a yes-or-no test (`probe(center, radius)`:
+/// is there one within `radius` of `center`), searched within `radius` of
+/// `center`. `None` when there is none there. Otherwise each axis in turn
+/// is halved `steps` times: a sphere of [`HALF_SPACE_M`] whose surface
+/// passes through the middle of what is left stands for "this side of the
+/// middle" (the other axes at their best value so far). Six steps from 40 m
+/// put it within about half a metre, with 3 · 6 + 1 tests.
+pub fn locate_explosion(mut probe: impl FnMut(Vec3, f32) -> bool, center: Vec3, radius: f32, steps: u32) -> Option<Vec3> {
+    if !probe(center, radius) {
+        return None;
+    }
+    let mut best = center;
+    for axis in 0..3 {
+        let (mut lo, mut hi) = (center[axis] - radius, center[axis] + radius);
+        for _ in 0..steps {
+            let mid = 0.5 * (lo + hi);
+            let mut at = best;
+            at[axis] = mid + HALF_SPACE_M;
+            if probe(at, HALF_SPACE_M) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        best[axis] = 0.5 * (lo + hi);
+    }
+    Some(best)
+}
+
 /// One shown shot every this many ms at most (a repeater's ~8 shots a second).
 pub const GUNFIRE_INTERVAL_MS: f64 = 90.0;
 /// Shots queued at most (a long burst arrives as a burst, never minutes of it).
@@ -553,5 +718,120 @@ mod tests {
         assert_eq!(s.step(0x2222, true, false, 0, 3000.0), WeaponStep::Submit(0x2222));
         s.reset();
         assert_eq!(s, WeaponSync::default());
+    }
+
+    #[test]
+    fn every_weapon_falls_in_one_class() {
+        let class = |w, m, t, g| weapon_class(w, m, t, g, 0, 0);
+        assert_eq!(class(0, false, false, false), WeaponClass::Unarmed);
+        assert_eq!(class(UNARMED, true, false, false), WeaponClass::Unarmed, "fists, whatever the title says");
+        assert_eq!(class(7, true, false, false), WeaponClass::Melee);
+        assert_eq!(class(7, false, false, true), WeaponClass::Firearm);
+        assert_eq!(class(7, false, true, false), WeaponClass::Throwable);
+        assert_eq!(class(7, true, true, false), WeaponClass::Throwable, "a thrown knife is thrown");
+        assert_eq!(class(7, false, false, false), WeaponClass::Other);
+        // The group of empty hands marks a melee weapon the melee check missed.
+        assert_eq!(weapon_class(7, false, false, false, 0x55, 0x55), WeaponClass::Melee);
+        assert_eq!(weapon_class(7, false, false, true, 0x66, 0x55), WeaponClass::Firearm);
+        assert_eq!(weapon_class(7, false, false, false, 0, 0), WeaponClass::Other, "an unknown group is no group");
+        assert!(WeaponClass::Unarmed.hand_to_hand() && WeaponClass::Melee.hand_to_hand());
+        assert!(!WeaponClass::Firearm.hand_to_hand() && !WeaponClass::Throwable.hand_to_hand());
+    }
+
+    #[test]
+    fn hand_to_hand_is_sent_only_with_fists_or_a_melee_weapon() {
+        assert!(melee_pose(WeaponClass::Unarmed, true, false));
+        assert!(melee_pose(WeaponClass::Melee, false, true));
+        assert!(!melee_pose(WeaponClass::Melee, false, false), "holding a knife is not fighting");
+        assert!(!melee_pose(WeaponClass::Firearm, true, true), "a pistol whip stays gunplay");
+        assert!(!melee_pose(WeaponClass::Throwable, true, false));
+    }
+
+    #[test]
+    fn only_a_throw_or_a_shot_arms_the_watch_for_a_while() {
+        let mut w = ExplosionWatch::default();
+        assert!(!w.watching(0.0));
+        w.arm(WeaponClass::Melee, 0.0);
+        w.arm(WeaponClass::Unarmed, 0.0);
+        w.arm(WeaponClass::Other, 0.0);
+        assert!(!w.watching(1.0), "no explosion from fists");
+        w.arm(WeaponClass::Firearm, 1000.0);
+        assert!(w.watching(1000.0 + EXPLOSION_WATCH_FIRED_MS - 1.0));
+        assert!(!w.watching(1000.0 + EXPLOSION_WATCH_FIRED_MS));
+        w.arm(WeaponClass::Throwable, 10_000.0);
+        assert!(w.watching(10_000.0 + EXPLOSION_WATCH_THROWN_MS - 1.0), "a grenade's fuse");
+        // A shot right after a throw never shortens the watch.
+        w.arm(WeaponClass::Firearm, 10_100.0);
+        assert!(w.watching(10_000.0 + EXPLOSION_WATCH_FIRED_MS + 200.0));
+    }
+
+    #[test]
+    fn an_explosion_is_sent_once_never_spammed_and_never_echoed() {
+        let mut w = ExplosionWatch::default();
+        assert!(!w.found([0.0; 3], 0.0), "not armed: not this player's");
+        w.arm(WeaponClass::Throwable, 0.0);
+        assert!(w.found([10.0, 0.0, 0.0], 3000.0));
+        // The same fireball, seen again on the next ticks: once.
+        assert!(!w.found([10.5, 0.0, 0.0], 3020.0), "cooldown");
+        assert!(!w.found([11.0, 0.0, 0.0], 3500.0), "the same explosion (6 m)");
+        // A second grenade elsewhere after the cooldown: a new one.
+        assert!(w.found([30.0, 0.0, 0.0], 3500.0));
+        // The first one's place is free again after EXPLOSION_SAME_MS.
+        assert!(w.found([10.0, 0.0, 0.0], 3000.0 + EXPLOSION_SAME_MS + 1.0));
+        // An explosion another game sent, shown here, is never sent back.
+        let mut w = ExplosionWatch::default();
+        w.arm(WeaponClass::Firearm, 0.0);
+        w.shown([50.0, 50.0, 0.0], 100.0);
+        assert!(!w.found([51.0, 50.0, 0.0], 150.0), "the echo of a shown explosion");
+        assert!(w.found([90.0, 50.0, 0.0], 150.0), "another one is still this player's");
+        // At most one per cooldown, however many are around.
+        let mut w = ExplosionWatch::default();
+        w.arm(WeaponClass::Throwable, 0.0);
+        let sent = (0..100).filter(|k| w.found([f32::from(*k as u8) * 10.0, 0.0, 0.0], f64::from(*k) * 20.0)).count();
+        assert!(sent <= (100.0 * 20.0 / EXPLOSION_COOLDOWN_MS) as usize + 1, "{sent}");
+    }
+
+    #[test]
+    fn an_explosion_is_found_within_a_metre_from_a_yes_or_no_test() {
+        let truths = [[12.3, -7.9, 0.4], [-39.0, 0.5, 0.0], [0.0, 0.0, 0.0], [20.0, 20.0, 15.0], [-3.3, 25.1, -2.2]];
+        let center = [100.0, 200.0, 30.0];
+        for t in truths {
+            let truth = [center[0] + t[0], center[1] + t[1], center[2] + t[2]];
+            let mut calls = 0;
+            let probe = |c: Vec3, r: f32| {
+                calls += 1;
+                far(c, truth) <= r
+            };
+            let at = locate_explosion(probe, center, EXPLOSION_PROBE_M, LOCATE_LEVELS).expect("inside the first sphere");
+            assert!(far(at, truth) <= 1.2, "{t:?}: found at {at:?}, {:.2} m off", far(at, truth));
+            assert_eq!(calls, 1 + 3 * LOCATE_LEVELS as usize, "{calls} probes");
+        }
+        // Nothing there: one probe, nothing found.
+        let mut calls = 0;
+        assert_eq!(
+            locate_explosion(
+                |_, _| {
+                    calls += 1;
+                    false
+                },
+                center,
+                EXPLOSION_PROBE_M,
+                LOCATE_LEVELS
+            ),
+            None
+        );
+        assert_eq!(calls, 1);
+        // An explosion that ends mid-search: still a place within the first sphere's cube.
+        let mut left = 5;
+        let at = locate_explosion(
+            |_, _| {
+                left -= 1;
+                left >= 0
+            },
+            [0.0; 3],
+            40.0,
+            LOCATE_LEVELS,
+        );
+        assert!(at.is_some());
     }
 }

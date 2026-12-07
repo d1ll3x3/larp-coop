@@ -70,9 +70,10 @@ memory-mapped file, and `coop-bridge` (outside the namespace, with network) does
 | `LARP_COOP_DOWN_STATE=0` | (game side) never go down instead of dying, never revive. |
 | `LARP_COOP_COMBAT_MIRROR=0` | (game side) never mirror combat/mission people between host and guest. |
 | `LARP_COOP_SHARE_CASH=0` | (game side) never share or accept mission cash payouts. |
+| `LARP_COOP_WORLD_TRAFFIC=0` | (game side) never share or mirror street traffic and passers-by, never empty the local streets. |
 
 `coop-bridge` options (append them to the script's command line): `--no-spawn`, `--no-map-blips`,
-`--no-dedup-secondary`, `--no-beside`, `--no-clock-sync`, `--no-combat-mirror`, `--no-share-cash`,
+`--no-dedup-secondary`, `--no-beside`, `--no-clock-sync`, `--no-combat-mirror`, `--no-share-cash`, `--no-world-traffic`,
 `--interp-delay-ms N`, `--status-json FILE`.
 `./coop-bridge --help` and `./coop-bridge host --help` list them all.
 
@@ -83,7 +84,8 @@ clearing it removes the marker. Your own waypoint is never changed by the mod. T
 ## Combat, stance, missions and shared cash
 The other player's stand-in holds their weapon, aims where they aim and fires when they fire; its bullets do no
 damage (no friendly fire). Crouching, climbing and vaulting are copied. While a partner is up, low health puts you
-down instead of killing you; a partner standing next to you for 2 s revives you (no key). Nobody within 3 minutes,
+down instead of killing you; a partner kneeling next to you for 3 s revives you (no key; the launcher shows "Being
+revived... 40%"; they must stay within 3 m and not shoot). Nobody within 3 minutes,
 or every partner down too: the game's own death goes ahead.
 
 During story missions and cutscenes, role switching and companion hiding yield to the game's scripts; a nearby guest
@@ -92,7 +94,14 @@ up to 12 nearby combat/mission people are mirrored to guests (ambient pedestrian
 to the host. Positive host mission cash payouts are shared via official grant transactions (opt-out:
 `--no-combat-mirror`, `--no-share-cash`).
 
-The DLL and `coop-bridge` of this package speak shared-file version 6 (7936 B) and protocol version 2: both players
+Near the host, your streets are emptied and the host's 8 nearest vehicles and nearby passers-by are shown instead
+(opt-out: `--no-world-traffic`, `LARP_COOP_WORLD_TRAFFIC=0`, or the launcher's "Sync nearby street traffic & crowd").
+Get into one of those cars and it is yours. The party shares one wanted level: when one of you gets the police on
+them, the others near (150 m) get the same level; lose them all and it clears everywhere. Near the host your game
+makes no police of its own (the host's are the party's). The clock (within a few game seconds), weather, wind and rain
+follow the host so the clouds look the same.
+
+The DLL and `coop-bridge` of this package speak shared-file version 8 (9344 B) and protocol version 4: both players
 need this same release, and after updating, close every running `coop-bridge` and start it again.
 
 ## Live tuning

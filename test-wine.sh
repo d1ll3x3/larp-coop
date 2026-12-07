@@ -11,7 +11,10 @@
 #     version-5 combat/stance fields (protocol v2) cross UDP into the Wine-
 #     written file, and the name tags and revive counters are read across;
 #     version 6 adds combat mirror NPCs, hit ring, shared mission cash and
-#     cutscene hold.
+#     cutscene hold; version 7 (protocol v3) adds every player's revive and
+#     the explosion rings both ways; version 8 (protocol v4) adds the wanted
+#     level, the sky (wind, rain, snow), 16 shared people, the street traffic
+#     both ways and the party's wanted level.
 # Wine is not Proton and not `unshare -rnm`: this does NOT verify larp.exe.
 # The Wine prefix lives inside this project (target/wineprefix).
 set -euo pipefail
@@ -66,7 +69,7 @@ def check(cond, what):
     print(("  ok   " if cond else "  FAIL ") + what)
     ok &= bool(cond)
 a = json.loads((run / "wine-reads-linux.json").read_text() or "null")
-check(a and a["magic"] == "LARPCOOP" and a["version"] == 6 and a["struct_size"] == 7936, "Wine (MapViewOfFile) reads the Linux-written v6 header (7936 bytes: appearances, waypoints, combat, mirrors, cash)")
+check(a and a["magic"] == "LARPCOOP" and a["version"] == 8 and a["struct_size"] == 9344, "Wine (MapViewOfFile) reads the Linux-written v8 header (9344 bytes: appearances, waypoints, combat, mirrors, cash, revives, explosions, traffic, sky)")
 rem = (a or {}).get("bridge", {}).get("remotes", [])
 check(any(r["name"] == "BotTest" for r in rem), "Wine sees the bot the Linux host wrote")
 b = json.loads((run / "linux-reads-wine.json").read_text() or "null")
@@ -76,9 +79,9 @@ check({"LinuxHost", "BotTest"} <= names, f"Wine's file lists the host and the bo
 host = [r for r in (b or {}).get("bridge", {}).get("remotes", []) if r["name"] == "LinuxHost"]
 check(host and host[0]["pos"] == [1, 2, 3], "the host's position crossed UDP and the Wine-written file intact")
 fl = (a or {}).get("bridge", {}).get("flags", 0)
-check(fl == 0b1111001, f"Wine reads the host's default flags SPAWN|MAP_BLIPS|DEDUP_SECONDARY|COMBAT_MIRROR|SHARE_CASH ({fl:#09b})")
+check(fl == 0b11111001, f"Wine reads the host's default flags SPAWN|MAP_BLIPS|DEDUP_SECONDARY|COMBAT_MIRROR|SHARE_CASH|WORLD_TRAFFIC ({fl:#010b})")
 fj = (b or {}).get("bridge", {}).get("flags", 0)
-check(fj & 0b1111111 == 0b1111111, f"Wine's join writes SPAWN|CLOCK_SYNC|BESIDE_HOST|MAP_BLIPS|DEDUP_SECONDARY|COMBAT_MIRROR|SHARE_CASH ({fj:#09b})")
+check(fj == 0b11111111, f"Wine's join writes SPAWN|CLOCK_SYNC|BESIDE_HOST|MAP_BLIPS|DEDUP_SECONDARY|COMBAT_MIRROR|SHARE_CASH|WORLD_TRAFFIC ({fj:#010b})")
 dl = (b or {}).get("bridge", {}).get("interp_delay_ms", 0)
 check(100 <= dl <= 260, f"Wine's join writes its adaptive playback delay ({dl} ms)")
 g = (b or {}).get("game") or {}
@@ -97,6 +100,19 @@ check(all(k in g for k in ("in_mission", "in_cutscene", "cutscene_hold", "mirror
 br_b = (b or {}).get("bridge", {})
 check(all(k in br_b for k in ("mirror_npcs_count", "npc_hit_seq", "party_reward_seq", "party_reward_amount")),
       "the v6 bridge-side fields (combat mirror, hit ring, mission cash) are read across the boundary")
+check(all(k in g for k in ("local_revive", "explosion_seq", "explosions")) and g.get("explosion_seq") == 0,
+      "the v7 game-side fields (revive line, explosion ring) are read across the boundary")
+check(all(k in br_b for k in ("explosion_seq", "explosions")) and br_b.get("explosion_seq") == 0,
+      "the v7 bridge-side fields (explosion ring) are read across the boundary")
+check(bot and bot[0].get("revive_state") == "alive" and bot[0].get("revive") is None,
+      f"the bot's v3 revive state crossed UDP into the Wine-written file: {[(r.get('revive_state'), r.get('revive')) for r in bot]}")
+check(all(k in g for k in ("sky", "traffic_seq", "traffic_count", "traffic")) and all(k in (g.get("sky") or {}) for k in ("wind_speed", "wind_dir", "rain_level", "snow_level")),
+      "the v8 game-side fields (sky, street traffic) are read across the boundary")
+check(all(k in br_b for k in ("party_wanted", "world_traffic", "world_target_sky", "traffic_seq", "traffic_count", "traffic")) and br_b.get("party_wanted") == 0,
+      "the v8 bridge-side fields (party wanted, traffic switch, the host's sky, street traffic) are read across the boundary")
+check(bot and bot[0].get("wanted") == 0, f"the bot's v4 wanted level crossed UDP into the Wine-written file: {[r.get('wanted') for r in bot]}")
+check(bot and bot[0].get("paused") is False and "paused" in (g.get("local") or {}),
+      f"the pause bit is read across the boundary (a playing bot is not paused): {[r.get('paused') for r in bot]}")
 rem_a = (a or {}).get("bridge", {}).get("remotes", [])
 check(any(r["name"] == "BotTest" and r.get("health_pct") == 100 for r in rem_a), "Wine reads the v6 remote slot the Linux host wrote (health percentage)")
 hs = json.loads((run / "host.json").read_text() or "null")

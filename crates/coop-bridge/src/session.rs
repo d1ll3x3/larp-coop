@@ -40,6 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use coop_ipc::{
+    ExplosionSnapshot,
     AppearanceSnapshot, BridgeToGame, Ipc, Liveness, MirrorNpcSnapshot, NpcHitSnapshot, OutfitItemSnapshot, PlayerSnapshot, SessionPhase,
     WaypointSnapshot, WorldSnapshot,
 };
@@ -50,8 +51,11 @@ use coop_proto::{
     PlayerState, Protagonist, Refusal, VERSION, WaypointState, WorldState, bot::Bot, flag, npc_flag, pose,
 };
 
+use crate::explosion::ExplosionRelay;
 use crate::json::{self, Obj};
 use crate::ownership::{self, VehicleRegistry};
+use crate::wanted::PartyWanted;
+use crate::world::HostClock;
 use crate::revive::ReviveRelay;
 use crate::reward::RewardRelay;
 
@@ -65,6 +69,9 @@ pub const SEND_STATE_MIN_GAP_MS: f64 = 30.0;
 /// 25 Hz, to keep every peer's upload well inside its budget.
 pub const SEND_STATE_CROWD_GAP_MS: f64 = 40.0;
 pub const CROWD_PLAYERS: usize = 4;
+/// A paused game (its pause menu open) still sends its frozen player this
+/// often (3 Hz): the others keep them, still, on their screens and maps.
+pub const PAUSED_STATE_MS: f64 = 333.0;
 pub const APPEARANCE_MS: f64 = 2000.0;
 pub const PING_MS: f64 = 1000.0;
 pub const WORLD_MS: f64 = 1000.0;
@@ -85,6 +92,10 @@ pub const WAYPOINT_RESEND_MS: f64 = 5000.0;
 pub const WORLD_NPCS_MS: f64 = 140.0;
 /// A guest drops the host's list when none came for this long (ms).
 pub const NPCS_STALE_MS: f64 = 2000.0;
+/// Host: the street traffic goes out at most this often (5 Hz).
+pub const WORLD_VEHICLES_MS: f64 = 200.0;
+/// Guest: the host's traffic is dropped when no list came for this long (ms).
+pub const TRAFFIC_STALE_MS: f64 = 2000.0;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -146,6 +157,9 @@ pub struct Config {
     pub combat_mirror: bool,
     /// Share (host) or take (guest) positive mission cash.
     pub share_cash: bool,
+    /// Share (host) or mirror (guest) the street traffic and passers-by;
+    /// a guest also empties its own streets near the host. Both ends must allow it.
+    pub world_traffic: bool,
     pub status_json: Option<PathBuf>,
     pub track_log: Option<PathBuf>,
     pub delay: DelayMode,
@@ -171,9 +185,13 @@ struct Stats {
     welcomes: u64,
     world_npcs_sent: u64,
     world_npcs_recv: u64,
+    world_vehicles_sent: u64,
+    world_vehicles_recv: u64,
     npc_hits_sent: u64,
     npc_hits_recv: u64,
     party_rewards_recv: u64,
+    explosions_sent: u64,
+    explosions_recv: u64,
 }
 
 /// Smoothed round trip.
@@ -268,6 +286,23 @@ pub struct Session {
     last_sample_ms: u32,
     /// Revives sent for the local game and received for it.
     revive: ReviveRelay,
+    /// Explosions the local game saw (sent) and the other games saw (shown here).
+    explosions: ExplosionRelay,
+    /// Host: the party's shared wanted level, and the level last sent.
+    party: PartyWanted,
+    party_sent: Option<u8>,
+    /// Guest: the host's clock, moved on to now for the local game.
+    host_clock: HostClock,
+    /// Host: the number of the next `WorldVehicles`, the game's list last sent, and when.
+    traffic_seq: u16,
+    traffic_sent_seq: Option<u32>,
+    traffic_sent_ms: f64,
+    /// Guest: the host's newest traffic, its number, when it came, and the
+    /// counter the local game follows.
+    traffic: Vec<coop_proto::TrafficVehicle>,
+    traffic_last_seq: Option<u16>,
+    traffic_heard: f64,
+    traffic_counter: u32,
     /// Mission cash shared by the host's game, or taken for a guest's.
     reward: RewardRelay,
     /// Host: the number of the next `WorldNpcs`, the game's list last sent, and when.
@@ -399,6 +434,17 @@ impl Session {
             last_game_heartbeat: 0,
             last_sample_ms: 0,
             revive: ReviveRelay::default(),
+            explosions: ExplosionRelay::default(),
+            party: PartyWanted::default(),
+            party_sent: None,
+            host_clock: HostClock::default(),
+            traffic_seq: 1,
+            traffic_sent_seq: None,
+            traffic_sent_ms: f64::MIN,
+            traffic: Vec::new(),
+            traffic_last_seq: None,
+            traffic_heard: f64::MIN,
+            traffic_counter: 0,
             reward: RewardRelay::starting_at(seal::new_run()),
             npc_seq: 1,
             npcs_sent_seq: None,
@@ -621,6 +667,17 @@ impl Session {
                     self.send(to, &Message::Revive { from: by, target, seq });
                 }
             }
+            Message::Explosion { from, seq, position, exp_type } => {
+                if from != id {
+                    // A guest speaks for its own explosions only.
+                    self.stats.decode_errors += 1;
+                    return;
+                }
+                let now = self.now();
+                if self.explosions.accept(from, seq, ExplosionSnapshot { position, exp_type }, true, now) {
+                    self.stats.explosions_recv += 1;
+                }
+            }
             Message::NpcHit { npc_id, damage, weapon } => {
                 if !self.config.combat_mirror {
                     return;
@@ -785,6 +842,12 @@ impl Session {
                     tracing::info!(%by, "revived by a partner");
                 }
             }
+            Message::Explosion { from, seq, position, exp_type } => {
+                let now = self.now();
+                if Some(from) != self.my_id && self.explosions.accept(from, seq, ExplosionSnapshot { position, exp_type }, false, now) {
+                    self.stats.explosions_recv += 1;
+                }
+            }
             Message::WorldNpcs { seq, npcs } => {
                 if !self.config.combat_mirror {
                     return;
@@ -803,7 +866,22 @@ impl Session {
                     tracing::info!(amount, "mission cash shared by the host");
                 }
             }
-            Message::World(w) => self.world_target = Some(w),
+            Message::World(w) => {
+                self.world_target = Some(w);
+                self.host_clock.receive(w, now);
+            }
+            Message::WorldVehicles { seq, vehicles } => {
+                if !self.config.world_traffic {
+                    return;
+                }
+                self.stats.world_vehicles_recv += 1;
+                if newer_list(self.traffic_last_seq, seq) {
+                    self.traffic_last_seq = Some(seq);
+                    self.traffic = vehicles;
+                    self.traffic_heard = now;
+                    self.traffic_counter = self.traffic_counter.wrapping_add(1);
+                }
+            }
             Message::Roster(members) => {
                 for m in &members {
                     if Some(m.id) != self.my_id {
@@ -819,6 +897,11 @@ impl Session {
                 self.phase = SessionPhase::Lost;
                 self.stats.lost_events += 1;
                 self.remotes.clear();
+                // Nothing of the host's world is followed any more.
+                self.host_clock.forget();
+                self.world_target = None;
+                self.traffic.clear();
+                self.traffic_counter = self.traffic_counter.wrapping_add(1);
             }
             Message::Hello { .. } | Message::NpcHit { .. } => self.stats.decode_errors += 1,
         }
@@ -931,13 +1014,26 @@ impl Session {
                 weather: w.weather,
                 weather_next: w.weather_next,
                 weather_mix: w.weather_mix,
+                wind_speed: w.wind_speed,
+                wind_dir: w.wind_dir,
+                rain_level: w.rain_level,
+                party_wanted: self.party.level(),
+                traffic_enabled: self.config.world_traffic,
             });
         }
         // Headless: a clock from the wall time, so the World message is
         // exercised end to end in tests.
         matches!(self.config.source, Source::Fake { .. }).then(|| {
             let s = unix_ms() / 1000;
-            WorldState { hour: ((s / 3600) % 24) as u8, minute: ((s / 60) % 60) as u8, second: (s % 60) as u8, ..WorldState::default() }
+            WorldState {
+                hour: ((s / 3600) % 24) as u8,
+                minute: ((s / 60) % 60) as u8,
+                second: (s % 60) as u8,
+                rain_level: -1.0,
+                party_wanted: self.party.level(),
+                traffic_enabled: self.config.world_traffic,
+                ..WorldState::default()
+            }
         })
     }
 
@@ -963,6 +1059,7 @@ impl Session {
             self.client_timers(now);
         }
         self.send_revives(now);
+        self.send_explosions(now);
         self.send_rewards(now);
         for r in self.remotes.values_mut() {
             r.shown = r.track.sample(now);
@@ -993,7 +1090,8 @@ impl Session {
         if !matches!(self.config.source, Source::Game) {
             return Self::due(&mut self.timers.state, now, SEND_STATE_MS);
         }
-        let go = game_state_due(self.fresh_sample, now - self.timers.state, self.players());
+        let paused = self.game.is_some_and(|g| self.game_fresh && g.local_valid != 0 && g.local.pose_flags & pose::PAUSED != 0);
+        let go = game_state_due(self.fresh_sample, now - self.timers.state, self.players(), paused);
         if go {
             self.timers.state = now;
             self.fresh_sample = false;
@@ -1014,6 +1112,9 @@ impl Session {
         }
         let to: Vec<SocketAddr> = self.peers.iter().map(|p| p.addr).collect();
         if to.is_empty() {
+            // Alone again: the party is just the host.
+            self.party.reset();
+            self.party_sent = None;
             return;
         }
         if self.state_due(now)
@@ -1033,9 +1134,19 @@ impl Session {
                 self.send(*addr, &roster);
             }
         }
-        if Self::due(&mut self.timers.world, now, WORLD_MS)
+        // The party's wanted level: the host's own and the guests' within range.
+        let host_wanted = self.game.filter(|g| self.game_fresh && g.local_valid != 0).map_or((0, None), |g| (g.local.wanted_level, Some(g.local.position)));
+        let host_wanted = if matches!(self.config.source, Source::Game) { host_wanted } else { (0, None) };
+        let guests: Vec<(u8, Option<[f32; 3]>)> = self.remotes.values().filter_map(|r| r.track.newest()).map(|s| (s.wanted, Some(s.position))).collect();
+        let party = self.party.step(host_wanted, &guests, now);
+        let party_changed = self.party_sent.is_some_and(|p| p != party);
+        if party_changed {
+            tracing::info!(level = party, "the party's wanted level changed");
+        }
+        if (Self::due(&mut self.timers.world, now, WORLD_MS) || party_changed)
             && let Some(w) = self.local_world()
         {
+            self.party_sent = Some(w.party_wanted);
             for addr in &to {
                 self.send(*addr, &Message::World(w));
             }
@@ -1064,6 +1175,29 @@ impl Session {
                 self.stats.world_npcs_sent += 1;
             }
         }
+        if let Some(vehicles) = self.traffic_to_send(now) {
+            let msg = Message::WorldVehicles { seq: self.traffic_seq, vehicles };
+            self.traffic_seq = self.traffic_seq.wrapping_add(1);
+            for addr in &to {
+                self.send(*addr, &msg);
+                self.stats.world_vehicles_sent += 1;
+            }
+        }
+    }
+
+    /// Host: the game's newest street traffic, when it is to be sent now (a
+    /// new list, at most every [`WORLD_VEHICLES_MS`]).
+    fn traffic_to_send(&mut self, now: f64) -> Option<Vec<coop_proto::TrafficVehicle>> {
+        if !self.config.world_traffic || !matches!(self.config.source, Source::Game) {
+            return None;
+        }
+        let g = self.game.filter(|g| self.game_fresh && g.local_valid != 0)?;
+        if Some(g.traffic_seq) == self.traffic_sent_seq || now - self.traffic_sent_ms < WORLD_VEHICLES_MS {
+            return None;
+        }
+        self.traffic_sent_seq = Some(g.traffic_seq);
+        self.traffic_sent_ms = now;
+        Some(snapshots_to_traffic(&g.traffic[..usize::from(g.traffic_count).min(coop_proto::MAX_TRAFFIC)]))
     }
 
     /// Host: the game's newest list of people, when it is to be sent now (a
@@ -1127,6 +1261,11 @@ impl Session {
             self.npcs.clear();
             self.npcs_counter = self.npcs_counter.wrapping_add(1);
         }
+        if !self.traffic.is_empty() && now - self.traffic_heard > TRAFFIC_STALE_MS {
+            tracing::info!("the host's street traffic is no longer shared: mirrors dropped");
+            self.traffic.clear();
+            self.traffic_counter = self.traffic_counter.wrapping_add(1);
+        }
     }
 
     /// Host: the shared mission cash due now, to every guest.
@@ -1144,6 +1283,30 @@ impl Session {
     }
 
     /// The revives due now, to the downed player (host) or to the host (client).
+    /// The explosion sends due now: a guest's own to the host; the host's own,
+    /// and the guests' it relays, to every guest but the one it came from.
+    fn send_explosions(&mut self, now: f64) {
+        if self.explosions.pending() == 0 {
+            return;
+        }
+        let due = self.explosions.due(now);
+        if !self.host && self.phase != SessionPhase::Joined {
+            return;
+        }
+        for o in due {
+            let msg = Message::Explosion { from: o.from, seq: o.seq, position: o.explosion.position, exp_type: o.explosion.exp_type };
+            let to: Vec<SocketAddr> = if self.host {
+                self.peers.iter().filter(|p| Some(p.id) != o.skip).map(|p| p.addr).collect()
+            } else {
+                self.server.into_iter().collect()
+            };
+            for addr in to {
+                self.send(addr, &msg);
+                self.stats.explosions_sent += 1;
+            }
+        }
+    }
+
     fn send_revives(&mut self, now: f64) {
         if self.revive.pending() == 0 {
             return;
@@ -1204,6 +1367,13 @@ impl Session {
             self.last_error = error;
         }
         if self.game_fresh {
+            let me = if self.host { Some(HOST_ID) } else { self.my_id };
+            if let Some(me) = me {
+                let fresh = self.explosions.observe_local(me, g.explosion_seq, &g.explosions, now);
+                if !fresh.is_empty() {
+                    tracing::debug!(count = fresh.len(), "the local game saw explosion(s): shown to the others with zero damage");
+                }
+            }
             if let Some(out) = self.revive.observe_local(g.revive_target_seq, g.revive_target_player, now) {
                 let name = self.remotes.get(&out.target).map_or_else(|| format!("player {}", out.target), |r| r.name.clone());
                 tracing::info!(target = %name, "the local player revived a partner");
@@ -1223,6 +1393,7 @@ impl Session {
             }
         } else {
             self.revive.forget_local();
+            self.explosions.forget_local();
             self.reward.forget_local();
             self.hits_seen = None;
         }
@@ -1259,6 +1430,7 @@ impl Session {
         b.mirror_npcs_seq = self.npcs_counter;
         b.mirror_npcs_count = self.npcs.len().min(MAX_MIRROR_NPCS) as u8;
         b.local_vehicle_net_id = self.local_net_id;
+        (b.explosion_seq, b.explosions, b.explosion_from) = self.explosions.received();
         for (dst, src) in b.mirror_npcs.iter_mut().zip(&self.npcs) {
             *dst = npc_to_snapshot(src);
         }
@@ -1272,7 +1444,22 @@ impl Session {
             b.flags |= coop_ipc::flags::BESIDE_HOST;
         }
         b.interp_delay_ms = self.interp_delay_ms().round().clamp(0.0, 65535.0) as u16;
-        if let Some(w) = self.world_target.filter(|_| !self.host) {
+        b.party_wanted = if self.host { self.party.level() } else { self.world_target.map_or(0, |w| w.party_wanted) };
+        // Street traffic: the host's own switch; a guest's and the host's together.
+        let traffic_on = self.config.world_traffic && (self.host || self.world_target.is_some_and(|w| w.traffic_enabled));
+        if traffic_on {
+            b.flags |= coop_ipc::flags::WORLD_TRAFFIC;
+        }
+        if !self.host {
+            b.traffic_seq = self.traffic_counter;
+            b.traffic_count = self.traffic.len().min(coop_ipc::MAX_TRAFFIC) as u8;
+            for (dst, src) in b.traffic.iter_mut().zip(&self.traffic) {
+                *dst = traffic_to_snapshot(src);
+            }
+        }
+        // The host's clock moved on to now (half the round trip included).
+        let one_way = self.server_rtt.smooth.unwrap_or(0.0) / 2.0;
+        if let Some(w) = self.host_clock.now(now, one_way).filter(|_| !self.host) {
             b.world_target = WorldSnapshot {
                 hour: w.hour,
                 minute: w.minute,
@@ -1281,6 +1468,10 @@ impl Session {
                 weather: w.weather,
                 weather_next: w.weather_next,
                 weather_mix: w.weather_mix,
+                wind_speed: w.wind_speed,
+                wind_dir: w.wind_dir,
+                rain_level: w.rain_level,
+                snow_level: 0.0,
             };
             if self.config.clock_sync {
                 b.flags |= coop_ipc::flags::CLOCK_SYNC;
@@ -1383,7 +1574,8 @@ impl Session {
                         .int("weapon", st.weapon)
                         .int("shots", st.shots)
                         .int("health_pct", st.health_pct)
-                        .int("pose", st.pose),
+                        .int("pose", st.pose)
+                        .bool("paused", st.posed(pose::PAUSED)),
                     None => o.raw("shown_pos", "null").str("how", "none"),
                 };
                 o = match r.track.newest() {
@@ -1446,6 +1638,12 @@ impl Session {
             .int("world_npcs_recv", s.world_npcs_recv)
             .int("mirror_npcs", self.npcs.len() as u64)
             .int("net_vehicles", self.vehicles.len() as u64)
+            .int("explosions_sent", s.explosions_sent)
+            .int("world_vehicles_sent", s.world_vehicles_sent)
+            .int("world_vehicles_recv", s.world_vehicles_recv)
+            .int("traffic_vehicles", self.traffic.len() as u64)
+            .int("party_wanted", if self.host { self.party.level() } else { self.world_target.map_or(0, |w| w.party_wanted) })
+            .int("explosions_recv", s.explosions_recv)
             .int("local_vehicle_net_id", self.local_net_id)
             .int("npc_hits_sent", s.npc_hits_sent)
             .int("npc_hits_recv", s.npc_hits_recv)
@@ -1484,6 +1682,7 @@ impl Session {
                         ("dedup_secondary", self.config.dedup_secondary),
                         ("combat_mirror", self.config.combat_mirror),
                         ("share_cash", self.config.share_cash),
+                        ("world_traffic", self.config.world_traffic),
                     ]
                     .iter()
                     .filter(|(_, on)| *on)
@@ -1530,6 +1729,37 @@ pub fn waypoint_due(current: &WaypointState, last: Option<&WaypointState>, sent_
 
 /// Whether a list numbered `seq` is newer than the last taken (`None`: any
 /// is); the numbers wrap, so "newer" is within half the range ahead.
+/// The game's traffic as sent: vehicles without a number or model, or off
+/// the map, are dropped (the wire refuses them).
+pub fn snapshots_to_traffic(list: &[coop_ipc::TrafficSnapshot]) -> Vec<coop_proto::TrafficVehicle> {
+    let ok = |v: [f32; 3], bound: f32| v.iter().all(|c| c.is_finite() && c.abs() <= bound);
+    list.iter()
+        .filter(|t| t.id != 0 && t.model != 0 && ok(t.position, MAX_COORD) && ok(t.rotation, 10.0) && ok(t.velocity, 500.0))
+        .take(coop_proto::MAX_TRAFFIC)
+        .map(|t| coop_proto::TrafficVehicle {
+            id: t.id,
+            model: t.model,
+            kind: coop_proto::VehicleKind::from_u8(t.kind).unwrap_or_default(),
+            flags: t.flags & coop_proto::traffic_flag::KNOWN,
+            position: t.position,
+            rotation: t.rotation,
+            velocity: t.velocity,
+        })
+        .collect()
+}
+
+pub fn traffic_to_snapshot(t: &coop_proto::TrafficVehicle) -> coop_ipc::TrafficSnapshot {
+    coop_ipc::TrafficSnapshot {
+        model: t.model,
+        position: t.position,
+        rotation: t.rotation,
+        velocity: t.velocity,
+        id: t.id,
+        kind: t.kind as u8,
+        flags: t.flags,
+    }
+}
+
 pub fn newer_list(last: Option<u16>, seq: u16) -> bool {
     last.is_none_or(|l| {
         let ahead = seq.wrapping_sub(l);
@@ -1579,7 +1809,11 @@ pub fn waypoint_to_snapshot(w: &WaypointState) -> WaypointSnapshot {
 
 /// Whether a game source sends now: `fresh` a new sample was read since the
 /// last send, `since_ms` ago; `players` in the session (this one included).
-pub fn game_state_due(fresh: bool, since_ms: f64, players: usize) -> bool {
+pub fn game_state_due(fresh: bool, since_ms: f64, players: usize, paused: bool) -> bool {
+    if paused {
+        // Nothing moves: a calm [`PAUSED_STATE_MS`] keeps the player in every game.
+        return since_ms >= PAUSED_STATE_MS;
+    }
     let gap = if players > CROWD_PLAYERS { SEND_STATE_CROWD_GAP_MS } else { SEND_STATE_MIN_GAP_MS };
     (fresh && since_ms >= gap) || since_ms >= SEND_STATE_MS
 }
@@ -1617,6 +1851,11 @@ pub fn snapshot_to_state(s: &PlayerSnapshot) -> PlayerState {
         health_pct: s.health_pct.min(100),
         pose: bits,
         aim_at: if bits & pose::AIMING != 0 { s.aim_at } else { [0.0; 3] },
+        revive_state: coop_proto::RevivePhase::from_u8(s.revive_state).unwrap_or_default(),
+        revive_progress: s.revive_progress.min(100),
+        reviver: s.reviver(),
+        reviving: s.reviving(),
+        wanted: s.wanted_level.min(coop_proto::MAX_WANTED),
     }
 }
 
@@ -1646,6 +1885,11 @@ pub fn state_to_snapshot(s: &PlayerState) -> PlayerSnapshot {
         shots: s.shots,
         health_pct: s.health_pct,
         aim_at: s.aim_at,
+        revive_state: s.revive_state as u8,
+        revive_progress: s.revive_progress,
+        reviver_id: s.reviver.map_or(0, |p| p.saturating_add(1)),
+        reviving_id: s.reviving.map_or(0, |p| p.saturating_add(1)),
+        wanted_level: s.wanted,
         ..PlayerSnapshot::default()
     }
 }
@@ -1710,17 +1954,66 @@ mod tests {
     }
 
     #[test]
+    fn street_traffic_crosses_the_shared_file_and_bad_vehicles_are_dropped() {
+        let good = coop_ipc::TrafficSnapshot {
+            model: 0xabc,
+            position: [1.0, 2.0, 3.0],
+            rotation: [0.0, 0.1, 2.0],
+            velocity: [5.0, 0.0, 0.0],
+            id: 7,
+            kind: coop_ipc::vehicle_kind::BIKE,
+            flags: coop_ipc::traffic_flag::OCCUPIED | 0x80,
+        };
+        let sent = snapshots_to_traffic(&[
+            good,
+            coop_ipc::TrafficSnapshot { id: 0, ..good },
+            coop_ipc::TrafficSnapshot { model: 0, ..good },
+            coop_ipc::TrafficSnapshot { position: [f32::NAN, 0.0, 0.0], ..good },
+            coop_ipc::TrafficSnapshot { velocity: [900.0, 0.0, 0.0], ..good },
+        ]);
+        assert_eq!(sent.len(), 1, "only the good one");
+        assert_eq!((sent[0].kind, sent[0].flags), (coop_proto::VehicleKind::Bike, coop_proto::traffic_flag::OCCUPIED), "unknown flags dropped");
+        let back = traffic_to_snapshot(&sent[0]);
+        assert_eq!(back, coop_ipc::TrafficSnapshot { flags: coop_ipc::traffic_flag::OCCUPIED, ..good });
+        // What reaches the wire decodes again, and never more than the cap.
+        let many = snapshots_to_traffic(&[good; 20]);
+        assert_eq!(many.len(), coop_proto::MAX_TRAFFIC);
+        let msg = Message::WorldVehicles { seq: 1, vehicles: many };
+        let (k, b) = msg.encode();
+        assert_eq!(Message::decode(k, &b), Some(msg));
+    }
+
+    #[test]
+    fn a_paused_game_keeps_sending_its_frozen_player_at_3_hz() {
+        // Paused: a fresh-looking sample (its clock moves on) still waits for PAUSED_STATE_MS.
+        assert!(!game_state_due(true, 100.0, 2, true));
+        assert!(!game_state_due(false, PAUSED_STATE_MS - 1.0, 2, true));
+        assert!(game_state_due(false, PAUSED_STATE_MS, 2, true));
+        let per_s = 1000.0 / PAUSED_STATE_MS;
+        assert!((2.0..=4.0).contains(&per_s), "{per_s} states a second");
+        // Far inside the time a peer is kept without news (and the interpolation's stale limit).
+        const { assert!(PAUSED_STATE_MS * 3.0 < coop_proto::interp::STALE_MS && PAUSED_STATE_MS * 3.0 < LOST_MS) };
+        // A paused state crosses the shared file and the wire with its bit.
+        let mut snap = PlayerSnapshot { time_ms: 5, pose_flags: pose::PAUSED | pose::DUCKING, ..PlayerSnapshot::default() };
+        snap.health_pct = 100;
+        let st = snapshot_to_state(&snap);
+        assert!(st.posed(pose::PAUSED));
+        let (k, b) = Message::State { player: 1, state: st }.encode();
+        assert_eq!(Message::decode(k, &b), Some(Message::State { player: 1, state: st }));
+    }
+
+    #[test]
     fn a_fresh_game_sample_leaves_at_once_at_up_to_30_hz() {
         // A new sample 34 ms after the last send goes now (not on a beating 50 ms timer).
-        assert!(game_state_due(true, 34.0, 2));
+        assert!(game_state_due(true, 34.0, 2, false));
         // Never two within the gap, however fresh.
-        assert!(!game_state_due(true, 20.0, 2));
+        assert!(!game_state_due(true, 20.0, 2, false));
         // Nothing new: wait, but never stay silent past SEND_STATE_MS.
-        assert!(!game_state_due(false, 40.0, 2));
-        assert!(game_state_due(false, SEND_STATE_MS, 2));
+        assert!(!game_state_due(false, 40.0, 2, false));
+        assert!(game_state_due(false, SEND_STATE_MS, 2, false));
         // A crowd (more than CROWD_PLAYERS): 25 Hz at most.
-        assert!(!game_state_due(true, 34.0, CROWD_PLAYERS + 1));
-        assert!(game_state_due(true, SEND_STATE_CROWD_GAP_MS, CROWD_PLAYERS + 1));
+        assert!(!game_state_due(true, 34.0, CROWD_PLAYERS + 1, false));
+        assert!(game_state_due(true, SEND_STATE_CROWD_GAP_MS, CROWD_PLAYERS + 1, false));
         // 30 Hz samples read every 16 ms are all sent: none skipped, none doubled.
         let (mut last, mut sent, mut seen) = (0.0f64, 0, 0.0f64);
         for tick in 0..600 {
@@ -1729,7 +2022,7 @@ mod tests {
             if fresh {
                 seen = now;
             }
-            if game_state_due(fresh, now - last, 2) {
+            if game_state_due(fresh, now - last, 2, false) {
                 last = now;
                 sent += 1;
             }
@@ -1765,8 +2058,30 @@ mod tests {
             health_pct: 64,
             pose: pose::AIMING | pose::DUCKING,
             aim_at: [10.0, -20.0, 3.5],
+            revive_state: coop_proto::RevivePhase::BeingRevived,
+            revive_progress: 64,
+            reviver: Some(HOST_ID),
+            reviving: None,
+            wanted: 3,
         };
         assert_eq!(snapshot_to_state(&state_to_snapshot(&s)), s);
+        // A wanted level the game side never writes is capped.
+        let mut hot = state_to_snapshot(&s);
+        hot.wanted_level = 40;
+        assert_eq!(snapshot_to_state(&hot).wanted, coop_proto::MAX_WANTED);
+        // The host (0) as the reviver survives the shared file (stored as 1, 0 being nobody).
+        assert_eq!(state_to_snapshot(&s).reviver_id, 1);
+        // A reviver's state, and a zeroed snapshot (nobody either way).
+        let r = PlayerState { revive_state: coop_proto::RevivePhase::Alive, reviver: None, reviving: Some(3), revive_progress: 99, ..s };
+        assert_eq!(snapshot_to_state(&state_to_snapshot(&r)), r);
+        let blank = snapshot_to_state(&PlayerSnapshot::default());
+        assert_eq!((blank.revive_state, blank.reviver, blank.reviving), (coop_proto::RevivePhase::Alive, None, None));
+        // A state byte or progress the game side never writes is made safe.
+        let mut odd = state_to_snapshot(&s);
+        odd.revive_state = 9;
+        odd.revive_progress = 200;
+        let back = snapshot_to_state(&odd);
+        assert_eq!((back.revive_state, back.revive_progress), (coop_proto::RevivePhase::Alive, 100));
         // Whatever the game side wrote, only what the wire takes goes out.
         let mut snap = state_to_snapshot(&s);
         snap.aim_at = [f32::NAN, 0.0, 0.0];
@@ -1836,7 +2151,7 @@ mod tests {
             MirrorNpcSnapshot { heading: f32::INFINITY, ..good },
         ];
         assert!(snapshots_to_npcs(&bad).is_empty());
-        let odd = snapshots_to_npcs(&[MirrorNpcSnapshot { health_pct: 200, flags: 0xf0 | npc_flag::DEAD, ..good }]);
+        let odd = snapshots_to_npcs(&[MirrorNpcSnapshot { health_pct: 200, flags: 0xe0 | npc_flag::DEAD, ..good }]);
         assert_eq!((odd[0].health_pct, odd[0].flags), (100, npc_flag::DEAD));
         // What reaches the wire decodes again.
         let msg = Message::WorldNpcs { seq: 3, npcs: snapshots_to_npcs(&[good; 20]) };

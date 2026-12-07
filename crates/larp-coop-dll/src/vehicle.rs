@@ -24,7 +24,12 @@
 //!   the remote vehicle is out of streaming range.
 //! - [`LeaveTimer`]: the stand-in's own vehicle after its player got out
 //!   (kept for a short grace, then removed; handed over to the local player
-//!   if they sit in it).
+//!   if they sit in it, are getting into it or stand by it).
+//! - [`should_preserve_vehicle`]: no vehicle is ever taken out of the world
+//!   while the local player sits in it, is getting into it, or stands within
+//!   [`PRESERVE_NEAR_M`] of it: it is let go to the world instead
+//!   ([`Car::release`]). A vehicle adopted from the world is never taken out
+//!   of it at all: [`Car::drop_in`] only lets it go.
 //! - [`SeatCheck`] / [`seat_fix`]: the stand-in's seat is checked against the
 //!   game every [`SEAT_CHECK_MS`] and put right when it is not in it; a seat
 //!   the title says is not free with nobody in it (someone getting in) is
@@ -92,6 +97,9 @@ pub const SEAT_TELEPORT_M: f32 = 5.0;
 /// vertical pull is this share of `car_pull` (no bouncing off the road).
 pub const CAR_VZ_MAX: f32 = 12.0;
 pub const CAR_PULL_Z: f32 = 0.5;
+/// A vehicle the local player stands this near (m) is never taken out of the
+/// world: let go to it instead.
+pub const PRESERVE_NEAR_M: f32 = 6.0;
 /// Two different vehicles nearer than this overlap (m).
 pub const OVERLAP_M: f32 = 3.0;
 /// A steered vehicle never goes faster than the remote one by more than this
@@ -336,6 +344,23 @@ pub enum Boarding {
     Entering,
 }
 
+/// Whether vehicle `vid` must stay in the world: the local player sits in it
+/// (`local_vehicle`), is getting into it (`entering`), or stands within
+/// [`PRESERVE_NEAR_M`] of it (`local_pos`, `vehicle_pos`). Every place that
+/// is done with a vehicle asks this first.
+pub fn should_preserve_vehicle(vid: Option<Entity>, local_vehicle: Option<Entity>, entering: Option<Entity>, local_pos: Option<Vec3>, vehicle_pos: Option<Vec3>) -> bool {
+    let Some(v) = vid else { return false };
+    local_vehicle == Some(v) || entering == Some(v) || matches!((local_pos, vehicle_pos), (Some(a), Some(b)) if far(a, b) < PRESERVE_NEAR_M)
+}
+
+/// Whether a freshly had vehicle may be put on its wheels
+/// (`SET_VEHICLE_ON_GROUND_PROPERLY`): only one this side made (never one
+/// adopted from the world), on wheels, and never one the local player sits
+/// in or is getting into (it would jolt under them).
+pub fn may_ground(kind: VehicleKind, adopted: bool, vid: Entity, local_vehicle: Option<Entity>, entering: Option<Entity>) -> bool {
+    kind.on_wheels() && !adopted && local_vehicle != Some(vid) && entering != Some(vid)
+}
+
 /// `entering`: the title says the local player is getting into this very
 /// vehicle; `on_foot`: they are on foot; `apart`: their distance to it.
 pub fn boarding(kind: VehicleKind, on_foot: bool, apart: Option<f32>, entering: bool) -> Boarding {
@@ -375,8 +400,9 @@ pub enum Car {
     None,
     Loading { model: u64, since: f64 },
     Asked { model: u64, since: f64, at: Vec3, before: Vec<usize> },
-    /// `held`: this side asked for the model (and lets go of it with the vehicle).
-    Here { model: u64, entity: usize, id: Entity, held: bool },
+    /// `held`: this side asked for the model (and lets go of it with the vehicle);
+    /// `adopted`: a vehicle of the world taken over (never destroyed, only let go).
+    Here { model: u64, entity: usize, id: Entity, held: bool, adopted: bool },
     /// `late`: where a request that timed out was made (and what was there
     /// before): if its vehicle shows up after all, it is taken, not left.
     Failed { model: u64, until: f64, late: Option<(Vec3, Vec<usize>)> },
@@ -434,7 +460,7 @@ impl Car {
                 let (since, at) = (*since, *at);
                 if let Some((entity, id)) = new_vehicle(w, model, at, before) {
                     w.keep(id);
-                    *self = Car::Here { model, entity, id, held: true };
+                    *self = Car::Here { model, entity, id, held: true, adopted: false };
                 } else if now - since > CAR_WAIT_MS {
                     w.release_model(model);
                     let before = std::mem::take(before);
@@ -458,7 +484,7 @@ impl Car {
                     && let Some((entity, id)) = new_vehicle(w, model, *at, before)
                 {
                     w.keep(id);
-                    *self = Car::Here { model, entity, id, held: false };
+                    *self = Car::Here { model, entity, id, held: false, adopted: false };
                     return Some(id);
                 }
                 if now >= *until {
@@ -477,7 +503,18 @@ impl Car {
         }
         self.drop_in(w);
         w.keep(id);
-        *self = Car::Here { model, entity: record, id, held: false };
+        *self = Car::Here { model, entity: record, id, held: false, adopted: true };
+    }
+
+    /// A vehicle of the world taken over (never destroyed).
+    pub fn adopted(&self) -> bool {
+        matches!(self, Car::Here { adopted: true, .. })
+    }
+
+    /// Done with the vehicle: let go to the world when `preserve` (see
+    /// [`should_preserve_vehicle`]), otherwise [`Car::drop_in`].
+    pub fn release(&mut self, w: &mut impl CarWorld, preserve: bool) {
+        if preserve { self.detach(w) } else { self.drop_in(w) }
     }
 
     /// Lets go of the vehicle without taking it out of the world (the local
@@ -497,12 +534,17 @@ impl Car {
         }
     }
 
-    /// Takes the vehicle out of the world, or lets go of what was asked for it.
+    /// Takes the vehicle out of the world, or lets go of what was asked for
+    /// it. A vehicle adopted from the world is only let go, never destroyed.
     pub fn drop_in(&mut self, w: &mut impl CarWorld) {
         match *self {
-            Car::Here { model, entity, id, held } => {
+            Car::Here { model, entity, id, held, adopted } => {
                 if w.exists(id) {
-                    w.destroy(entity, id);
+                    if adopted {
+                        w.let_go(id);
+                    } else {
+                        w.destroy(entity, id);
+                    }
                 }
                 if held {
                     w.release_model(model);
@@ -794,9 +836,10 @@ impl LeaveTimer {
         self.since = None;
     }
 
-    /// `hold`: the local player stands right by it or is getting into it:
-    /// never removed under them (the grace starts over once they leave it).
-    pub fn step(&mut self, has_car: bool, local_inside: bool, hold: bool, now: f64) -> Leave {
+    /// `preserve`: the local player stands right by it or is getting into it
+    /// ([`should_preserve_vehicle`]): when the grace ends it is handed over to
+    /// the world ([`Leave::Detach`]), never removed under them.
+    pub fn step(&mut self, has_car: bool, local_inside: bool, preserve: bool, now: f64) -> Leave {
         if !has_car {
             self.since = None;
             return Leave::Nothing;
@@ -805,14 +848,10 @@ impl LeaveTimer {
             self.since = None;
             return Leave::Detach;
         }
-        if hold {
-            self.since = None;
-            return Leave::Wait;
-        }
         let since = *self.since.get_or_insert(now);
         if now - since >= CAR_LEAVE_GRACE_MS {
             self.since = None;
-            Leave::Destroy
+            if preserve { Leave::Detach } else { Leave::Destroy }
         } else {
             Leave::Wait
         }
@@ -1345,7 +1384,7 @@ mod tests {
             DrivePlan::Share { id: [50, 0], seat: -1, steer: true }
         );
         // Even with a vehicle of its own already here, no second one is driven on top.
-        let own = Car::Here { model: 7, entity: 1, id: [9, 0], held: true };
+        let own = Car::Here { model: 7, entity: 1, id: [9, 0], held: true, adopted: false };
         assert!(matches!(plan_drive(want(7, at), &own, Some(at), Some(mine), &book, nothing), DrivePlan::Share { .. }));
         // Another model, or too far: not shared.
         assert_eq!(shared_ride(want(8, at), Some(mine), &book), None);
@@ -1369,10 +1408,12 @@ mod tests {
         let id = w.script_id(r).unwrap();
         let mut car = Car::None;
         car.adopt(&mut w, 7, r, id);
-        assert_eq!(car, Car::Here { model: 7, entity: r, id, held: false });
+        assert_eq!(car, Car::Here { model: 7, entity: r, id, held: false, adopted: true });
         assert_eq!(w.kept, vec![id]);
         car.drop_in(&mut w);
         assert!(w.released.is_empty(), "never asked for, never released");
+        assert!(w.destroyed.is_empty(), "an adopted vehicle of the world is never destroyed");
+        assert_eq!(w.let_go.last(), Some(&id), "only let go");
     }
 
     #[test]
@@ -1388,7 +1429,7 @@ mod tests {
         let waiting = Car::Failed { model: 7, until: 0.0, late: None };
         assert_eq!(plan_drive(w, &waiting, Some([45.0, 0.0, 0.0]), None, &b, || panic!("not every tick")), DrivePlan::Own);
         // Its own vehicle that it already has follows it out of range.
-        let own = Car::Here { model: 7, entity: 1, id: [9, 0], held: true };
+        let own = Car::Here { model: 7, entity: 1, id: [9, 0], held: true, adopted: false };
         assert_eq!(plan_drive(w, &own, Some([0.0; 3]), None, &b, none), DrivePlan::Own);
     }
 
@@ -1590,15 +1631,92 @@ mod tests {
         // Getting into it, from any distance the title allows: entering wins.
         assert_eq!(boarding(VehicleKind::Bike, true, Some(9.0), true), Boarding::Entering);
         assert_eq!(boarding(VehicleKind::Ground, false, None, true), Boarding::Entering);
-        // The vehicle is never removed while they stand by it; the grace starts over once they leave.
+        // The vehicle is never removed while they stand by it: when the grace ends it is handed over.
         let mut l = LeaveTimer::default();
         assert_eq!(l.step(true, false, false, 0.0), Leave::Wait);
-        assert_eq!(l.step(true, false, true, CAR_LEAVE_GRACE_MS * 3.0), Leave::Wait, "held while beside it");
-        let left = CAR_LEAVE_GRACE_MS * 3.0 + 1.0;
-        assert_eq!(l.step(true, false, false, left), Leave::Wait);
-        assert_eq!(l.step(true, false, false, left + CAR_LEAVE_GRACE_MS - 1.0), Leave::Wait);
-        assert_eq!(l.step(true, false, false, left + CAR_LEAVE_GRACE_MS), Leave::Destroy);
+        assert_eq!(l.step(true, false, true, CAR_LEAVE_GRACE_MS - 1.0), Leave::Wait);
+        assert_eq!(l.step(true, false, true, CAR_LEAVE_GRACE_MS), Leave::Detach, "beside it when the grace ends: theirs");
+        // Nobody near when the grace ends: removed.
+        let mut l = LeaveTimer::default();
+        assert_eq!(l.step(true, false, true, 0.0), Leave::Wait);
+        assert_eq!(l.step(true, false, false, CAR_LEAVE_GRACE_MS), Leave::Destroy);
         const { assert!(CAR_LEAVE_GRACE_MS >= 4000.0) };
+    }
+
+    #[test]
+    fn an_adopted_world_vehicle_is_never_destroyed_only_let_go() {
+        // Adopted (a parked car of the world the remote driver got into), then: dropped,
+        // released, its model swapped, the grace over: always let go, never destroyed.
+        for how in 0..4 {
+            let mut w = world();
+            let r = w.add(7, [0.0; 3]);
+            let id = w.script_id(r).unwrap();
+            let mut car = Car::None;
+            car.adopt(&mut w, 7, r, id);
+            assert!(car.adopted());
+            match how {
+                0 => car.drop_in(&mut w),
+                1 => car.release(&mut w, false),
+                2 => {
+                    // Another model: the old one goes the way of drop_in.
+                    car.step(&mut w, 8, [0.0; 3], 0.0, 0.0);
+                }
+                _ => {
+                    let mut l = LeaveTimer::default();
+                    l.step(true, false, false, 0.0);
+                    assert_eq!(l.step(true, false, false, CAR_LEAVE_GRACE_MS), Leave::Destroy);
+                    car.drop_in(&mut w);
+                }
+            }
+            assert!(w.destroyed.is_empty(), "case {how}: never destroyed");
+            assert_eq!(w.let_go, vec![id], "case {how}: let go to the world");
+            assert!(w.exists(id), "case {how}: still in the world");
+        }
+        // One this side made is still removed when nobody is near.
+        let mut w = world();
+        let mut car = Car::None;
+        let mut t = 0.0;
+        while car.here().is_none() {
+            car.step(&mut w, 7, [0.0; 3], 0.0, t);
+            t += 10.0;
+        }
+        assert!(!car.adopted());
+        let Car::Here { entity, .. } = car else { unreachable!() };
+        car.release(&mut w, false);
+        assert_eq!(w.destroyed, vec![entity]);
+    }
+
+    #[test]
+    fn a_vehicle_the_local_player_is_in_getting_into_or_beside_is_never_destroyed() {
+        let v = Some([5, 0]);
+        let other = Some([6, 0]);
+        let here = Some([0.0; 3]);
+        assert!(should_preserve_vehicle(v, v, None, None, None), "sits in it");
+        assert!(should_preserve_vehicle(v, None, v, None, None), "getting into it");
+        assert!(should_preserve_vehicle(v, None, None, here, Some([5.9, 0.0, 0.0])), "beside it");
+        assert!(!should_preserve_vehicle(v, other, other, here, Some([6.1, 0.0, 0.0])), "another vehicle, 6.1 m away");
+        assert!(!should_preserve_vehicle(None, v, v, here, here), "no vehicle");
+        assert!(!should_preserve_vehicle(v, None, None, None, Some([0.0; 3])), "the local player's place unknown");
+        // Preserved: let go, never destroyed (a spawned one included).
+        let mut w = world();
+        let mut car = Car::None;
+        let mut t = 0.0;
+        while car.here().is_none() {
+            car.step(&mut w, 7, [0.0; 3], 0.0, t);
+            t += 10.0;
+        }
+        let id = car.here().unwrap();
+        car.release(&mut w, should_preserve_vehicle(Some(id), None, Some(id), None, None));
+        assert!(w.destroyed.is_empty());
+        assert_eq!(w.let_go, vec![id]);
+        assert_eq!(car, Car::None);
+        // Grounding: only this side's own vehicles, never under or into the local player.
+        let id = [5, 0];
+        assert!(may_ground(VehicleKind::Ground, false, id, None, None));
+        assert!(!may_ground(VehicleKind::Ground, true, id, None, None), "adopted from the world");
+        assert!(!may_ground(VehicleKind::Ground, false, id, Some(id), None), "the local player sits in it");
+        assert!(!may_ground(VehicleKind::Bike, false, id, None, Some(id)), "the local player gets into it");
+        assert!(!may_ground(VehicleKind::Boat, false, id, None, None), "a boat");
     }
 
     #[test]
@@ -1687,5 +1805,43 @@ mod tests {
             assert!(cur[0].abs() < 1e-3 && cur[1].abs() < 1e-3 && (cur[2] - 3.0).abs() < 1e-3, "{k:?} {cur:?}");
             assert_eq!(blend_rotation_typed(k, [f32::NAN; 3], want), want);
         }
+    }
+
+    #[test]
+    fn a_traffic_copy_the_local_player_boards_is_handed_over_never_destroyed() {
+        use crate::traffic::TrafficPlanner;
+        use coop_ipc::TrafficSnapshot;
+        let mut w = world();
+        let mut planner = TrafficPlanner::default();
+        let listed = [TrafficSnapshot { id: 4, model: 7, ..TrafficSnapshot::default() }];
+        assert_eq!(planner.plan(&[], false, &listed, 0.0).spawn, Some(0));
+        let mut copy = Car::None;
+        let mut t = 0.0;
+        while copy.here().is_none() {
+            copy.step(&mut w, 7, [0.0; 3], 0.0, t);
+            t += 10.0;
+        }
+        let vid = copy.here().unwrap();
+        // The host stops listing it (it drove off there) just as the local player gets in here.
+        let removal = planner.plan(&[(4, 7)], false, &[], 1000.0);
+        assert_eq!(removal.remove, vec![4]);
+        let preserve = should_preserve_vehicle(Some(vid), None, Some(vid), Some([0.0; 3]), Some([2.0, 0.0, 0.0]));
+        assert!(preserve);
+        planner.release(4);
+        copy.release(&mut w, preserve);
+        assert!(w.destroyed.is_empty(), "never destroyed under the player");
+        assert_eq!(w.let_go, vec![vid], "left to the world: theirs");
+        // Listed again: never made a second time while it is the player's.
+        assert_eq!(planner.plan(&[], false, &listed, 2000.0).spawn, None);
+        // A copy nobody is near is still removed.
+        let mut far_copy = Car::None;
+        let mut t = 3000.0;
+        while far_copy.here().is_none() {
+            far_copy.step(&mut w, 8, [500.0, 0.0, 0.0], 0.0, t);
+            t += 10.0;
+        }
+        let far_vid = far_copy.here();
+        far_copy.release(&mut w, should_preserve_vehicle(far_vid, None, None, Some([0.0; 3]), Some([500.0, 0.0, 0.0])));
+        assert_eq!(w.destroyed.len(), 1);
     }
 }

@@ -43,6 +43,10 @@ pub mod pose {
     pub const DOWNED: u16 = 1 << 5;
     pub const IN_MISSION: u16 = 1 << 6;
     pub const IN_CUTSCENE: u16 = 1 << 7;
+    /// Fighting hand to hand (protocol version 3).
+    pub const MELEE: u16 = 1 << 8;
+    /// The game is paused (protocol version 4).
+    pub const PAUSED: u16 = 1 << 9;
     /// The pose bits that are moves: their end is followed by a level check.
     pub const MOVES: u16 = CLIMBING | VAULTING | DIVING;
 }
