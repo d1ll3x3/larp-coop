@@ -473,6 +473,8 @@ struct Avatar {
     no_jack_ms: f64,
     // Phase 3: the health buffer, the hit hold, in-place revive grace, and weapon/combat visuals.
     revive_grace_until_ms: f64,
+    post_veh_grace_until_ms: f64,
+    veh_invincible: bool,
     hits: HitWatch,
     impact_hold: ImpactHold,
     fightable: Option<bool>,
@@ -499,10 +501,7 @@ struct Avatar {
     swings: u32,
     /// Its player's scenario (a cigarette, a coffee, a bench) as the stand-in plays it.
     scenario: ScenarioPlayback,
-    /// Cover sync state machine (`IS_PED_IN_COVER` + `TASK_SEEK_COVER_FROM_POS` + crouch fallback).
-    cover: walk::CoverController,
     climb_said: bool,
-    cover_said: bool,
     swim_said: bool,
 }
 
@@ -563,6 +562,8 @@ impl Avatar {
             no_jack_flag: None,
             no_jack_ms: f64::MIN,
             revive_grace_until_ms: f64::MIN,
+            post_veh_grace_until_ms: f64::MIN,
+            veh_invincible: false,
             hits: HitWatch::default(),
             impact_hold: ImpactHold::default(),
             fightable: None,
@@ -584,9 +585,7 @@ impl Avatar {
             last_pick: None,
             swings: 0,
             scenario: ScenarioPlayback::default(),
-            cover: walk::CoverController::default(),
             climb_said: false,
-            cover_said: false,
             swim_said: false,
         }
     }
@@ -637,7 +636,6 @@ impl Avatar {
         self.stage = Stage::None;
         self.forget_orders();
         self.stance.reset();
-        self.cover.reset();
         self.was_dead = false;
         self.dressing.reset();
         self.appearance_next_ms = f64::MIN;
@@ -649,6 +647,8 @@ impl Avatar {
         self.no_jack_flag = None;
         self.no_jack_ms = f64::MIN;
         self.revive_grace_until_ms = f64::MIN;
+        self.post_veh_grace_until_ms = f64::MIN;
+        self.veh_invincible = false;
         self.hits.reset();
         self.impact_hold = ImpactHold::default();
         self.fightable = None;
@@ -819,7 +819,6 @@ impl Avatar {
                             self.on_deck = false;
                             self.forget_orders();
                             self.stance.reset();
-                            self.cover.reset();
                             self.melee_swing.reset();
                             self.melee_target = None;
                             self.last_pick = None;
@@ -864,7 +863,6 @@ impl Avatar {
                             self.fightable = Some(ctx.combat_on);
                             self.forget_orders();
                             self.stance.reset();
-                            self.cover.reset();
                             self.boarding.reset();
                             self.riding = None;
                             self.on_deck = false;
@@ -1491,7 +1489,15 @@ impl Avatar {
                 || self.riding.is_some()
                 || self.boarding.is_active()
                 || (slot.flags & (pflag::ON_DECK | pflag::IN_VEHICLE) != 0);
-            let by_vehicle = raw_by_vehicle && !suppress_veh_damage;
+            if suppress_veh_damage {
+                self.post_veh_grace_until_ms = now + 1_800.0;
+            }
+            let veh_protected = now < self.post_veh_grace_until_ms;
+            if veh_protected != self.veh_invincible {
+                call(Native::SetEntityInvincible, Args::new().entity(id).flag(veh_protected));
+                self.veh_invincible = veh_protected;
+            }
+            let by_vehicle = raw_by_vehicle && !suppress_veh_damage && !veh_protected;
             let seen = self.hits.observe(want, health, by_me, by_vehicle);
             if seen.damage > 0
                 && let Some(at) = coords(id)
@@ -1510,7 +1516,7 @@ impl Avatar {
                 }
             }
             if died_here {
-                if now < self.revive_grace_until_ms {
+                if now < self.revive_grace_until_ms || veh_protected {
                     call(Native::ResurrectPed, Args::new().entity(id));
                     call(Native::ReviveInjuredPed, Args::new().entity(id));
                     call(Native::SetEntityHealth, Args::new().entity(id).int(want.max(200)).entity([0, 0]).flag(false).int(0));
@@ -1987,7 +1993,6 @@ impl Avatar {
                 teleport_ped(id, slot.pos, slot.heading);
                 self.forget_orders();
                 self.stance.reset();
-                self.cover.reset();
                 return;
             }
 
@@ -2034,13 +2039,11 @@ impl Avatar {
                 if climb.settle {
                     place(id, slot.pos, slot.heading);
                     self.forget_orders();
-                    self.cover.reset();
                     log!("{}: left behind the obstacle after a climb (gap {gap:.1} m); put beside its player", self.name);
                     return;
                 }
                 if climb.climb {
                     crash::push(now as u32, phase::STANCE, 0xbcae_ed0e_7626_033d, id[0]);
-                    self.cover.reset();
                     if let Some(at) = climb.align_to {
                         put(id, at);
                     }
@@ -2080,7 +2083,6 @@ impl Avatar {
             // treads water cleanly when idle, and steers 3D underwater depth against buoyancy.
             let remote_swimming = slot.flags & pflag::SWIMMING != 0;
             if (remote_swimming || guard.swimming) && !guard.dead && !guard.in_vehicle && !self.on_deck {
-                self.cover.reset();
                 let swim = walk::swim_plan(slot, here, facing, tune);
                 if swim.pause_stuck {
                     self.stuck.pause_for_action(now);
@@ -2123,84 +2125,6 @@ impl Avatar {
                     log!("{}: 3D swimming sync active ({mode}, gap {gap:.1} m)", self.name);
                 }
                 return;
-            }
-
-            // Cover sync (IS_PED_IN_COVER + TASK_SEEK_COVER_FROM_POS, crouch fallback & clean exit).
-            let want_cover = slot.move_sub & mflag::IN_COVER != 0;
-            if (want_cover || self.cover.is_active()) && !self.on_deck {
-                let ped_in_cover = call(Native::IsPedInCover, Args::new().entity(id).flag(false))
-                    .is_some_and(|r| r[0] as u8 != 0);
-                let cover_able = guard.allows_crouch() && reviving_target.is_none();
-                let step = self.cover.step(
-                    walk::CoverObs {
-                        want_cover,
-                        ped_in_cover,
-                        able: cover_able,
-                        here,
-                        spot: slot.pos,
-                        heading: slot.heading,
-                        aim_at: slot.aim_at,
-                        aiming: slot.flags & pflag::AIM != 0,
-                    },
-                    now,
-                );
-                match step {
-                    walk::CoverStep::Enter { align_to, threat_pos } => {
-                        crash::push(now as u32, phase::STANCE, 0x941e_0131_be8d_c6c1, id[0]);
-                        if let Some(at) = align_to {
-                            put(id, at);
-                        }
-                        call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
-                        if self.standing || asks(Native::IsPedDucking, id) {
-                            call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
-                        }
-                        // SAFETY: script thread; verified 12-cell TASK_SEEK_COVER_FROM_POS (`0x44c_7cf0`).
-                        call(
-                            Native::TaskSeekCoverFromPos,
-                            Args::new()
-                                .entity(id)
-                                .vector(threat_pos)
-                                .int(-1)
-                                .flag(true)
-                                .int(0)
-                                .int(0)
-                                .int(0)
-                                .int(0)
-                                .int(0)
-                                .flag(true),
-                        );
-                        self.walk = None;
-                        self.standing = false;
-                        self.stuck.pause_for_action(now);
-                        if !self.cover_said {
-                            self.cover_said = true;
-                            log!("{}: copies its player's cover (TASK_SEEK_COVER_FROM_POS, gap {gap:.1} m)", self.name);
-                        }
-                        return;
-                    }
-                    walk::CoverStep::Hold => {
-                        self.stuck.pause_for_action(now);
-                        return;
-                    }
-                    walk::CoverStep::FallbackCrouch { retask_duck } => {
-                        self.stuck.pause_for_action(now);
-                        if retask_duck {
-                            if self.standing {
-                                call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
-                            }
-                            call(Native::SetPedDesiredHeading, Args::new().entity(id).float(slot.heading));
-                            call(Native::TaskDuck, Args::new().entity(id).int(walk::DUCK_DURATION_MS));
-                            self.walk = None;
-                            self.standing = false;
-                        }
-                        return;
-                    }
-                    walk::CoverStep::Exit => {
-                        call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
-                        self.forget_orders();
-                    }
-                    walk::CoverStep::Approach | walk::CoverStep::None => {}
-                }
             }
 
             let speed = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed);
@@ -2797,15 +2721,6 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
             if vaulting {
                 move_sub |= mflag::VAULTING;
             }
-        }
-        // Cover behind walls, barriers, and vehicles (IS_PED_IN_COVER).
-        if !in_any_veh
-            && !downed
-            && !swimming
-            && !climbing
-            && call(Native::IsPedInCover, Args::new().entity(me).flag(false)).is_some_and(|r| r[0] as u8 != 0)
-        {
-            move_sub |= mflag::IN_COVER;
         }
 
         let gun = is_gun(weapon_hash);
@@ -4516,12 +4431,24 @@ unsafe fn tick_inner() {
         remote_pop.as_ref().map_or(0, |rp| u64::from(rp.activity.state)),
     );
     let hud_on = world_settled && !signals.loading && !(signals.faded_out || signals.fading_out) && (server_connected || menu_view.open);
+    // Anchor 3D teammate nameplates directly to each live stand-in ped's visible coordinates
+    // so the floating tag stays glued above their head (falling back to network pos if unspawned).
+    let mut hud_remotes = active_slots.clone();
+    for slot in &mut hud_remotes {
+        if let Some(av) = g.avatars.iter().find(|a| a.player_id == slot.player_id)
+            && let Some(id) = av.id()
+            && let Some(live_pos) = unsafe { coords(id) }
+            && live_pos.iter().all(|c| c.is_finite())
+        {
+            slot.pos = live_pos;
+        }
+    }
     let hud_ctx = super::hud::HudCtx {
         enabled: hud_on,
         in_cutscene,
         local_pos,
         party: &g.party,
-        remotes: &active_slots,
+        remotes: &hud_remotes,
         activity: remote_pop.as_ref().map(|rp| &rp.activity),
         nameplates_enabled: server_connected && nameplates_on,
         menu: Some(&menu_view),

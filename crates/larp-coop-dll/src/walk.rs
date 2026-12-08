@@ -121,12 +121,12 @@ impl Tune {
     pub const DEFAULT: Tune = Tune {
         lead_s: 0.75,
         lead_min_m: 1.2,
-        every_ms: 120.0,
-        retell_m: 0.45,
+        every_ms: 75.0,
+        retell_m: 0.30,
         walk_ms: 1.75,
         run_ms: 4.2,
         sprint_ms: 7.0,
-        catch_up: 0.50,
+        catch_up: 0.80,
         warp_m: 15.0,
     };
 
@@ -200,11 +200,17 @@ pub fn move_blend(slot: &RemotePlayerSlot, here: Vec3, tune: &Tune) -> Option<f3
         if slot.flags & pflag::SPRINT != 0 {
             base = base.max(2.75);
         }
-        let blend = (base + (behind * tune.catch_up).clamp(-0.35, 1.0)).clamp(1.0, 3.0);
+        let blend = (base + (behind * tune.catch_up).clamp(-0.35, 1.5)).clamp(1.0, 3.0);
         return Some(blend);
     }
     let off = far(here, slot.pos);
-    (off > STAND_WITHIN_M).then_some(if off > 3.5 { 2.0 } else { 1.0 })
+    (off > STAND_WITHIN_M).then_some(if off > 4.0 {
+        2.6
+    } else if off > 1.6 {
+        1.85
+    } else {
+        1.0
+    })
 }
 
 pub fn walk_for(slot: &RemotePlayerSlot, here: Vec3, facing: f32, tune: &Tune) -> Option<Walk> {
@@ -232,7 +238,13 @@ pub fn walk_for(slot: &RemotePlayerSlot, here: Vec3, facing: f32, tune: &Tune) -
     let off = far(here, slot.pos);
     (off > STAND_WITHIN_M || turn(facing, slot.heading) > TURN).then_some(Walk {
         to: slot.pos,
-        pace: if off > 3.5 { 2.0 } else { 1.0 },
+        pace: if off > 4.0 {
+            2.5
+        } else if off > 1.6 {
+            1.75
+        } else {
+            1.0
+        },
         heading: slot.heading,
     })
 }

@@ -509,8 +509,10 @@ impl WorldPop {
                     {
                         continue;
                     }
+                    let Some(live_rec) = rt::ped_of(id) else { continue };
+                    let _ = rec;
                     call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
-                    rt::destroy(rec);
+                    rt::destroy(live_rec);
                     budget -= 1;
                     removed += 1;
                 }

@@ -133,11 +133,11 @@ pub fn is_ambient_population(pop_type: u32) -> bool {
 }
 
 /// The ambient sweeper runs at most this often (ms) while suppression holds.
-pub const AMBIENT_SWEEP_EVERY_MS: f64 = 250.0;
+pub const AMBIENT_SWEEP_EVERY_MS: f64 = 400.0;
 /// Radius (m) around the local player the ambient sweeper clears.
 pub const AMBIENT_SWEEP_RANGE_M: f32 = 280.0;
 /// The most entities (occupants included) one sweep pass removes.
-pub const AMBIENT_SWEEP_MAX_PER_PASS: usize = 16;
+pub const AMBIENT_SWEEP_MAX_PER_PASS: usize = 8;
 /// A vehicle within this distance (m) of a pending vehicle request of its model
 /// is never swept (it may be the answer to that request, not yet adopted).
 pub const AMBIENT_SWEEP_ASK_GUARD_M: f32 = 15.0;

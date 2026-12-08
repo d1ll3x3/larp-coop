@@ -76,6 +76,39 @@ sites! {
     SetVehControlProp = 0x529_9a50, [0x48, 0x83, 0xec, 0x38, 0x8b, 0x44, 0x24, 0x60, 0x4d, 0x8b, 0x10, 0x4c, 0x8d, 0x44, 0x24, 0x30];
     // `(mode: u32)`: selects `fwTimer` time-scale slot combination (`0` = min / slow-mo wins, `1` = max / real-time 1.0 wins).
     SetTimeScaleCombineMode = 0x222_6a90, [0x89, 0x0d, 0x1a, 0x0e, 0x95, 0x08, 0xc3];
+    // `(ped: usize, cleanup: u8)`: checks ped destroy component `+0x12` for null, detaches from groups/vehicles, and queues onto the ped deferred-destroy ring buffer (`0x140cde330`).
+    DestroyPed = 0x124_ce40, [0x48, 0x83, 0xec, 0x28, 0x84, 0xd2, 0x74, 0x21, 0x8b, 0x89, 0x9c, 0x00, 0x00, 0x00];
+    // `(entity_num: u32) -> usize` (0: none): resolves Vehicle destroy component `+0x0d` (type `0x40000`).
+    VehDestroyComp = 0x4db_6340, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3a];
+    // `(entity_num: u32) -> usize` (0: none): resolves Ped destroy component `+0x12` (type `0x60000`).
+    PedDestroyComp = 0x4e5_9150, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a];
+}
+
+/// Entity-number type mask and tags for safe deferred-destroy queue routing.
+pub const ENTITY_KIND_MASK: u32 = 0x003e_0000;
+pub const ENTITY_KIND_VEH: u32 = 0x0004_0000;
+pub const ENTITY_KIND_PED: u32 = 0x0006_0000;
+/// Pending-destroy flag offsets inside `VehDestroyComp` (`bit 0`) and `PedDestroyComp` (`bits 0..=1`).
+pub const VEH_DESTROY_FLAG_OFF: usize = 0x6a4;
+pub const PED_DESTROY_FLAG_OFF: usize = 0x14;
+
+/// Which engine deferred-destroy queue owns an entity based on `[entity + 0x9c]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroyRoute {
+    Vehicle,
+    Ped,
+    Unsupported,
+}
+
+/// Classifies an entity number (`[entity + 0x9c]`) into the exact destroy queue that owns it.
+/// Routing a ped into the vehicle destroy queue (`Site::Destroy`) leaves its ped destroy
+/// component unmarked and causes null-deref crashes in engine population cleanup (`+0x24a5eee`).
+pub const fn destroy_route(entity_number: u32) -> DestroyRoute {
+    match entity_number & ENTITY_KIND_MASK {
+        ENTITY_KIND_VEH => DestroyRoute::Vehicle,
+        ENTITY_KIND_PED => DestroyRoute::Ped,
+        _ => DestroyRoute::Unsupported,
+    }
 }
 
 /// Action manager singleton pointer in `.data` (`[mgr + 0x8]` = the sorted action-result table).
@@ -536,7 +569,7 @@ mod tests {
 
     #[test]
     fn every_site_is_listed_once_and_in_order() {
-        assert_eq!(SITES.len(), 40);
+        assert_eq!(SITES.len(), 43);
         assert_eq!(USER_PAUSE_HEAD.len(), 7);
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].1, 0x222_6a90);
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].2, &[0x89, 0x0d, 0x1a, 0x0e, 0x95, 0x08, 0xc3]);
@@ -675,5 +708,18 @@ mod tests {
         assert!(missing(all, PEOPLE).is_empty());
         let without_destroy = all & !(1 << Site::Destroy as u8);
         assert_eq!(missing(without_destroy, PEOPLE), vec![Site::Destroy]);
+    }
+
+    #[test]
+    fn destroy_routes_vehicles_and_peds_to_their_own_queues() {
+        assert_eq!(destroy_route(0x0004_0012), DestroyRoute::Vehicle);
+        assert_eq!(destroy_route(0x1204_ffff), DestroyRoute::Vehicle);
+        assert_eq!(destroy_route(0x0006_0045), DestroyRoute::Ped);
+        assert_eq!(destroy_route(0xfe06_1234), DestroyRoute::Ped);
+        assert_eq!(destroy_route(0x0002_0001), DestroyRoute::Unsupported);
+        assert_eq!(destroy_route(0), DestroyRoute::Unsupported);
+        assert_eq!(SITES[Site::DestroyPed as usize].1, 0x124_ce40);
+        assert_eq!(SITES[Site::VehDestroyComp as usize].1, 0x4db_6340);
+        assert_eq!(SITES[Site::PedDestroyComp as usize].1, 0x4e5_9150);
     }
 }

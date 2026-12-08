@@ -867,17 +867,73 @@ unsafe fn dress(ped: usize, outfit: u32, fallback_outfit: u32) -> DressOutcome {
     }
 }
 
-/// Takes an entity the DLL made out of the world.
+/// Takes an entity out of the world through its own type-verified deferred-destroy
+/// queue (vehicles -> `Site::Destroy`, peds -> `Site::DestroyPed`), guarding against
+/// null or already-queued destroy components so engine cleanup can never dereference
+/// a torn-down slot.
 ///
 /// # Safety
 /// `entity` is still there; on the script thread.
 pub unsafe fn destroy(entity: usize) {
-    if !site(Site::Destroy) || !readable(entity, 0x100) {
+    if !readable(entity, 0x100) {
         return;
     }
-    crash::push(super::clock_ms() as u32, crash::phase::ENGINE_CALL, SITES[Site::Destroy as usize].1 as u64, entity as u64);
-    // SAFETY: the title's own function, under the script lock.
-    unsafe { locked(|| at::<unsafe extern "system" fn(usize, u8)>(Site::Destroy)(entity, 0)) };
+    let Some(entity_num) = read::<u32>(entity + ENTITY_NUMBER) else {
+        return;
+    };
+    match layout::destroy_route(entity_num) {
+        layout::DestroyRoute::Vehicle => {
+            if !site(Site::Destroy) {
+                return;
+            }
+            // SAFETY: verified vehicle destroy component lookup + vehicle deferred-destroy queue under script lock.
+            unsafe {
+                locked(|| {
+                    if site(Site::VehDestroyComp) {
+                        let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::VehDestroyComp)(entity_num);
+                        if comp < 0x1_0000
+                            || read::<u32>(comp + layout::VEH_DESTROY_FLAG_OFF).is_none_or(|f| f & 0x1 != 0)
+                        {
+                            return;
+                        }
+                    }
+                    crash::push(
+                        super::clock_ms() as u32,
+                        crash::phase::ENGINE_CALL,
+                        SITES[Site::Destroy as usize].1 as u64,
+                        entity as u64,
+                    );
+                    at::<unsafe extern "system" fn(usize, u8)>(Site::Destroy)(entity, 0);
+                });
+            }
+        }
+        layout::DestroyRoute::Ped => {
+            if !site(Site::DestroyPed) {
+                return;
+            }
+            // SAFETY: verified ped destroy component lookup + ped group/vehicle detach + ped deferred-destroy queue under script lock.
+            unsafe {
+                locked(|| {
+                    if site(Site::PedDestroyComp) {
+                        let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedDestroyComp)(entity_num);
+                        if comp < 0x1_0000
+                            || read::<u32>(comp + layout::PED_DESTROY_FLAG_OFF).is_none_or(|f| f & 0x3 != 0)
+                        {
+                            return;
+                        }
+                    }
+                    crash::push(
+                        super::clock_ms() as u32,
+                        crash::phase::ENGINE_CALL,
+                        SITES[Site::DestroyPed as usize].1 as u64,
+                        entity as u64,
+                    );
+                    at::<unsafe extern "system" fn(usize, u8)>(Site::DestroyPed)(entity, 1);
+                });
+            }
+        }
+        layout::DestroyRoute::Unsupported => {}
+    }
 }
 
 // ---- melee action results ----

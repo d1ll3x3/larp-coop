@@ -566,13 +566,11 @@ natives! {
     SetEntityCoords = 0xf9f5_fd94_f97b_c258 @ 0x3c1_3760;
     // (entity: Entity): two cells; refreshes MLO interior / portal room visibility after a warp.
     ClearRoomForEntity = 0x4035_ec57_5e89_d2a4 @ 0x3e8_3270;
-    // Underwater swimming & cover sync (build 1.0.2.1; byte-verified via disassembly).
+    // Underwater swimming & cover task (build 1.0.2.1; byte-verified via disassembly).
     // (entity: Entity) -> f32 [0.0..=1.0]: two cells; reads buoyancy submergence ratio `[buoyancy + 0x44]`.
     GetEntitySubmergedLevel = 0xc026_17ce_b588_3c08 @ 0x3c0_a970;
     // (ped: Entity) -> bool: two cells; true when buoyancy submergence ratio equals 1.0f.
     IsPedSwimmingUnderWater = 0xac66_d0cb_3fdb_7965 @ 0x4bd_1a30;
-    // (ped: Entity, except_use_weapon: bool) -> bool: three cells; queries ped cover component & cover point.
-    IsPedInCover = 0x2b53_008b_a76e_353a @ 0x4bd_0a70;
     // (ped: Entity, threat_pos: Vector3, timeout_ms: i32, allow_peeking: bool, p4: i32, p5: i32, p6: i32, cover_point: i32, p8: i32, can_peek_and_aim: bool): twelve cells; constructs CTaskCover (0x19d).
     TaskSeekCoverFromPos = 0x941e_0131_be8d_c6c1 @ 0x44c_7cf0;
 }
@@ -719,7 +717,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 249);
+        assert_eq!(NATIVES.len(), 248);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");
