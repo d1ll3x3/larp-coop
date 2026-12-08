@@ -3,7 +3,8 @@
 //! begin with a jump to a stub on a page within 2 GiB of the image; the stub
 //! runs [`ride`], which runs the command from a copy of its first
 //! instructions, then (at most every [`PACE_US`], never inside itself, never
-//! on two script threads at once) the DLL's work, inside `catch_unwind`.
+//! on two script threads at once, never on a thread without a running
+//! script) the DLL's work, inside `catch_unwind`.
 //! The 8 changed bytes lie in one cache line and are written in one store,
 //! with every other thread suspended and none of them inside those bytes.
 //!
@@ -27,6 +28,8 @@ use crate::native::{Context, FIRST, Handler, NATIVES, RIDES};
 pub const PACE_US: u64 = 10_000;
 
 static ORIGINALS: [AtomicUsize; RIDES.len()] = [const { AtomicUsize::new(0) }; RIDES.len()];
+static ORIGINAL_USER_PAUSE: AtomicUsize = AtomicUsize::new(0);
+static MP_UNPAUSE_LIVE: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static NEXT_US: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_TIMER: AtomicU32 = AtomicU32::new(0);
@@ -42,6 +45,23 @@ pub fn ticks() -> u64 {
 /// Whether the work stopped for good after a panic.
 pub fn stopped() -> bool {
     NEXT_US.load(Ordering::Relaxed) == u64::MAX
+}
+
+/// Arms or disarms live-multiplayer UI user-pause suppression (`StartUserPause(1) -> 0`).
+pub fn set_mp_unpause_live(live: bool) {
+    MP_UNPAUSE_LIVE.store(live, Ordering::Relaxed);
+}
+
+extern "system" fn start_user_pause_hook(mask: u8) -> usize {
+    if crate::pause::suppress_user_pause(mask, MP_UNPAUSE_LIVE.load(Ordering::Relaxed)) {
+        return 0;
+    }
+    // SAFETY: original `fwTimer::StartUserPause(u8) -> usize` prologue copy + jump back.
+    unsafe {
+        let orig: unsafe extern "system" fn(u8) -> usize =
+            std::mem::transmute(ORIGINAL_USER_PAUSE.load(Ordering::Relaxed));
+        orig(mask)
+    }
 }
 
 extern "system" fn ride_0(context: *mut Context) {
@@ -78,7 +98,18 @@ fn ride(which: usize, context: *mut Context) {
         0
     };
     let now = STARTED.get_or_init(Instant::now).elapsed().as_micros() as u64;
-    if now >= NEXT_US.load(Ordering::Relaxed) {
+    let work = WORK.load(Ordering::Relaxed);
+    let due = now >= NEXT_US.load(Ordering::Relaxed);
+    let new_frame = frame_timer != 0 && work == 0 && !stopped() && LAST_FRAME_TIMER.load(Ordering::Relaxed) != frame_timer;
+    // Another mod's thread (or any thread without a script) may call these
+    // commands too: the work's script commands read the running script from
+    // thread-local storage and fault there, so only a script thread runs it.
+    // Asked only when work is due, so the hot path stays one atomic swap.
+    if (due || new_frame) && !crate::thread_gate::may_run(work != 0, rt::on_script_thread()) {
+        BUSY.store(false, Ordering::Release);
+        return;
+    }
+    if due {
         NEXT_US.store(now + PACE_US, Ordering::Relaxed);
         if frame_timer != 0 {
             LAST_FRAME_TIMER.store(frame_timer, Ordering::Relaxed);
@@ -86,7 +117,6 @@ fn ride(which: usize, context: *mut Context) {
         // A panic must not cross into the title: it ends the work instead.
         let result = std::panic::catch_unwind(|| {
             TICKS.fetch_add(1, Ordering::Relaxed);
-            let work = WORK.load(Ordering::Relaxed);
             if work == 0 {
                 // SAFETY: on the title's script thread, between two of its commands.
                 unsafe { super::game::tick() };
@@ -102,11 +132,7 @@ fn ride(which: usize, context: *mut Context) {
                 rt::locked(|| super::game::emergency_teardown_on_script_thread());
             });
         }
-    } else if frame_timer != 0
-        && WORK.load(Ordering::Relaxed) == 0
-        && !stopped()
-        && LAST_FRAME_TIMER.swap(frame_timer, Ordering::Relaxed) != frame_timer
-    {
+    } else if new_frame && LAST_FRAME_TIMER.swap(frame_timer, Ordering::Relaxed) != frame_timer {
         let result = std::panic::catch_unwind(|| {
             // SAFETY: on the title's script thread, between two of its commands.
             unsafe { super::game::on_new_render_frame(frame_timer) };
@@ -121,18 +147,18 @@ fn ride(which: usize, context: *mut Context) {
     BUSY.store(false, Ordering::Release);
 }
 
-/// Writes ride `index`'s stub (`mov rax, ride ; jmp rax`) and at +16 the
-/// copy of the command's first instructions `head` followed by a jump back.
+/// Writes stub `slot` (`mov rax, target ; jmp rax`) and at +16 the copy of
+/// the function's first instructions `head` followed by a jump back, returning
+/// the address of that prologue copy.
 ///
 /// # Safety
-/// `page` is writable and within a 32-bit jump of `handler`.
-unsafe fn prepare(index: usize, handler: *const u8, head: &[u8], page: *mut u8) {
-    let rides: [extern "system" fn(*mut Context); RIDES.len()] = [ride_0, ride_1];
+/// `page` is writable and within a 32-bit jump of `handler`; `slot * 64 + 64 <= 4096`.
+unsafe fn prepare_fn(slot: usize, target_fn: usize, handler: *const u8, head: &[u8], page: *mut u8) -> usize {
     // SAFETY: inside the page.
     unsafe {
-        let stub = page.add(index * 64);
+        let stub = page.add(slot * 64);
         let mut code = vec![0x48, 0xb8];
-        code.extend((rides[index] as *const () as usize).to_le_bytes());
+        code.extend(target_fn.to_le_bytes());
         code.extend([0xff, 0xe0]);
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub, code.len());
         let copy = stub.add(16);
@@ -141,8 +167,20 @@ unsafe fn prepare(index: usize, handler: *const u8, head: &[u8], page: *mut u8) 
         code.push(0xe9);
         code.extend((back as i32).to_le_bytes());
         std::ptr::copy_nonoverlapping(code.as_ptr(), copy, code.len());
-        ORIGINALS[index].store(copy as usize, Ordering::Release);
+        copy as usize
     }
+}
+
+/// Writes ride `index`'s stub (`mov rax, ride ; jmp rax`) and at +16 the
+/// copy of the command's first instructions `head` followed by a jump back.
+///
+/// # Safety
+/// `page` is writable and within a 32-bit jump of `handler`.
+unsafe fn prepare(index: usize, handler: *const u8, head: &[u8], page: *mut u8) {
+    let rides: [extern "system" fn(*mut Context); RIDES.len()] = [ride_0, ride_1];
+    // SAFETY: inside the page.
+    let copy = unsafe { prepare_fn(index, rides[index] as *const () as usize, handler, head, page) };
+    ORIGINALS[index].store(copy, Ordering::Release);
 }
 
 /// Makes the command at `handler` begin with a jump to stub `index`.
@@ -271,6 +309,7 @@ pub struct Found {
     pub visibility: bool,
     pub waypoint: bool,
     pub role_switch: bool,
+    pub user_pause: bool,
 }
 
 /// Seats the DLL among the scripts of the running title.
@@ -329,14 +368,40 @@ pub unsafe fn attach(base: usize, size: usize, info: Option<&crate::title::PeInf
         for (i, (_, head)) in RIDES.iter().enumerate() {
             prepare(i, (base + place(i)) as *const u8, head, page);
         }
+        let user_pause_slot = RIDES.len();
+        let can_divert_user_pause = super::mem::image_bytes(base, size, crate::layout::USER_PAUSE_AT, crate::layout::USER_PAUSE_HEAD.len())
+            .as_deref()
+            == Some(crate::layout::USER_PAUSE_HEAD);
+        if can_divert_user_pause {
+            let copy = prepare_fn(
+                user_pause_slot,
+                start_user_pause_hook as *const () as usize,
+                (base + crate::layout::USER_PAUSE_AT) as *const u8,
+                crate::layout::USER_PAUSE_HEAD,
+                page,
+            );
+            ORIGINAL_USER_PAUSE.store(copy, Ordering::Release);
+        }
         let mut old = 0;
         VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old);
-        let ranges: Vec<(usize, usize)> = RIDES.iter().enumerate().map(|(i, (_, head))| (base + place(i), head.len())).collect();
+        let mut ranges: Vec<(usize, usize)> = RIDES.iter().enumerate().map(|(i, (_, head))| (base + place(i), head.len())).collect();
+        if can_divert_user_pause {
+            ranges.push((base + crate::layout::USER_PAUSE_AT, crate::layout::USER_PAUSE_HEAD.len()));
+        }
         let mut all = false;
+        let mut user_pause = false;
         let changed = with_others_stopped(&ranges, || {
             all = true;
             for (i, (_, head)) in RIDES.iter().enumerate() {
                 all &= divert(i, (base + place(i)) as *mut u8, head.len(), page);
+            }
+            if can_divert_user_pause {
+                user_pause = divert(
+                    user_pause_slot,
+                    (base + crate::layout::USER_PAUSE_AT) as *mut u8,
+                    crate::layout::USER_PAUSE_HEAD.len(),
+                    page,
+                );
             }
         });
         if !(changed && all) {
@@ -351,6 +416,7 @@ pub unsafe fn attach(base: usize, size: usize, info: Option<&crate::title::PeInf
             visibility,
             waypoint,
             role_switch,
+            user_pause,
         })
     }
 }
@@ -384,5 +450,25 @@ pub mod testing {
 
     pub fn pace_us() -> u64 {
         PACE_US
+    }
+
+    /// Diverts `handler` (beginning with [`crate::layout::USER_PAUSE_HEAD`]) to
+    /// [`start_user_pause_hook`] so Wine tests can exercise live pause suppression.
+    ///
+    /// # Safety
+    /// `handler` is executable code beginning with `USER_PAUSE_HEAD`.
+    pub unsafe fn user_pause_stand_in(handler: *mut u8) -> bool {
+        let head = crate::layout::USER_PAUSE_HEAD;
+        let Some(page) = near(handler as usize, 4096) else { return false };
+        // SAFETY: as this function's.
+        unsafe {
+            let copy = prepare_fn(0, start_user_pause_hook as *const () as usize, handler, head, page);
+            ORIGINAL_USER_PAUSE.store(copy, Ordering::Release);
+            let mut old = 0;
+            VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old);
+            let ranges = [(handler as usize, head.len())];
+            let mut ok = false;
+            with_others_stopped(&ranges, || ok = divert(0, handler, head.len(), page)) && ok
+        }
     }
 }

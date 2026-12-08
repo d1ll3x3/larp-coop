@@ -473,6 +473,8 @@ pub struct Client {
     last_pop_sent_ms: u64,
     pop_out_seq: u16,
     last_activity_cmd_seq: u32,
+    last_sandbox_cmd_seq: u32,
+    last_world_cmd_seq: u32,
 }
 
 impl Client {
@@ -495,6 +497,8 @@ impl Client {
         hdr.remote_count.store(0, Ordering::Release);
 
         let last_activity_cmd_seq = hdr.activity_cmd_seq.load(Ordering::Acquire);
+        let last_sandbox_cmd_seq = hdr.sandbox_cmd_seq.load(Ordering::Acquire);
+        let last_world_cmd_seq = hdr.world_cmd_seq.load(Ordering::Acquire);
 
         let mut logger = Logger::open(cfg.log_path.as_deref());
         logger.log(&format!(
@@ -547,6 +551,8 @@ impl Client {
             last_pop_sent_ms: 0,
             pop_out_seq: 1,
             last_activity_cmd_seq,
+            last_sandbox_cmd_seq,
+            last_world_cmd_seq,
         })
     }
 
@@ -612,6 +618,16 @@ impl Client {
 
             let now_ms = self.now_ms();
 
+            // Local Co-op Trainer sandbox commands (spawn vehicle, heal/clear wanted, TP waypoint)
+            // always bridge onto `client_to_game` so solo/local sessions respond immediately.
+            if let Some((seq, cmd, arg)) = self.ipc.poll_sandbox_cmd(self.last_sandbox_cmd_seq) {
+                self.last_sandbox_cmd_seq = seq;
+                self.push_event_to_game(IpcEvent::local_sandbox_cmd(cmd, arg));
+                if cmd == coop_ipc::sandbox::CMD_HEAL_CLEAR_WANTED && self.connected {
+                    self.queue_reliable(&ReliableMsg::WantedReport { level: 0, epoch: 0 });
+                }
+            }
+
             // 2. Manage connection handshake, heartbeat timeout, and auto-reconnect.
             if !self.connected {
                 if now_ms.saturating_sub(self.last_hello_ms) >= HELLO_EVERY_MS {
@@ -639,6 +655,16 @@ impl Client {
                     if let Some((seq, action, kind, param)) = self.ipc.poll_activity_cmd(self.last_activity_cmd_seq) {
                         self.last_activity_cmd_seq = seq;
                         self.queue_reliable(&ReliableMsg::ActivityCmd { action, kind, param });
+                    }
+                    if let Some(cmd) = self.ipc.poll_world_cmd(self.last_world_cmd_seq) {
+                        self.last_world_cmd_seq = cmd.seq;
+                        self.queue_reliable(&ReliableMsg::AdminWorld {
+                            clock_hour: cmd.clock_hour,
+                            clock_minute: cmd.clock_minute,
+                            freeze_clock: cmd.freeze_clock,
+                            weather_hash: cmd.weather_hash,
+                            friendly_fire: cmd.friendly_fire,
+                        });
                     }
                     self.pump_game_outbound(now_ms);
                 }
@@ -1029,6 +1055,10 @@ impl Client {
                 put_str(&mut self.activity.label, &label);
                 self.push_event_to_game(IpcEvent::activity_status(state, kind, progress_pct, timer_sec, score, target_pos, &label));
             }
+            ReliableMsg::AdminWorld { friendly_fire: Some(ff), .. } => {
+                self.ipc.set_friendly_fire(ff);
+                self.logger.log(&format!("server friendly fire: {}", if ff { "ON" } else { "OFF" }));
+            }
             _ => {}
         }
     }
@@ -1150,6 +1180,8 @@ impl Client {
                     vehicle_net_id: loc.vehicle_net_id,
                     seat: loc.seat,
                     deck_offset: loc.deck_offset,
+                    scenario_hash: if loc.flags & pflag::HASH_CARRIERS != 0 { loc.scenario_hash } else { 0 },
+                    move_sub: loc.move_sub & coop_proto::mflag::KNOWN,
                 };
                 self.send_unreliable(&UnreliableMsg::PlayerState(st));
                 // Stream every vehicle this game owns (the registry relays only the owner's).
@@ -1380,6 +1412,8 @@ impl Client {
                 slot.vehicle_net_id = st.vehicle_net_id;
                 slot.seat = st.seat;
                 slot.deck_offset = st.deck_offset;
+                slot.scenario_hash = if st.flags & pflag::HASH_CARRIERS != 0 { st.scenario_hash } else { 0 };
+                slot.move_sub = st.move_sub & coop_proto::mflag::KNOWN;
                 slot.shots = st.shots;
                 max_delay = max_delay.max(peer.track.delay_ms());
             } else {

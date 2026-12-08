@@ -322,6 +322,12 @@ pub fn should_dedup(enabled: bool, local_role: u8, local_model: u64, stand_ins: 
 /// retrying (ms).
 pub const SWITCH_MODEL_WAIT_MS: f64 = 15_000.0;
 pub const SWITCH_RETRY_MS: f64 = 10_000.0;
+/// How long to wait for the title's story protagonist manager to stream the real
+/// secondary protagonist ped before falling back to a script-spawned ped (ms).
+pub const STORY_PROTAGONIST_WAIT_MS: f64 = 3_500.0;
+/// Settle window after the real story protagonist ped appears so its MetaPed layers
+/// and weapon wheel inventory finish binding before `CHANGE_PLAYER_PED` (ms).
+pub const STORY_PROTAGONIST_SETTLE_MS: f64 = 350.0;
 /// After the borrowed character died, the switch back comes this long (ms)
 /// after the player is no longer busy (alive, the screen faded in, no
 /// cutscene nor switch under way): not the 10 s of a failure.
@@ -344,6 +350,17 @@ pub trait SwitchWorld {
     fn park_original(&mut self, id: Entity, at: Vec3);
     fn unpark_original(&mut self, id: Entity, at: Vec3);
     fn destroy_ped(&mut self, ped: usize, id: Entity);
+    /// Asks the title's protagonist manager to stream and spawn the real story protagonist
+    /// ped for `target_model` (preserving full weapon wheel, 200 HP, and player aiming clipsets).
+    fn request_story_protagonist(&mut self, _target_model: u64) -> bool {
+        false
+    }
+    /// Returns the real story protagonist ped entity once spawned and matching `target_model`.
+    fn story_protagonist_ped(&mut self, _target_model: u64) -> Option<Entity> {
+        None
+    }
+    /// Places an existing story protagonist ped beside `(pos, heading)` with MLO room refresh.
+    fn place_protagonist(&mut self, _id: Entity, _pos: Vec3, _heading: f32) {}
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -421,9 +438,18 @@ pub fn switch_busy(b: &SwitchBusy) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LocalRoleSwitch {
     state: SwitchState,
+    story_requested: bool,
+    story_ready_since: Option<f64>,
+    pending_orig: Option<(Entity, Vec3)>,
 }
 
 impl LocalRoleSwitch {
+    fn clear_story_pending(&mut self) {
+        self.story_requested = false;
+        self.story_ready_since = None;
+        self.pending_orig = None;
+    }
+
     pub fn state(&self) -> SwitchState {
         self.state
     }
@@ -460,6 +486,7 @@ impl LocalRoleSwitch {
     /// Restores the original story protagonist immediately (e.g. session ended,
     /// left playable world, or borrowed ped died).
     pub fn restore(&mut self, w: &mut impl SwitchWorld, current_pos: Option<Vec3>, reason: &'static str) -> SwitchEvent {
+        self.clear_story_pending();
         match self.state {
             SwitchState::Loading { target_model, asked, .. } => {
                 w.release_model(target_model, asked);
@@ -477,7 +504,9 @@ impl LocalRoleSwitch {
                         let _ = w.change_player_ped(orig_id);
                     }
                 }
-                w.destroy_ped(borrowed_ped, borrowed_id);
+                if borrowed_ped != 0 {
+                    w.destroy_ped(borrowed_ped, borrowed_id);
+                }
                 w.release_model(target_model, asked);
                 self.state = SwitchState::Idle;
                 SwitchEvent::Restored { reason, orig_id }
@@ -519,7 +548,9 @@ impl LocalRoleSwitch {
                         let at = if me == orig_id { pos } else { orig_saved };
                         w.unpark_original(orig_id, at);
                     }
-                    w.destroy_ped(borrowed_ped, borrowed_id);
+                    if borrowed_ped != 0 {
+                        w.destroy_ped(borrowed_ped, borrowed_id);
+                    }
                     w.release_model(target_model, asked);
                     self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
                     return SwitchEvent::Restored { reason: "game took player control", orig_id };
@@ -538,24 +569,103 @@ impl LocalRoleSwitch {
                 SwitchEvent::Nothing
             }
             SwitchState::Loading { target_role, target_model, number, asked, since } => {
-                if !enabled || local_role != target_role || !role_mismatch(local_role, local_model) {
+                if !enabled || local_role != target_role {
+                    self.clear_story_pending();
+                    w.release_model(target_model, asked);
+                    self.state = SwitchState::Idle;
+                    return SwitchEvent::Nothing;
+                }
+                if !role_mismatch(local_role, local_model) {
+                    if self.story_requested
+                        && let Some((orig_id, orig_saved)) = self.pending_orig.take()
+                        && me != orig_id
+                    {
+                        if w.coords(me).is_none_or(|c| far(c, orig_saved) > 3.5) {
+                            w.place_protagonist(me, orig_saved, heading);
+                        }
+                        if w.exists(orig_id) {
+                            w.park_original(orig_id, [orig_saved[0], orig_saved[1], PARK_Z]);
+                        }
+                        self.clear_story_pending();
+                        self.state = SwitchState::Active {
+                            target_role,
+                            target_model,
+                            orig_id,
+                            orig_saved,
+                            borrowed_ped: 0,
+                            borrowed_id: me,
+                            asked,
+                        };
+                        return SwitchEvent::Switched {
+                            role: target_role,
+                            model: target_model,
+                            orig_id,
+                            borrowed_id: me,
+                        };
+                    }
+                    self.clear_story_pending();
                     w.release_model(target_model, asked);
                     self.state = SwitchState::Idle;
                     return SwitchEvent::Nothing;
                 }
                 if now - since > SWITCH_MODEL_WAIT_MS {
+                    self.clear_story_pending();
                     w.release_model(target_model, asked);
                     self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
                     return SwitchEvent::Failed { reason: "model did not load in time" };
                 }
-                if busy || !w.model_loaded(target_model) {
+                if busy {
+                    return SwitchEvent::Nothing;
+                }
+                if self.story_requested {
+                    if let Some(sec_id) = w
+                        .story_protagonist_ped(target_model)
+                        .filter(|&id| id != me && w.exists(id) && !w.dead(id))
+                    {
+                        let ready_at = *self.story_ready_since.get_or_insert(now);
+                        if now - ready_at < STORY_PROTAGONIST_SETTLE_MS {
+                            return SwitchEvent::Nothing;
+                        }
+                        w.place_protagonist(sec_id, pos, heading);
+                        if w.change_player_ped(sec_id) && w.player_ped() == Some(sec_id) {
+                            w.park_original(me, [pos[0], pos[1], PARK_Z]);
+                            self.clear_story_pending();
+                            self.state = SwitchState::Active {
+                                target_role,
+                                target_model,
+                                orig_id: me,
+                                orig_saved: pos,
+                                borrowed_ped: 0,
+                                borrowed_id: sec_id,
+                                asked,
+                            };
+                            return SwitchEvent::Switched {
+                                role: target_role,
+                                model: target_model,
+                                orig_id: me,
+                                borrowed_id: sec_id,
+                            };
+                        }
+                        // `CHANGE_PLAYER_PED` refused on story ped; fall back cleanly.
+                        self.story_requested = false;
+                        self.story_ready_since = None;
+                    } else if now - since < STORY_PROTAGONIST_WAIT_MS {
+                        return SwitchEvent::Nothing;
+                    } else {
+                        self.story_requested = false;
+                        self.story_ready_since = None;
+                    }
+                }
+                if !w.model_loaded(target_model) {
                     return SwitchEvent::Nothing;
                 }
                 let Some((ped, new_id)) = w.spawn_ped(number, pos, heading, fallback_outfit) else {
+                    self.clear_story_pending();
                     w.release_model(target_model, asked);
                     self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
                     return SwitchEvent::Failed { reason: "could not spawn role ped" };
                 };
+                self.clear_story_pending();
                 if w.change_player_ped(new_id) && w.player_ped() == Some(new_id) {
                     w.park_original(me, [pos[0], pos[1], PARK_Z]);
                     self.state = SwitchState::Active {
@@ -608,7 +718,14 @@ impl LocalRoleSwitch {
                     self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
                     return SwitchEvent::Failed { reason: "role model not in this build" };
                 };
+                let already_there = w
+                    .story_protagonist_ped(target_model)
+                    .is_some_and(|id| id != me && w.exists(id) && !w.dead(id));
+                let story_ok = already_there || w.request_story_protagonist(target_model);
                 let asked = w.request_model(target_model);
+                self.story_requested = story_ok;
+                self.story_ready_since = already_there.then_some(now);
+                self.pending_orig = Some((me, pos));
                 self.state = SwitchState::Loading { target_role: local_role, target_model, number, asked, since: now };
                 SwitchEvent::Loading { role: local_role, model: target_model }
             }
@@ -1235,7 +1352,10 @@ mod tests {
         assert!(matches!(step(&mut sw, &mut w, orig, false, 7000.0 + SWITCH_RESPAWN_MS), SwitchEvent::Loading { .. }));
         assert!(matches!(step(&mut sw, &mut w, orig, false, 7000.0 + SWITCH_RESPAWN_MS + 33.0), SwitchEvent::Switched { .. }), "one tick later");
         // A busy moment within the calm starts it over.
-        let mut sw = LocalRoleSwitch { state: SwitchState::Respawn { calm_since: None } };
+        let mut sw = LocalRoleSwitch {
+            state: SwitchState::Respawn { calm_since: None },
+            ..LocalRoleSwitch::default()
+        };
         step(&mut sw, &mut w, orig, false, 0.0);
         step(&mut sw, &mut w, orig, true, 300.0);
         assert_eq!(step(&mut sw, &mut w, orig, false, 600.0), SwitchEvent::Nothing);
@@ -1247,7 +1367,10 @@ mod tests {
         assert!(matches!(step(&mut sw, &mut w, orig, false, 10.0), SwitchEvent::Failed { .. }));
         assert!(matches!(sw.state(), SwitchState::Cooldown { until } if until >= 10.0 + SWITCH_RETRY_MS.min(SWITCH_YIELD_MS)));
         // A restore (session over) from the respawn wait is clean.
-        let mut sw = LocalRoleSwitch { state: SwitchState::Respawn { calm_since: Some(1.0) } };
+        let mut sw = LocalRoleSwitch {
+            state: SwitchState::Respawn { calm_since: Some(1.0) },
+            ..LocalRoleSwitch::default()
+        };
         assert_eq!(sw.restore(&mut w, None, "bridge disconnected"), SwitchEvent::Nothing);
         assert_eq!(sw.state(), SwitchState::Idle);
         const { assert!(SWITCH_RESPAWN_MS == 500.0 && SWITCH_RETRY_MS == 10_000.0) };
@@ -1296,7 +1419,10 @@ mod tests {
         assert!(!idle.wants_to_switch(false, ROLE_SECONDARY, primary), "switching off");
         assert!(!idle.wants_to_switch(true, ROLE_SECONDARY, secondary), "already them");
         assert!(!idle.wants_to_switch(true, ROLE_ANY, primary), "any role");
-        let loading = LocalRoleSwitch { state: SwitchState::Loading { target_role: ROLE_SECONDARY, target_model: secondary, number: 1, asked: true, since: 0.0 } };
+        let loading = LocalRoleSwitch {
+            state: SwitchState::Loading { target_role: ROLE_SECONDARY, target_model: secondary, number: 1, asked: true, since: 0.0 },
+            ..LocalRoleSwitch::default()
+        };
         assert!(loading.wants_to_switch(false, ROLE_SECONDARY, primary), "loading: always first");
         let active = LocalRoleSwitch {
             state: SwitchState::Active {
@@ -1308,7 +1434,81 @@ mod tests {
                 borrowed_id: [2, 0],
                 asked: true,
             },
+            ..LocalRoleSwitch::default()
         };
         assert!(!active.wants_to_switch(true, ROLE_SECONDARY, secondary), "done");
+    }
+
+    #[test]
+    fn local_role_switch_prefers_real_story_protagonist_and_never_destroys_it_on_restore() {
+        #[derive(Default)]
+        struct StoryMock {
+            current: Entity,
+            story_sec: Option<Entity>,
+            requested: bool,
+            placed: Vec<(Entity, Vec3)>,
+            parked: Vec<(Entity, Vec3)>,
+            destroyed: Vec<(usize, Entity)>,
+            spawned_fallback: usize,
+        }
+        impl SwitchWorld for StoryMock {
+            fn can_switch(&self) -> bool { true }
+            fn model_number(&mut self, _: u64) -> Option<u32> { Some(7) }
+            fn request_model(&mut self, _: u64) -> bool { true }
+            fn model_loaded(&mut self, _: u64) -> bool { true }
+            fn release_model(&mut self, _: u64, _: bool) {}
+            fn spawn_ped(&mut self, _: u32, _: Vec3, _: f32, _: u32) -> Option<(usize, Entity)> {
+                self.spawned_fallback += 1;
+                Some((0x1111, [88, 0]))
+            }
+            fn change_player_ped(&mut self, new_ped: Entity) -> bool {
+                self.current = new_ped;
+                true
+            }
+            fn player_ped(&mut self) -> Option<Entity> { Some(self.current) }
+            fn exists(&mut self, _: Entity) -> bool { true }
+            fn dead(&mut self, _: Entity) -> bool { false }
+            fn coords(&mut self, _: Entity) -> Option<Vec3> { Some([1.0, 2.0, 3.0]) }
+            fn park_original(&mut self, id: Entity, at: Vec3) { self.parked.push((id, at)); }
+            fn unpark_original(&mut self, _: Entity, _: Vec3) {}
+            fn destroy_ped(&mut self, ped: usize, id: Entity) { self.destroyed.push((ped, id)); }
+            fn request_story_protagonist(&mut self, _: u64) -> bool {
+                self.requested = true;
+                true
+            }
+            fn story_protagonist_ped(&mut self, _: u64) -> Option<Entity> { self.story_sec }
+            fn place_protagonist(&mut self, id: Entity, pos: Vec3, _: f32) { self.placed.push((id, pos)); }
+        }
+
+        let orig = ME;
+        let real_sec = [77, 0];
+        let pos = [10.0, 20.0, 5.4];
+        let mut w = StoryMock { current: orig, ..StoryMock::default() };
+        let mut sw = LocalRoleSwitch::default();
+
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 1.0, false, 0, 100.0),
+            SwitchEvent::Loading { role: ROLE_SECONDARY, model: MODEL_SECONDARY }
+        );
+        assert!(w.requested);
+        assert_eq!(w.spawned_fallback, 0, "must wait for real story protagonist rather than spawning civilian NPC");
+
+        // Story protagonist ped streams in at t=400 ms; waits 350 ms settle, then switches at t=760 ms.
+        w.story_sec = Some(real_sec);
+        assert_eq!(sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 1.0, false, 0, 400.0), SwitchEvent::Nothing);
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, orig, pos, 1.0, false, 0, 760.0),
+            SwitchEvent::Switched { role: ROLE_SECONDARY, model: MODEL_SECONDARY, orig_id: orig, borrowed_id: real_sec }
+        );
+        assert_eq!(w.spawned_fallback, 0);
+        assert_eq!(w.placed, vec![(real_sec, pos)]);
+        assert_eq!(w.parked, vec![(orig, [10.0, 20.0, PARK_Z])]);
+
+        // Restoring on disconnect switches back to `orig` WITHOUT destroying the real story secondary protagonist!
+        assert_eq!(
+            sw.step(&mut w, false, ROLE_SECONDARY, MODEL_SECONDARY, real_sec, pos, 1.0, false, 0, 1_000.0),
+            SwitchEvent::Restored { reason: "session paused or ended", orig_id: orig }
+        );
+        assert!(w.destroyed.is_empty(), "real story protagonist ped must never be destroyed");
     }
 }

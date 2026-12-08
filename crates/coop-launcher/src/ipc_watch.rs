@@ -105,6 +105,14 @@ pub struct LiveStatus {
     pub activity_timer_sec: u16,
     pub activity_score: u32,
     pub activity_label: String,
+    /// Authoritative world clock & weather from `coop-server`.
+    pub world_valid: bool,
+    pub world_clock_hour: u8,
+    pub world_clock_min: u8,
+    pub world_weather_hash: u32,
+    /// Session options mirrored in IPC header.
+    pub friendly_fire: bool,
+    pub nameplates_enabled: bool,
 }
 
 impl Default for LiveStatus {
@@ -149,6 +157,12 @@ impl Default for LiveStatus {
             activity_timer_sec: 0,
             activity_score: 0,
             activity_label: String::new(),
+            world_valid: false,
+            world_clock_hour: 12,
+            world_clock_min: 0,
+            world_weather_hash: 0,
+            friendly_fire: true,
+            nameplates_enabled: true,
         }
     }
 }
@@ -205,6 +219,58 @@ impl IpcMonitor {
         }
     }
 
+    /// Sends an authoritative Co-op Trainer world clock/weather/friendly-fire override through the IPC mailbox.
+    pub fn submit_world_cmd(
+        &mut self,
+        clock_hour: Option<u8>,
+        clock_minute: Option<u8>,
+        freeze_clock: Option<bool>,
+        weather_hash: Option<u32>,
+        friendly_fire: Option<bool>,
+    ) -> bool {
+        if self.ipc.is_none()
+            && let Ok(mapped) = Ipc::open_existing(&self.path)
+        {
+            self.ipc = Some(mapped);
+        }
+        if let Some(ipc) = &self.ipc {
+            ipc.submit_world_cmd(clock_hour, clock_minute, freeze_clock, weather_hash, friendly_fire);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggles floating 3D teammate nameplates in the IPC header.
+    pub fn set_nameplates_enabled(&mut self, on: bool) -> bool {
+        if self.ipc.is_none()
+            && let Ok(mapped) = Ipc::open_existing(&self.path)
+        {
+            self.ipc = Some(mapped);
+        }
+        if let Some(ipc) = &self.ipc {
+            ipc.set_nameplates_enabled(on);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sends a local Co-op Trainer sandbox command (`sandbox::CMD_*`) through the IPC mailbox.
+    pub fn submit_sandbox_cmd(&mut self, cmd: u8, arg: u64) -> bool {
+        if self.ipc.is_none()
+            && let Ok(mapped) = Ipc::open_existing(&self.path)
+        {
+            self.ipc = Some(mapped);
+        }
+        if let Some(ipc) = &self.ipc {
+            ipc.submit_sandbox_cmd(cmd, arg);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn poll(&mut self, client_running: bool, server_running: bool, proc_error: Option<&str>) {
         if self.ipc.is_none()
             && let Ok(mapped) = Ipc::open_existing(&self.path)
@@ -216,6 +282,8 @@ impl IpcMonitor {
             let h = ipc.header();
             st.client_live = self.client_live.observe(h.client_heartbeat, LIVE_WINDOW_MS);
             st.game_live = self.game_live.observe(h.game_heartbeat, LIVE_WINDOW_MS);
+            st.friendly_fire = h.friendly_fire;
+            st.nameplates_enabled = h.nameplates_enabled;
 
             if st.client_live {
                 st.server_connected = h.server_connected;
@@ -239,6 +307,12 @@ impl IpcMonitor {
                     st.activity_label = get_str(&pr.activity.label);
                 }
                 if let Some(cs) = ipc.read_client() {
+                    if cs.world.valid != 0 {
+                        st.world_valid = true;
+                        st.world_clock_hour = cs.world.clock_hour;
+                        st.world_clock_min = cs.world.clock_min;
+                        st.world_weather_hash = cs.world.weather_hash;
+                    }
                     st.reviving_other = cs.remotes.iter().any(|r| r.active != 0 && r.revive == ReviveKind::Reviving as u8 && r.reviver == h.local_player_id);
                     let count = usize::from(h.remote_count).min(cs.remotes.len());
                     for slot in cs.remotes.iter().take(count).filter(|r| r.active != 0) {

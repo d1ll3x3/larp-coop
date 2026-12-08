@@ -1,11 +1,13 @@
 //! Smooth on-foot stand-in movement and protagonist selection (v2 Phase 1).
 //!
 //! Pure logic driven by interpolated [`RemotePlayerSlot`] snapshots from
-//! `coop-client`. Intentionally excludes `TaskClimb` / `CurbAssist` in Phase 1
-//! for maximum crash safety.
+//! `coop-client`. Climbs (`pflag::CLIMBING`) are copied with `TASK_CLIMB` only
+//! through [`StanceController::step_climb`]: a rising edge, a 1.5 s cooldown and a
+//! [`MoveGuard`] (never on a ped already climbing, jumping, falling, ragdolled,
+//! swimming, seated or dead), so the task pool is never flooded.
 
 use coop_ipc::RemotePlayerSlot;
-use coop_proto::pflag;
+use coop_proto::{mflag, pflag};
 
 pub type Vec3 = [f32; 3];
 
@@ -54,6 +56,10 @@ pub const BOARD_RUN_DIST_M: f32 = 3.5;
 pub const BOARD_TASK_TIMEOUT_MS: i32 = 5_000;
 /// Delay (ms) before retrying `TASK_ENTER_VEHICLE` once if `!IsPedGettingIntoAVehicle`.
 pub const BOARD_RETRY_MS: f64 = 1_200.0;
+/// A new walk to the door (`TASK_ENTER_VEHICLE`) only starts while the vehicle is this slow
+/// (m/s): a car already driving off seats its occupant directly. Once the walk has begun, it
+/// is kept up to [`BOARD_MAX_VEH_SPEED_MS`] so a car rolling as they climb in does not abort it.
+pub const BOARD_START_MAX_SPEED_MS: f32 = 3.0;
 /// Elapsed boarding duration (ms) after which `SetPedIntoVehicle` seats the stand-in directly.
 pub const BOARD_FALLBACK_MS: f64 = 4_800.0;
 /// Maximum duration (ms) to wait for animated `TASK_LEAVE_VEHICLE` before warping beside `slot.pos`.
@@ -481,6 +487,19 @@ impl MoveGuard {
     pub fn allows_crouch(&self) -> bool {
         self.allows_jump()
     }
+
+    /// Climbing out of water onto a ledge/dock is valid even while `swimming`, whereas
+    /// generic ground jump/crouch is not.
+    pub fn allows_climb(&self) -> bool {
+        !(self.dead
+            || self.in_vehicle
+            || self.ragdoll
+            || self.getting_up
+            || self.jumping
+            || self.falling
+            || self.climbing
+            || self.vaulting)
+    }
 }
 
 /// Stance actions to execute for a remote stand-in on the current tick.
@@ -496,7 +515,7 @@ pub struct StanceAction {
     pub hold_walk: bool,
 }
 
-/// Pure state machine driving safe jump & crouch playback for one stand-in.
+/// Pure state machine driving safe jump, crouch and climb playback for one stand-in.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StanceController {
     was_jumping: bool,
@@ -504,6 +523,15 @@ pub struct StanceController {
     last_jump_ms: f64,
     jump_hold_until: f64,
     last_duck_ms: f64,
+    was_climbing: bool,
+    last_climb_ms: f64,
+    climb_hold_until_ms: f64,
+    pre_climb_pos: Option<Vec3>,
+    ladder_since_ms: Option<f64>,
+    settle_due_ms: Option<f64>,
+    settle_stall_since_ms: Option<f64>,
+    stall_since_ms: Option<f64>,
+    last_assist_ms: f64,
 }
 
 impl Default for StanceController {
@@ -514,13 +542,164 @@ impl Default for StanceController {
             last_jump_ms: f64::MIN,
             jump_hold_until: f64::MIN,
             last_duck_ms: f64::MIN,
+            was_climbing: false,
+            last_climb_ms: f64::MIN,
+            climb_hold_until_ms: f64::MIN,
+            pre_climb_pos: None,
+            ladder_since_ms: None,
+            settle_due_ms: None,
+            settle_stall_since_ms: None,
+            stall_since_ms: None,
+            last_assist_ms: f64::MIN,
         }
     }
 }
 
 impl StanceController {
+    /// Starts over, keeping the climb cooldowns: a reset (a warp, a boarding) never lets
+    /// `TASK_CLIMB` be ordered again sooner than [`CLIMB_COOLDOWN_MS`].
     pub fn reset(&mut self) {
-        *self = StanceController::default();
+        let (last_climb_ms, last_assist_ms) = (self.last_climb_ms, self.last_assist_ms);
+        *self = StanceController { last_climb_ms, last_assist_ms, ..StanceController::default() };
+    }
+
+    /// Whether a climb was ordered lately or its hold still runs.
+    pub fn climb_holding(&self, now: f64) -> bool {
+        now < self.climb_hold_until_ms
+    }
+
+    /// Whether the post-climb settle watcher needs live stand-in ground speed this tick.
+    pub fn needs_speed_probe(&self) -> bool {
+        self.settle_due_ms.is_some()
+    }
+
+    /// Climb playback for one tick: records the last grounded takeoff spot while neither
+    /// climbing nor jumping, aligns to that takeoff spot and issues `TASK_CLIMB` on a rising
+    /// edge of `pflag::CLIMBING` (again after [`CLIMB_COOLDOWN_MS`] while its player still
+    /// climbs and the stand-in does not), holds walking while either climbs, waits
+    /// [`CLIMB_SETTLE_DELAY_MS`] after climbing/vaulting/falling ends before ever settling
+    /// (and only if the stand-in is genuinely stuck behind the obstacle), plus a curb assist.
+    pub fn step_climb(&mut self, o: ClimbObs, now: f64) -> ClimbAction {
+        let climbing = o.flags & pflag::CLIMBING != 0;
+        let ladder = climbing && (o.move_sub & mflag::LADDER != 0);
+        let rose = climbing && !self.was_climbing;
+        let fell = !climbing && self.was_climbing;
+        self.was_climbing = climbing;
+        let busy = o.guard.climbing || o.guard.vaulting;
+        let settle_busy = busy || o.guard.falling;
+        let climbing_out_of_water = o.guard.swimming && o.target[2] - o.here[2] > 0.35;
+        let can_start = if climbing_out_of_water { o.guard.allows_climb() } else { o.guard.allows_jump() };
+        let gap_xy = far_xy(o.here, o.target);
+        let near = gap_xy.is_finite() && gap_xy < CLIMB_ALIGN_MAX_M;
+        let mut act = ClimbAction::default();
+
+        // Remember the player's grounded takeoff spot before CLIMBING begins. During a
+        // sprint-jump into a high wall, keep updating horizontal approach right up to
+        // the wall face while preserving the lower grounded height.
+        if !climbing && o.target.iter().all(|c| c.is_finite()) {
+            if o.flags & pflag::JUMPING == 0 {
+                self.pre_climb_pos = Some(o.target);
+            } else if let Some(prev) = self.pre_climb_pos
+                && o.target[2] <= prev[2] + CLIMB_PRE_JUMP_MAX_DZ_M
+            {
+                self.pre_climb_pos = Some([o.target[0], o.target[1], prev[2].min(o.target[2])]);
+            }
+        }
+
+        if ladder {
+            let since = *self.ladder_since_ms.get_or_insert(now);
+            self.settle_due_ms = None;
+            self.settle_stall_since_ms = None;
+            self.stall_since_ms = None;
+            if near && can_start && !busy && now - self.last_climb_ms >= CLIMB_COOLDOWN_MS {
+                act.climb = true;
+                act.align_to = if rose {
+                    climb_takeoff_align(o.here, self.pre_climb_pos, o.target)
+                } else {
+                    climb_retry_align(o.here, o.target, o.heading)
+                };
+                self.last_climb_ms = now;
+                self.climb_hold_until_ms = now + CLIMB_HOLD_MS;
+            }
+            if !busy && now - since >= LADDER_TRACK_DELAY_MS && o.target.iter().all(|c| c.is_finite()) {
+                act.ladder_track = Some(ladder_blend_pos(o.here, o.target));
+            }
+            act.hold_walk = act.climb || act.ladder_track.is_some() || busy || near || now < self.climb_hold_until_ms;
+            return act;
+        }
+        self.ladder_since_ms = None;
+
+        if climbing {
+            self.settle_due_ms = None;
+            self.settle_stall_since_ms = None;
+            self.stall_since_ms = None;
+            if near && can_start && !busy && now - self.last_climb_ms >= CLIMB_COOLDOWN_MS {
+                act.climb = true;
+                act.align_to = if rose {
+                    climb_takeoff_align(o.here, self.pre_climb_pos, o.target)
+                } else {
+                    climb_retry_align(o.here, o.target, o.heading)
+                };
+                self.last_climb_ms = now;
+                self.climb_hold_until_ms = now + CLIMB_HOLD_MS;
+            }
+        } else if fell {
+            self.settle_due_ms = Some(now + CLIMB_SETTLE_DELAY_MS);
+            self.settle_stall_since_ms = None;
+        }
+
+        if !climbing
+            && let Some(due) = self.settle_due_ms
+        {
+            if settle_busy {
+                // Keep postponing while the stand-in is still physically climbing, vaulting, or landing.
+                self.settle_due_ms = Some(now + CLIMB_SETTLE_DELAY_MS);
+                self.settle_stall_since_ms = None;
+            } else if now >= due {
+                let gap = far(o.here, o.target);
+                if o.guard.dead || o.guard.in_vehicle || !gap.is_finite() || gap <= CLIMB_SETTLE_M {
+                    self.settle_due_ms = None;
+                    self.settle_stall_since_ms = None;
+                } else if o.actual_speed < CLIMB_SETTLE_STALL_SPEED_MS {
+                    let since = *self.settle_stall_since_ms.get_or_insert(now);
+                    if now - since >= CLIMB_SETTLE_STALL_MS {
+                        act.settle = true;
+                        self.settle_due_ms = None;
+                        self.settle_stall_since_ms = None;
+                        self.climb_hold_until_ms = f64::MIN;
+                    }
+                } else {
+                    // Moving smoothly on foot toward its player (no premature teleport!).
+                    self.settle_stall_since_ms = None;
+                    if gap < CLIMB_SETTLE_WALK_MAX_M && now - due >= CLIMB_SETTLE_EXPIRE_MS {
+                        self.settle_due_ms = None;
+                    }
+                }
+            }
+        }
+
+        // Curb / low-wall assist: only without the flag, while walking and stalled in front of a step.
+        if !climbing && !busy && !act.settle && o.walking && curb_candidate(o.here, o.target) && o.actual_speed < CURB_STALL_SPEED_MS {
+            let since = *self.stall_since_ms.get_or_insert(now);
+            if now - since >= CURB_STALL_MS
+                && now - self.last_assist_ms >= CURB_COOLDOWN_MS
+                && now - self.last_climb_ms >= CLIMB_COOLDOWN_MS
+                && can_start
+                && !o.guard.swimming
+            {
+                act.climb = true;
+                act.assist = true;
+                self.last_assist_ms = now;
+                self.last_climb_ms = now;
+                self.climb_hold_until_ms = now + CLIMB_HOLD_MS;
+                self.stall_since_ms = None;
+            }
+        } else if !climbing {
+            self.stall_since_ms = None;
+        }
+
+        act.hold_walk = act.climb || busy || (climbing && near) || now < self.climb_hold_until_ms;
+        act
     }
 
     pub fn step(&mut self, flags: u16, speed: f32, near: bool, guard: MoveGuard, now: f64) -> StanceAction {
@@ -570,6 +749,426 @@ impl StanceController {
 
         act
     }
+}
+
+/// `TASK_CLIMB` is never ordered again sooner than this on one stand-in (ms): it traps
+/// when the task pool runs out, so it is never spammed.
+pub const CLIMB_COOLDOWN_MS: f64 = 1_500.0;
+/// After a climb is ordered, walking and standing orders wait this long (ms) so the
+/// climb is never cancelled before the title has started it.
+pub const CLIMB_HOLD_MS: f64 = 1_100.0;
+/// A climb is copied only while the stand-in is this near its player, horizontally (m);
+/// farther it keeps walking to catch up instead.
+pub const CLIMB_ALIGN_MAX_M: f32 = 4.5;
+/// At a climb's start, a stand-in farther than this from its player horizontally (m) is first
+/// put at their spot so the title's climb probe meets the same obstacle.
+pub const CLIMB_ALIGN_MIN_M: f32 = 0.9;
+/// When its player's spot is this much higher (m; already on the wall), the stand-in keeps its own height.
+pub const CLIMB_ALIGN_KEEP_Z_M: f32 = 0.6;
+/// At a climb's start, align to the recorded grounded takeoff spot when horizontal
+/// separation lies inside `(CLIMB_TAKEOFF_MIN_M..=CLIMB_TAKEOFF_MAX_M)`.
+pub const CLIMB_TAKEOFF_MIN_M: f32 = 0.25;
+pub const CLIMB_TAKEOFF_MAX_M: f32 = 3.5;
+/// Grace delay (ms) after `pflag::CLIMBING` clears and the stand-in finishes
+/// climbing/vaulting/falling before evaluating post-climb stuck settle.
+pub const CLIMB_SETTLE_DELAY_MS: f64 = 1_500.0;
+/// After a climb, a stand-in farther than this (m) AND stalled behind the obstacle
+/// for [`CLIMB_SETTLE_STALL_MS`] is settled once at its player's spot.
+pub const CLIMB_SETTLE_M: f32 = 2.2;
+/// Within this distance (m) after the settle delay, a freely walking stand-in catches up on foot.
+pub const CLIMB_SETTLE_WALK_MAX_M: f32 = 5.0;
+/// Speed threshold (m/s) below which a stand-in after a climb counts as blocked by the obstacle.
+pub const CLIMB_SETTLE_STALL_SPEED_MS: f32 = 0.25;
+/// Continuous stalled time (ms) after [`CLIMB_SETTLE_DELAY_MS`] before issuing a one-off settle.
+pub const CLIMB_SETTLE_STALL_MS: f64 = 900.0;
+/// Once the stand-in has been freely walking toward its player this long (ms) after the delay, stop watching.
+pub const CLIMB_SETTLE_EXPIRE_MS: f64 = 4_000.0;
+/// Maximum vertical rise (m) during a sprint-jump approach that still updates the
+/// horizontal pre-climb takeoff point (prevents freezing `pre_climb_pos` 2+ m back
+/// from a high wall when jumping into a ledge grab).
+pub const CLIMB_PRE_JUMP_MAX_DZ_M: f32 = 0.65;
+/// Stand-off distance (m) before a wall face used when repositioning on a climb retry.
+pub const CLIMB_RETRY_STANDOFF_M: f32 = 0.55;
+/// Grace delay (ms) after `mflag::LADDER` rises before smooth 3D ladder tracking kicks in
+/// if the engine's `TASK_CLIMB` did not latch onto the ladder natively.
+pub const LADDER_TRACK_DELAY_MS: f64 = 450.0;
+/// Smooth per-tick blend alpha during fallback 3D ladder tracking (`> 3.5 m` snaps).
+pub const LADDER_BLEND_ALPHA: f32 = 0.45;
+pub const LADDER_SNAP_M: f32 = 3.5;
+/// Curb / low-wall assist: a walking stand-in this near its player horizontally (m) ...
+pub const CURB_GAP_MAX_M: f32 = 2.0;
+/// ... whose player stands this much higher (m) ...
+pub const CURB_DZ_MIN_M: f32 = 0.40;
+pub const CURB_DZ_MAX_M: f32 = 2.65;
+/// ... and that moves slower than this (m/s) ...
+pub const CURB_STALL_SPEED_MS: f32 = 0.35;
+/// ... for this long (ms) tries one climb, at most once per cooldown (ms), before stuck recovery warps it.
+pub const CURB_STALL_MS: f64 = 450.0;
+pub const CURB_COOLDOWN_MS: f64 = 2_500.0;
+
+/// What a stand-in's climb step looks at this tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClimbObs {
+    /// Its player's flags (`pflag::CLIMBING`).
+    pub flags: u16,
+    /// Optional movement sub-state bitmask (`mflag::LADDER`, `mflag::VAULTING`).
+    pub move_sub: u8,
+    pub guard: MoveGuard,
+    /// Where the stand-in is, and where its player is.
+    pub here: Vec3,
+    pub target: Vec3,
+    /// Its player's heading (radians) used to align retries flush against high walls.
+    pub heading: f32,
+    /// A walking order is active.
+    pub walking: bool,
+    /// The stand-in's own ground speed (m/s).
+    pub actual_speed: f32,
+}
+
+/// What to do about climbing this tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClimbAction {
+    /// Order `TASK_CLIMB` once (copied from its player, or a curb assist).
+    pub climb: bool,
+    /// The climb is a curb / low-wall assist (no flag seen).
+    pub assist: bool,
+    /// Put the stand-in here first (horizontally at its player's spot) so the climb meets the obstacle.
+    pub align_to: Option<Vec3>,
+    /// Smooth 3D ladder follow target when `mflag::LADDER` is active and native latch did not engage.
+    pub ladder_track: Option<Vec3>,
+    /// After a climb: put the stand-in at its player's spot (left on the wrong side of a fence).
+    pub settle: bool,
+    /// Skip walking / stand-still orders (they would abort the climb) and pause stuck recovery.
+    pub hold_walk: bool,
+}
+
+/// The horizontal distance between two points.
+pub fn far_xy(a: Vec3, b: Vec3) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// Where a stand-in at `here` is put before copying a climb its player starts at `target`:
+/// `None` when it is already near enough (or too far to copy the climb at all).
+pub fn climb_align(here: Vec3, target: Vec3) -> Option<Vec3> {
+    let gap = far_xy(here, target);
+    if !gap.is_finite() || gap <= CLIMB_ALIGN_MIN_M || gap >= CLIMB_ALIGN_MAX_M {
+        return None;
+    }
+    let z = if target[2] - here[2] > CLIMB_ALIGN_KEEP_Z_M { here[2] } else { target[2] };
+    Some([target[0], target[1], z])
+}
+
+/// Takeoff alignment on `pflag::CLIMBING` rising edge: prefers the recorded grounded
+/// `pre_climb_pos` (within `0.25..=3.5 m`) so the stand-in faces the obstacle from the
+/// takeoff side instead of snapping on top of the wall/fence; falls back to `climb_align`
+/// only when no prior grounded position was recorded yet.
+pub fn climb_takeoff_align(here: Vec3, pre_climb_pos: Option<Vec3>, target: Vec3) -> Option<Vec3> {
+    if let Some(takeoff) = pre_climb_pos {
+        let gap = far_xy(here, takeoff);
+        if gap.is_finite() && (CLIMB_TAKEOFF_MIN_M..=CLIMB_TAKEOFF_MAX_M).contains(&gap) {
+            return Some(takeoff);
+        }
+        return None;
+    }
+    climb_align(here, target)
+}
+
+/// Retry alignment when a previous `TASK_CLIMB` did not engage (e.g. a high wall where the
+/// stand-in stopped slightly short): steps `CLIMB_RETRY_STANDOFF_M` in front of `target` along
+/// `-forward(heading)`, preserving the stand-in's lower grounded Z if its player is already up.
+pub fn climb_retry_align(here: Vec3, target: Vec3, heading: f32) -> Option<Vec3> {
+    let gap = far_xy(here, target);
+    if !gap.is_finite() || gap <= 0.60 || gap >= CLIMB_ALIGN_MAX_M || !heading.is_finite() {
+        return None;
+    }
+    let fwd = [-heading.sin(), heading.cos()];
+    let z = if target[2] - here[2] > CLIMB_ALIGN_KEEP_Z_M { here[2] } else { target[2] };
+    Some([target[0] - fwd[0] * CLIMB_RETRY_STANDOFF_M, target[1] - fwd[1] * CLIMB_RETRY_STANDOFF_M, z])
+}
+
+/// Smoothly blends a stand-in along a ladder toward `target` (snapping above `LADDER_SNAP_M`).
+pub fn ladder_blend_pos(here: Vec3, target: Vec3) -> Vec3 {
+    if !here.iter().all(|c| c.is_finite()) || far(here, target) > LADDER_SNAP_M {
+        return target;
+    }
+    let a = LADDER_BLEND_ALPHA;
+    [here[0] + (target[0] - here[0]) * a, here[1] + (target[1] - here[1]) * a, here[2] + (target[2] - here[2]) * a]
+}
+
+// ---- Smooth 3D swimming & underwater diving ----
+
+pub const SWIM_IDLE_SPEED_MS: f32 = 0.25;
+pub const SWIM_IDLE_GAP_M: f32 = 0.65;
+pub const SWIM_LEAD_S: f32 = 0.60;
+pub const SWIM_LEAD_MIN_M: f32 = 0.90;
+pub const SWIM_LEAD_MAX_M: f32 = 4.20;
+/// Vertical error (m) above which underwater/diving swimming applies 3D velocity assist.
+pub const SWIM_UNDERWATER_DZ_VEL_M: f32 = 0.25;
+/// Vertical error (m) above which underwater/diving applies a gentle Z position blend
+/// when surface buoyancy fights velocity steering.
+pub const SWIM_UNDERWATER_DZ_SNAP_M: f32 = 2.40;
+/// Maximum 3D velocity assist magnitude (m/s) applied while diving/swimming underwater.
+pub const SWIM_MAX_VEL_MS: f32 = 4.50;
+/// Horizontal submerged threshold above which `sample_local` considers a swimming ped underwater.
+pub const SWIM_SUBMERGED_UNDERWATER: f32 = 0.92;
+
+/// Output of [`swim_plan`] for one tick of surface swimming or underwater diving.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SwimAction {
+    /// 3D `TASK_GO_STRAIGHT_TO_COORD` swim order (`None` while treading water idle on surface).
+    pub walk: Option<Walk>,
+    /// Continuous move-blend ratio (`1.0..=3.0`) while actively swimming.
+    pub blend: Option<f32>,
+    /// Desired heading (radians) when treading water in place.
+    pub face_heading: Option<f32>,
+    /// Gentle 3D velocity assist when diving / swimming underwater so buoyancy does not float the stand-in up.
+    pub vel_assist: Option<Vec3>,
+    /// Gentle position blend when underwater Z drift exceeds [`SWIM_UNDERWATER_DZ_SNAP_M`].
+    pub z_blend_pos: Option<Vec3>,
+    /// Pause ground stuck-recovery while actively underwater/diving.
+    pub pause_stuck: bool,
+}
+
+/// Pure 3D swimming & underwater diving planner.
+/// Never issues `TASK_STAND_STILL(-1)` in water (treading water cleanly when idle) and
+/// provides smooth 3D Z-tracking when `mflag::UNDERWATER` or `mflag::DIVING` is active.
+pub fn swim_plan(slot: &RemotePlayerSlot, here: Vec3, facing: f32, tune: &Tune) -> SwimAction {
+    let mut act = SwimAction::default();
+    if !here.iter().all(|c| c.is_finite()) || !slot.pos.iter().all(|c| c.is_finite()) {
+        return act;
+    }
+    let underwater = slot.move_sub & (mflag::UNDERWATER | mflag::DIVING) != 0;
+    let diving = slot.move_sub & mflag::DIVING != 0;
+    let paused = slot.flags & pflag::PAUSED != 0;
+    let vel_xy = slot.vel[0].hypot(slot.vel[1]);
+    let speed = vel_xy.max(slot.move_speed);
+    let gap_xy = far_xy(here, slot.pos);
+    let dz = slot.pos[2] - here[2];
+
+    if underwater {
+        act.pause_stuck = true;
+    }
+
+    let moving = !paused && (speed >= SWIM_IDLE_SPEED_MS || slot.flags & pflag::SPRINT != 0);
+    if moving || gap_xy > SWIM_IDLE_GAP_M || (underwater && dz.abs() > SWIM_UNDERWATER_DZ_VEL_M) {
+        let way = if vel_xy > SWIM_IDLE_SPEED_MS {
+            [slot.vel[0] / vel_xy, slot.vel[1] / vel_xy]
+        } else if gap_xy > 0.25 {
+            [(slot.pos[0] - here[0]) / gap_xy, (slot.pos[1] - here[1]) / gap_xy]
+        } else {
+            [-slot.heading.sin(), slot.heading.cos()]
+        };
+        let to = if moving {
+            let lead = (speed * SWIM_LEAD_S).clamp(SWIM_LEAD_MIN_M, SWIM_LEAD_MAX_M);
+            [slot.pos[0] + way[0] * lead, slot.pos[1] + way[1] * lead, slot.pos[2]]
+        } else {
+            slot.pos
+        };
+        let mut pace = if slot.flags & pflag::SPRINT != 0 {
+            3.0
+        } else if speed > 1.8 || gap_xy > 3.0 {
+            2.0
+        } else {
+            tune.pace(speed).clamp(1.2, 2.5)
+        };
+        pace = (pace * 4.0).round() / 4.0;
+        let heading = if moving { ANY_HEADING } else { slot.heading };
+        act.walk = Some(Walk { to, pace, heading });
+        act.blend = Some(pace.clamp(1.0, 3.0));
+    } else if turn(facing, slot.heading) > TURN {
+        act.face_heading = Some(slot.heading);
+    }
+
+    if underwater && !paused {
+        let gap3 = far(here, slot.pos);
+        if dz.abs() > SWIM_UNDERWATER_DZ_SNAP_M {
+            let a = 0.40;
+            act.z_blend_pos = Some([
+                here[0] + (slot.pos[0] - here[0]) * a,
+                here[1] + (slot.pos[1] - here[1]) * a,
+                here[2] + dz * a,
+            ]);
+        } else if dz.abs() > SWIM_UNDERWATER_DZ_VEL_M || diving || gap3 > 0.55 {
+            let vx = (slot.vel[0] + (slot.pos[0] - here[0]) * 1.6).clamp(-SWIM_MAX_VEL_MS, SWIM_MAX_VEL_MS);
+            let vy = (slot.vel[1] + (slot.pos[1] - here[1]) * 1.6).clamp(-SWIM_MAX_VEL_MS, SWIM_MAX_VEL_MS);
+            let vz_bias = if diving && dz < 0.0 { -0.6 } else { 0.0 };
+            let vz = (slot.vel[2] + dz * 2.4 + vz_bias).clamp(-SWIM_MAX_VEL_MS, SWIM_MAX_VEL_MS);
+            act.vel_assist = Some([vx, vy, vz]);
+        }
+    }
+
+    act
+}
+
+// ---- Cover sync (IS_PED_IN_COVER + TASK_SEEK_COVER_FROM_POS) ----
+
+/// Maximum distance (m) from the remote cover spot to enter cover (farther walks up first).
+pub const COVER_MAX_GAP_M: f32 = 3.5;
+/// Horizontal alignment window (m) when snapping beside the remote wall before seeking cover.
+pub const COVER_ALIGN_MIN_M: f32 = 0.65;
+pub const COVER_ALIGN_MAX_M: f32 = 2.40;
+/// Delay (ms) before retrying `TASK_SEEK_COVER_FROM_POS` once if the ped has not latched into cover yet.
+pub const COVER_RETRY_MS: f64 = 1_100.0;
+/// Distance (m) remote may slide along a cover wall before re-seeking cover at the new spot.
+pub const COVER_RELOCATE_GAP_M: f32 = 1.90;
+/// Retask interval (ms) for crouch fallback when no engine cover node resolved after 2 attempts.
+pub const COVER_FALLBACK_DUCK_MS: f64 = 900.0;
+/// Distance (m) ahead of the cover spot used to synthesize `vThreatPos` when not aiming.
+pub const COVER_THREAT_DIST_M: f32 = 12.0;
+
+/// Computes the threat coordinate passed to `TASK_SEEK_COVER_FROM_POS` so the stand-in puts
+/// the barrier between itself and the direction its player is aiming or facing.
+pub fn cover_threat_pos(spot: Vec3, heading: f32, aim_at: Vec3, aiming: bool) -> Vec3 {
+    if aiming && aim_at != [0.0; 3] && aim_at.iter().all(|c| c.is_finite()) && far(spot, aim_at) >= 1.5 {
+        return aim_at;
+    }
+    let h = if heading.is_finite() { heading } else { 0.0 };
+    [spot[0] - h.sin() * COVER_THREAT_DIST_M, spot[1] + h.cos() * COVER_THREAT_DIST_M, spot[2]]
+}
+
+/// Live observations for one tick of [`CoverController::step`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CoverObs {
+    pub want_cover: bool,
+    pub ped_in_cover: bool,
+    pub able: bool,
+    pub here: Vec3,
+    pub spot: Vec3,
+    pub heading: f32,
+    pub aim_at: Vec3,
+    pub aiming: bool,
+}
+
+/// Action returned by [`CoverController::step`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CoverStep {
+    /// Not in cover; let normal on-foot movement run.
+    None,
+    /// Remote is in cover but stand-in is farther than [`COVER_MAX_GAP_M`]; walk closer first.
+    Approach,
+    /// Issue `TASK_SEEK_COVER_FROM_POS` (with optional pre-alignment beside the cover wall).
+    Enter {
+        align_to: Option<Vec3>,
+        threat_pos: Vec3,
+    },
+    /// Stand-in is in cover (or latching onto cover); hold walk/stand-still orders.
+    Hold,
+    /// Engine found no cover edge after 2 attempts; crouch behind the obstacle as a clean fallback.
+    FallbackCrouch {
+        retask_duck: bool,
+    },
+    /// Remote left cover (or became unable); clear the cover task once cleanly.
+    Exit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum CoverPhase {
+    #[default]
+    Idle,
+    Seeking {
+        last_try_ms: f64,
+        attempts: u8,
+        anchor: Vec3,
+    },
+    InCover {
+        anchor: Vec3,
+    },
+    FallbackDuck {
+        last_duck_ms: f64,
+    },
+}
+
+/// Pure state machine driving safe `TASK_SEEK_COVER_FROM_POS` entry, relocation, crouch fallback,
+/// and clean exit for one remote stand-in.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CoverController {
+    phase: CoverPhase,
+}
+
+impl CoverController {
+    pub fn reset(&mut self) {
+        self.phase = CoverPhase::Idle;
+    }
+
+    pub fn is_active(&self) -> bool {
+        !matches!(self.phase, CoverPhase::Idle)
+    }
+
+    pub fn step(&mut self, obs: CoverObs, now: f64) -> CoverStep {
+        if !obs.want_cover || !obs.able {
+            let was = self.is_active() || obs.ped_in_cover;
+            self.phase = CoverPhase::Idle;
+            return if was && obs.able { CoverStep::Exit } else { CoverStep::None };
+        }
+
+        let gap = far(obs.here, obs.spot);
+        if !gap.is_finite() {
+            return CoverStep::None;
+        }
+        if gap > COVER_MAX_GAP_M && !matches!(self.phase, CoverPhase::InCover { .. }) {
+            self.phase = CoverPhase::Idle;
+            return CoverStep::Approach;
+        }
+
+        if obs.ped_in_cover {
+            let relocated = match self.phase {
+                CoverPhase::InCover { anchor } => far(anchor, obs.spot) > COVER_RELOCATE_GAP_M,
+                _ => false,
+            };
+            if relocated {
+                let threat_pos = cover_threat_pos(obs.spot, obs.heading, obs.aim_at, obs.aiming);
+                let align_to = ((COVER_ALIGN_MIN_M..=COVER_ALIGN_MAX_M).contains(&gap)).then_some(obs.spot);
+                self.phase = CoverPhase::Seeking { last_try_ms: now, attempts: 1, anchor: obs.spot };
+                return CoverStep::Enter { align_to, threat_pos };
+            }
+            if !matches!(self.phase, CoverPhase::InCover { .. }) {
+                self.phase = CoverPhase::InCover { anchor: obs.spot };
+            }
+            return CoverStep::Hold;
+        }
+
+        let threat_pos = cover_threat_pos(obs.spot, obs.heading, obs.aim_at, obs.aiming);
+        match self.phase {
+            CoverPhase::Idle | CoverPhase::InCover { .. } => {
+                let align_to = ((COVER_ALIGN_MIN_M..=COVER_ALIGN_MAX_M).contains(&gap)).then_some(obs.spot);
+                self.phase = CoverPhase::Seeking { last_try_ms: now, attempts: 1, anchor: obs.spot };
+                CoverStep::Enter { align_to, threat_pos }
+            }
+            CoverPhase::Seeking { last_try_ms, attempts, anchor } => {
+                if now - last_try_ms < COVER_RETRY_MS {
+                    return CoverStep::Hold;
+                }
+                if attempts < 2 {
+                    let align_to = ((COVER_ALIGN_MIN_M..=COVER_ALIGN_MAX_M).contains(&gap)).then_some(obs.spot);
+                    self.phase = CoverPhase::Seeking { last_try_ms: now, attempts: attempts + 1, anchor: obs.spot };
+                    CoverStep::Enter { align_to, threat_pos }
+                } else {
+                    let _ = anchor;
+                    self.phase = CoverPhase::FallbackDuck { last_duck_ms: now };
+                    CoverStep::FallbackCrouch { retask_duck: true }
+                }
+            }
+            CoverPhase::FallbackDuck { last_duck_ms } => {
+                if gap > COVER_RELOCATE_GAP_M {
+                    let align_to = ((COVER_ALIGN_MIN_M..=COVER_ALIGN_MAX_M).contains(&gap)).then_some(obs.spot);
+                    self.phase = CoverPhase::Seeking { last_try_ms: now, attempts: 1, anchor: obs.spot };
+                    return CoverStep::Enter { align_to, threat_pos };
+                }
+                let retask_duck = now - last_duck_ms >= COVER_FALLBACK_DUCK_MS;
+                if retask_duck {
+                    self.phase = CoverPhase::FallbackDuck { last_duck_ms: now };
+                }
+                CoverStep::FallbackCrouch { retask_duck }
+            }
+        }
+    }
+}
+
+/// Whether a stand-in at `here` walking toward `target` could be stopped by a curb or a
+/// low wall (near horizontally, its player standing a step to a wall higher).
+pub fn curb_candidate(here: Vec3, target: Vec3) -> bool {
+    let dz = target[2] - here[2];
+    far_xy(here, target) < CURB_GAP_MAX_M && (CURB_DZ_MIN_M..=CURB_DZ_MAX_M).contains(&dz)
 }
 
 /// A live shared vehicle checked when detecting whether an on-foot player is standing on its deck/roof.
@@ -684,6 +1283,84 @@ pub fn deck_blend_pos(here: Vec3, target: Vec3) -> Vec3 {
     [here[0] + (target[0] - here[0]) * a, here[1] + (target[1] - here[1]) * a, here[2] + (target[2] - here[2]) * a]
 }
 
+/// `SetEntityProofs` collision-damage proof bit (`0x08`, verified in build `1.0.2.1`
+/// at `+0x5bf_2bd0` via `0x1461780b0` lane 3 -> proof slot `0x2` `COLLISION`).
+/// Leaves bullets (`0x01`), fire (`0x02`), explosions (`0x04`), and melee (`0x10`) intact.
+pub const ENTITY_PROOF_COLLISION: i32 = 0x08;
+/// Re-assert interval (ms) while the local player stands on a shared boat deck.
+pub const BOAT_DECK_GUARD_REAPPLY_MS: f64 = 1_000.0;
+/// Lower Z tolerance (m) for local boat-deck protection so a player who stumbles down
+/// into a moving boat cockpit/hull stays protected against proxy hull-ram damage.
+pub const BOAT_DECK_GUARD_DZ_MIN_M: f32 = -0.35;
+
+/// Whether the local on-foot player is standing or stumbling on a shared boat deck
+/// (boats ONLY — never activates on road cars/trucks, so PvP car ramming stays intact).
+pub fn on_shared_boat_deck(ped_pos: Vec3, on_foot: bool, swimming: bool, vehicles: &[DeckCandidate]) -> bool {
+    if !on_foot || swimming || !ped_pos.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    vehicles.iter().any(|v| {
+        v.net_id != 0
+            && v.is_boat
+            && v.pos.iter().all(|c| c.is_finite())
+            && (BOAT_DECK_GUARD_DZ_MIN_M..=DECK_DZ_MAX_M).contains(&(ped_pos[2] - v.pos[2]))
+            && (ped_pos[0] - v.pos[0]).hypot(ped_pos[1] - v.pos[1]) < DECK_BOAT_HORIZ_MAX_M
+    })
+}
+
+/// Actions returned by [`LocalBoatDeckGuard::step`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalBoatDeckStep {
+    /// Restore normal collision proof (`0`) and ragdoll (`true`) on this ped.
+    pub clear: Option<crate::native::Entity>,
+    /// Assert boat-deck collision proof (`ENTITY_PROOF_COLLISION`) and steady footing (`can_ragdoll = false`).
+    pub set: Option<crate::native::Entity>,
+}
+
+/// Protects the local player against proxy boat-hull velocity bumps and crush damage
+/// while standing on a shared moving boat, and restores normal collision/ragdoll the
+/// instant they jump into water, sit down, switch character, or disconnect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalBoatDeckGuard {
+    guarded: Option<crate::native::Entity>,
+    last_set_ms: f64,
+}
+
+impl Default for LocalBoatDeckGuard {
+    fn default() -> Self {
+        Self { guarded: None, last_set_ms: f64::MIN }
+    }
+}
+
+impl LocalBoatDeckGuard {
+    pub fn step(&mut self, ped: crate::native::Entity, want_guard: bool, now: f64) -> LocalBoatDeckStep {
+        let mut out = LocalBoatDeckStep::default();
+        if !want_guard {
+            out.clear = self.guarded.take();
+            self.last_set_ms = f64::MIN;
+            return out;
+        }
+        if self.guarded != Some(ped) {
+            out.clear = self.guarded.replace(ped);
+            out.set = Some(ped);
+            self.last_set_ms = now;
+        } else if now - self.last_set_ms >= BOAT_DECK_GUARD_REAPPLY_MS {
+            out.set = Some(ped);
+            self.last_set_ms = now;
+        }
+        out
+    }
+
+    pub fn guarded(&self) -> Option<crate::native::Entity> {
+        self.guarded
+    }
+
+    pub fn release(&mut self) -> Option<crate::native::Entity> {
+        self.last_set_ms = f64::MIN;
+        self.guarded.take()
+    }
+}
+
 /// Live engine and wire observations driving [`VehicleBoarding::step`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoardingObs {
@@ -774,21 +1451,31 @@ enum BoardingPhase {
     Exiting {
         started_ms: f64,
     },
+    /// The remote player sits in `net_id` but its vehicle is not here yet (still streaming or
+    /// spawning): when it appears, they are already inside, so they are seated at once.
+    WaitingVehicle {
+        net_id: u32,
+        seat: i8,
+    },
 }
 
 /// Pure state machine driving animated vehicle enter & exit for cars, bikes, boats, and aircraft.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VehicleBoarding {
     phase: BoardingPhase,
+    /// Whether the remote player was seen on foot since this stand-in began (or was reset):
+    /// someone first seen already in a vehicle never walks up to its door.
+    seen_on_foot: bool,
 }
 
 impl VehicleBoarding {
     pub fn reset(&mut self) {
         self.phase = BoardingPhase::OnFoot;
+        self.seen_on_foot = false;
     }
 
     pub fn is_active(&self) -> bool {
-        !matches!(self.phase, BoardingPhase::OnFoot)
+        !matches!(self.phase, BoardingPhase::OnFoot | BoardingPhase::WaitingVehicle { .. })
     }
 
     /// Currently confirmed `(vehicle_net_id, seat)` when fully seated.
@@ -800,9 +1487,12 @@ impl VehicleBoarding {
     }
 
     pub fn step(&mut self, obs: BoardingObs, now: f64) -> BoardingStep {
+        if !obs.want_in_vehicle || obs.vehicle_net_id == 0 {
+            self.seen_on_foot = true;
+        }
         if obs.want_in_vehicle && obs.vehicle_net_id != 0 {
             if !obs.vehicle_present {
-                self.phase = BoardingPhase::OnFoot;
+                self.phase = BoardingPhase::WaitingVehicle { net_id: obs.vehicle_net_id, seat: obs.seat };
                 return BoardingStep::WaitVehicleMissing;
             }
             if obs.in_target_seat {
@@ -818,8 +1508,26 @@ impl VehicleBoarding {
                 };
             }
 
+            // Already inside before the vehicle got here (or when first seen): seated at once,
+            // never walked to the door of a car that is already driving. Kept until confirmed.
+            let waited = matches!(self.phase, BoardingPhase::WaitingVehicle { net_id, .. } if net_id == obs.vehicle_net_id);
+            if !self.seen_on_foot || waited {
+                self.phase = BoardingPhase::WaitingVehicle { net_id: obs.vehicle_net_id, seat: obs.seat };
+                return BoardingStep::SeatImmediate { net_id: obs.vehicle_net_id, seat: obs.seat };
+            }
+
             let dist = obs.dist_to_vehicle.unwrap_or(f32::INFINITY);
-            let max_speed = if obs.is_boat { BOAT_BOARD_MAX_SPEED_MS } else { BOARD_MAX_VEH_SPEED_MS };
+            let entering = matches!(
+                self.phase,
+                BoardingPhase::Entering { net_id, seat, .. } if net_id == obs.vehicle_net_id && seat == obs.seat
+            );
+            let max_speed = if obs.is_boat {
+                BOAT_BOARD_MAX_SPEED_MS
+            } else if entering {
+                BOARD_MAX_VEH_SPEED_MS
+            } else {
+                BOARD_START_MAX_SPEED_MS
+            };
             let can_animate = dist <= BOARD_MAX_DIST_M && obs.vehicle_speed <= max_speed && !obs.swimming;
             if !can_animate {
                 self.phase = BoardingPhase::OnFoot;
@@ -911,7 +1619,8 @@ impl VehicleBoarding {
                         BoardingStep::OnFoot
                     }
                 }
-                BoardingPhase::OnFoot => {
+                BoardingPhase::OnFoot | BoardingPhase::WaitingVehicle { .. } => {
+                    self.phase = BoardingPhase::OnFoot;
                     if obs.in_any_vehicle {
                         if obs.gap_to_slot > EXIT_MAX_GAP_M {
                             BoardingStep::FinishExit { warp_out: true, cancel_entry: false }
@@ -1057,6 +1766,70 @@ mod tests {
         assert!((2.75..=3.0).contains(&blend));
     }
 
+    /// The same observation with the remote player on foot.
+    fn on_foot(base: BoardingObs) -> BoardingObs {
+        BoardingObs { want_in_vehicle: false, vehicle_net_id: 0, in_target_seat: false, in_any_vehicle: false, ..base }
+    }
+
+    /// A stand-in whose player was seen on foot, walking up to `base`'s vehicle.
+    fn walked_up(base: BoardingObs) -> VehicleBoarding {
+        let mut vb = VehicleBoarding::default();
+        assert_eq!(vb.step(on_foot(base), 0.0), BoardingStep::OnFoot);
+        vb
+    }
+
+    #[test]
+    fn a_player_already_inside_is_seated_at_once_and_a_walk_up_still_animates() {
+        let base = BoardingObs {
+            want_in_vehicle: true,
+            vehicle_net_id: 7,
+            seat: -1,
+            vehicle_present: true,
+            in_target_seat: false,
+            getting_in: false,
+            in_any_vehicle: false,
+            dist_to_vehicle: Some(4.0),
+            vehicle_speed: 0.0,
+            gap_to_slot: 0.5,
+            is_boat: false,
+            swimming: false,
+        };
+        let seat_now = BoardingStep::SeatImmediate { net_id: 7, seat: -1 };
+        // First seen already driving (joined mid-ride): seated on the very first tick, even parked.
+        let mut vb = VehicleBoarding::default();
+        assert_eq!(vb.step(base, 0.0), seat_now);
+        assert_eq!(vb.step(BoardingObs { in_target_seat: true, in_any_vehicle: true, ..base }, 16.0), BoardingStep::Seated { net_id: 7, seat: -1, newly_seated: true });
+
+        // Seen on foot, then inside a car that has not streamed in yet: waits, then seats at once
+        // the tick the car appears (0 ms), however slow it moves; repeated until confirmed.
+        let mut vb = walked_up(base);
+        let missing = BoardingObs { vehicle_present: false, dist_to_vehicle: None, ..base };
+        assert_eq!(vb.step(missing, 100.0), BoardingStep::WaitVehicleMissing);
+        assert!(!vb.is_active(), "waiting for the car is not boarding");
+        assert_eq!(vb.step(missing, 2_000.0), BoardingStep::WaitVehicleMissing);
+        assert_eq!(vb.step(BoardingObs { vehicle_speed: 1.0, ..base }, 2_016.0), seat_now);
+        assert_eq!(vb.step(BoardingObs { vehicle_speed: 1.0, ..base }, 2_032.0), seat_now, "kept until seated");
+        assert_eq!(vb.step(BoardingObs { in_target_seat: true, in_any_vehicle: true, ..base }, 2_048.0), BoardingStep::Seated { net_id: 7, seat: -1, newly_seated: true });
+        // A different car appearing than the one awaited is not taken for it.
+        let mut vb = walked_up(base);
+        let _ = vb.step(BoardingObs { vehicle_net_id: 8, vehicle_present: false, ..base }, 100.0);
+        assert!(matches!(vb.step(base, 200.0), BoardingStep::StartEnter { .. }));
+
+        // Walking up to a stopped car (<= 3 m/s): the animated door entry.
+        assert_eq!(walked_up(base).step(BoardingObs { vehicle_speed: 3.0, ..base }, 0.0), BoardingStep::StartEnter { net_id: 7, seat: -1, move_blend: 2.0 });
+        // A car already pulling away (> 3 m/s): never a walk after it; seated directly.
+        assert_eq!(walked_up(base).step(BoardingObs { vehicle_speed: 3.5, ..base }, 0.0), seat_now);
+        // Once the walk began, the car rolling (up to 9 m/s) does not abort it.
+        let mut vb = walked_up(base);
+        assert!(matches!(vb.step(base, 0.0), BoardingStep::StartEnter { .. }));
+        assert_eq!(vb.step(BoardingObs { vehicle_speed: 6.0, getting_in: true, ..base }, 300.0), BoardingStep::Entering { net_id: 7, seat: -1 });
+        assert_eq!(vb.step(BoardingObs { vehicle_speed: 9.5, getting_in: true, ..base }, 400.0), seat_now);
+        // A reset (a new stand-in) forgets having seen them on foot.
+        let mut vb = walked_up(base);
+        vb.reset();
+        assert_eq!(vb.step(base, 0.0), seat_now);
+    }
+
     #[test]
     fn vehicle_boarding_animates_enter_retries_once_falls_back_and_animates_exit() {
         let mut vb = VehicleBoarding::default();
@@ -1075,6 +1848,8 @@ mod tests {
             swimming: false,
         };
 
+        // 0. They are seen on foot first (walking up to the car, not already inside it).
+        assert_eq!(vb.step(on_foot(base), 900.0), BoardingStep::OnFoot);
         // 1. Nearby parked vehicle (5.0 m > 3.5 m): issues StartEnter once with jog blend 2.0.
         assert_eq!(vb.step(base, 1_000.0), BoardingStep::StartEnter { net_id: 42, seat: -1, move_blend: 2.0 });
         // Does NOT spam while getting_in is true.
@@ -1217,16 +1992,16 @@ mod tests {
             swimming: false,
         };
         // A docked boat: the normal animated entry.
-        assert!(matches!(VehicleBoarding::default().step(base, 0.0), BoardingStep::StartEnter { .. }));
-        // Pulling away at 3 m/s (a car would still animate up to 9 m/s): seated directly.
+        assert!(matches!(walked_up(base).step(base, 0.0), BoardingStep::StartEnter { .. }));
+        // Pulling away at 3 m/s (a car still starts its walk up to 3 m/s): seated directly.
         assert_eq!(
-            VehicleBoarding::default().step(BoardingObs { vehicle_speed: 3.0, ..base }, 0.0),
+            walked_up(base).step(BoardingObs { vehicle_speed: 3.0, ..base }, 0.0),
             BoardingStep::SeatImmediate { net_id: 4, seat: 0 }
         );
-        assert!(matches!(VehicleBoarding::default().step(BoardingObs { vehicle_speed: 3.0, is_boat: false, ..base }, 0.0), BoardingStep::StartEnter { .. }));
+        assert!(matches!(walked_up(base).step(BoardingObs { vehicle_speed: 3.0, is_boat: false, ..base }, 0.0), BoardingStep::StartEnter { .. }));
         // Swimming next to it: seated directly.
         assert_eq!(
-            VehicleBoarding::default().step(BoardingObs { swimming: true, ..base }, 0.0),
+            walked_up(base).step(BoardingObs { swimming: true, ..base }, 0.0),
             BoardingStep::SeatImmediate { net_id: 4, seat: 0 }
         );
     }
@@ -1278,4 +2053,381 @@ mod tests {
         assert!(far(fallback, flat_2d) < 1e-5);
     }
 
+    #[test]
+    fn a_climb_is_copied_once_on_its_rising_edge_with_a_cooldown_and_a_hold() {
+        let safe = MoveGuard::default();
+        let at_fence = [10.0, 10.0, 1.0];
+        let obs = |flags: u16, guard: MoveGuard, here: Vec3| ClimbObs { flags, guard, here, target: at_fence, walking: true, actual_speed: 2.0, ..ClimbObs::default() };
+        let mut sc = StanceController::default();
+        // Rising edge 1.5 m behind its player: one climb, put at the fence first, walk held.
+        let a = sc.step_climb(obs(pflag::CLIMBING, safe, [10.0, 8.5, 1.0]), 1_000.0);
+        assert!(a.climb && !a.assist && a.hold_walk && !a.settle);
+        assert_eq!(a.align_to, Some(at_fence));
+        // The stand-in climbs now: held, never ordered again.
+        let climbing = MoveGuard { climbing: true, ..safe };
+        for t in [1_050.0, 1_400.0, 2_000.0, 2_450.0] {
+            let a = sc.step_climb(obs(pflag::CLIMBING, climbing, at_fence), t);
+            assert!(!a.climb && a.hold_walk, "t={t}");
+        }
+        // Its player still climbs (a ladder) but the stand-in stopped: not before the cooldown ...
+        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), 2_400.0);
+        assert!(!a.climb && a.hold_walk, "1.4 s after the order: still inside CLIMB_COOLDOWN_MS");
+        // ... then ordered again (no alignment: not a rising edge).
+        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), 2_500.0);
+        assert!(a.climb && a.align_to.is_none() && a.hold_walk);
+        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), 2_600.0);
+        assert!(!a.climb && a.hold_walk, "never twice inside CLIMB_COOLDOWN_MS");
+        // Flapping flag (drop + rise) inside the cooldown: no spam.
+        let _ = sc.step_climb(obs(0, safe, at_fence), 2_650.0);
+        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), 2_700.0);
+        assert!(!a.climb, "a new rising edge still waits for the cooldown");
+        // The hold runs CLIMB_HOLD_MS after the last order, then walking resumes.
+        let mut sc = StanceController::default();
+        let _ = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), 10_000.0);
+        let a = sc.step_climb(obs(0, safe, at_fence), 10_200.0);
+        assert!(a.hold_walk && !a.settle, "inside the hold, beside its player");
+        let a = sc.step_climb(obs(0, safe, at_fence), 10_000.0 + CLIMB_HOLD_MS);
+        assert!(!a.hold_walk && !a.climb);
+    }
+
+    #[test]
+    fn a_climb_is_never_ordered_on_a_busy_or_far_stand_in() {
+        let target = [0.0, 0.0, 0.0];
+        let o = |guard: MoveGuard, here: Vec3| ClimbObs { flags: pflag::CLIMBING, guard, here, target, walking: true, actual_speed: 1.0, ..ClimbObs::default() };
+        let safe = MoveGuard::default();
+        for guard in [
+            MoveGuard { dead: true, ..safe },
+            MoveGuard { in_vehicle: true, ..safe },
+            MoveGuard { ragdoll: true, ..safe },
+            MoveGuard { getting_up: true, ..safe },
+            MoveGuard { jumping: true, ..safe },
+            MoveGuard { falling: true, ..safe },
+            MoveGuard { climbing: true, ..safe },
+            MoveGuard { vaulting: true, ..safe },
+            MoveGuard { swimming: true, ..safe },
+        ] {
+            let mut sc = StanceController::default();
+            assert!(!sc.step_climb(o(guard, [0.0, 1.0, 0.0]), 1_000.0).climb, "{guard:?}");
+        }
+        // Too far behind to copy it: keeps walking (no hold) to catch up.
+        let mut sc = StanceController::default();
+        let a = sc.step_climb(o(safe, [0.0, -6.0, 0.0]), 1_000.0);
+        assert!(!a.climb && !a.hold_walk);
+        // A reset (a warp, a boarding) keeps the cooldown.
+        let mut sc = StanceController::default();
+        assert!(sc.step_climb(o(safe, [0.0, 0.5, 0.0]), 1_000.0).climb);
+        sc.reset();
+        assert!(!sc.step_climb(o(safe, [0.0, 0.5, 0.0]), 1_100.0).climb, "reset never re-arms TASK_CLIMB");
+        assert!(sc.step_climb(o(safe, [0.0, 0.5, 0.0]), 1_000.0 + CLIMB_COOLDOWN_MS).climb);
+        // Alignment: only between 0.9 and 4.5 m, keeping its own height when its player is up the wall.
+        assert_eq!(climb_align([0.0, 0.0, 1.0], [0.0, 0.5, 1.0]), None, "already there");
+        assert_eq!(climb_align([0.0, 0.0, 1.0], [0.0, 5.0, 1.0]), None, "too far");
+        assert_eq!(climb_align([0.0, 0.0, 1.0], [0.0, 2.0, 2.2]), Some([0.0, 2.0, 1.0]), "player already on the wall");
+        assert_eq!(climb_align([0.0, 0.0, 1.0], [0.0, 2.0, 1.3]), Some([0.0, 2.0, 1.3]));
+    }
+
+    #[test]
+    fn after_a_climb_a_stand_in_left_behind_the_fence_is_put_beside_its_player_once() {
+        let safe = MoveGuard::default();
+        let over = [0.0, 3.5, 0.0];
+        let o = |flags: u16, guard: MoveGuard, here: Vec3, speed: f32| ClimbObs {
+            flags,
+            guard,
+            here,
+            target: over,
+            walking: true,
+            actual_speed: speed,
+            ..ClimbObs::default()
+        };
+        let mut sc = StanceController::default();
+        // Record grounded takeoff point before the climb starts.
+        let _ = sc.step_climb(
+            ClimbObs { flags: 0, guard: safe, here: [0.0, 0.2, 0.0], target: [0.0, 1.0, 0.0], walking: true, actual_speed: 2.0, ..ClimbObs::default() },
+            0.0,
+        );
+        // Rising edge aligns to recorded takeoff spot [0, 1, 0], NOT `over` [0, 3.5, 0].
+        let rise = sc.step_climb(o(pflag::CLIMBING, safe, [0.0, 0.2, 0.0], 1.0), 100.0);
+        assert!(rise.climb);
+        assert_eq!(rise.align_to, Some([0.0, 1.0, 0.0]));
+        // The flag falls while the stand-in still climbs/falls: no premature teleport.
+        let a = sc.step_climb(o(0, MoveGuard { climbing: true, ..safe }, [0.0, 0.8, 0.5], 0.0), 900.0);
+        assert!(!a.settle && a.hold_walk);
+        let a = sc.step_climb(o(0, MoveGuard { falling: true, ..safe }, [0.0, 0.8, 0.3], 0.0), 1_200.0);
+        assert!(!a.settle && sc.needs_speed_probe());
+        // Still within CLIMB_SETTLE_DELAY_MS (1500 ms after 1200 -> 2700 ms): zero teleport.
+        let a = sc.step_climb(o(0, safe, [0.0, 0.8, 0.0], 0.0), 2_600.0);
+        assert!(!a.settle);
+        // Past 2700 ms and stalled (speed < 0.25, gap 2.7 m > 2.2 m): waits CLIMB_SETTLE_STALL_MS (900 ms).
+        let a = sc.step_climb(o(0, safe, [0.0, 0.8, 0.0], 0.05), 2_700.0);
+        assert!(!a.settle, "stall timer starts at 2700 ms");
+        let a = sc.step_climb(o(0, safe, [0.0, 0.8, 0.0], 0.05), 3_500.0);
+        assert!(!a.settle, "800 ms < 900 ms");
+        let a = sc.step_climb(o(0, safe, [0.0, 0.8, 0.0], 0.05), 3_600.0);
+        assert!(a.settle && !a.hold_walk, "settled once after 1500 ms delay + 900 ms stuck");
+        let a = sc.step_climb(o(0, safe, [0.0, 0.8, 0.0], 0.05), 3_650.0);
+        assert!(!a.settle, "only once");
+
+        // Freely walking toward its player (speed >= 0.25, gap < 5.0 m): zero teleport!
+        let mut sc2 = StanceController::default();
+        let _ = sc2.step_climb(o(pflag::CLIMBING, safe, [0.0, 2.5, 0.0], 1.0), 0.0);
+        let _ = sc2.step_climb(o(0, safe, [0.0, 0.8, 0.0], 1.5), 1_000.0);
+        for t in [2_500.0, 3_500.0, 4_500.0] {
+            let a = sc2.step_climb(o(0, safe, [0.0, 0.8, 0.0], 1.8), t);
+            assert!(!a.settle, "walking stand-in must not be teleported at t={t}");
+        }
+    }
+
+    #[test]
+    fn a_stalled_stand_in_below_a_low_wall_tries_one_climb_before_stuck_recovery() {
+        let safe = MoveGuard::default();
+        let up = [0.0, 1.2, 1.0];
+        let o = |here: Vec3, speed: f32, walking: bool| ClimbObs { flags: 0, guard: safe, here, target: up, walking, actual_speed: speed, ..ClimbObs::default() };
+        assert!(curb_candidate([0.0, 0.0, 0.0], up));
+        assert!(!curb_candidate([0.0, 0.0, 0.0], [0.0, 1.2, 0.2]), "a step too low to matter");
+        assert!(!curb_candidate([0.0, 0.0, 0.0], [0.0, 1.2, 3.0]), "too high for a climb");
+        assert!(!curb_candidate([0.0, 0.0, 0.0], [0.0, 3.0, 1.0]), "too far");
+        let mut sc = StanceController::default();
+        assert!(!sc.step_climb(o([0.0, 0.0, 0.0], 0.1, true), 0.0).climb, "stalled, not yet long enough");
+        assert!(!sc.step_climb(o([0.0, 0.0, 0.0], 0.1, true), 400.0).climb);
+        let a = sc.step_climb(o([0.0, 0.0, 0.0], 0.1, true), CURB_STALL_MS);
+        assert!(a.climb && a.assist && a.hold_walk && a.align_to.is_none());
+        // Never again inside its cooldown, however long it stays stalled.
+        for t in [1_000.0, 1_500.0, 2_000.0, 2_400.0] {
+            assert!(!sc.step_climb(o([0.0, 0.0, 0.0], 0.1, true), CURB_STALL_MS + t).climb, "t={t}");
+        }
+        assert!(sc.step_climb(o([0.0, 0.0, 0.0], 0.1, true), CURB_STALL_MS + CURB_COOLDOWN_MS + CURB_STALL_MS).climb);
+        // Moving (climbing the stairs on its own), or not walking: no assist.
+        let mut sc = StanceController::default();
+        for t in [0.0, 300.0, 600.0, 900.0] {
+            assert!(!sc.step_climb(o([0.0, 0.0, 0.0], 1.5, true), t).climb);
+            assert!(!sc.step_climb(o([0.0, 0.0, 0.0], 0.0, false), t + 1.0).climb);
+        }
+    }
+
+    #[test]
+    fn local_boat_deck_guard_protects_only_on_shared_boats_and_restores_cleanly() {
+        assert_eq!(ENTITY_PROOF_COLLISION, 0x08);
+        let boat = DeckCandidate { net_id: 9, is_boat: true, pos: [100.0, 200.0, 1.0], heading: 0.0 };
+        let car = DeckCandidate { net_id: 1, is_boat: false, pos: [10.0, 20.0, 1.0], heading: 0.0 };
+
+        // Standing or stumbling inside the boat hull/deck triggers protection.
+        assert!(on_shared_boat_deck([100.5, 201.0, 1.6], true, false, &[boat, car]));
+        assert!(on_shared_boat_deck([100.5, 201.0, 0.75], true, false, &[boat, car]));
+        // Swimming in water, sitting in vehicle, or standing on a road car never triggers boat-deck guard.
+        assert!(!on_shared_boat_deck([100.5, 201.0, 1.6], true, true, &[boat, car]));
+        assert!(!on_shared_boat_deck([100.5, 201.0, 1.6], false, false, &[boat, car]));
+        assert!(!on_shared_boat_deck([10.0, 20.0, 1.8], true, false, &[boat, car]));
+
+        let p1: crate::native::Entity = [11, 0];
+        let p2: crate::native::Entity = [22, 0];
+        let mut g = LocalBoatDeckGuard::default();
+        assert_eq!(g.step(p1, false, 0.0), LocalBoatDeckStep::default());
+        assert_eq!(g.step(p1, true, 100.0), LocalBoatDeckStep { clear: None, set: Some(p1) });
+        assert_eq!(g.guarded(), Some(p1));
+        assert_eq!(g.step(p1, true, 500.0), LocalBoatDeckStep::default());
+        assert_eq!(g.step(p1, true, 100.0 + BOAT_DECK_GUARD_REAPPLY_MS), LocalBoatDeckStep { clear: None, set: Some(p1) });
+        assert_eq!(g.step(p2, true, 1_200.0), LocalBoatDeckStep { clear: Some(p1), set: Some(p2) });
+        assert_eq!(g.step(p2, false, 1_300.0), LocalBoatDeckStep { clear: Some(p2), set: None });
+        assert_eq!(g.release(), None);
+    }
+
+    #[test]
+    fn high_wall_sprint_jump_approach_and_retry_align_flush_to_wall() {
+        let safe = MoveGuard::default();
+        let mut sc = StanceController::default();
+        // Grounded approach far from wall at y = 0.0.
+        let _ = sc.step_climb(
+            ClimbObs { flags: 0, guard: safe, here: [0.0, -0.5, 0.0], target: [0.0, 0.0, 0.0], ..ClimbObs::default() },
+            0.0,
+        );
+        // Sprint-jump closes right up to wall base (y = 1.9, z = 0.4 <= +0.65): updates pre_climb_pos XY while keeping ground Z.
+        let _ = sc.step_climb(
+            ClimbObs { flags: pflag::JUMPING, guard: safe, here: [0.0, 0.5, 0.0], target: [0.0, 1.9, 0.4], ..ClimbObs::default() },
+            100.0,
+        );
+        // Rising edge of CLIMBING at top of wall (z = 2.0): aligns to updated base [0, 1.9, 0.0], NOT stale [0, 0, 0].
+        let rise = sc.step_climb(
+            ClimbObs { flags: pflag::CLIMBING, guard: safe, here: [0.0, 0.6, 0.0], target: [0.0, 2.2, 2.0], heading: 0.0, ..ClimbObs::default() },
+            200.0,
+        );
+        assert!(rise.climb);
+        assert_eq!(rise.align_to, Some([0.0, 1.9, 0.0]));
+
+        // If the first climb missed and stand-in is still 1.2 m back, cooldown retry repositions CLIMB_RETRY_STANDOFF_M in front of wall!
+        let retry = sc.step_climb(
+            ClimbObs { flags: pflag::CLIMBING, guard: safe, here: [0.0, 1.0, 0.0], target: [0.0, 2.2, 2.0], heading: 0.0, ..ClimbObs::default() },
+            200.0 + CLIMB_COOLDOWN_MS,
+        );
+        assert!(retry.climb);
+        let at = retry.align_to.expect("retry aligns closer to high wall");
+        assert!((at[1] - (2.2 - CLIMB_RETRY_STANDOFF_M)).abs() < 1e-4);
+        assert!((at[2] - 0.0).abs() < 1e-4, "keeps grounded Z");
+
+        // Climbing UP onto a dock from water is allowed when target is > 0.35 m above stand-in.
+        let mut sc_water = StanceController::default();
+        let out = sc_water.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING,
+                guard: MoveGuard { swimming: true, ..safe },
+                here: [0.0, 0.0, 0.0],
+                target: [0.0, 0.8, 1.1],
+                ..ClimbObs::default()
+            },
+            1_000.0,
+        );
+        assert!(out.climb);
+    }
+
+    #[test]
+    fn ladder_climb_tries_native_climb_then_smooth_tracks_without_premature_settle() {
+        let safe = MoveGuard::default();
+        let mut sc = StanceController::default();
+        let rise = sc.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING,
+                move_sub: mflag::LADDER,
+                guard: safe,
+                here: [0.0, 0.0, 0.0],
+                target: [0.0, 0.4, 0.6],
+                ..ClimbObs::default()
+            },
+            1_000.0,
+        );
+        assert!(rise.climb && rise.hold_walk && rise.ladder_track.is_none());
+
+        // Before LADDER_TRACK_DELAY_MS: waits for native ladder latch.
+        let wait = sc.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING,
+                move_sub: mflag::LADDER,
+                guard: safe,
+                here: [0.0, 0.0, 0.0],
+                target: [0.0, 0.4, 1.4],
+                ..ClimbObs::default()
+            },
+            1_300.0,
+        );
+        assert!(!wait.climb && wait.hold_walk && wait.ladder_track.is_none());
+
+        // Past LADDER_TRACK_DELAY_MS while not natively climbing: smooth 3D blend tracks upward, zero settle warp.
+        let track = sc.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING,
+                move_sub: mflag::LADDER,
+                guard: safe,
+                here: [0.0, 0.0, 0.0],
+                target: [0.0, 0.4, 2.0],
+                ..ClimbObs::default()
+            },
+            1_000.0 + LADDER_TRACK_DELAY_MS,
+        );
+        assert!(track.hold_walk && !track.settle);
+        let p = track.ladder_track.expect("smooth ladder track active");
+        assert!(p[2] > 0.5 && p[2] < 2.0);
+    }
+
+    #[test]
+    fn swim_plan_treads_water_smoothly_and_tracks_underwater_diving_depth() {
+        let tune = Tune::DEFAULT;
+        // Idle on water surface: never produces a walk or TaskStandStill; only faces heading if turned.
+        let idle = RemotePlayerSlot {
+            pos: [10.0, 20.0, 0.0],
+            heading: 1.5,
+            flags: pflag::SWIMMING,
+            ..RemotePlayerSlot::default()
+        };
+        let a = swim_plan(&idle, [10.1, 20.1, 0.0], 0.0, &tune);
+        assert!(a.walk.is_none() && a.vel_assist.is_none() && !a.pause_stuck);
+        assert_eq!(a.face_heading, Some(1.5));
+
+        // Surface sprint swimming: 3D lead waypoint + sprint pace 3.0.
+        let sprint = RemotePlayerSlot {
+            pos: [10.0, 20.0, 0.0],
+            vel: [0.0, 3.0, 0.0],
+            heading: 0.0,
+            move_speed: 3.0,
+            flags: pflag::SWIMMING | pflag::SPRINT,
+            ..RemotePlayerSlot::default()
+        };
+        let a = swim_plan(&sprint, [10.0, 19.0, 0.0], 0.0, &tune);
+        let w = a.walk.expect("surface swim walk");
+        assert!(w.to[1] > 21.0 && w.pace >= 2.75);
+        assert!(a.vel_assist.is_none());
+
+        // Underwater diving: pauses stuck watch and applies downward Z velocity assist.
+        let dive = RemotePlayerSlot {
+            pos: [10.0, 20.0, -2.0],
+            vel: [0.0, 1.5, -1.0],
+            heading: 0.0,
+            move_speed: 1.8,
+            flags: pflag::SWIMMING,
+            move_sub: mflag::UNDERWATER | mflag::DIVING,
+            ..RemotePlayerSlot::default()
+        };
+        let a = swim_plan(&dive, [10.0, 20.0, -0.5], 0.0, &tune);
+        assert!(a.pause_stuck);
+        let v = a.vel_assist.expect("underwater velocity assist");
+        assert!(v[2] < -2.0, "pushes smoothly downward against buoyancy: {v:?}");
+
+        // Large buoyancy drift (> SWIM_UNDERWATER_DZ_SNAP_M): gentle Z blend instead of sudden snap.
+        let deep = RemotePlayerSlot {
+            pos: [10.0, 20.0, -5.0],
+            flags: pflag::SWIMMING,
+            move_sub: mflag::UNDERWATER,
+            ..RemotePlayerSlot::default()
+        };
+        let a = swim_plan(&deep, [10.0, 20.0, 0.0], 0.0, &tune);
+        let z = a.z_blend_pos.expect("gentle underwater depth blend");
+        assert!(z[2] < -1.0 && z[2] > -5.0);
+    }
+
+    #[test]
+    fn cover_controller_enters_holds_relocates_falls_back_to_crouch_and_exits() {
+        let mut cc = CoverController::default();
+        let spot = [10.0, 20.0, 1.0];
+        let base = CoverObs {
+            want_cover: true,
+            ped_in_cover: false,
+            able: true,
+            here: [10.0, 14.0, 1.0],
+            spot,
+            heading: 0.0,
+            aim_at: [0.0; 3],
+            aiming: false,
+        };
+        // Farther than COVER_MAX_GAP_M: walk up first.
+        assert_eq!(cc.step(base, 0.0), CoverStep::Approach);
+
+        // Within range (1.2 m away): enters cover with pre-alignment and synthetic forward threat point.
+        let near = CoverObs { here: [10.0, 18.8, 1.0], ..base };
+        match cc.step(near, 100.0) {
+            CoverStep::Enter { align_to, threat_pos } => {
+                assert_eq!(align_to, Some(spot));
+                assert!((threat_pos[1] - (20.0 + COVER_THREAT_DIST_M)).abs() < 1e-4);
+            }
+            other => panic!("expected Enter, got {other:?}"),
+        }
+        // Inside retry window: holds walk.
+        assert_eq!(cc.step(near, 500.0), CoverStep::Hold);
+        // Once latched into engine cover: holds cleanly.
+        assert_eq!(cc.step(CoverObs { ped_in_cover: true, ..near }, 600.0), CoverStep::Hold);
+        // Remote slides > COVER_RELOCATE_GAP_M along wall: re-seeks at new spot.
+        let slid = CoverObs { ped_in_cover: true, spot: [13.0, 20.0, 1.0], here: [11.5, 20.0, 1.0], ..near };
+        assert!(matches!(cc.step(slid, 800.0), CoverStep::Enter { .. }));
+        // Remote leaves cover: exits once cleanly.
+        assert_eq!(cc.step(CoverObs { want_cover: false, ped_in_cover: true, ..near }, 900.0), CoverStep::Exit);
+        assert_eq!(cc.step(CoverObs { want_cover: false, ped_in_cover: false, ..near }, 950.0), CoverStep::None);
+
+        // If engine finds no cover point after 2 attempts: falls back to crouching behind the obstacle.
+        let mut cc2 = CoverController::default();
+        assert!(matches!(cc2.step(near, 0.0), CoverStep::Enter { .. }));
+        assert!(matches!(cc2.step(near, COVER_RETRY_MS), CoverStep::Enter { .. }));
+        assert_eq!(cc2.step(near, 2.0 * COVER_RETRY_MS), CoverStep::FallbackCrouch { retask_duck: true });
+        assert_eq!(cc2.step(near, 2.0 * COVER_RETRY_MS + 200.0), CoverStep::FallbackCrouch { retask_duck: false });
+        assert_eq!(
+            cc2.step(near, 2.0 * COVER_RETRY_MS + COVER_FALLBACK_DUCK_MS),
+            CoverStep::FallbackCrouch { retask_duck: true }
+        );
+        assert_eq!(cc2.step(CoverObs { want_cover: false, ..near }, 5_000.0), CoverStep::Exit);
+    }
 }

@@ -116,6 +116,15 @@ fn map_revive_for_activity(r: coop_proto::ReviveKind) -> ActReviveKind {
     }
 }
 
+/// The name the launcher's built-in test client joins with.
+pub const HEADLESS_BOT_NAME: &str = "TestBot";
+
+/// Whether a peer is the headless test client without a "Simulate Open World" claim: it has no
+/// game behind it, so it must never own a cell a real game client could populate.
+pub fn is_headless_bot(name: &str, sim_owner: bool) -> bool {
+    !sim_owner && name.trim().eq_ignore_ascii_case(HEADLESS_BOT_NAME)
+}
+
 fn clamp_i16(v: i32) -> i16 {
     v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
@@ -168,6 +177,8 @@ pub struct Server {
     logger: Logger,
     vehicles: VehicleRegistry,
     impacts: ImpactGate,
+    /// Whether player-to-player damage impacts are forwarded (`true` by default; toggleable via `AdminWorld`).
+    friendly_fire: bool,
     pop_impacts: RateWindow,
     explosions: RateWindow,
     revive: ReviveBook,
@@ -231,6 +242,7 @@ impl Server {
             logger,
             vehicles: VehicleRegistry::new(),
             impacts: ImpactGate::default(),
+            friendly_fire: true,
             pop_impacts: RateWindow::default(),
             explosions: RateWindow::default(),
             revive: ReviveBook::default(),
@@ -276,6 +288,9 @@ impl Server {
     }
 
     fn handle_impact(&mut self, attacker: u8, mut impact: Impact, now_ms: u64) {
+        if !self.friendly_fire {
+            return;
+        }
         let attacker_pos = self.peers.get(&attacker).and_then(|p| p.latest_state).map(|s| s.pos);
         let target_pos = self.peers.get(&impact.target_id).map(|p| p.latest_state.map(|s| s.pos));
         match self.impacts.check(attacker, attacker_pos, target_pos, &impact, now_ms) {
@@ -547,6 +562,46 @@ impl Server {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
                 self.handle_activity_cmd(id, action, kind, param, now_ms);
             }
+            ReliableMsg::AdminWorld { clock_hour, clock_minute, freeze_clock, weather_hash, friendly_fire } => {
+                let Some(&id) = self.addr_to_id.get(&addr) else { return };
+                if clock_hour.is_some() || clock_minute.is_some() {
+                    let (cur_h, cur_m) = self.clock.hour_min();
+                    self.clock.set_time(clock_hour.unwrap_or(cur_h), clock_minute.unwrap_or(cur_m));
+                }
+                if let Some(frozen) = freeze_clock {
+                    self.clock.set_frozen(frozen);
+                }
+                if let Some(wh) = weather_hash {
+                    self.clock.set_weather_hash(wh);
+                }
+                if let Some(ff) = friendly_fire {
+                    self.friendly_fire = ff;
+                    self.logger.log(&format!("friendly fire set to {} by player #{id}", if ff { "ON" } else { "OFF" }));
+                    self.broadcast_reliable(&ReliableMsg::AdminWorld {
+                        clock_hour: None,
+                        clock_minute: None,
+                        freeze_clock: None,
+                        weather_hash: None,
+                        friendly_fire: Some(ff),
+                    });
+                }
+                if clock_hour.is_some() || clock_minute.is_some() || freeze_clock.is_some() || weather_hash.is_some() {
+                    let snap = self.clock.tick_snapshot(self.server_tick);
+                    self.logger.log(&format!(
+                        "world override from player #{id}: {:02}:{:02} (frozen={}, weather={:#010x})",
+                        snap.clock_hour,
+                        snap.clock_min,
+                        self.clock.is_frozen(),
+                        snap.weather_hash,
+                    ));
+                    let wt = UnreliableMsg::WorldTick(snap);
+                    let addrs: Vec<SocketAddr> = self.peers.values().map(|p| p.addr).collect();
+                    for a in addrs {
+                        self.send_unreliable_to(a, &wt);
+                    }
+                    self.last_world_broadcast_ms = now_ms;
+                }
+            }
             _ => {}
         }
     }
@@ -622,6 +677,14 @@ impl Server {
             server_time_ms: now_ms,
         };
         reliable.enqueue(welcome.kind(), encode_reliable_payload(&welcome));
+        let ff_sync = ReliableMsg::AdminWorld {
+            clock_hour: None,
+            clock_minute: None,
+            freeze_clock: None,
+            weather_hash: None,
+            friendly_fire: Some(self.friendly_fire),
+        };
+        reliable.enqueue(ff_sync.kind(), encode_reliable_payload(&ff_sync));
 
         // Send existing roster, appearances, and active waypoints to the newcomer.
         let mut existing_events: Vec<ReliableMsg> = Vec::new();
@@ -877,6 +940,7 @@ impl Server {
                     fps_ok: p.fps_ok,
                     paused: st.has(pflag::PAUSED),
                     in_cutscene: st.has(pflag::IN_CUTSCENE),
+                    is_headless_bot: is_headless_bot(&p.name, p.sim_owner),
                 })
             })
             .collect();
@@ -1316,5 +1380,19 @@ impl Server {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_unclaimed_test_client_is_headless() {
+        assert!(is_headless_bot("TestBot", false));
+        assert!(is_headless_bot("  testbot ", false), "trimmed, any case");
+        assert!(!is_headless_bot("TestBot", true), "Simulate Open World claimed");
+        assert!(!is_headless_bot("Player", false));
+        assert!(!is_headless_bot("TestBot2", false));
     }
 }

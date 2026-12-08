@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use coop_ipc::AttachState;
-use coop_proto::activity;
+use coop_ipc::{AttachState, sandbox as ipc_sandbox};
+use coop_proto::{activity, joaat};
 use eframe::egui::{self, Color32, CornerRadius, FontId, Key as EguiKey, Margin, RichText, Stroke, Vec2};
 
 use crate::bot::{BotAction, BotController, BotKeyboardInput, BotWeapon, DriveMode, GamepadTarget};
@@ -54,6 +54,49 @@ enum LogView {
     Game,
     Crash,
     TestBot,
+    Trainer,
+}
+
+/// Verified build 1.0.2.1 64-bit vehicle model keys with neutral Zero-Leak labels.
+const TRAINER_VEHICLES: [(&str, &str, u64); 8] = [
+    ("Standard Coupe", "Ground", 0x3d45_e1e6_9ec0_9232),
+    ("City Sedan", "Ground", 0x65a4_6d35_b8a9_cfad),
+    ("Street Motorbike", "Bike", 0x5021_84dc_cead_ec47),
+    ("Speedboat", "Boat", 0xc82c_4aba_ac78_97a2),
+    ("Utility Boat", "Boat", 0x1088_0fec_5b24_5c35),
+    ("Biplane (2-Seat)", "Air", 0xa445_99a2_25b9_44ee),
+    ("Seaplane (Multi-Seat)", "Air", 0xafbe_2516_20da_f34d),
+    ("Light Prop Plane", "Air", 0x67a1_cbfe_0add_fd54),
+];
+
+/// Authoritative weather presets mapped via Joaat hash.
+const TRAINER_WEATHERS: [(&str, &str); 8] = [
+    ("Clear", "CLEAR"),
+    ("Extra Sunny", "EXTRASUNNY"),
+    ("Clouds", "CLOUDS"),
+    ("Overcast", "OVERCAST"),
+    ("Rain", "RAIN"),
+    ("Thunder", "THUNDER"),
+    ("Foggy", "FOGGY"),
+    ("Snow", "SNOW"),
+];
+
+fn parse_hex_u32(s: &str) -> Option<u32> {
+    let t = s.trim();
+    let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    if hex.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok().filter(|&v| v != 0)
+}
+
+fn parse_hex_u64(s: &str) -> Option<u64> {
+    let t = s.trim();
+    let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    if hex.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok().filter(|&v| v != 0)
 }
 
 fn main() -> eframe::Result {
@@ -282,6 +325,10 @@ struct LauncherApp {
     dpad_input: BotKeyboardInput,
     bot_speed_slider: f32,
     activity_memory: ActivityFinishMemory,
+    trainer_hour: u8,
+    trainer_freeze_clock: bool,
+    trainer_custom_weather: String,
+    trainer_custom_vehicle: String,
 }
 
 impl LauncherApp {
@@ -346,6 +393,10 @@ impl LauncherApp {
             dpad_input: BotKeyboardInput::default(),
             bot_speed_slider: 12.0,
             activity_memory: ActivityFinishMemory::default(),
+            trainer_hour: 12,
+            trainer_freeze_clock: false,
+            trainer_custom_weather: String::new(),
+            trainer_custom_vehicle: String::new(),
         };
         app.refresh_addresses();
         app.refresh_dll_status();
@@ -1555,6 +1606,7 @@ impl LauncherApp {
                     (LogView::Game, "Game Log"),
                     (LogView::Crash, "Crash Log"),
                     (LogView::TestBot, "Test Bot"),
+                    (LogView::Trainer, "World & Trainer"),
                 ] {
                     let selected = self.log_view == tab;
                     if ui.selectable_label(selected, RichText::new(label).strong()).clicked() {
@@ -1582,12 +1634,12 @@ impl LauncherApp {
                     {
                         self.export_logs(ui.ctx());
                     }
-                    if self.log_view != LogView::TestBot && ui.button("Copy Log").clicked() {
+                    if !matches!(self.log_view, LogView::TestBot | LogView::Trainer) && ui.button("Copy Log").clicked() {
                         let text = match self.log_view {
                             LogView::Session => self.procs.logs_text(),
                             LogView::Game => self.game_log_cache.clone(),
                             LogView::Crash => self.crash_log_cache.clone(),
-                            LogView::TestBot => String::new(),
+                            LogView::TestBot | LogView::Trainer => String::new(),
                         };
                         ui.ctx().copy_text(text);
                         self.set_toast("Copied log to clipboard.", ACCENT_BLUE);
@@ -1603,7 +1655,7 @@ impl LauncherApp {
                                 self.refresh_file_logs();
                             }
                         }
-                        LogView::TestBot => {}
+                        LogView::TestBot | LogView::Trainer => {}
                     }
                 });
             });
@@ -1611,6 +1663,10 @@ impl LauncherApp {
             ui.add_space(6.0);
             if self.log_view == LogView::TestBot {
                 self.render_test_bot(ui);
+                return;
+            }
+            if self.log_view == LogView::Trainer {
+                self.render_world_trainer(ui);
                 return;
             }
             let content = match self.log_view {
@@ -1624,7 +1680,7 @@ impl LauncherApp {
                 }
                 LogView::Game => self.game_log_cache.clone(),
                 LogView::Crash => self.crash_log_cache.clone(),
-                LogView::TestBot => String::new(),
+                LogView::TestBot | LogView::Trainer => String::new(),
             };
 
             egui::Frame::new()
@@ -1712,10 +1768,326 @@ impl LauncherApp {
                 if !driving_bot_car && i.key_pressed(EguiKey::J) {
                     self.bot.send_action(BotAction::Attack);
                 }
+                if !driving_bot_car && i.key_pressed(EguiKey::U) {
+                    self.bot.send_action(BotAction::PunchForward);
+                }
+                if !driving_bot_car && i.key_pressed(EguiKey::V) {
+                    self.bot.send_action(BotAction::TriggerClimb);
+                }
+                if !driving_bot_car && i.key_pressed(EguiKey::B) {
+                    self.bot.send_action(BotAction::ToggleScenario);
+                }
                 kb.aim |= !driving_bot_car && i.key_down(EguiKey::K);
             });
         }
         self.bot.set_keyboard(kb);
+    }
+
+    fn send_world_override(
+        &mut self,
+        clock_hour: Option<u8>,
+        clock_minute: Option<u8>,
+        freeze_clock: Option<bool>,
+        weather_hash: Option<u32>,
+        label: impl Into<String>,
+    ) {
+        if self.ipc.status().client_live && self.ipc.status().server_connected {
+            if self.ipc.submit_world_cmd(clock_hour, clock_minute, freeze_clock, weather_hash, None) {
+                self.set_toast(label, ACCENT_GREEN);
+            } else {
+                self.set_toast("Could not open IPC mapping for world override.", ACCENT_RED);
+            }
+        } else {
+            self.set_toast("Connect to a session first to change authoritative time or weather.", ACCENT_AMBER);
+        }
+    }
+
+    fn send_sandbox_cmd(&mut self, cmd: u8, arg: u64, label: impl Into<String>) {
+        if self.ipc.status().client_live && self.ipc.status().game_live {
+            if self.ipc.submit_sandbox_cmd(cmd, arg) {
+                self.set_toast(label, ACCENT_GREEN);
+            } else {
+                self.set_toast("Could not open IPC mapping for sandbox command.", ACCENT_RED);
+            }
+        } else {
+            self.set_toast("Start the session and wait for the game DLL to attach first.", ACCENT_AMBER);
+        }
+    }
+
+    fn render_world_trainer(&mut self, ui: &mut egui::Ui) {
+        let st = self.ipc.status().clone();
+        let can_world = st.client_live && st.server_connected;
+        let can_sandbox = st.client_live && st.game_live;
+
+        // Top status bar
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("World & Sandbox (Co-op Trainer)").strong().color(TEXT_PRIMARY));
+            ui.label(RichText::new("· Press F7 in-game for overlay menu").small().color(ACCENT_BLUE));
+            if can_world {
+                let clock_txt = if st.world_valid {
+                    format!("Server {:02}:{:02} · Weather {:#010x}", st.world_clock_hour, st.world_clock_min, st.world_weather_hash)
+                } else {
+                    "Server Synced".to_owned()
+                };
+                pill(ui, &clock_txt, ACCENT_GREEN);
+            } else {
+                pill(ui, "Connect Session for Server Sync", STATUS_GRAY);
+            }
+            if can_sandbox {
+                pill(ui, "Game Attached", ACCENT_BLUE);
+            } else {
+                pill(ui, "Waiting for Game DLL", ACCENT_AMBER);
+            }
+        });
+        ui.label(
+            RichText::new("Safe built-in Co-op Trainer: authoritative time & weather sync to every player, spawned vehicles register as shared vehicles, zero conflicting hooks.")
+                .small()
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+
+        // 1. Authoritative Clock & Freeze
+        egui::Frame::new()
+            .fill(BG_TERMINAL)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Authoritative Clock (All Players)").small().strong().color(ACCENT_BLUE));
+                ui.add_space(4.0);
+                ui.add_enabled_ui(can_world, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (lbl, h, m) in [
+                            ("Dawn (06:30)", 6u8, 30u8),
+                            ("Noon (12:30)", 12u8, 30u8),
+                            ("Sunset (19:30)", 19u8, 30u8),
+                            ("Night (00:00)", 0u8, 0u8),
+                        ] {
+                            if ui.button(lbl).clicked() {
+                                self.trainer_hour = h;
+                                self.send_world_override(Some(h), Some(m), None, None, format!("Server time set to {h:02}:{m:02}"));
+                            }
+                        }
+                        ui.separator();
+                        ui.add(egui::Slider::new(&mut self.trainer_hour, 0..=23).suffix(":00"));
+                        if ui.button("Apply Hour").clicked() {
+                            let h = self.trainer_hour;
+                            self.send_world_override(Some(h), Some(0), None, None, format!("Server time set to {h:02}:00"));
+                        }
+                        ui.separator();
+                        if ui.checkbox(&mut self.trainer_freeze_clock, "Freeze Time").changed() {
+                            let frozen = self.trainer_freeze_clock;
+                            self.send_world_override(
+                                None,
+                                None,
+                                Some(frozen),
+                                None,
+                                if frozen { "Server clock frozen" } else { "Server clock resumed" },
+                            );
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(6.0);
+
+        // 2. Authoritative Weather
+        egui::Frame::new()
+            .fill(BG_TERMINAL)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Authoritative Weather (All Players)").small().strong().color(ACCENT_BLUE));
+                ui.add_space(4.0);
+                ui.add_enabled_ui(can_world, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, key) in TRAINER_WEATHERS {
+                            if ui.button(label).clicked() {
+                                let hash = joaat(key);
+                                self.send_world_override(None, None, None, Some(hash), format!("Server weather -> {label} ({hash:#010x})"));
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Custom Weather Hash (hex):").small().color(TEXT_MUTED));
+                        ui.add(egui::TextEdit::singleline(&mut self.trainer_custom_weather).desired_width(120.0).hint_text("0x36a83d84"));
+                        if ui.button("Apply Hash").clicked() {
+                            if let Some(hash) = parse_hex_u32(&self.trainer_custom_weather) {
+                                self.send_world_override(None, None, None, Some(hash), format!("Server weather -> {hash:#010x}"));
+                            } else {
+                                self.set_toast("Enter a valid non-zero 32-bit hex hash (e.g. 0x36a83d84).", ACCENT_AMBER);
+                            }
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(6.0);
+
+        // 3. Shared Vehicle Spawner (4.5 m Ahead)
+        egui::Frame::new()
+            .fill(BG_TERMINAL)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Spawn Shared Vehicle (4.5 m Ahead · Synced to All Players)").small().strong().color(ACCENT_GREEN));
+                ui.add_space(4.0);
+                ui.add_enabled_ui(can_sandbox, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, kind, model) in TRAINER_VEHICLES {
+                            if ui
+                                .button(format!("{label} ({kind})"))
+                                .on_hover_text(format!("Verified build 1.0.2.1 model {model:#x}; spawns 4.5 m ahead and registers as a shared vehicle"))
+                                .clicked()
+                            {
+                                self.send_sandbox_cmd(
+                                    ipc_sandbox::CMD_SPAWN_VEHICLE,
+                                    model,
+                                    format!("Spawning shared {label} ({model:#x}) ahead..."),
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Custom 64-bit Model Hash:").small().color(TEXT_MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.trainer_custom_vehicle)
+                                .desired_width(180.0)
+                                .hint_text("0x3d45e1e69ec09232"),
+                        );
+                        if ui.button("Spawn Model").clicked() {
+                            if let Some(model) = parse_hex_u64(&self.trainer_custom_vehicle) {
+                                self.send_sandbox_cmd(
+                                    ipc_sandbox::CMD_SPAWN_VEHICLE,
+                                    model,
+                                    format!("Spawning shared vehicle {model:#x} ahead..."),
+                                );
+                            } else {
+                                self.set_toast("Enter a valid non-zero 64-bit hex model key.", ACCENT_AMBER);
+                            }
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(6.0);
+
+        // 4. Quick Player Utilities
+        egui::Frame::new()
+            .fill(BG_TERMINAL)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Quick Sandbox Utilities").small().strong().color(ACCENT_AMBER));
+                ui.add_space(4.0);
+                ui.add_enabled_ui(can_sandbox, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let heal_btn = egui::Button::new(RichText::new("Heal & Clear Wanted").strong().color(Color32::BLACK))
+                            .fill(ACCENT_GREEN)
+                            .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add(heal_btn)
+                            .on_hover_text("Restores full player health, repairs your current vehicle if seated, and clears local & party wanted stars")
+                            .clicked()
+                        {
+                            self.send_sandbox_cmd(
+                                ipc_sandbox::CMD_HEAL_CLEAR_WANTED,
+                                0,
+                                "Healed player, repaired vehicle, and cleared wanted stars",
+                            );
+                        }
+                        let tp_btn = egui::Button::new(RichText::new("Teleport to Waypoint").strong().color(Color32::BLACK))
+                            .fill(ACCENT_BLUE)
+                            .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add(tp_btn)
+                            .on_hover_text("Warps you (and your vehicle if driving) to the active map waypoint with ground-collision streaming")
+                            .clicked()
+                        {
+                            self.send_sandbox_cmd(
+                                ipc_sandbox::CMD_TELEPORT_WAYPOINT,
+                                0,
+                                "Teleporting to active map waypoint...",
+                            );
+                        }
+                        let tp_mate_btn = egui::Button::new(RichText::new("TP to Teammate").strong().color(Color32::BLACK))
+                            .fill(ACCENT_BLUE)
+                            .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add(tp_mate_btn)
+                            .on_hover_text("Warps beside your teammate (or directly into a free passenger seat if they are driving)")
+                            .clicked()
+                        {
+                            self.send_sandbox_cmd(
+                                ipc_sandbox::CMD_TELEPORT_TEAMMATE,
+                                0,
+                                "Teleporting to teammate...",
+                            );
+                        }
+                        let resync_btn = egui::Button::new(RichText::new("Resync Co-op").strong().color(Color32::BLACK))
+                            .fill(ACCENT_AMBER)
+                            .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add(resync_btn)
+                            .on_hover_text("Cleanly recreates remote stand-ins and proxy vehicles without disconnecting")
+                            .clicked()
+                        {
+                            self.send_sandbox_cmd(
+                                ipc_sandbox::CMD_RESYNC,
+                                0,
+                                "Resyncing co-op stand-ins and shared vehicles...",
+                            );
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(can_world, |ui| {
+                        let ff_label = if st.friendly_fire { "Friendly Fire: ON" } else { "Friendly Fire: OFF" };
+                        let ff_col = if st.friendly_fire { ACCENT_RED } else { ACCENT_GREEN };
+                        let ff_btn = egui::Button::new(RichText::new(ff_label).strong().color(Color32::BLACK))
+                            .fill(ff_col)
+                            .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add(ff_btn)
+                            .on_hover_text("Server-authoritative PvP toggle: OFF blocks accidental teammate damage")
+                            .clicked()
+                        {
+                            let next = !st.friendly_fire;
+                            if self.ipc.submit_world_cmd(None, None, None, None, Some(next)) {
+                                self.set_toast(
+                                    if next { "Friendly Fire -> ON (PvP enabled)" } else { "Friendly Fire -> OFF (no teammate damage)" },
+                                    if next { ACCENT_AMBER } else { ACCENT_GREEN },
+                                );
+                            }
+                        }
+                    });
+                    ui.add_enabled_ui(can_sandbox, |ui| {
+                        let np_label = if st.nameplates_enabled { "3D Nameplates: ON" } else { "3D Nameplates: OFF" };
+                        let np_btn = egui::Button::new(RichText::new(np_label).strong().color(Color32::BLACK))
+                            .fill(if st.nameplates_enabled { ACCENT_GREEN } else { TEXT_MUTED })
+                            .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add(np_btn)
+                            .on_hover_text("Toggle floating 3D name & health bar above teammates in-game")
+                            .clicked()
+                        {
+                            let next = !st.nameplates_enabled;
+                            if self.ipc.set_nameplates_enabled(next) {
+                                self.set_toast(
+                                    if next { "3D Teammate Nameplates -> ON" } else { "3D Teammate Nameplates -> OFF" },
+                                    ACCENT_BLUE,
+                                );
+                            }
+                        }
+                    });
+                });
+            });
     }
 
     fn send_activity_cmd(&mut self, action: u8, kind: u8, param: u16, label: &str) {
@@ -2070,6 +2442,13 @@ impl LauncherApp {
                 if ui.button("Teleport Beside Me").clicked() {
                     self.bot.send_action(BotAction::TeleportBeside);
                 }
+                if ui
+                    .add_enabled(!st.in_vehicle && !st.on_deck, egui::Button::new("Copy My Facing"))
+                    .on_hover_text("Places the Bot 1.5 m beside you looking in the exact same direction so you can stand before a real fence/wall and press Climb Fence (V)")
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::PlaceBesideCopyFacing);
+                }
                 if ui.selectable_label(st.following, "Follow Me").clicked() {
                     self.bot.send_action(BotAction::SetFollow(!st.following));
                 }
@@ -2078,6 +2457,20 @@ impl LauncherApp {
                 }
                 if ui.button("Jump").clicked() {
                     self.bot.send_action(BotAction::TriggerJump);
+                }
+                if ui
+                    .add_enabled(!st.in_vehicle && !st.on_deck, egui::Button::new(if st.climbing { "Climbing..." } else { "Climb Fence" }))
+                    .on_hover_text("Walk the Bot up to a fence, low wall, or ledge facing it, then click (or press V) to pulse pflag::CLIMBING and vault over")
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::TriggerClimb);
+                }
+                if ui
+                    .add_enabled(!st.in_vehicle && !st.on_deck, egui::Button::new(if st.smoking { "Stop Smoking" } else { "Smoke (Scenario)" }).selected(st.smoking))
+                    .on_hover_text("Toggles pflag::SCENARIO with world_human_smoking (0xe6b77638); click again, press B, or move to play the normal scenario exit")
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::ToggleScenario);
                 }
                 if ui.selectable_label(st.auto_demo, "Auto-Demo").on_hover_text("Hands-free loop: walk -> jump -> crouch -> spawn car -> drive loop").clicked() {
                     self.bot.send_action(BotAction::SetAutoDemo(!st.auto_demo));
@@ -2180,6 +2573,13 @@ impl LauncherApp {
                 ui.label(RichText::new("Combat/Party:").small().strong().color(TEXT_MUTED));
                 if ui.button("Punch Me (10)").clicked() {
                     self.bot.send_action(BotAction::PunchPlayer);
+                }
+                if ui
+                    .add_enabled(!st.in_vehicle && !st.on_deck, egui::Button::new("Punch Prop / Air"))
+                    .on_hover_text("Swings pflag::MELEE straight ahead (shortcut: U) so the stand-in punches a world prop (e.g. punching bag), NPC, or air without hitting you")
+                    .clicked()
+                {
+                    self.bot.send_action(BotAction::PunchForward);
                 }
                 if ui.button("Shoot Me (15)").clicked() {
                     self.bot.send_action(BotAction::ShootPlayer);
@@ -2396,10 +2796,11 @@ fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
 }
 
 /// One cheat-sheet row: what it does, the gamepad button, the keyboard key.
-const BOT_FOOT_CONTROLS: [(&str, &str, &str); 9] = [
+const BOT_FOOT_CONTROLS: [(&str, &str, &str); 10] = [
     ("Move / turn", "Left stick / Right stick X", "W A S D / Q E"),
     ("Sprint", "LB (hold)", "Shift"),
     ("Jump · Crouch", "A · B", "Space · C"),
+    ("Climb fence · Smoke · Punch prop/air", "UI buttons", "V · B · U"),
     ("Punch (fists) · Shoot (pistol)", "RT or X", "J"),
     ("Aim pistol (locks onto you in front)", "LT (hold)", "K (hold)"),
     ("Fists <-> Pistol", "D-pad left/right or RB", "1 / 2"),
@@ -2520,5 +2921,16 @@ mod tests {
         let sb_fail = build_activity_scoreboard(&st, &mem).unwrap();
         assert_eq!(sb_fail.badge, "FAILED");
         assert_eq!(sb_fail.activity_name, "Co-op Holdout");
+    }
+
+    #[test]
+    fn trainer_hex_parsers_and_presets_are_valid() {
+        assert_eq!(parse_hex_u32("0x36a83d84"), Some(0x36a8_3d84));
+        assert_eq!(parse_hex_u32("36a83d84"), Some(0x36a8_3d84));
+        assert_eq!(parse_hex_u32("0x0"), None);
+        assert_eq!(parse_hex_u32("xyz"), None);
+        assert_eq!(parse_hex_u64("0x3d45e1e69ec09232"), Some(0x3d45_e1e6_9ec0_9232));
+        assert_eq!(parse_hex_u64("0"), None);
+        assert!(TRAINER_VEHICLES.iter().all(|(_, _, m)| *m != 0));
     }
 }

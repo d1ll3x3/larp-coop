@@ -296,6 +296,12 @@ fn worker_main() {
         "auto local role switch: {}",
         if auto_switch_off { "disabled (LARP_COOP_AUTO_ROLE_SWITCH=0)" } else { "enabled (matches server assigned_role)" }
     );
+    let climb_off = env::var_any(env::CLIMB_SYNC, env::CLIMB_SYNC_ALT).is_some_and(|v| v.trim() == "0");
+    game::set_climb_sync_off(climb_off);
+    log!(
+        "climb sync: {}",
+        if climb_off { "disabled (LARP_COOP_CLIMB_SYNC=0)" } else { "enabled (copied climbs + curb assist, 1.5 s TASK_CLIMB cooldown)" }
+    );
 
     let tune_path = env::var_os_any(env::TUNE, env::TUNE_ALT)
         .map(PathBuf::from)
@@ -383,7 +389,7 @@ fn worker_main() {
     match unsafe { ride::attach(base, size, info.as_ref()) } {
         Ok(found) => {
             log!(
-                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}",
+                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}, user_pause {}",
                 found.commands,
                 found.of,
                 found.people,
@@ -392,6 +398,7 @@ fn worker_main() {
                 if found.visibility { "ok" } else { "no" },
                 if found.waypoint { "ok" } else { "no" },
                 if found.role_switch { "ok" } else { "no" },
+                if found.user_pause { "ok" } else { "no" },
             );
             ATTACH.store(AttachState::Attached as u8, Ordering::Release);
             publish(|s| {

@@ -7,7 +7,7 @@
 use coop_ipc::IpcEvent;
 use coop_proto::{ReviveKind, pflag};
 
-use super::game::{asks, coords, exists, heading, push_game_event};
+use super::game::{asks, coords, exists, heading, place, push_game_event};
 use super::rt::call;
 use crate::combat::{self, ExplosionWatch, ShotCounter, WeaponClass};
 use crate::crash::{self, phase};
@@ -68,7 +68,7 @@ impl Fight {
     /// # Safety
     /// On the script thread.
     pub unsafe fn class_of(&mut self, weapon: u32) -> WeaponClass {
-        if weapon == 0 || weapon == combat::UNARMED {
+        if combat::is_unarmed(weapon) {
             return WeaponClass::Unarmed;
         }
         if let Some(c) = self.classes.iter().find(|c| c.0 == weapon) {
@@ -78,7 +78,11 @@ impl Fight {
         let class = unsafe {
             let ask = |n| call(n, Args::new().cell(u64::from(weapon))).is_some_and(|r| r[0] as u8 != 0);
             let group = |w: u32| call(Native::GetWeaponTypeGroup, Args::new().cell(u64::from(w))).map_or(0, |r| r[0] as u32);
-            combat::weapon_class(weapon, ask(Native::IsWeaponMeleeWeapon), ask(Native::IsWeaponThrowable), ask(Native::IsWeaponAGun), group(weapon), group(combat::UNARMED))
+            let unarmed_group = {
+                let g = group(combat::DEFAULT_UNARMED);
+                if g != 0 { g } else { group(combat::UNARMED) }
+            };
+            combat::weapon_class(weapon, ask(Native::IsWeaponMeleeWeapon), ask(Native::IsWeaponThrowable), ask(Native::IsWeaponAGun), group(weapon), unarmed_group)
         };
         if self.classes.len() >= 128 {
             self.classes.remove(0);
@@ -277,11 +281,49 @@ impl Fight {
             let (raw, max) = read(me);
             let catch_death = c.enabled && c.partners > 0;
 
-            // 1. Downed: entered at the cushion's floor; left only by the server's word.
+            // 1. Probe / maintain the hidden health cushion FIRST so `reserve.floor(me)` is
+            // evaluated only after confirmation (and immediately restored if the title caps
+            // raw ped health at 200, preventing any false Downed trigger on living players).
+            let was_confirmed = self.reserve.is_confirmed();
+            match self.reserve.step(catch_death, me, raw, max, dead) {
+                Some(ReserveAction::Apply { ped, base }) => {
+                    call(Native::SetPedMaxHealth, Args::new().entity(ped).int(base + party::HEALTH_RESERVE));
+                    set_health(ped, party::reserve_applied_health(raw, base));
+                }
+                Some(ReserveAction::Release { ped, base }) => {
+                    if exists(ped) {
+                        let (old_raw, _) = read(ped);
+                        call(Native::SetPedMaxHealth, Args::new().entity(ped).int(base));
+                        if old_raw > 0 && !asks(Native::IsEntityDead, ped) {
+                            let next_h = if was_confirmed {
+                                party::reserve_released_health(old_raw, base)
+                            } else {
+                                old_raw.clamp(1, base.max(1))
+                            };
+                            set_health(ped, next_h);
+                        }
+                    }
+                    if was_confirmed {
+                        log!("revive: co-op health cushion off (most health {base} restored)");
+                    }
+                }
+                None => {
+                    if !was_confirmed
+                        && let Some((_, base)) = self.reserve.applied()
+                    {
+                        log!("revive: co-op health cushion confirmed (+{} hidden HP over {base})", party::HEALTH_RESERVE);
+                    }
+                }
+            }
+
+            // 2. Downed: entered at a confirmed cushion floor (or directly on an in-place
+            // lethal-hit catch below); left only by the server's word.
+            let (raw, max) = read(me);
+            let confirmed_floor = self.reserve.floor(me);
             let step = self.downed.step(&DownedInput {
                 enabled: c.enabled,
                 partners: c.partners,
-                floor: self.reserve.floor(me),
+                floor: confirmed_floor,
                 raw,
                 dead,
                 server: c.server,
@@ -293,8 +335,17 @@ impl Fight {
             if step.go_down && !c.in_vehicle {
                 call(Native::ClearPedTasks, Args::new().entity(me).flag(false));
             }
-            if step.hold && raw != party::DOWNED_HEALTH_FLOOR {
-                set_health(me, party::DOWNED_HEALTH_FLOOR);
+            // Invincible on the very tick Downed begins: a second burst in the same
+            // frame can never carry the ped through the floor into the title's death.
+            if (step.go_down || self.downed.is_down()) && self.shielded_ped != Some(me) {
+                call(Native::SetEntityInvincible, Args::new().entity(me).flag(true));
+                self.shielded_ped = Some(me);
+            }
+            if step.hold
+                && let Some(floor) = confirmed_floor
+                && raw != floor
+            {
+                set_health(me, floor);
             }
             if step.duck && !c.in_vehicle {
                 call(Native::TaskDuck, Args::new().entity(me).int(DOWN_DUCK_MS));
@@ -304,7 +355,7 @@ impl Fight {
                 call(Native::AnimpostfxStopAll, Args::new());
                 let (cushioned, base) = match self.reserve.applied() {
                     Some((p, base)) if p == me => (true, base),
-                    _ => (false, max),
+                    _ => (false, max.max(100)),
                 };
                 set_health(me, party::raw_for_visible_pct(base, up.health_pct, cushioned));
                 if up.revived {
@@ -313,62 +364,78 @@ impl Fight {
             }
             self.hold_downed_controls();
 
-            // 2. The hidden cushion (after Downed, so a get-up reads the cushioned base).
-            let (raw, max) = read(me);
-            match self.reserve.step(catch_death, me, raw, max, dead) {
-                Some(ReserveAction::Apply { ped, base }) => {
-                    call(Native::SetPedMaxHealth, Args::new().entity(ped).int(base + party::HEALTH_RESERVE));
-                    set_health(ped, party::reserve_applied_health(raw, base));
-                    log!("revive: co-op health cushion on (+{} hidden HP over {base})", party::HEALTH_RESERVE);
-                }
-                Some(ReserveAction::Release { ped, base }) => {
-                    if exists(ped) {
-                        let (old_raw, _) = read(ped);
-                        call(Native::SetPedMaxHealth, Args::new().entity(ped).int(base));
-                        if old_raw > 0 && !asks(Native::IsEntityDead, ped) {
-                            set_health(ped, party::reserve_released_health(old_raw, base));
-                        }
-                    }
-                    log!("revive: co-op health cushion off (most health {base} restored)");
-                }
-                None => {}
-            }
-
-            // 3. A title death that still got through (a huge explosion, a long fall):
-            // caught within CATCH_DEATH_MS straight into Downed while a teammate can help,
-            // else the server's word (revived / bled out / orphaned) as before.
+            // 3. A title death (a huge explosion, a fall, or any lethal hit when the engine
+            // caps ped health at 200): caught within CATCH_DEATH_MS straight into in-place
+            // Downed while a teammate can help, else the server's word as before.
             let here = coords(me).map(|p| (p, heading(me).unwrap_or(0.0)));
             let mut target = me;
             let back = if c.enabled { self.revive.step_with(c.server, dead, here, catch_death, c.now) } else { None };
             if let Some(back) = back {
                 call(Native::AnimpostfxStopAll, Args::new());
-                // NETWORK_RESURRECT_LOCAL_PLAYER (vector, heading radians, int, unused, vector, bool): eight cells.
-                call(
-                    Native::NetworkResurrectLocalPlayer,
-                    Args::new().vector(back.at).float(back.heading.rem_euclid(std::f32::consts::TAU)).int(0).int(0).vector([0.0; 3]).flag(false),
+                // First the same ped, in place: keeps the exact player ped (its character,
+                // outfit and weapons). The title's local-player resurrect can bring back its
+                // default protagonist for a frame or two before the role switch restores ours.
+                let heading_rad = back.heading.rem_euclid(std::f32::consts::TAU);
+                let cushioned_base = self.reserve.applied().filter(|(p, _)| *p == me).map(|(_, b)| b).filter(|b| *b > 0);
+                let base = cushioned_base.unwrap_or_else(|| {
+                    let (_, m) = read(me);
+                    if m > party::HEALTH_RESERVE { m - party::HEALTH_RESERVE } else { m.max(100) }
+                });
+                call(Native::ResurrectPed, Args::new().entity(me));
+                call(Native::ReviveInjuredPed, Args::new().entity(me));
+                set_health(
+                    me,
+                    if cushioned_base.is_some() { base + party::HEALTH_RESERVE } else { base },
                 );
-                if let Some(cur) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) {
-                    target = cur;
+                call(Native::ClearPedTasksImmediately, Args::new().entity(me).flag(false).flag(true));
+                place(me, back.at, heading_rad);
+                let in_place = !asks(Native::IsEntityDead, me) && !asks(Native::IsPedDeadOrDying, me);
+                if in_place {
+                    log!("revive: the same player ped resurrected in place (no character swap)");
+                } else {
+                    // Last resort: the title's local-player resurrect.
+                    // NETWORK_RESURRECT_LOCAL_PLAYER (vector, heading radians, int, unused, vector, bool): eight cells.
+                    call(
+                        Native::NetworkResurrectLocalPlayer,
+                        Args::new().vector(back.at).float(heading_rad).int(0).int(0).vector([0.0; 3]).flag(false),
+                    );
+                    if let Some(cur) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) {
+                        target = cur;
+                    }
+                    call(Native::ResurrectPed, Args::new().entity(target));
+                    call(Native::ReviveInjuredPed, Args::new().entity(target));
+                    call(Native::ClearPedTasksImmediately, Args::new().entity(target).flag(false).flag(true));
+                    log!("revive: in-place resurrect did not take; the title's local-player resurrect used");
                 }
-                call(Native::ResurrectPed, Args::new().entity(target));
-                call(Native::ReviveInjuredPed, Args::new().entity(target));
-                call(Native::ClearPedTasksImmediately, Args::new().entity(target).flag(false).flag(true));
                 if back.downed {
-                    // Straight into Downed: the cushion on, health at its floor (next tick goes down).
-                    let base = self.reserve.applied().map(|(_, b)| b).filter(|b| *b > 0).unwrap_or_else(|| {
-                        let (_, m) = read(target);
-                        if m > party::HEALTH_RESERVE { m - party::HEALTH_RESERVE } else { m.max(100) }
-                    });
-                    call(Native::SetPedMaxHealth, Args::new().entity(target).int(base + party::HEALTH_RESERVE));
-                    set_health(target, party::DOWNED_HEALTH_FLOOR);
-                    self.reserve.adopt(target, base);
+                    // Enter co-op Downed directly in place (works both with a confirmed cushion
+                    // and when the engine caps raw ped health at 200!).
+                    self.party_ped = Some(target);
+                    if cushioned_base.is_some() {
+                        call(Native::SetPedMaxHealth, Args::new().entity(target).int(base + party::HEALTH_RESERVE));
+                        set_health(target, party::DOWNED_HEALTH_FLOOR);
+                        self.reserve.adopt(target, base);
+                    } else {
+                        call(Native::SetPedMaxHealth, Args::new().entity(target).int(base));
+                        set_health(target, (base / 4).max(25));
+                    }
+                    let caught = self.downed.enter_caught_death(c.now);
+                    if let Some(why) = caught.why {
+                        log!("revive: {why}");
+                    }
+                    call(Native::SetEntityInvincible, Args::new().entity(target).flag(true));
+                    self.shielded_ped = Some(target);
+                    if caught.duck && !c.in_vehicle {
+                        call(Native::TaskDuck, Args::new().entity(target).int(DOWN_DUCK_MS));
+                    }
+                    self.hold_downed_controls();
                 } else {
                     let (_, m) = read(target);
                     if m > 0 {
                         set_health(target, m);
                     }
+                    self.shielded_ped = self.shielded_ped.filter(|p| *p != target);
                 }
-                self.shielded_ped = self.shielded_ped.filter(|p| *p != target);
                 let alive = !asks(Native::IsEntityDead, target);
                 log!(
                     "revive: {} at {:.1?} (alive now: {alive}{})",
@@ -495,6 +562,32 @@ impl Fight {
             if let Some((h, m, s)) = a.set {
                 call(Native::SetClockTime, Args::new().int(i32::from(h)).int(i32::from(m)).int(i32::from(s)).flag(false));
             }
+        }
+    }
+
+    /// Restores full health to `me` (respecting any active co-op health cushion) and
+    /// clears local wanted stars immediately (used by Co-op Trainer `Heal & Clear Wanted`).
+    ///
+    /// # Safety
+    /// On the script thread; `me` exists.
+    pub unsafe fn heal_and_clear_wanted(&mut self, me: Entity) {
+        // SAFETY: script thread; verified handlers in build 1.0.2.1.
+        unsafe {
+            if !exists(me) || asks(Native::IsEntityDead, me) {
+                return;
+            }
+            let target_health = match self.reserve.applied() {
+                Some((p, base)) if p == me => base + party::HEALTH_RESERVE,
+                _ => call(Native::GetPedMaxHealth, Args::new().entity(me))
+                    .map(|r| r[0] as i32)
+                    .filter(|m| *m > 0)
+                    .or_else(|| call(Native::GetEntityMaxHealth, Args::new().entity(me)).map(|r| r[0] as i32))
+                    .unwrap_or(200)
+                    .max(200),
+            };
+            call(Native::SetEntityHealth, Args::new().entity(me).int(target_health).entity([0, 0]).flag(false).int(0));
+            call(Native::ClearPlayerWantedLevel, Args::new().entity(me));
+            log!("sandbox: healed local player (health {target_health}) and cleared wanted level");
         }
     }
 

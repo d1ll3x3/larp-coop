@@ -89,7 +89,32 @@ pub mod pflag {
     /// [`super::PlayerState::vehicle_net_id`], [`super::PlayerState::seat`] (`DECK_SEAT`),
     /// and [`super::PlayerState::deck_offset`] are on the wire.
     pub const ON_DECK: u16 = 1 << 13;
-    pub const KNOWN: u16 = 0x3fff;
+    /// Climbing a fence, wall, ledge or ladder (or vaulting): stand-ins play `TASK_CLIMB`.
+    pub const CLIMBING: u16 = 1 << 14;
+    /// Using a ped scenario (smoking, drinking, leaning, sitting...):
+    /// [`super::PlayerState::scenario_hash`] is on the wire (0 = the nearest world scenario point).
+    pub const SCENARIO: u16 = 1 << 15;
+    pub const KNOWN: u16 = 0xffff;
+    /// The flags that put [`super::PlayerState::scenario_hash`] on the wire: [`SCENARIO`]
+    /// (the scenario type hash) or [`MELEE`] (the live melee action hash). The two are
+    /// mutually exclusive on the sender, so one 4-byte field carries either.
+    pub const HASH_CARRIERS: u16 = SCENARIO | MELEE;
+}
+
+/// Optional on-foot movement sub-state bitmask carried in [`PlayerState::move_sub`]
+/// (omitted on the wire when `0`, adding zero bytes during normal locomotion/driving).
+pub mod mflag {
+    /// Climbing a vertical ladder (`IS_PED_CLIMBING_LADDER`).
+    pub const LADDER: u8 = 1 << 0;
+    /// Fully submerged underwater swimming (`IS_PED_SWIMMING_UNDER_WATER` or submerged >= 0.92).
+    pub const UNDERWATER: u8 = 1 << 1;
+    /// Actively diving / plunging underwater (`IS_PED_DIVING`).
+    pub const DIVING: u8 = 1 << 2;
+    /// Taking cover behind a wall, barrier, or vehicle (`IS_PED_IN_COVER`).
+    pub const IN_COVER: u8 = 1 << 3;
+    /// Vaulting over a low barrier/ledge (`IS_PED_VAULTING`).
+    pub const VAULTING: u8 = 1 << 4;
+    pub const KNOWN: u8 = 0x1f;
 }
 
 /// Shared vehicle flag bitmask carried on every [`VehicleState`] and [`PopVehState`].
@@ -103,7 +128,39 @@ pub mod vflag {
     pub const MISSION_LOCKED: u16 = 1 << 5;
     /// Emergency / police pursuit unit (Tier-0 priority).
     pub const POLICE_UNIT: u16 = 1 << 6;
-    pub const KNOWN: u16 = 0x007f;
+    /// Quantized throttle level bits (2-bit magnitude: 0 = 0%, 1 = 33%, 2 = 66%, 3 = 100%).
+    pub const THROTTLE_LO: u16 = 1 << 7;
+    pub const THROTTLE_HI: u16 = 1 << 8;
+    /// Throttle is applied in reverse gear (negative throttle).
+    pub const REVERSE: u16 = 1 << 9;
+    pub const KNOWN: u16 = 0x03ff;
+
+    /// Encodes a signed throttle value (`-1.0..=1.0`) into [`THROTTLE_LO`], [`THROTTLE_HI`],
+    /// and [`REVERSE`] flag bits with zero wire size growth.
+    pub fn pack_throttle(throttle: f32) -> u16 {
+        if !throttle.is_finite() || throttle.abs() < 0.08 {
+            return 0;
+        }
+        let level = ((throttle.abs().clamp(0.0, 1.0) * 3.0).round() as u16).clamp(1, 3);
+        let mut bits = 0u16;
+        if level & 1 != 0 {
+            bits |= THROTTLE_LO;
+        }
+        if level & 2 != 0 {
+            bits |= THROTTLE_HI;
+        }
+        if throttle < 0.0 {
+            bits |= REVERSE;
+        }
+        bits
+    }
+
+    /// Decodes signed throttle (`-1.0..=1.0`) from `flags`.
+    pub fn unpack_throttle(flags: u16) -> f32 {
+        let level = u16::from(flags & THROTTLE_LO != 0) | (u16::from(flags & THROTTLE_HI != 0) << 1);
+        let mag = f32::from(level) / 3.0;
+        if flags & REVERSE != 0 { -mag } else { mag }
+    }
 }
 
 /// Phase 4 mirrored world ped flags carried on [`PopPedState`].
@@ -566,6 +623,13 @@ pub struct PlayerState {
     pub seat: i8,
     /// Vehicle-local offset `[right, forward, up]` in metres while [`pflag::ON_DECK`] (`!IN_VEHICLE`).
     pub deck_offset: [f32; 3],
+    /// The scenario type hash while [`pflag::SCENARIO`] (0 = the nearest world scenario point),
+    /// or the live melee action hash while [`pflag::MELEE`] (0 = unknown: the receiver picks a
+    /// validated default). Never on the wire without one of [`pflag::HASH_CARRIERS`].
+    pub scenario_hash: u32,
+    /// Optional on-foot movement sub-state bitmask ([`mflag`]: ladder, underwater, diving, cover,
+    /// vaulting). Omitted on the wire when `0`.
+    pub move_sub: u8,
 }
 
 impl PlayerState {
@@ -801,6 +865,14 @@ pub enum ReliableMsg {
         alloc_frag_pct: u8,
         fps_ok: bool,
     },
+    /// Sandbox / Co-op Trainer client <-> server: authoritative clock, weather & friendly-fire override.
+    AdminWorld {
+        clock_hour: Option<u8>,
+        clock_minute: Option<u8>,
+        freeze_clock: Option<bool>,
+        weather_hash: Option<u32>,
+        friendly_fire: Option<bool>,
+    },
 }
 
 /// Wire packet decoded after BLAKE3 opening.
@@ -848,6 +920,7 @@ pub mod kind {
     pub const ACTIVITY_CMD: u8 = 51;
     pub const ACTIVITY_STATUS: u8 = 52;
     pub const CLIENT_HEALTH_REPORT: u8 = 53;
+    pub const ADMIN_WORLD: u8 = 54;
 
     pub fn is_reliable(k: u8) -> bool {
         k >= 16
@@ -896,6 +969,7 @@ impl ReliableMsg {
             ReliableMsg::ActivityCmd { .. } => kind::ACTIVITY_CMD,
             ReliableMsg::ActivityStatus { .. } => kind::ACTIVITY_STATUS,
             ReliableMsg::ClientHealthReport { .. } => kind::CLIENT_HEALTH_REPORT,
+            ReliableMsg::AdminWorld { .. } => kind::ADMIN_WORLD,
         }
     }
 }
@@ -1053,6 +1127,9 @@ impl<'a> Reader<'a> {
         let s = std::str::from_utf8(self.take(len)?).map_err(|_| DecodeError::InvalidValue)?;
         Ok(s.to_owned())
     }
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
     fn end(&self) -> Result<(), DecodeError> {
         if self.pos == self.buf.len() { Ok(()) } else { Err(DecodeError::Trailing) }
     }
@@ -1090,6 +1167,13 @@ pub fn encode_unreliable(msg: &UnreliableMsg) -> Vec<u8> {
                     let mm = if c.is_finite() { (c * 1000.0).round().clamp(-32_000.0, 32_000.0) as i16 } else { 0 };
                     w.i16(mm);
                 }
+            }
+            if flags & pflag::HASH_CARRIERS != 0 {
+                w.u32(s.scenario_hash);
+            }
+            let move_sub = s.move_sub & mflag::KNOWN;
+            if move_sub != 0 {
+                w.u8(move_sub);
             }
         }
         UnreliableMsg::WorldTick(t) => {
@@ -1325,6 +1409,40 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
             w.u8(*alloc_frag_pct);
             w.u8(u8::from(*fps_ok));
         }
+        ReliableMsg::AdminWorld { clock_hour, clock_minute, freeze_clock, weather_hash, friendly_fire } => {
+            let mut mask = 0u8;
+            if clock_hour.is_some() {
+                mask |= 1 << 0;
+            }
+            if clock_minute.is_some() {
+                mask |= 1 << 1;
+            }
+            if let Some(frozen) = *freeze_clock {
+                mask |= 1 << 2;
+                if frozen {
+                    mask |= 1 << 3;
+                }
+            }
+            if weather_hash.is_some() {
+                mask |= 1 << 4;
+            }
+            if let Some(ff) = *friendly_fire {
+                mask |= 1 << 5;
+                if ff {
+                    mask |= 1 << 6;
+                }
+            }
+            w.u8(mask);
+            if let Some(h) = *clock_hour {
+                w.u8(h % 24);
+            }
+            if let Some(m) = *clock_minute {
+                w.u8(m % 60);
+            }
+            if let Some(wh) = *weather_hash {
+                w.u32(wh);
+            }
+        }
     }
     w.finish()
 }
@@ -1543,6 +1661,34 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
             }
             ReliableMsg::ClientHealthReport { ped_pool_pct, veh_pool_pct, alloc_frag_pct, fps_ok: fps_b == 1 }
         }
+        kind::ADMIN_WORLD => {
+            let mask = r.u8()?;
+            if mask & !0x7f != 0 {
+                return Err(DecodeError::InvalidValue);
+            }
+            let clock_hour = if mask & (1 << 0) != 0 {
+                let h = r.u8()?;
+                if h >= 24 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Some(h)
+            } else {
+                None
+            };
+            let clock_minute = if mask & (1 << 1) != 0 {
+                let m = r.u8()?;
+                if m >= 60 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Some(m)
+            } else {
+                None
+            };
+            let freeze_clock = if mask & (1 << 2) != 0 { Some(mask & (1 << 3) != 0) } else { None };
+            let weather_hash = if mask & (1 << 4) != 0 { Some(r.u32()?) } else { None };
+            let friendly_fire = if mask & (1 << 5) != 0 { Some(mask & (1 << 6) != 0) } else { None };
+            ReliableMsg::AdminWorld { clock_hour, clock_minute, freeze_clock, weather_hash, friendly_fire }
+        }
         other => return Err(DecodeError::UnknownKind(other)),
     };
     r.end()?;
@@ -1573,10 +1719,9 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
             let pos = r.coord3()?;
             let vel = r.vec3()?;
             let heading = r.f32()?;
+            // Every bit of the 16-bit flag word is a known flag (`pflag::KNOWN == u16::MAX`): none to refuse.
+            const _: () = assert!(pflag::KNOWN == u16::MAX);
             let flags = r.u16()?;
-            if flags & !pflag::KNOWN != 0 {
-                return Err(DecodeError::InvalidValue);
-            }
             let weapon_hash = r.u32()?;
             let health = r.u16()?;
             let max_health = r.u16()?;
@@ -1594,6 +1739,16 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 [f32::from(r.i16()?) / 1000.0, f32::from(r.i16()?) / 1000.0, f32::from(r.i16()?) / 1000.0]
             } else {
                 [0.0; 3]
+            };
+            let scenario_hash = if flags & pflag::HASH_CARRIERS != 0 { r.u32()? } else { 0 };
+            let move_sub = if r.remaining() > 0 {
+                let b = r.u8()?;
+                if b == 0 || b & !mflag::KNOWN != 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                b
+            } else {
+                0
             };
             UnreliableMsg::PlayerState(PlayerState {
                 player_id,
@@ -1614,6 +1769,8 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 vehicle_net_id,
                 seat,
                 deck_offset,
+                scenario_hash,
+                move_sub,
             })
         }
         kind::WORLD_TICK => {
@@ -1857,6 +2014,8 @@ mod tests {
                 vehicle_net_id: 0,
                 seat: 0,
                 deck_offset: [0.0; 3],
+                scenario_hash: 0,
+                move_sub: 0,
             }),
             UnreliableMsg::PlayerState(PlayerState {
                 player_id: 1,
@@ -2159,5 +2318,159 @@ mod tests {
         assert_eq!(PopProfile::Light.caps(), (6, 12));
         assert_eq!(PopProfile::Medium.caps(), (12, 24));
         assert_eq!(PopProfile::Heavy.caps(), (20, 36));
+    }
+
+    #[test]
+    fn climbing_and_scenario_flags_roundtrip_and_cost_no_bytes_unless_a_scenario_runs() {
+        let key = Key::from_secret("v2-test-secret");
+        assert_eq!(pflag::CLIMBING, 1 << 14);
+        assert_eq!(pflag::SCENARIO, 1 << 15);
+        assert_eq!(pflag::KNOWN, 0xffff, "every flag bit is now known");
+        assert_eq!(pflag::KNOWN & pflag::CLIMBING, pflag::CLIMBING);
+        assert_eq!(pflag::KNOWN & pflag::SCENARIO, pflag::SCENARIO);
+        let base = PlayerState { player_id: 2, seq: 5, time_ms: 1_000, pos: [10.0, 20.0, 3.0], health: 200, max_health: 200, ..PlayerState::default() };
+        let plain = encode_unreliable(&UnreliableMsg::PlayerState(base));
+        // CLIMBING is a bare flag: zero extra bytes on the wire.
+        let climbing = PlayerState { flags: pflag::CLIMBING, ..base };
+        assert_eq!(encode_unreliable(&UnreliableMsg::PlayerState(climbing)).len(), plain.len());
+        // A scenario hash set WITHOUT the SCENARIO flag is never sent (zero bytes) and reads back as 0.
+        let stray = PlayerState { scenario_hash: 0xdead_beef, ..base };
+        let stray_bytes = encode_unreliable(&UnreliableMsg::PlayerState(stray));
+        assert_eq!(stray_bytes, plain, "no SCENARIO flag: the hash never reaches the wire");
+        // SCENARIO adds exactly the 4-byte hash.
+        let smoking = PlayerState { flags: pflag::SCENARIO | pflag::CLIMBING, scenario_hash: 0x1234_5678, ..base };
+        assert_eq!(encode_unreliable(&UnreliableMsg::PlayerState(smoking)).len(), plain.len() + 4);
+        let world_point = PlayerState { flags: pflag::SCENARIO, scenario_hash: 0, ..base };
+        for (i, st) in [climbing, smoking, world_point].into_iter().enumerate() {
+            let pkt = seal_unreliable(&key, 1, 77, i as u32 + 1, &UnreliableMsg::PlayerState(st));
+            assert_eq!(open_packet(&key, &pkt).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(st)));
+        }
+        let pkt = seal_unreliable(&key, 1, 77, 9, &UnreliableMsg::PlayerState(stray));
+        let Packet::Unreliable(UnreliableMsg::PlayerState(back)) = open_packet(&key, &pkt).unwrap().1 else { panic!("player state") };
+        assert_eq!(back.scenario_hash, 0, "decoded as 0 without the flag");
+        // Aim, deck and scenario fields all coexist in one state under the MTU.
+        let all = PlayerState {
+            flags: pflag::AIM | pflag::ON_DECK | pflag::SCENARIO | pflag::CLIMBING,
+            aim_at: [1.0, 2.0, 3.0],
+            vehicle_net_id: 4,
+            seat: DECK_SEAT,
+            deck_offset: [0.5, -1.0, 1.2],
+            scenario_hash: 0xabcd_ef01,
+            ..base
+        };
+        let pkt = seal_unreliable(&key, 1, 77, 10, &UnreliableMsg::PlayerState(all));
+        assert!(pkt.len() <= MAX_DATAGRAM);
+        assert_eq!(open_packet(&key, &pkt).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(all)));
+    }
+
+    #[test]
+    fn a_melee_action_hash_rides_the_scenario_field_only_while_swinging() {
+        let key = Key::from_secret("v2-test-secret");
+        assert_eq!(pflag::HASH_CARRIERS, pflag::SCENARIO | pflag::MELEE);
+        let base = PlayerState { player_id: 3, seq: 9, time_ms: 2_000, pos: [1.0, 2.0, 3.0], health: 200, max_health: 200, ..PlayerState::default() };
+        let plain = encode_unreliable(&UnreliableMsg::PlayerState(base));
+        // Neither flag: a stray hash costs zero bytes and decodes as 0.
+        let stray = PlayerState { flags: pflag::SPRINT, scenario_hash: 0x820c_f16f, ..base };
+        let stray_plain = encode_unreliable(&UnreliableMsg::PlayerState(PlayerState { scenario_hash: 0, ..stray }));
+        assert_eq!(encode_unreliable(&UnreliableMsg::PlayerState(stray)), stray_plain);
+        assert_eq!(stray_plain.len(), plain.len());
+        let pkt = seal_unreliable(&key, 1, 77, 1, &UnreliableMsg::PlayerState(stray));
+        let Packet::Unreliable(UnreliableMsg::PlayerState(back)) = open_packet(&key, &pkt).unwrap().1 else { panic!("player state") };
+        assert_eq!(back.scenario_hash, 0);
+        // MELEE carries the action hash in the same 4 bytes SCENARIO uses.
+        let swing = PlayerState { flags: pflag::MELEE, scenario_hash: 0x820c_f16f, ..base };
+        let smoke = PlayerState { flags: pflag::SCENARIO, scenario_hash: 0xe6b7_7638, ..base };
+        for (i, st) in [swing, smoke].into_iter().enumerate() {
+            assert_eq!(encode_unreliable(&UnreliableMsg::PlayerState(st)).len(), plain.len() + 4);
+            let pkt = seal_unreliable(&key, 1, 77, i as u32 + 2, &UnreliableMsg::PlayerState(st));
+            assert_eq!(open_packet(&key, &pkt).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(st)));
+        }
+        // A swing whose action hash was not read still roundtrips (0 = receiver's default).
+        let unknown = PlayerState { flags: pflag::MELEE, scenario_hash: 0, ..base };
+        let pkt = seal_unreliable(&key, 1, 77, 4, &UnreliableMsg::PlayerState(unknown));
+        assert_eq!(open_packet(&key, &pkt).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(unknown)));
+    }
+
+    #[test]
+    fn admin_world_reliable_message_roundtrips_all_combinations() {
+        let cases = [
+            ReliableMsg::AdminWorld { clock_hour: Some(19), clock_minute: Some(30), freeze_clock: Some(true), weather_hash: Some(0x36a8_3d84), friendly_fire: Some(false) },
+            ReliableMsg::AdminWorld { clock_hour: Some(6), clock_minute: None, freeze_clock: Some(false), weather_hash: None, friendly_fire: Some(true) },
+            ReliableMsg::AdminWorld { clock_hour: None, clock_minute: None, freeze_clock: None, weather_hash: Some(joaat("RAIN")), friendly_fire: None },
+        ];
+        for msg in cases {
+            let payload = encode_reliable_payload(&msg);
+            assert_eq!(decode_reliable_payload(msg.kind(), &payload), Ok(msg));
+        }
+        // Invalid hour (>= 24) or invalid mask bits are rejected cleanly.
+        assert_eq!(decode_reliable_payload(kind::ADMIN_WORLD, &[0x01, 24]), Err(DecodeError::InvalidValue));
+        assert_eq!(decode_reliable_payload(kind::ADMIN_WORLD, &[0x80]), Err(DecodeError::InvalidValue));
+    }
+
+    #[test]
+    fn vehicle_throttle_flags_pack_unpack_and_roundtrip_on_wire() {
+        assert_eq!(vflag::pack_throttle(0.0), 0);
+        assert_eq!(vflag::pack_throttle(0.05), 0);
+        assert_eq!(vflag::pack_throttle(f32::NAN), 0);
+        assert!((vflag::unpack_throttle(vflag::pack_throttle(0.35)) - (1.0 / 3.0)).abs() < 1e-5);
+        assert!((vflag::unpack_throttle(vflag::pack_throttle(0.68)) - (2.0 / 3.0)).abs() < 1e-5);
+        assert!((vflag::unpack_throttle(vflag::pack_throttle(1.0)) - 1.0).abs() < 1e-5);
+        assert!((vflag::unpack_throttle(vflag::pack_throttle(-0.70)) + (2.0 / 3.0)).abs() < 1e-5);
+        assert!((vflag::unpack_throttle(vflag::pack_throttle(-1.0)) + 1.0).abs() < 1e-5);
+
+        let key = Key::from_secret("v2-throttle-test");
+        let st = VehicleState {
+            net_id: 7,
+            owner_id: 2,
+            seq: 11,
+            time_ms: 4_000,
+            pos: [10.0, 20.0, 3.0],
+            vel: [0.0, 12.0, 0.0],
+            rot: [0.0, 0.0, 0.5],
+            flags: vflag::ENGINE_ON | vflag::ON_WHEELS | vflag::pack_throttle(-0.95),
+            steer_i8: -32,
+            yaw_rate_mrad: 150,
+        };
+        let pkt = seal_unreliable(&key, 2, 99, 1, &UnreliableMsg::VehicleState(st));
+        assert_eq!(open_packet(&key, &pkt).unwrap().1, Packet::Unreliable(UnreliableMsg::VehicleState(st)));
+    }
+
+    #[test]
+    fn move_sub_omitted_when_zero_and_roundtrips_when_set() {
+        let key = Key::from_secret("v2-movesub-test");
+        let base = PlayerState {
+            player_id: 2,
+            seq: 15,
+            time_ms: 3_000,
+            pos: [12.0, 34.0, 5.0],
+            health: 200,
+            max_health: 200,
+            ..PlayerState::default()
+        };
+        let plain = encode_unreliable(&UnreliableMsg::PlayerState(base));
+        for bits in [
+            mflag::LADDER,
+            mflag::UNDERWATER | mflag::DIVING,
+            mflag::IN_COVER,
+            mflag::VAULTING,
+            mflag::KNOWN,
+        ] {
+            let st = PlayerState { flags: pflag::CLIMBING | pflag::SWIMMING, move_sub: bits, ..base };
+            let raw = encode_unreliable(&UnreliableMsg::PlayerState(st));
+            assert_eq!(raw.len(), plain.len() + 1);
+            let pkt = seal_unreliable(&key, 2, 42, u32::from(bits), &UnreliableMsg::PlayerState(st));
+            assert_eq!(open_packet(&key, &pkt).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(st)));
+        }
+        // Reject explicit 0 trailing byte or unknown sub-flag bits.
+        let mut bad_zero = plain.clone();
+        bad_zero.push(0);
+        assert_eq!(decode_packet(kind::PLAYER_STATE, &bad_zero), Err(DecodeError::InvalidValue));
+        let mut bad_bits = plain.clone();
+        bad_bits.push(0x80);
+        assert_eq!(decode_packet(kind::PLAYER_STATE, &bad_bits), Err(DecodeError::InvalidValue));
+        let mut bad_trailing = plain;
+        bad_trailing.push(mflag::IN_COVER);
+        bad_trailing.push(0x01);
+        assert_eq!(decode_packet(kind::PLAYER_STATE, &bad_trailing), Err(DecodeError::Trailing));
     }
 }

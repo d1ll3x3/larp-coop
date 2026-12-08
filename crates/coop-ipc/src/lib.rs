@@ -131,6 +131,40 @@ impl AttachState {
     }
 }
 
+/// Subcommand codes for [`EventKind::LocalSandboxCmd`] (launcher / in-game menu -> client -> DLL).
+pub mod sandbox {
+    /// Spawn a shared vehicle (`u64_a = 64-bit model key`) ahead of the local player and register it.
+    pub const CMD_SPAWN_VEHICLE: u8 = 1;
+    /// Restore local player max health, repair current vehicle, and clear local + party wanted level.
+    pub const CMD_HEAL_CLEAR_WANTED: u8 = 2;
+    /// Teleport local player (or their driven vehicle) cleanly to the active map waypoint.
+    pub const CMD_TELEPORT_WAYPOINT: u8 = 3;
+    /// Teleport local player cleanly beside a remote teammate (or into a free passenger seat if driving).
+    pub const CMD_TELEPORT_TEAMMATE: u8 = 4;
+    /// Cleanly recreate live remote stand-ins and proxy vehicles without disconnecting.
+    pub const CMD_RESYNC: u8 = 5;
+}
+
+/// Session option flag bits stored atomically in [`Header::session_flags`].
+/// If [`INITIALIZED`] is `0` (legacy v22 file on disk), defaults apply (`FRIENDLY_FIRE | NAMEPLATES`).
+pub mod session_flag {
+    pub const INITIALIZED: u8 = 1 << 0;
+    pub const FRIENDLY_FIRE: u8 = 1 << 1;
+    pub const NAMEPLATES: u8 = 1 << 2;
+    pub const DEFAULT: u8 = INITIALIZED | FRIENDLY_FIRE | NAMEPLATES;
+}
+
+/// Decoded Co-op Trainer world clock/weather/friendly-fire override polled from the IPC header mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorldCmd {
+    pub seq: u32,
+    pub clock_hour: Option<u8>,
+    pub clock_minute: Option<u8>,
+    pub freeze_clock: Option<bool>,
+    pub weather_hash: Option<u32>,
+    pub friendly_fire: Option<bool>,
+}
+
 /// Discrete event kinds passing through the SPSC ring buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -179,6 +213,8 @@ pub enum EventKind {
     /// Phase 4 client -> game: co-op activity status (`flags` state, `role` kind,
     /// `player_id` progress_pct, `u32_a` timer_sec, `u32_b` score, `f32_a` target_pos).
     ActivityStatus = 32,
+    /// Co-op Trainer client -> game: local sandbox command (`flags` subcommand in [`sandbox`], `u64_a` arg).
+    LocalSandboxCmd = 33,
 }
 
 impl EventKind {
@@ -204,6 +240,7 @@ impl EventKind {
             30 => EventKind::PopEntityImpact,
             31 => EventKind::ActivityCmd,
             32 => EventKind::ActivityStatus,
+            33 => EventKind::LocalSandboxCmd,
             _ => EventKind::None,
         }
     }
@@ -431,6 +468,15 @@ impl IpcEvent {
         ev
     }
 
+    pub fn local_sandbox_cmd(cmd: u8, arg_u64: u64) -> IpcEvent {
+        IpcEvent {
+            kind: EventKind::LocalSandboxCmd as u8,
+            flags: cmd,
+            u64_a: arg_u64,
+            ..IpcEvent::default()
+        }
+    }
+
     /// The type of an [`EventKind::Explosion`] event.
     pub fn exp_type(&self) -> i32 {
         self._pad0 as i32
@@ -578,7 +624,21 @@ pub struct Header {
     /// Test Bot camera orbit from the gamepad's right stick, written by
     /// `coop-launcher`: `yaw_mrad as u16 | (pitch_mrad as u16) << 16` (two `i16`).
     pub bot_cam_orbit: AtomicU32,
-    pub _hdr_reserved: [u8; 32],
+    /// Co-op Trainer sandbox command 64-bit argument (e.g. 64-bit vehicle model key).
+    pub sandbox_cmd_arg: AtomicU64,
+    /// Monotonic sequence bumped by `coop-launcher` when submitting a local sandbox command.
+    pub sandbox_cmd_seq: AtomicU32,
+    /// Co-op Trainer sandbox command code (`sandbox::CMD_*`).
+    pub sandbox_cmd_op: AtomicU32,
+    /// Monotonic sequence bumped by `coop-launcher` when submitting an authoritative world override.
+    pub world_cmd_seq: AtomicU32,
+    /// Packed world override flags + clock: `mask | (hour << 8) | (minute << 16)`.
+    pub world_cmd_clock: AtomicU32,
+    /// Authoritative weather hash for `world_cmd_seq` (when mask bit 4 is set).
+    pub world_cmd_weather: AtomicU32,
+    /// Live session option flags ([`session_flag`]: friendly fire + 3D teammate nameplates).
+    pub session_flags: AtomicU8,
+    pub _hdr_reserved: [u8; 3],
 }
 
 /// Snapshot of header values read atomically for diagnostics & UI.
@@ -619,6 +679,8 @@ pub struct HeaderSnapshot {
     pub activity_progress_pct: u8,
     pub activity_timer_sec: u16,
     pub activity_score: u32,
+    pub friendly_fire: bool,
+    pub nameplates_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -706,7 +768,8 @@ pub struct LocalSnapshot {
     pub max_health: u16,
     /// Wrapping count of shots fired.
     pub shots: u8,
-    pub _pad0: u8,
+    /// Optional on-foot movement sub-state bitmask (`coop_proto::mflag`).
+    pub move_sub: u8,
     pub weapon_hash: u32,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
@@ -733,7 +796,9 @@ pub struct LocalSnapshot {
     pub wanted_epoch: u16,
     /// Vehicle-local offset `[right, forward, up]` in metres when `pflag::ON_DECK` is set.
     pub deck_offset: [f32; 3],
-    pub _deck_pad: u32,
+    /// The scenario type hash while `pflag::SCENARIO` is set (0 = the nearest world scenario point),
+    /// or the live melee action hash while `pflag::MELEE` is set (0 = not read).
+    pub scenario_hash: u32,
     /// Vehicles this game owns.
     pub owned: [OwnedVehicle; MAX_OWNED],
     pub last_error: [u8; 128],
@@ -753,7 +818,7 @@ impl Default for LocalSnapshot {
             health: 0,
             max_health: 0,
             shots: 0,
-            _pad0: 0,
+            move_sub: 0,
             weapon_hash: 0,
             pos: [0.0; 3],
             vel: [0.0; 3],
@@ -775,7 +840,7 @@ impl Default for LocalSnapshot {
             wanted_level: 0,
             wanted_epoch: 0,
             deck_offset: [0.0; 3],
-            _deck_pad: 0,
+            scenario_hash: 0,
             owned: [OwnedVehicle::default(); MAX_OWNED],
             last_error: [0; 128],
         }
@@ -815,7 +880,8 @@ pub struct RemotePlayerSlot {
     pub max_health: u16,
     /// Wrapping count of their shots.
     pub shots: u8,
-    pub _pad1: u8,
+    /// Optional on-foot movement sub-state bitmask (`coop_proto::mflag`).
+    pub move_sub: u8,
     pub weapon_hash: u32,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
@@ -835,7 +901,9 @@ pub struct RemotePlayerSlot {
     pub reviver: u8,
     /// Vehicle-local offset `[right, forward, up]` in metres when `pflag::ON_DECK` is set.
     pub deck_offset: [f32; 3],
-    pub _deck_pad: u32,
+    /// Their scenario type hash while `pflag::SCENARIO` is set (0 = the nearest world scenario point),
+    /// or their live melee action hash while `pflag::MELEE` is set (0 = unknown).
+    pub scenario_hash: u32,
 }
 
 impl Default for RemotePlayerSlot {
@@ -852,7 +920,7 @@ impl Default for RemotePlayerSlot {
             health: 0,
             max_health: 0,
             shots: 0,
-            _pad1: 0,
+            move_sub: 0,
             weapon_hash: 0,
             pos: [0.0; 3],
             vel: [0.0; 3],
@@ -869,7 +937,7 @@ impl Default for RemotePlayerSlot {
             revive_pct: 0,
             reviver: 0,
             deck_offset: [0.0; 3],
-            _deck_pad: 0,
+            scenario_hash: 0,
         }
     }
 }
@@ -1178,6 +1246,11 @@ const _: () = {
     assert!(offset_of!(IpcFile, game_to_client) == 11520);
     assert!(offset_of!(IpcFile, client_to_game) == 16768);
     assert!(FILE_SIZE == 22_016);
+    // `scenario_hash` reuses the 4-byte pad right after `deck_offset`: the v22 layout is unchanged.
+    assert!(offset_of!(LocalSnapshot, scenario_hash) == offset_of!(LocalSnapshot, deck_offset) + 12);
+    assert!(offset_of!(LocalSnapshot, owned) == offset_of!(LocalSnapshot, scenario_hash) + 4);
+    assert!(offset_of!(RemotePlayerSlot, scenario_hash) == offset_of!(RemotePlayerSlot, deck_offset) + 12);
+    assert!(offset_of!(RemotePlayerSlot, scenario_hash) + 4 == size_of::<RemotePlayerSlot>());
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1224,6 +1297,7 @@ impl Ipc {
                 hdr.veh_pool_pct.store(POOL_PCT_UNKNOWN, Ordering::Relaxed);
                 hdr.alloc_frag_pct.store(POOL_PCT_UNKNOWN, Ordering::Relaxed);
                 hdr.alloc_list_ok.store(1, Ordering::Relaxed);
+                hdr.session_flags.store(session_flag::DEFAULT, Ordering::Relaxed);
                 fence(Ordering::Release);
                 hdr.magic = MAGIC;
             }
@@ -1304,6 +1378,8 @@ impl Ipc {
             activity_progress_pct: h.activity_progress_pct.load(Ordering::Relaxed),
             activity_timer_sec: h.activity_timer_sec.load(Ordering::Relaxed),
             activity_score: h.activity_score.load(Ordering::Relaxed),
+            friendly_fire: self.friendly_fire(),
+            nameplates_enabled: self.nameplates_enabled(),
         }
     }
 
@@ -1375,6 +1451,133 @@ impl Ipc {
         let kind = ((packed >> 8) & 0xff) as u8;
         let param = ((packed >> 16) & 0xffff) as u16;
         Some((seq, action, kind, param))
+    }
+
+    /// Submits a local Co-op Trainer sandbox command (`sandbox::CMD_*` + 64-bit argument)
+    /// through the header atomic mailbox; `coop-client` bridges it onto `client_to_game`.
+    pub fn submit_sandbox_cmd(&self, cmd: u8, arg: u64) {
+        let h = &self.file().header;
+        h.sandbox_cmd_arg.store(arg, Ordering::Relaxed);
+        h.sandbox_cmd_op.store(u32::from(cmd), Ordering::Relaxed);
+        h.sandbox_cmd_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Polls the launcher sandbox command mailbox; returns `Some((new_seq, cmd, arg))`.
+    pub fn poll_sandbox_cmd(&self, last_seq: u32) -> Option<(u32, u8, u64)> {
+        let h = &self.file().header;
+        let seq = h.sandbox_cmd_seq.load(Ordering::Acquire);
+        if seq == last_seq {
+            return None;
+        }
+        let cmd = (h.sandbox_cmd_op.load(Ordering::Relaxed) & 0xff) as u8;
+        let arg = h.sandbox_cmd_arg.load(Ordering::Relaxed);
+        Some((seq, cmd, arg))
+    }
+
+    /// Reads live session option flags, applying defaults if uninitialized (`0`) on a legacy v22 file.
+    fn session_flags_effective(&self) -> u8 {
+        let raw = self.file().header.session_flags.load(Ordering::Acquire);
+        if raw & session_flag::INITIALIZED == 0 {
+            session_flag::DEFAULT
+        } else {
+            raw
+        }
+    }
+
+    fn set_session_flag(&self, bit: u8, on: bool) {
+        let atom = &self.file().header.session_flags;
+        let mut cur = atom.load(Ordering::Relaxed);
+        loop {
+            let base = if cur & session_flag::INITIALIZED == 0 { session_flag::DEFAULT } else { cur };
+            let next = if on {
+                (base | bit) | session_flag::INITIALIZED
+            } else {
+                (base & !bit) | session_flag::INITIALIZED
+            };
+            match atom.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Whether server-authoritative Friendly Fire (PvP player damage) is enabled.
+    pub fn friendly_fire(&self) -> bool {
+        self.session_flags_effective() & session_flag::FRIENDLY_FIRE != 0
+    }
+
+    /// Updates the mirrored Friendly Fire flag in the IPC header.
+    pub fn set_friendly_fire(&self, on: bool) {
+        self.set_session_flag(session_flag::FRIENDLY_FIRE, on);
+    }
+
+    /// Whether floating 3D teammate nameplates are enabled in-game.
+    pub fn nameplates_enabled(&self) -> bool {
+        self.session_flags_effective() & session_flag::NAMEPLATES != 0
+    }
+
+    /// Updates the floating 3D teammate nameplates toggle in the IPC header.
+    pub fn set_nameplates_enabled(&self, on: bool) {
+        self.set_session_flag(session_flag::NAMEPLATES, on);
+    }
+
+    /// Submits an authoritative Co-op Trainer world clock/weather/friendly-fire override through the
+    /// header atomic mailbox; `coop-client` forwards it reliably to `coop-server` (`AdminWorld`).
+    pub fn submit_world_cmd(
+        &self,
+        clock_hour: Option<u8>,
+        clock_minute: Option<u8>,
+        freeze_clock: Option<bool>,
+        weather_hash: Option<u32>,
+        friendly_fire: Option<bool>,
+    ) {
+        let h = &self.file().header;
+        let mut mask = 0u32;
+        if clock_hour.is_some() {
+            mask |= 1 << 0;
+        }
+        if clock_minute.is_some() {
+            mask |= 1 << 1;
+        }
+        if let Some(frozen) = freeze_clock {
+            mask |= 1 << 2;
+            if frozen {
+                mask |= 1 << 3;
+            }
+        }
+        if weather_hash.is_some() {
+            mask |= 1 << 4;
+        }
+        if let Some(ff) = friendly_fire {
+            mask |= 1 << 5;
+            if ff {
+                mask |= 1 << 6;
+            }
+        }
+        let packed = mask
+            | (u32::from(clock_hour.unwrap_or(0) % 24) << 8)
+            | (u32::from(clock_minute.unwrap_or(0) % 60) << 16);
+        h.world_cmd_clock.store(packed, Ordering::Relaxed);
+        h.world_cmd_weather.store(weather_hash.unwrap_or(0), Ordering::Relaxed);
+        h.world_cmd_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Polls the launcher/in-game world override mailbox; returns [`WorldCmd`] when `world_cmd_seq` differs.
+    pub fn poll_world_cmd(&self, last_seq: u32) -> Option<WorldCmd> {
+        let h = &self.file().header;
+        let seq = h.world_cmd_seq.load(Ordering::Acquire);
+        if seq == last_seq {
+            return None;
+        }
+        let packed = h.world_cmd_clock.load(Ordering::Relaxed);
+        let weather = h.world_cmd_weather.load(Ordering::Relaxed);
+        let mask = packed & 0xff;
+        let clock_hour = (mask & (1 << 0) != 0).then_some(((packed >> 8) & 0xff) as u8 % 24);
+        let clock_minute = (mask & (1 << 1) != 0).then_some(((packed >> 16) & 0xff) as u8 % 60);
+        let freeze_clock = (mask & (1 << 2) != 0).then_some(mask & (1 << 3) != 0);
+        let weather_hash = (mask & (1 << 4) != 0).then_some(weather);
+        let friendly_fire = (mask & (1 << 5) != 0).then_some(mask & (1 << 6) != 0);
+        Some(WorldCmd { seq, clock_hour, clock_minute, freeze_clock, weather_hash, friendly_fire })
     }
 
     pub fn game_to_client(&self) -> &SpscQueue {
@@ -1760,6 +1963,9 @@ mod tests {
         let st = IpcEvent::activity_status(3, 1, 75, 42, 900, [10.0, 20.0, 30.0], "Escape Heat");
         assert_eq!((st.event_kind(), st.flags, st.role, st.player_id, st.u32_a, st.u32_b), (EventKind::ActivityStatus, 3, 1, 75, 42, 900));
         assert_eq!(get_str(&st.name), "Escape Heat");
+
+        let sb = IpcEvent::local_sandbox_cmd(sandbox::CMD_SPAWN_VEHICLE, 0x3d45_e1e6_9ec0_9232);
+        assert_eq!((sb.event_kind(), sb.flags, sb.u64_a), (EventKind::LocalSandboxCmd, sandbox::CMD_SPAWN_VEHICLE, 0x3d45_e1e6_9ec0_9232));
     }
 
     #[test]

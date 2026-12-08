@@ -56,7 +56,69 @@ sites! {
     // `(inventory, *mut transaction, *const CashGrantRequest, mode 2)`: the title's own grant
     // transaction (it deep-copies the request and its entries before queueing).
     GrantCash = 0x1bd_fab0, [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48];
+    // `() -> u8`: thread-safe pause menu active check (`CPauseMenu::IsActive`).
+    PauseMenuActive = 0x57_3640, [0x56, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x35, 0x33, 0x96, 0x35, 0x07];
+    // `(*mut usize)`: releases a `StartUserPause` handle and zeroes `*handle` (`fwTimer::EndUserPause`).
+    EndUserPause = 0x59a_31d0, [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x3d, 0xa3, 0x30, 0xaa, 0x01];
+    // `(ctrl_ptr, protagonist_key, b0, b1, b2, pos_info_or_null)`: streams/switches to a real story protagonist.
+    SwitchProtagonist = 0x284_aa10, [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+    // `() -> u32`: protagonist key of the currently controlled player ped (0 if none).
+    CurrentProtagonistKey = 0x5cd_08e0, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x05, 0x4c, 0x65, 0xe8, 0x04];
+    // `(entity_number: u32) -> *const u8` (0: none): resolves a ped's extensible record from `[ped + 0x9c]`.
+    PedFromNumber = 0x4da_10f0, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00];
+    // `(intel_ptr: usize) -> *const u8` (0: none): finds the active melee action-result task (type `0x8b`).
+    FindMeleeActionTask = 0x52f_0240, [0xba, 0x8b, 0x00, 0x00, 0x00, 0xe9, 0xf6, 0xe7, 0xc4, 0xff];
+    // `(action_table: usize, hash: u32) -> usize` (0: not found): binary-searches `[*(ACTION_MGR) + 0x8]`.
+    LookupActionResult = 0x13d_7dc0, [0x56, 0x44, 0x0f, 0xb7, 0x81, 0xa8, 0x00, 0x00, 0x00, 0x4d, 0x85, 0xc0];
+    // `(entity_num: u32) -> usize` (0: none): resolves Vehicle ECS Component `0x0C` (Vehicle Control).
+    GetVehControlComp = 0x4ec_2d10, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3a];
+    // `(comp: usize, key_hi: u64, val_pair: *const [u32; 2], flags: u32, extra: u32)`: sets a Vehicle Control property.
+    SetVehControlProp = 0x529_9a50, [0x48, 0x83, 0xec, 0x38, 0x8b, 0x44, 0x24, 0x60, 0x4d, 0x8b, 0x10, 0x4c, 0x8d, 0x44, 0x24, 0x30];
+    // `(mode: u32)`: selects `fwTimer` time-scale slot combination (`0` = min / slow-mo wins, `1` = max / real-time 1.0 wins).
+    SetTimeScaleCombineMode = 0x222_6a90, [0x89, 0x0d, 0x1a, 0x0e, 0x95, 0x08, 0xc3];
 }
+
+/// Action manager singleton pointer in `.data` (`[mgr + 0x8]` = the sorted action-result table).
+pub const ACTION_MGR: usize = 0x0abb_6490;
+/// In the action-result table: its entry array (16-byte `{ hash: u32, _pad: u32, result: usize }`)
+/// and the `u16` entry count, as [`Site::LookupActionResult`] reads them.
+pub const ACTION_TABLE: usize = 0x8;
+pub const ACTION_TABLE_ENTRIES: usize = 0xa0;
+pub const ACTION_TABLE_COUNT: usize = 0xa8;
+/// Ped extensible record -> task tree holder, active melee task -> its action result,
+/// action result -> its `u32` hash (as the melee-action query command reads them).
+pub const PED_INTEL: usize = 0x650;
+pub const MELEE_TASK_RESULT: usize = 0x128;
+pub const ACTION_RESULT_HASH: usize = 0x10;
+/// Verified unarmed human melee action-result hashes captured in live build `1.0.2.1` gameplay.
+pub const DEFAULT_HUMAN_MELEE_ACTIONS: [u32; 4] = [0x1368_4847, 0xf1cd_ead7, 0xd36b_5cd6, 0x825d_cd4c];
+/// The sites reading and validating melee action hashes.
+pub const MELEE_ACTIONS: &[Site] = &[Site::ResolvePed, Site::PedFromNumber, Site::FindMeleeActionTask, Site::LookupActionResult];
+
+/// `fwTimer::StartUserPause(mask: u8) -> usize` image offset and first 7 whole
+/// instruction bytes (`push rsi ; push rdi ; push rbx ; sub rsp, 30h`), diverted
+/// so `Esc` / map / settings menus open while the 3D world runs live underneath.
+pub const USER_PAUSE_AT: usize = 0x222_69b0;
+pub const USER_PAUSE_HEAD: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30];
+const _: () = {
+    assert!(USER_PAUSE_HEAD.len() >= 5 && USER_PAUSE_HEAD.len() <= 8);
+    assert!(USER_PAUSE_AT % 64 <= 64 - 8);
+};
+
+/// Pause / frontend UI globals in `.data` (build `1.0.2.1`): used read-only to avoid
+/// mistaking the pause/map menu for a story cutscene, and to release any pre-held
+/// menu pause handles via [`Site::EndUserPause`] when multiplayer goes live.
+pub const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
+pub const UI_STATE_MGR: usize = 0x0aae_3b70;
+pub const UI_STATE_OFFSET: usize = 0x1a0;
+pub const UI_STATE_PAUSE_MENU: u32 = 4;
+pub const CPAUSE_HANDLE: usize = 0x078c_cb00;
+pub const FRONTEND_PAUSE_HANDLE: usize = 0x07bb_4c98;
+/// Story protagonist manager pointer in `.data`, secondary protagonist key (`+0x138`),
+/// and inline protagonist-switch controller offset (`+0x158`) in build `1.0.2.1`.
+pub const PROTAGONIST_MGR: usize = 0x0a94_b7a8;
+pub const PROTAGONIST_SECONDARY_KEY: usize = 0x138;
+pub const PROTAGONIST_SWITCH_CTRL: usize = 0x158;
 
 /// The `u32` a weapon transaction id keeps when the title refused it.
 pub const INVALID_TX_SENTINEL: usize = 0x0ab3_cd80;
@@ -224,7 +286,13 @@ pub const ECS_VEH_ARCHETYPE: u32 = 0x0004_0000;
 pub const ECS_SLOT_MASK: u32 = 0x0001_ffff;
 pub const ECS_COMP_VEH_CONTROL: usize = 0x0c;
 pub const VEH_PROP_STEERING: u32 = 0x74d5_e091;
+pub const VEH_PROP_THROTTLE: u32 = 0xea01_51dc;
 pub const VEH_PROP_BRAKE: u32 = 0x0e83_633c;
+pub const VEH_PROP_HANDBRAKE: u32 = 0x281e_61a5;
+/// Per-frame script override flags used by `SET_VEHICLE_STEER_BIAS` (`+0x4a9_c27f`).
+pub const VEH_CONTROL_OVERRIDE_FLAGS: u32 = 0x1002;
+/// The sites writing live vehicle control inputs (`steering`, `throttle`, `brake`).
+pub const VEHICLE_CONTROLS: &[Site] = &[Site::GetVehControlComp, Site::SetVehControlProp];
 /// Read-only streaming range allocator globals for fragmentation probing (build 1.0.2.1).
 pub const ALLOC_COUNT: usize = 0x908_f01c;
 pub const ALLOC_NODES: usize = 0x908_f020;
@@ -468,7 +536,10 @@ mod tests {
 
     #[test]
     fn every_site_is_listed_once_and_in_order() {
-        assert_eq!(SITES.len(), 30);
+        assert_eq!(SITES.len(), 40);
+        assert_eq!(USER_PAUSE_HEAD.len(), 7);
+        assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].1, 0x222_6a90);
+        assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].2, &[0x89, 0x0d, 0x1a, 0x0e, 0x95, 0x08, 0xc3]);
         for (i, (site, at, head)) in SITES.iter().enumerate() {
             assert_eq!(*site as usize, i);
             assert!(head.len() >= 5, "{site:?}");
@@ -570,6 +641,32 @@ mod tests {
         // A handle's upper bits are the slot's generation.
         assert_eq!(Pool::generation(0x0006_0000 | 0x1_ffff), 3);
         assert_eq!(Pool::generation(0xfffe_0000 | 0x1_ffff), 0x7fff);
+    }
+
+    #[test]
+    fn the_melee_action_sites_are_where_the_title_has_them() {
+        assert_eq!(SITES[Site::PedFromNumber as usize].1, 0x4da_10f0);
+        assert_eq!(SITES[Site::FindMeleeActionTask as usize].1, 0x52f_0240);
+        assert_eq!(SITES[Site::LookupActionResult as usize].1, 0x13d_7dc0);
+        // `mov edx, 0x8b ; jmp` (the melee action-result task type).
+        assert_eq!(&SITES[Site::FindMeleeActionTask as usize].2[..5], &[0xba, 0x8b, 0, 0, 0]);
+        // `movzx r8d, word [rcx + 0xa8]`: the table's entry count.
+        assert_eq!(SITES[Site::LookupActionResult as usize].2[5] as usize, ACTION_TABLE_COUNT);
+        assert_eq!((ACTION_MGR, ACTION_TABLE, ACTION_TABLE_ENTRIES), (0x0abb_6490, 0x8, 0xa0));
+        assert_eq!((PED_INTEL, MELEE_TASK_RESULT, ACTION_RESULT_HASH), (0x650, 0x128, 0x10));
+        assert_eq!(DEFAULT_HUMAN_MELEE_ACTIONS, [0x1368_4847, 0xf1cd_ead7, 0xd36b_5cd6, 0x825d_cd4c]);
+        assert_eq!(MELEE_ACTIONS.len(), 4);
+    }
+
+    #[test]
+    fn the_vehicle_control_sites_and_properties_match_build_1021() {
+        assert_eq!(SITES[Site::GetVehControlComp as usize].1, 0x4ec_2d10);
+        assert_eq!(SITES[Site::SetVehControlProp as usize].1, 0x529_9a50);
+        assert_eq!(VEHICLE_CONTROLS, &[Site::GetVehControlComp, Site::SetVehControlProp]);
+        assert_eq!(
+            (VEH_PROP_STEERING, VEH_PROP_THROTTLE, VEH_PROP_BRAKE, VEH_PROP_HANDBRAKE, VEH_CONTROL_OVERRIDE_FLAGS),
+            (0x74d5_e091, 0xea01_51dc, 0x0e83_633c, 0x281e_61a5, 0x1002)
+        );
     }
 
     #[test]

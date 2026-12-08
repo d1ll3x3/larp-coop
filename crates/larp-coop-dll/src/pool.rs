@@ -104,6 +104,50 @@ pub fn ambient_density_multiplier(open_world_on: bool, solo: bool, is_owner: boo
     }
 }
 
+/// Whether this client must generate no autonomous ambient population at all
+/// (road traffic, parked cars, random boats, pedestrians) and sweep away what
+/// the title already made around the player:
+///
+/// - Disconnected: never (the normal single-player world).
+/// - Connected with the open world off (`PopProfile::Off`): on every client, so
+///   only player-registered / shared vehicles exist and nothing differs between
+///   two screens.
+/// - Connected, open world on, alone in the cell (`solo`): never.
+/// - Connected, open world on, shared cell: the cell owner keeps the title's
+///   traffic (and publishes it); every other client shows only the owner's
+///   mirrored entities, from the very first frame (no gentle ramp from `1.0`).
+pub fn should_suppress_local_ambient(server_connected: bool, open_world_on: bool, solo: bool, is_owner: bool) -> bool {
+    server_connected && (!open_world_on || (!solo && !is_owner))
+}
+
+/// Population types the title gives its own random ambient peds and vehicles
+/// (random permanent, parked, patrol, scenario, ambient); `6` permanent, `7`
+/// mission/script-created and `0` unknown are never ambient.
+pub const AMBIENT_POPULATION_TYPES: std::ops::RangeInclusive<u32> = 1..=5;
+
+/// Whether `pop_type` (`GET_ENTITY_POPULATION_TYPE`) is the title's own random
+/// ambient population: the only entities the ambient sweeper may ever remove
+/// (never story characters, mission props or script-created entities).
+pub fn is_ambient_population(pop_type: u32) -> bool {
+    AMBIENT_POPULATION_TYPES.contains(&pop_type)
+}
+
+/// The ambient sweeper runs at most this often (ms) while suppression holds.
+pub const AMBIENT_SWEEP_EVERY_MS: f64 = 250.0;
+/// Radius (m) around the local player the ambient sweeper clears.
+pub const AMBIENT_SWEEP_RANGE_M: f32 = 280.0;
+/// The most entities (occupants included) one sweep pass removes.
+pub const AMBIENT_SWEEP_MAX_PER_PASS: usize = 16;
+/// A vehicle within this distance (m) of a pending vehicle request of its model
+/// is never swept (it may be the answer to that request, not yet adopted).
+pub const AMBIENT_SWEEP_ASK_GUARD_M: f32 = 15.0;
+
+/// Whether an ambient sweep pass runs now (`last_ms` is `f64::MIN` for the
+/// immediate first pass on the first suppressed frame).
+pub fn ambient_sweep_due(last_ms: f64, now: f64) -> bool {
+    now - last_ms >= AMBIENT_SWEEP_EVERY_MS
+}
+
 /// Whether local random police spawns & dispatch should be suppressed on this client.
 ///
 /// Always `false` (restoring native cops) when solo, cell owner, disconnected, or feature disabled.
@@ -458,7 +502,8 @@ impl PopVehSmoother {
                         (inp.cur_rot[2] + dh * a).rem_euclid(std::f32::consts::TAU),
                     ])
                 }
-                VehicleKind::Ground | VehicleKind::Bike => {
+                VehicleKind::Bike => vehicle::bike_rotation(inp.cur_rot, [inp.slot_rot[0], inp.slot_rot[1], target_heading], dt_s),
+                VehicleKind::Ground => {
                     if !grounded_wheeled
                         && (!inp.on_ground || dp.abs() >= POP_VEH_GROUNDED_TILT_RAD || dr.abs() >= POP_VEH_GROUNDED_TILT_RAD)
                     {
@@ -967,6 +1012,27 @@ mod tests {
     #[test]
     fn progressive_density_and_cop_suppression_restore_cleanly() {
         // Solo / Owner / Feature-Off always keep full 1.0 native density.
+        // Hard suppression: disconnected never; open world off on every client;
+        // shared cell only on the non-owner (from frame 0); solo never.
+        assert!(!should_suppress_local_ambient(false, false, false, false));
+        assert!(!should_suppress_local_ambient(false, true, false, false));
+        assert!(should_suppress_local_ambient(true, false, false, false));
+        assert!(should_suppress_local_ambient(true, false, true, true));
+        assert!(!should_suppress_local_ambient(true, true, true, false));
+        assert!(!should_suppress_local_ambient(true, true, false, true));
+        assert!(should_suppress_local_ambient(true, true, false, false));
+        // Only the title's random ambient population types are ever swept.
+        assert!(!is_ambient_population(0), "unknown");
+        for t in 1..=5 {
+            assert!(is_ambient_population(t));
+        }
+        assert!(!is_ambient_population(6), "permanent (story characters)");
+        assert!(!is_ambient_population(7), "mission / script-created");
+        assert!(!is_ambient_population(u32::MAX));
+        assert!(ambient_sweep_due(f64::MIN, 0.0), "first pass at once");
+        assert!(!ambient_sweep_due(1_000.0, 1_000.0 + AMBIENT_SWEEP_EVERY_MS - 1.0));
+        assert!(ambient_sweep_due(1_000.0, 1_000.0 + AMBIENT_SWEEP_EVERY_MS));
+
         assert_eq!(ambient_density_multiplier(false, false, false, 10), 1.0);
         assert_eq!(ambient_density_multiplier(true, true, false, 10), 1.0);
         assert_eq!(ambient_density_multiplier(true, false, true, 10), 1.0);

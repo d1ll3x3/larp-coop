@@ -129,10 +129,11 @@ pub const MELEE_COOLDOWN_MS: f64 = 650.0;
 pub const MELEE_HOLD_MS: f64 = 1_250.0;
 /// Maximum hold cap while `IS_PED_PERFORMING_MELEE_ACTION` remains active (ms).
 pub const MELEE_MAX_HOLD_MS: f64 = 1_800.0;
-/// Window after a `pflag::MELEE` rising edge during which rejected `TASK_MELEE` calls retry (ms).
-pub const MELEE_RETRY_WINDOW_MS: f64 = 550.0;
-/// Interval between `TASK_MELEE` retries until the engine confirms melee playback (ms).
-pub const MELEE_RETRY_EVERY_MS: f64 = 60.0;
+/// Window after a `pflag::MELEE` rising edge during which an unconfirmed `TASK_MELEE` may retry once (ms).
+pub const MELEE_RETRY_WINDOW_MS: f64 = 450.0;
+/// Interval before retrying an unconfirmed `TASK_MELEE` (ms): long enough that an air/prop
+/// swing finishes blending in without being cancelled and restarted from frame 0.
+pub const MELEE_RETRY_EVERY_MS: f64 = 260.0;
 /// Maximum distance (m) between stand-in and target to play `TASK_MELEE`.
 pub const MELEE_PLAY_RANGE_M: f32 = 6.0;
 /// Relationship group (`CRIMINAL`) assigned to stand-ins so melee lock-on works reliably
@@ -146,24 +147,59 @@ pub const HOSTILE_MELEE_REL_RANGE_M: f32 = 7.0;
 /// Whether a stand-in should temporarily use [`STAND_IN_REL_GROUP_CRIMINAL`] instead
 /// of the local player's friendly relationship group: ONLY when combat is active,
 /// BOTH the local player and stand-in are strictly on foot (never in, boarding, or
-/// standing on a vehicle, and not downed), within `7.0 m`, and the local player holds
-/// fists or a melee weapon.
+/// standing on a vehicle, and not downed), within `7.0 m`, the local player holds
+/// fists or a melee weapon, AND a hand-to-hand fight is actually on (`engaged`: the
+/// local player swung or is in melee combat lately, or this stand-in's player swings).
+/// Merely walking past a teammate with empty hands never turns them hostile.
 pub fn want_hostile_melee_rel_group(
     combat_on: bool,
     me_on_foot: bool,
     stand_in_on_foot: bool,
     dist_m: Option<f32>,
     my_class: WeaponClass,
+    engaged: bool,
 ) -> bool {
     combat_on
+        && engaged
         && me_on_foot
         && stand_in_on_foot
         && dist_m.is_some_and(|d| d.is_finite() && d <= HOSTILE_MELEE_REL_RANGE_M)
         && matches!(my_class, WeaponClass::Unarmed | WeaponClass::Melee)
 }
 
+/// Combat attributes switched OFF on every stand-in so the title's own ped AI never
+/// acts for it: `17` always flee, `46` always fight, `5` fight armed peds when
+/// unarmed (the "disarm a player who draws a gun" reflex), `0` use cover, `13` aggressive.
+pub const STAND_IN_COMBAT_ATTRS_OFF: [i32; 5] = [17, 46, 5, 0, 13];
+/// `CPED_CONFIG_FLAG_DontDragMeOutCar` (`3`, verified in build `1.0.2.1` at `+0x167_d3f1`
+/// `CanPedJackTarget`, `+0x14e_0784`, `+0x14e_1b30`, `+0xa3_bc8e`): managed dynamically by
+/// [`crate::vehicle::PassengerBoardGuard`] — `false` while the local player is idle on foot
+/// (so tapping Enter initiates frame-0 entry detection) and `true` the instant passenger
+/// boarding starts through the entire shared ride (blocking both external jacking and the
+/// 3.17 s `CTaskInVehicleSeatShuffle` jack loop).
+pub const STAND_IN_NO_JACK_FLAG: i32 = 3;
+/// Static ped config flags held on every stand-in: `294` no shocking events, `208` no
+/// explosion reactions (both on), and `128` can be agitated (off).
+pub const STAND_IN_CONFIG_FLAGS: [(i32, bool); 3] = [(294, true), (208, true), (128, false)];
+/// How often (ms) every live stand-in's obedience lock is applied again
+/// (a resurrect or task clear may reset parts of the title's ped intelligence).
+pub const OBEDIENCE_EVERY_MS: f64 = 1_500.0;
+/// How often (ms) a stand-in is checked for autonomous fleeing or fighting.
+pub const OBEDIENCE_CHECK_MS: f64 = 250.0;
+/// Minimum interval (ms) between task clears when stopping autonomous AI combat
+/// (prevents spamming `ClearPedTasks` every 250 ms while a melee task winds down).
+pub const OBEDIENCE_CLEAR_COOLDOWN_MS: f64 = 1_200.0;
+/// Whether a stand-in that is fleeing or in combat on its own must be stopped at once:
+/// never while its player swings, aims or fires (that combat is ours), and never while it
+/// boards, rides or lies downed (a task clear there would cancel the seat or the body).
+pub fn stand_in_disobeys(fleeing: bool, in_combat: bool, ordered_combat: bool, vehicle_busy: bool, downed: bool) -> bool {
+    !vehicle_busy && !downed && (fleeing || (in_combat && !ordered_combat))
+}
+
 /// Parameter block passed by pointer to `TASK_MELEE` (`0x44c_7610`, 1 cell).
-/// Layout verified in build 1.0.2.1: `+0x00` attacker entity, `+0x10` target entity.
+/// Layout verified in build 1.0.2.1: `+0x00` attacker entity, `+0x10` target entity,
+/// `+0x24` an explicit melee action-result hash (`u32`; 0 = none: with no target either,
+/// the task ends on its first tick without a swing).
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeleeSettings {
@@ -178,6 +214,161 @@ impl MeleeSettings {
         bytes[0x10..0x18].copy_from_slice(&target[0].to_le_bytes());
         bytes[0x18..0x20].copy_from_slice(&target[1].to_le_bytes());
         MeleeSettings { bytes }
+    }
+
+    /// The block for `attacker` playing the action result `action_hash` at once, at `target`
+    /// (`[0, 0]`: the air), whatever `target` is (a person, a hanging bag, nothing).
+    pub fn with_action(attacker: Entity, target: Entity, action_hash: u32) -> MeleeSettings {
+        let mut settings = MeleeSettings::new(attacker, target);
+        settings.bytes[0x24..0x28].copy_from_slice(&action_hash.to_le_bytes());
+        settings
+    }
+
+    /// The explicit action-result hash at `+0x24` (0: none).
+    pub fn action_hash(&self) -> u32 {
+        u32::from_le_bytes([self.bytes[0x24], self.bytes[0x25], self.bytes[0x26], self.bytes[0x27]])
+    }
+}
+
+/// The action hash a stand-in's swing plays: the sender's live hash, else the last one seen
+/// swinging here, else the title's first default human swing that `valid` (a lookup in the
+/// title's action table) accepts; 0 when none does (never a random table entry, which could
+/// be a takedown or an animal attack).
+pub fn pick_melee_action(preferred: u32, last_seen: u32, defaults: &[u32], mut valid: impl FnMut(u32) -> bool) -> u32 {
+    [preferred, last_seen].into_iter().chain(defaults.iter().copied()).filter(|h| *h != 0).find(|h| valid(*h)).unwrap_or(0)
+}
+
+/// Whether a swing at a person should still play the plain homing melee (no explicit action):
+/// a close, moving person is better met by the title's own facing and reach.
+pub fn melee_homes_on_person(distance_m: f32) -> bool {
+    distance_m.is_finite() && distance_m <= MELEE_HOMING_RANGE_M
+}
+
+/// Within this distance (m) a swing at a person keeps the title's own homing melee.
+pub const MELEE_HOMING_RANGE_M: f32 = 1.75;
+
+/// Holds the local player's melee action hash for the whole swing: the hash read on a
+/// frame where the action-result task is between moves (0) never blanks the one sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeleeActionLatch {
+    last: u32,
+}
+
+impl MeleeActionLatch {
+    /// The hash to send this frame (`melee`: `pflag::MELEE` is set; `read`: the live hash, 0 none).
+    pub fn step(&mut self, melee: bool, read: u32) -> u32 {
+        if !melee {
+            self.last = 0;
+        } else if read != 0 {
+            self.last = read;
+        }
+        self.last
+    }
+}
+
+/// A remote player's swing is shown while their stand-in is this near the local
+/// player (m): anyone who can see it, whoever (or whatever) it is aimed at.
+pub const MELEE_SPECTATOR_RANGE_M: f32 = 120.0;
+/// A swing's target is picked within this reach of the stand-in (m) ...
+pub const MELEE_CONE_RANGE_M: f32 = 2.6;
+/// ... inside this half-angle around the way it faces (degrees) ...
+pub const MELEE_CONE_HALF_ANGLE_DEG: f32 = 70.0;
+/// ... and within this height of it (m; a hanging bag's origin sits high).
+pub const MELEE_CONE_DZ_M: f32 = 3.1;
+/// Nearer than this (m), an object is taken for something the stand-in itself carries.
+pub const MELEE_PROP_MIN_M: f32 = 0.5;
+/// The world object (a punching bag, a prop) is looked for this far ahead of the stand-in (m),
+/// this high above its feet (m), within this radius (m).
+pub const MELEE_PROP_PROBE_AHEAD_M: f32 = 1.1;
+pub const MELEE_PROP_PROBE_Z_M: f32 = 0.95;
+pub const MELEE_PROP_PROBE_RADIUS_M: f32 = 2.4;
+/// The local player counts as fighting hand to hand this long after their last swing or melee combat (ms).
+pub const MELEE_ENGAGED_HOLD_MS: f64 = 5_000.0;
+
+/// The way a ped with `heading` (radians, 0 north, counter-clockwise) faces, on the ground.
+pub fn facing(heading: f32) -> [f32; 2] {
+    [-heading.sin(), heading.cos()]
+}
+
+/// Whether `target` is within [`MELEE_CONE_RANGE_M`] of `here` and inside the
+/// forward cone of `heading` (and not on top of the stand-in itself).
+pub fn in_melee_cone(here: Vec3, heading: f32, target: Vec3, min_m: f32) -> bool {
+    if !target.iter().chain(here.iter()).all(|c| c.is_finite()) || !heading.is_finite() {
+        return false;
+    }
+    let (dx, dy) = (target[0] - here[0], target[1] - here[1]);
+    let d = dx.hypot(dy);
+    if d > MELEE_CONE_RANGE_M || d < min_m || (target[2] - here[2]).abs() > MELEE_CONE_DZ_M {
+        return false;
+    }
+    if d <= 1e-3 {
+        return true;
+    }
+    let f = facing(heading);
+    let cos = (dx * f[0] + dy * f[1]) / d;
+    cos >= MELEE_CONE_HALF_ANGLE_DEG.to_radians().cos()
+}
+
+/// Where a world object in front of the stand-in is looked for (`GET_CLOSEST_OBJECT_OF_TYPE`).
+pub fn melee_prop_probe(here: Vec3, heading: f32) -> Vec3 {
+    let f = facing(heading);
+    [here[0] + f[0] * MELEE_PROP_PROBE_AHEAD_M, here[1] + f[1] * MELEE_PROP_PROBE_AHEAD_M, here[2] + MELEE_PROP_PROBE_Z_M]
+}
+
+/// `GET_CLOSEST_OBJECT_OF_TYPE(probe, radius, any model, 0, false)`: six cells.
+pub fn closest_object_args(probe: Vec3) -> Args {
+    Args::new().vector(probe).float(MELEE_PROP_PROBE_RADIUS_M).cell(0).cell(0).flag(false)
+}
+
+/// What a stand-in's swing is aimed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeleePick {
+    /// The local player, right in front of it.
+    Player,
+    /// Another person (a passer-by, another teammate's stand-in).
+    Ped(Entity),
+    /// A world object: a punching bag, a prop.
+    Prop(Entity),
+    /// Nothing: an untargeted swing the way it faces (shadowboxing).
+    Air,
+}
+
+impl MeleePick {
+    /// The `TASK_MELEE` target entity (`[0, 0]` for an air swing).
+    pub fn entity(self, me: Entity) -> Entity {
+        match self {
+            MeleePick::Player => me,
+            MeleePick::Ped(e) | MeleePick::Prop(e) => e,
+            MeleePick::Air => [0, 0],
+        }
+    }
+}
+
+/// The target of a swing by a stand-in at `here` facing `heading`, inside its
+/// forward cone: the local player first, else the nearest other person, else a
+/// world object (`prop()`, asked only when no person is there), else the air.
+/// The local player is never picked from behind or from afar: a swing at a
+/// punching bag or at a passer-by stays theirs.
+pub fn pick_melee_target(
+    here: Vec3,
+    heading: f32,
+    me: Option<Vec3>,
+    peds: &[(Entity, Vec3)],
+    prop: impl FnOnce() -> Option<(Entity, Vec3)>,
+) -> MeleePick {
+    if me.is_some_and(|m| in_melee_cone(here, heading, m, 0.0)) {
+        return MeleePick::Player;
+    }
+    let nearest = peds
+        .iter()
+        .filter(|(e, p)| *e != [0, 0] && in_melee_cone(here, heading, *p, 0.0))
+        .min_by(|a, b| far(here, a.1).total_cmp(&far(here, b.1)));
+    if let Some((e, _)) = nearest {
+        return MeleePick::Ped(*e);
+    }
+    match prop() {
+        Some((e, p)) if e != [0, 0] && in_melee_cone(here, heading, p, MELEE_PROP_MIN_M) => MeleePick::Prop(e),
+        _ => MeleePick::Air,
     }
 }
 
@@ -412,8 +603,14 @@ pub const FIRING_PATTERN_BURST: u32 = 0xd6ff_6d61;
 /// The collection and loadout a clone is given to hold the remote player's weapon.
 pub const LOADOUT_COLLECTION: u32 = joaat("loadout_cheat_basic_weapons");
 pub const LOADOUT: u32 = joaat("loadout");
-/// Empty hands.
+/// Empty hands (`joaat("weapon_unarmed")` and build `1.0.2.1`'s default unarmed hash).
 pub const UNARMED: u32 = joaat("weapon_unarmed");
+pub const DEFAULT_UNARMED: u32 = 0x5595_784f;
+
+/// Whether `weapon` is empty hands (`0`, [`UNARMED`], or [`DEFAULT_UNARMED`]).
+pub const fn is_unarmed(weapon: u32) -> bool {
+    weapon == 0 || weapon == UNARMED || weapon == DEFAULT_UNARMED
+}
 /// A stand-in aims only this near where it should be (m; farther, it walks first).
 pub const AIM_GAP_M: f32 = 10.0;
 /// An aim order is given again after this long, or sooner when its points move.
@@ -629,6 +826,89 @@ pub fn shot_args(from: Vec3, to: Vec3, weapon: u32, owner: Entity) -> Args {
         .flag(false)
 }
 
+/// A shot leaves this far ahead of the weapon's own entity (m): clear of the barrel's collider.
+pub const MUZZLE_PUSH_WEAPON_M: f32 = 0.32;
+/// A shot from the chest-height fallback leaves this far ahead (m): clear of the shooter's capsule.
+pub const MUZZLE_PUSH_BODY_M: f32 = 0.65;
+/// A real engine shot (`SET_PED_SHOOTS_AT_COORD`) is only fired when its path passes
+/// farther than this from the local player and every other protected ped (m); nearer,
+/// the zero-damage tracer is shown instead (real damage arrives as an `Impact`).
+pub const SHOT_SAFE_RADIUS_M: f32 = 2.5;
+/// A real engine shot is only fired when it ends at least this far from the local player (m):
+/// a launcher's round explodes where it lands, and its blast must never reach them for real.
+pub const SHOT_REAL_END_MIN_M: f32 = 12.0;
+/// The weapon type group of launchers and other heavy weapons: never fired for real.
+pub const HEAVY_WEAPON_GROUP: u32 = joaat("group_heavy");
+
+/// Whether a stand-in's shot `from..to` may be fired with its own gun (real bullet, muzzle
+/// flash, recoil): only with the local player known (`me`), the path passing farther than
+/// [`SHOT_SAFE_RADIUS_M`] from them and from every other guarded ped, and the shot ending
+/// at least [`SHOT_REAL_END_MIN_M`] from them. Everything else is the zero-damage tracer.
+pub fn real_shot_allowed(from: Vec3, to: Vec3, me: Option<Vec3>, others: &[Vec3]) -> bool {
+    let Some(me) = me else { return false };
+    let end = far(to, me);
+    end.is_finite()
+        && end >= SHOT_REAL_END_MIN_M
+        && ray_clears_point(from, to, me, SHOT_SAFE_RADIUS_M)
+        && others.iter().all(|p| ray_clears_point(from, to, *p, SHOT_SAFE_RADIUS_M))
+}
+
+/// After a shot, the local player keeps sending where they aim this long even
+/// when firing from the hip (ms), so stand-ins raise the gun for every shot.
+pub const HIP_FIRE_AIM_HOLD_MS: f64 = 400.0;
+
+/// `from` pushed `push_m` along the line to `to`, never reaching `to` (stays at
+/// least 0.1 m short of it): the bullet starts clear of the shooter's own colliders.
+pub fn offset_muzzle_toward(from: Vec3, to: Vec3, push_m: f32) -> Vec3 {
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if !len.is_finite() || len <= 1e-4 || !push_m.is_finite() || push_m <= 0.0 {
+        return from;
+    }
+    let push = push_m.min((len - 0.1).max(0.0));
+    [from[0] + d[0] / len * push, from[1] + d[1] / len * push, from[2] + d[2] / len * push]
+}
+
+/// The shortest distance from `pt` to the segment `from..to`.
+pub fn segment_distance(from: Vec3, to: Vec3, pt: Vec3) -> f32 {
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let w = [pt[0] - from[0], pt[1] - from[1], pt[2] - from[2]];
+    let dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    let t = if dd <= 1e-8 { 0.0 } else { ((w[0] * d[0] + w[1] * d[1] + w[2] * d[2]) / dd).clamp(0.0, 1.0) };
+    far(pt, [from[0] + d[0] * t, from[1] + d[1] * t, from[2] + d[2] * t])
+}
+
+/// Whether the shot `from..to` passes farther than `safe_radius_m` from `pt`
+/// (anything not finite never clears: the safe path is taken).
+pub fn ray_clears_point(from: Vec3, to: Vec3, pt: Vec3, safe_radius_m: f32) -> bool {
+    let d = segment_distance(from, to, pt);
+    d.is_finite() && d > safe_radius_m
+}
+
+/// `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY` at zero damage, audible,
+/// visible (a tracer), at the weapon's own speed, never striking `ignore` (the
+/// shooter itself): 16 cells (title+0x3E843B0).
+pub fn shot_ignore_args(from: Vec3, to: Vec3, weapon: u32, owner: Entity, ignore: Entity) -> Args {
+    Args::new()
+        .vector(from)
+        .vector(to)
+        .int(0)
+        .flag(true)
+        .cell(u64::from(weapon))
+        .entity(owner)
+        .flag(true)
+        .float(-1.0)
+        .flag(false)
+        .entity(ignore)
+        .entity([0, 0])
+}
+
+/// Whether the local player's aim point is sent now: while aiming, or while
+/// shooting a gun from the hip and for [`HIP_FIRE_AIM_HOLD_MS`] after the last shot.
+pub fn sends_aim(aiming: bool, holding_gun: bool, shooting: bool, since_last_shot_ms: f64) -> bool {
+    aiming || (holding_gun && (shooting || (0.0..HIP_FIRE_AIM_HOLD_MS).contains(&since_last_shot_ms)))
+}
+
 /// An aim order for a stand-in: walk to `go_to` (or stay) aiming at `aim_at`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AimOrder {
@@ -687,9 +967,12 @@ pub fn aim_args(ped: Entity, order: &AimOrder) -> Args {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeaponStep {
     Nothing,
+    /// Give exactly `weapon` with `ammo` rounds (`GIVE_WEAPON_TO_PED`, [`give_weapon_args`]):
+    /// only while the current script thread may own entities.
+    GiveDirect { weapon: u32, ammo: u32 },
     /// Give the basic loadout collection (script commands only).
     Collection,
-    /// Put `weapon` in its hands.
+    /// Put `weapon` in its hands (and make it visible).
     Equip(u32),
     /// Empty hands.
     Holster,
@@ -698,59 +981,126 @@ pub enum WeaponStep {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Weapon {
     Idle,
-    Acquiring { weapon: u32, since: f64 },
+    Acquiring { weapon: u32, since: f64, direct_sent: bool, collection_sent: bool },
     Equipping { weapon: u32, misses: u8 },
     Equipped { weapon: u32 },
 }
 
 /// A wait for a weapon to arrive before the next fallback (ms).
 pub const ACQUIRE_MS: f64 = 3000.0;
+/// After a direct grant, the loadout collection is also tried this long later
+/// when the weapon has still not arrived (ms).
+pub const DIRECT_GRACE_MS: f64 = 350.0;
+/// Rounds given with a direct grant (the clip is infinite on a stand-in anyway).
+pub const GIVE_AMMO: u32 = 250;
+/// A weapon held but holstered is drawn again at most this often (ms).
+pub const REDRAW_MS: f64 = 1_000.0;
 /// Equip tries before a weapon counts as refused.
 pub const EQUIP_TRIES: u8 = 4;
 /// A refused weapon is not asked for again for this long (ms).
 pub const REFUSED_MS: f64 = 30_000.0;
 
-/// One stand-in's weapon, kept like the remote player's: given, then
-/// equipped, every step checked against what the title says it has.
+/// `GIVE_WEAPON_TO_PED` as its handler (title+0x4A87F20) reads it: ten cells.
+/// `(ped [2], item guid 0 [2], weapon [1], (ammo << 32) | 1 [1], 0 [1], equip_now [1], promise tag 0 [1], promise type 0 [1])`.
+/// The low half of cell 5 is the literal-ammo mode (1), the high half the round count;
+/// `draw_now` puts the weapon straight into the hand instead of only the inventory.
+pub fn give_weapon_args(ped: Entity, weapon: u32, ammo: u32, draw_now: bool) -> Args {
+    Args::new()
+        .entity(ped)
+        .cell(0)
+        .cell(0)
+        .cell(u64::from(weapon))
+        .cell((u64::from(ammo) << 32) | 1)
+        .cell(0)
+        .cell(u64::from(draw_now))
+        .cell(0)
+        .cell(0)
+}
+
+/// What the title says of a stand-in's weapon this time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WeaponObs {
+    /// The remote player's weapon.
+    pub want: u32,
+    /// The title knows `want` (and it is not empty hands).
+    pub valid: bool,
+    /// The stand-in has `want`.
+    pub has: bool,
+    /// What the stand-in holds now.
+    pub held: u32,
+    /// What it holds is holstered (not in the hand, not drawn).
+    pub holstered: bool,
+    /// The current script thread may own entities: a direct grant may be asked for now.
+    pub can_direct: bool,
+}
+
+/// One stand-in's weapon, kept like the remote player's: given (exactly that
+/// weapon first, the loadout collection as the fallback), then equipped and
+/// drawn, every step checked against what the title says it has.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeaponSync {
     state: Weapon,
     /// (weapon, refused until).
     refused: Vec<(u32, f64)>,
+    last_draw_ms: f64,
 }
 
 impl Default for WeaponSync {
     fn default() -> WeaponSync {
-        WeaponSync { state: Weapon::Idle, refused: Vec::new() }
+        WeaponSync { state: Weapon::Idle, refused: Vec::new(), last_draw_ms: f64::MIN }
     }
 }
 
 impl WeaponSync {
     /// `want`: the remote player's weapon (`valid`: the title knows it, not
     /// empty hands); `has`: the stand-in has it; `held`: what it holds now.
+    /// Never a direct grant (the collection only) and never a redraw.
     pub fn step(&mut self, want: u32, valid: bool, has: bool, held: u32, now: f64) -> WeaponStep {
+        self.observe(WeaponObs { want, valid, has, held, holstered: false, can_direct: false }, now)
+    }
+
+    /// The full step: a direct grant first (when the thread may own entities), the
+    /// collection [`DIRECT_GRACE_MS`] later as the fallback, the weapon equipped the
+    /// moment it arrives, and drawn again when it is held but holstered.
+    pub fn observe(&mut self, o: WeaponObs, now: f64) -> WeaponStep {
+        let WeaponObs { want, valid, has, held, holstered, can_direct } = o;
         self.refused.retain(|(_, until)| *until > now);
-        if want == 0 || want == UNARMED || !valid {
+        if is_unarmed(want) || !valid {
             let armed = matches!(self.state, Weapon::Equipped { .. } | Weapon::Equipping { .. });
             self.state = Weapon::Idle;
-            return if armed && held != 0 && held != UNARMED { WeaponStep::Holster } else { WeaponStep::Nothing };
+            return if (armed || !is_unarmed(held)) && !is_unarmed(held) {
+                WeaponStep::Holster
+            } else {
+                WeaponStep::Nothing
+            };
         }
         if self.refused.iter().any(|(w, _)| *w == want) {
             return WeaponStep::Nothing;
         }
         match self.state {
             Weapon::Equipped { weapon } if weapon == want => {
-                if held == want {
-                    WeaponStep::Nothing
-                } else {
+                if held != want {
                     self.state = Weapon::Equipping { weapon: want, misses: 0 };
+                    self.last_draw_ms = now;
                     WeaponStep::Equip(want)
+                } else if holstered && now - self.last_draw_ms >= REDRAW_MS {
+                    self.last_draw_ms = now;
+                    WeaponStep::Equip(want)
+                } else {
+                    WeaponStep::Nothing
                 }
             }
-            Weapon::Acquiring { weapon, since } if weapon == want => {
+            Weapon::Acquiring { weapon, since, direct_sent, collection_sent } if weapon == want => {
                 if has {
                     self.state = Weapon::Equipping { weapon: want, misses: 0 };
+                    self.last_draw_ms = now;
                     WeaponStep::Equip(want)
+                } else if !direct_sent && can_direct && now - since < ACQUIRE_MS {
+                    self.state = Weapon::Acquiring { weapon, since, direct_sent: true, collection_sent };
+                    WeaponStep::GiveDirect { weapon: want, ammo: GIVE_AMMO }
+                } else if !collection_sent && now - since >= DIRECT_GRACE_MS && now - since < ACQUIRE_MS {
+                    self.state = Weapon::Acquiring { weapon, since, direct_sent, collection_sent: true };
+                    WeaponStep::Collection
                 } else if now - since < ACQUIRE_MS {
                     WeaponStep::Nothing
                 } else {
@@ -761,21 +1111,32 @@ impl WeaponSync {
             Weapon::Equipping { weapon, misses } if weapon == want => {
                 if held == want {
                     self.state = Weapon::Equipped { weapon: want };
+                    if holstered && now - self.last_draw_ms >= REDRAW_MS {
+                        self.last_draw_ms = now;
+                        return WeaponStep::Equip(want);
+                    }
                     WeaponStep::Nothing
                 } else if misses + 1 >= EQUIP_TRIES {
                     self.refuse(want, now);
                     WeaponStep::Nothing
                 } else {
                     self.state = Weapon::Equipping { weapon: want, misses: misses + 1 };
+                    self.last_draw_ms = now;
                     WeaponStep::Equip(want)
                 }
             }
             _ if has => {
                 self.state = Weapon::Equipping { weapon: want, misses: 0 };
+                self.last_draw_ms = now;
                 WeaponStep::Equip(want)
             }
+            _ if can_direct => {
+                self.state = Weapon::Acquiring { weapon: want, since: now, direct_sent: true, collection_sent: false };
+                WeaponStep::GiveDirect { weapon: want, ammo: GIVE_AMMO }
+            }
             _ => {
-                self.state = Weapon::Acquiring { weapon: want, since: now };
+                // No entity-owning thread now: the collection meanwhile, the direct grant on a later tick.
+                self.state = Weapon::Acquiring { weapon: want, since: now, direct_sent: false, collection_sent: true };
                 WeaponStep::Collection
             }
         }
@@ -799,6 +1160,11 @@ impl WeaponSync {
         }
     }
 
+    /// Waiting for a given weapon to arrive (polled quickly so it is equipped at once).
+    pub fn is_acquiring(&self) -> bool {
+        matches!(self.state, Weapon::Acquiring { .. })
+    }
+
     pub fn is_idle(&self) -> bool {
         matches!(self.state, Weapon::Idle)
     }
@@ -807,7 +1173,6 @@ impl WeaponSync {
         *self = WeaponSync::default();
     }
 }
-
 
 // ---- impacts: the damage ----
 
@@ -958,6 +1323,30 @@ mod impact_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stand_in_obedience_lock() {
+        use super::*;
+        // Never flee, never fight on its own, never disarm an armed player.
+        for attr in [17, 46, 5] {
+            assert!(STAND_IN_COMBAT_ATTRS_OFF.contains(&attr));
+        }
+        assert!(STAND_IN_CONFIG_FLAGS.contains(&(294, true)));
+        assert!(STAND_IN_CONFIG_FLAGS.contains(&(128, false)));
+        assert_eq!(STAND_IN_NO_JACK_FLAG, 3);
+        assert!(
+            !STAND_IN_CONFIG_FLAGS.iter().any(|(f, _)| *f == STAND_IN_NO_JACK_FLAG),
+            "Flag 3 is managed dynamically by PassengerBoardGuard so idle Enter still triggers frame-0 detection"
+        );
+        // Autonomous flee / fight is stopped; ordered combat, boarding and downed bodies are not.
+        assert!(stand_in_disobeys(true, false, false, false, false));
+        assert!(stand_in_disobeys(false, true, false, false, false));
+        assert!(!stand_in_disobeys(false, true, true, false, false));
+        assert!(stand_in_disobeys(true, true, true, false, false));
+        assert!(!stand_in_disobeys(true, true, false, true, false));
+        assert!(!stand_in_disobeys(true, true, false, false, true));
+        assert!(!stand_in_disobeys(false, false, false, false, false));
+    }
+
     use super::*;
 
     #[test]
@@ -1252,6 +1641,34 @@ mod tests {
         assert_eq!(u64::from_le_bytes(ms.bytes[0x08..0x10].try_into().unwrap()), 22);
         assert_eq!(u64::from_le_bytes(ms.bytes[0x10..0x18].try_into().unwrap()), 33);
         assert_eq!(u64::from_le_bytes(ms.bytes[0x18..0x20].try_into().unwrap()), 44);
+        assert_eq!(ms.action_hash(), 0, "no explicit action by default");
+        let air = MeleeSettings::with_action([11, 22], [0, 0], 0x820c_f16f);
+        assert_eq!(&air.bytes[0x24..0x28], &0x820c_f16fu32.to_le_bytes());
+        assert_eq!(air.action_hash(), 0x820c_f16f);
+        assert_eq!(&air.bytes[..0x24], &MeleeSettings::new([11, 22], [0, 0]).bytes[..0x24], "the entities are untouched");
+        assert!(air.bytes[0x28..].iter().all(|b| *b == 0), "nothing past the hash");
+        // Action choice: preferred, then last seen, then the defaults; never an unvalidated one.
+        let defaults = [0x820c_f16f, 0xc286_b52a];
+        assert_eq!(pick_melee_action(0x1111, 0x2222, &defaults, |_| true), 0x1111);
+        assert_eq!(pick_melee_action(0x1111, 0x2222, &defaults, |h| h != 0x1111), 0x2222);
+        assert_eq!(pick_melee_action(0, 0, &defaults, |h| h == 0xc286_b52a), 0xc286_b52a);
+        assert_eq!(pick_melee_action(0x1111, 0, &defaults, |_| false), 0, "nothing validated: none");
+        let mut asked = Vec::new();
+        let _ = pick_melee_action(0, 0, &defaults, |h| {
+            asked.push(h);
+            false
+        });
+        assert_eq!(asked, defaults.to_vec(), "zero is never looked up");
+        // The sent hash is latched across the swing and cleared when it ends.
+        let mut latch = MeleeActionLatch::default();
+        assert_eq!(latch.step(true, 0), 0);
+        assert_eq!(latch.step(true, 0xabc), 0xabc);
+        assert_eq!(latch.step(true, 0), 0xabc, "a frame between moves keeps it");
+        assert_eq!(latch.step(true, 0xdef), 0xdef, "a combo's next move replaces it");
+        assert_eq!(latch.step(false, 0xdef), 0, "the swing ended");
+        assert_eq!(latch.step(true, 0), 0);
+        assert!(melee_homes_on_person(1.2) && melee_homes_on_person(1.75));
+        assert!(!melee_homes_on_person(2.0) && !melee_homes_on_person(f32::NAN));
 
         let mut w = MeleeSwingWatch::default();
         assert!(!w.holding(0.0));
@@ -1282,17 +1699,22 @@ mod tests {
             s0,
             MeleeSwingStep { clear_first: true, issue_task: true, hold_walk: true, clear_lingering_combat: false }
         );
-        // Before 60 ms: holds walk without spamming TaskMelee.
-        let s1 = w.step_swing(true, true, false, false, false, 1_030.0);
-        assert!(s1.hold_walk && !s1.issue_task && !s1.clear_first);
-        // At +60 ms while engine has not yet confirmed melee: retries TaskMelee WITHOUT ClearPedTasks!
-        let s2 = w.step_swing(false, true, false, false, false, 1_060.0);
+        // Before 260 ms: holds walk without cancelling/restarting an air or prop swing during blend-in.
+        for t in [1_030.0, 1_060.0, 1_120.0, 1_240.0] {
+            let s = w.step_swing(true, true, false, false, false, t);
+            assert!(s.hold_walk && !s.issue_task && !s.clear_first, "no early retry at t={t}");
+        }
+        // At +260 ms while engine has still not confirmed melee: retries TaskMelee once WITHOUT ClearPedTasks.
+        let s2 = w.step_swing(false, true, false, false, false, 1_260.0);
         assert_eq!(
             s2,
             MeleeSwingStep { clear_first: false, issue_task: true, hold_walk: true, clear_lingering_combat: false }
         );
-        // Engine confirms IsPedPerformingMeleeAction -> stops retrying while keeping 1250 ms hold active!
-        let s3 = w.step_swing(false, true, true, false, true, 1_120.0);
+        // Never retries a second time within the 450 ms window (260 + 260 > 450).
+        let s2b = w.step_swing(false, true, false, false, false, 1_440.0);
+        assert!(s2b.hold_walk && !s2b.issue_task && !s2b.clear_first);
+        // Engine confirms live melee action -> stays confirmed while keeping 1250 ms hold active.
+        let s3 = w.step_swing(false, true, true, false, true, 1_460.0);
         assert!(s3.hold_walk && !s3.issue_task && !s3.clear_first);
         let s4 = w.step_swing(false, true, false, false, true, 1_900.0);
         assert!(s4.hold_walk && !s4.issue_task, "900 ms in (< 1250 ms): still holding punch follow-through");
@@ -1307,6 +1729,11 @@ mod tests {
         );
         // Next tick is completely idle (no repeated clear).
         assert_eq!(w.step_swing(false, true, false, false, true, 2_550.0), MeleeSwingStep::default());
+        // If confirmed early (e.g. live CTask melee action hash != 0 at +60 ms), zero retries ever fire.
+        let mut w2 = MeleeSwingWatch::default();
+        assert!(w2.step_swing(true, true, false, false, false, 5_000.0).issue_task);
+        assert!(!w2.step_swing(true, true, true, false, false, 5_060.0).issue_task);
+        assert!(!w2.step_swing(false, true, false, false, false, 5_300.0).issue_task);
     }
 
     #[test]
@@ -1350,21 +1777,184 @@ mod tests {
     #[test]
     fn hostile_melee_rel_group_activates_only_for_close_on_foot_hand_to_hand() {
         // Close on-foot unarmed or melee combat -> true (enables melee lock-on).
-        assert!(want_hostile_melee_rel_group(true, true, true, Some(3.5), WeaponClass::Unarmed));
-        assert!(want_hostile_melee_rel_group(true, true, true, Some(7.0), WeaponClass::Melee));
+        assert!(want_hostile_melee_rel_group(true, true, true, Some(3.5), WeaponClass::Unarmed, true));
+        assert!(want_hostile_melee_rel_group(true, true, true, Some(7.0), WeaponClass::Melee, true));
 
         // Stand-in in/entering/on-deck of a vehicle or downed -> false (friendly group, zero carjacking!).
-        assert!(!want_hostile_melee_rel_group(true, true, false, Some(2.0), WeaponClass::Unarmed));
+        assert!(!want_hostile_melee_rel_group(true, true, false, Some(2.0), WeaponClass::Unarmed, true));
         // Local player in or entering a vehicle -> false.
-        assert!(!want_hostile_melee_rel_group(true, false, true, Some(2.0), WeaponClass::Unarmed));
+        assert!(!want_hostile_melee_rel_group(true, false, true, Some(2.0), WeaponClass::Unarmed, true));
         // Farther than 7.0 m or unknown distance -> false.
-        assert!(!want_hostile_melee_rel_group(true, true, true, Some(7.1), WeaponClass::Unarmed));
-        assert!(!want_hostile_melee_rel_group(true, true, true, None, WeaponClass::Unarmed));
+        assert!(!want_hostile_melee_rel_group(true, true, true, Some(7.1), WeaponClass::Unarmed, true));
+        assert!(!want_hostile_melee_rel_group(true, true, true, None, WeaponClass::Unarmed, true));
         // Holding a firearm, throwable, or tool -> false.
-        assert!(!want_hostile_melee_rel_group(true, true, true, Some(2.5), WeaponClass::Firearm));
-        assert!(!want_hostile_melee_rel_group(true, true, true, Some(2.5), WeaponClass::Throwable));
-        assert!(!want_hostile_melee_rel_group(true, true, true, Some(2.5), WeaponClass::Other));
+        assert!(!want_hostile_melee_rel_group(true, true, true, Some(2.5), WeaponClass::Firearm, true));
+        assert!(!want_hostile_melee_rel_group(true, true, true, Some(2.5), WeaponClass::Throwable, true));
+        assert!(!want_hostile_melee_rel_group(true, true, true, Some(2.5), WeaponClass::Other, true));
         // Combat feature off -> false.
-        assert!(!want_hostile_melee_rel_group(false, true, true, Some(2.0), WeaponClass::Unarmed));
+        assert!(!want_hostile_melee_rel_group(false, true, true, Some(2.0), WeaponClass::Unarmed, true));
+        // Not actually fighting (just walking past with empty hands) -> stays friendly.
+        assert!(!want_hostile_melee_rel_group(true, true, true, Some(2.0), WeaponClass::Unarmed, false));
+        assert!(!want_hostile_melee_rel_group(true, true, true, Some(1.0), WeaponClass::Melee, false));
+    }
+
+    #[test]
+    fn a_weapon_is_given_directly_with_the_ten_cells_the_handler_reads() {
+        let a = give_weapon_args([0x11, 0x22], 0x1b06_d571, 250, true);
+        let c = a.cells();
+        assert_eq!(c.len(), 10, "GIVE_WEAPON_TO_PED takes ten cells");
+        assert_eq!(&c[..2], &[0x11, 0x22], "the ped");
+        assert_eq!(&c[2..4], &[0, 0], "no item guid");
+        assert_eq!(c[4], 0x1b06_d571, "the weapon hash in the low half, zero above");
+        assert_eq!(c[5] & 0xffff_ffff, 1, "literal ammo mode");
+        assert_eq!(c[5] >> 32, 250, "the round count in the high half");
+        assert_eq!(c[6], 0);
+        assert_eq!(c[7], 1, "drawn straight into the hand");
+        assert_eq!(&c[8..], &[0, 0], "promise tag and type 0");
+        assert_eq!(give_weapon_args([1, 2], 7, 0, false).cells()[7], 0, "inventory only");
+    }
+
+    #[test]
+    fn a_weapon_is_granted_directly_then_falls_back_to_the_collection_then_equips_and_redraws() {
+        let w = 0x1b06_d571;
+        let obs = |has: bool, held: u32, holstered: bool, can_direct: bool| WeaponObs { want: w, valid: true, has, held, holstered, can_direct };
+        let mut s = WeaponSync::default();
+        // Stage 1: exactly the weapon, directly.
+        assert_eq!(s.observe(obs(false, UNARMED, false, true), 0.0), WeaponStep::GiveDirect { weapon: w, ammo: GIVE_AMMO });
+        assert!(s.is_acquiring());
+        // Polled quickly while it resolves (1-2 frames): nothing more is asked for meanwhile.
+        assert_eq!(s.observe(obs(false, UNARMED, false, true), 50.0), WeaponStep::Nothing);
+        assert_eq!(s.observe(obs(false, UNARMED, false, true), 300.0), WeaponStep::Nothing);
+        // Still not there after the grace: the loadout collection as the fallback, once.
+        assert_eq!(s.observe(obs(false, UNARMED, false, true), DIRECT_GRACE_MS), WeaponStep::Collection);
+        assert_eq!(s.observe(obs(false, UNARMED, false, true), DIRECT_GRACE_MS + 50.0), WeaponStep::Nothing);
+        // The instant it has it: equipped (and drawn).
+        assert_eq!(s.observe(obs(true, UNARMED, false, true), 450.0), WeaponStep::Equip(w));
+        assert_eq!(s.observe(obs(true, w, false, true), 500.0), WeaponStep::Nothing);
+        assert_eq!(s.equipped(), Some(w));
+        // Held but holstered: drawn again, at most once per REDRAW_MS.
+        assert_eq!(s.observe(obs(true, w, true, true), 500.0 + REDRAW_MS), WeaponStep::Equip(w));
+        assert_eq!(s.observe(obs(true, w, true, true), 600.0 + REDRAW_MS), WeaponStep::Nothing, "never spammed");
+        assert_eq!(s.observe(obs(true, w, true, true), 500.0 + 2.0 * REDRAW_MS), WeaponStep::Equip(w));
+        assert_eq!(s.observe(obs(true, w, false, true), 3_000.0), WeaponStep::Nothing, "drawn: left alone");
+        // Empty hands: holstered once.
+        assert_eq!(s.observe(WeaponObs { want: UNARMED, valid: false, has: false, held: w, holstered: false, can_direct: true }, 3_500.0), WeaponStep::Holster);
+
+        // The direct grant arrives first: no collection at all.
+        let mut s = WeaponSync::default();
+        assert_eq!(s.observe(obs(false, 0, false, true), 0.0), WeaponStep::GiveDirect { weapon: w, ammo: GIVE_AMMO });
+        assert_eq!(s.observe(obs(true, 0, false, true), 50.0), WeaponStep::Equip(w), "chained into the equip at once");
+
+        // No entity-owning script thread now: the collection meanwhile, the direct grant on a later tick.
+        let mut s = WeaponSync::default();
+        assert_eq!(s.observe(obs(false, 0, false, false), 0.0), WeaponStep::Collection);
+        assert_eq!(s.observe(obs(false, 0, false, false), 50.0), WeaponStep::Nothing, "waits for a keeper tick");
+        assert_eq!(s.observe(obs(false, 0, false, true), 100.0), WeaponStep::GiveDirect { weapon: w, ammo: GIVE_AMMO });
+        assert_eq!(s.observe(obs(false, 0, false, true), 150.0), WeaponStep::Nothing, "asked for once");
+        // Neither ever arrives: refused after ACQUIRE_MS, then backed off.
+        assert_eq!(s.observe(obs(false, 0, false, true), ACQUIRE_MS + 1.0), WeaponStep::Nothing);
+        assert!(s.is_refused(w));
+        assert_eq!(s.observe(obs(false, 0, false, true), ACQUIRE_MS + 100.0), WeaponStep::Nothing);
+    }
+
+    #[test]
+    fn shots_start_outside_the_shooter_and_never_hit_it() {
+        // Pushed along the line, never past the target.
+        let from = [0.0, 0.0, 1.4];
+        let to = [0.0, 10.0, 1.4];
+        let m = offset_muzzle_toward(from, to, MUZZLE_PUSH_BODY_M);
+        assert!((m[1] - MUZZLE_PUSH_BODY_M).abs() < 1e-5 && m[0] == 0.0 && (m[2] - 1.4).abs() < 1e-6, "{m:?}");
+        let w = offset_muzzle_toward(from, to, MUZZLE_PUSH_WEAPON_M);
+        assert!((w[1] - MUZZLE_PUSH_WEAPON_M).abs() < 1e-5);
+        let short = offset_muzzle_toward(from, [0.0, 0.5, 1.4], MUZZLE_PUSH_BODY_M);
+        assert!(short[1] < 0.5 && (short[1] - 0.4).abs() < 1e-5, "clamped short of the target: {short:?}");
+        assert_eq!(offset_muzzle_toward(from, from, 1.0), from, "no direction: unchanged");
+        assert_eq!(offset_muzzle_toward(from, [f32::NAN, 0.0, 0.0], 1.0), from);
+        // The path clears a point only when it passes farther than the radius.
+        assert!(ray_clears_point(from, to, [3.0, 5.0, 1.4], SHOT_SAFE_RADIUS_M));
+        assert!(!ray_clears_point(from, to, [2.0, 5.0, 1.4], SHOT_SAFE_RADIUS_M), "2 m beside the path");
+        assert!(!ray_clears_point(from, to, [0.0, 11.0, 1.4], SHOT_SAFE_RADIUS_M), "1 m past the target");
+        assert!(ray_clears_point(from, to, [0.0, 13.0, 1.4], SHOT_SAFE_RADIUS_M), "well past the target");
+        assert!(!ray_clears_point(from, to, [0.0, -2.0, 1.4], SHOT_SAFE_RADIUS_M), "right behind the shooter");
+        assert!(!ray_clears_point(from, to, [f32::NAN, 0.0, 0.0], SHOT_SAFE_RADIUS_M), "unknown: never clear");
+        assert!((segment_distance(from, to, [4.0, 5.0, 1.4]) - 4.0).abs() < 1e-5);
+        // The ignore-entity tracer: 16 cells, zero damage, visible, the shooter ignored.
+        let c = shot_ignore_args([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], 0xabcd, [7, 8], [9, 10]).cells().to_vec();
+        assert_eq!(c.len(), 16);
+        assert_eq!(c[4], 0, "zero damage");
+        assert_eq!(c[5], 1);
+        assert_eq!(c[6], 0xabcd);
+        assert_eq!(&c[7..9], &[7, 8], "owner");
+        assert_eq!(c[9], 1, "audible");
+        assert_eq!(f32::from_bits(c[10] as u32), -1.0, "the weapon's own speed");
+        assert_eq!(c[11], 0, "visible tracer");
+        assert_eq!(&c[12..14], &[9, 10], "the shooter is ignored");
+        assert_eq!(&c[14..], &[0, 0], "no target entity");
+        // Real engine shots only far from the local player and every teammate's stand-in.
+        let me = Some([20.0, 0.0, 1.4]);
+        assert!(real_shot_allowed(from, [0.0, 40.0, 1.4], me, &[]), "a shot away from everyone");
+        assert!(!real_shot_allowed(from, [20.0, 0.0, 1.4], me, &[]), "a shot at the local player");
+        assert!(!real_shot_allowed(from, [0.0, 40.0, 1.4], None, &[]), "local player unknown");
+        assert!(!real_shot_allowed(from, [18.0, 8.0, 1.4], me, &[]), "ends 8 m from them: a blast could reach");
+        assert!(!real_shot_allowed(from, [0.0, 40.0, 1.4], me, &[[0.5, 20.0, 1.0]]), "a teammate's stand-in on the path");
+        assert!(real_shot_allowed(from, [0.0, 40.0, 1.4], me, &[[6.0, 20.0, 1.0]]));
+        const { assert!(HEAVY_WEAPON_GROUP != 0) };
+        // Hip fire sends the aim point with every shot and briefly after.
+        assert!(sends_aim(true, false, false, f64::MAX));
+        assert!(sends_aim(false, true, true, f64::MAX), "shooting from the hip");
+        assert!(sends_aim(false, true, false, 399.0));
+        assert!(!sends_aim(false, true, false, HIP_FIRE_AIM_HOLD_MS));
+        assert!(!sends_aim(false, false, true, 0.0), "no gun in hand: nothing to aim");
+    }
+
+    #[test]
+    fn a_swing_targets_what_is_in_front_never_the_local_player_from_afar() {
+        let here = [100.0, 100.0, 10.0];
+        let north = 0.0;
+        // The cone: 2.6 m ahead, 70 deg either side.
+        assert!(in_melee_cone(here, north, [100.0, 102.0, 10.0], 0.0));
+        assert!(in_melee_cone(here, north, [101.5, 101.0, 10.0], 0.0), "56 deg off: inside");
+        assert!(!in_melee_cone(here, north, [102.0, 100.3, 10.0], 0.0), "81 deg off: outside");
+        assert!(!in_melee_cone(here, north, [100.0, 98.0, 10.0], 0.0), "behind");
+        assert!(!in_melee_cone(here, north, [100.0, 103.0, 10.0], 0.0), "beyond reach");
+        assert!(!in_melee_cone(here, north, [100.0, 101.0, 14.0], 0.0), "far above");
+        // A ceiling-hung bag: its origin up at the chain, 3 m above the feet, is still in the cone.
+        assert!(in_melee_cone(here, north, [100.0, 101.2, 13.0], MELEE_PROP_MIN_M), "hanging bag pivot");
+        assert!(!in_melee_cone(here, north, [100.0, 101.2, 13.2], MELEE_PROP_MIN_M), "beyond 3.1 m up");
+        const { assert!(MELEE_PROP_PROBE_Z_M == 0.95 && MELEE_PROP_PROBE_RADIUS_M == 2.4 && MELEE_CONE_DZ_M == 3.1) };
+        assert!(in_melee_cone(here, std::f32::consts::FRAC_PI_2, [98.0, 100.0, 10.0], 0.0), "heading +90 deg faces -x");
+        let p = melee_prop_probe(here, north);
+        assert!((p[1] - 101.1).abs() < 1e-4 && (p[2] - 10.95).abs() < 1e-5);
+        assert_eq!(closest_object_args(p).cells().len(), 6);
+
+        let ped = ([5, 5], [100.3, 101.8, 10.0]);
+        let bag = || Some(([9, 9], [100.0, 101.2, 11.8]));
+        // The local player in front: them.
+        assert_eq!(pick_melee_target(here, north, Some([100.0, 101.0, 10.0]), &[ped], bag), MeleePick::Player);
+        // The local player 50 m away (a spectator): never them. A passer-by in front is.
+        assert_eq!(pick_melee_target(here, north, Some([150.0, 100.0, 10.0]), &[ped], bag), MeleePick::Ped([5, 5]));
+        // The nearest of two people.
+        let near = ([6, 6], [100.0, 100.9, 10.0]);
+        assert_eq!(pick_melee_target(here, north, None, &[ped, near], bag), MeleePick::Ped([6, 6]));
+        // The local player right behind it: the punching bag in front is the target.
+        assert_eq!(pick_melee_target(here, north, Some([100.0, 99.0, 10.0]), &[], bag), MeleePick::Prop([9, 9]));
+        // Its own weapon or a carried prop (on top of it) is not a target; nothing: an air swing.
+        assert_eq!(pick_melee_target(here, north, None, &[], || Some(([3, 3], [100.0, 100.2, 11.0]))), MeleePick::Air);
+        assert_eq!(pick_melee_target(here, north, None, &[], || None), MeleePick::Air);
+        assert_eq!(MeleePick::Air.entity([1, 1]), [0, 0], "an untargeted swing");
+        assert_eq!(MeleePick::Player.entity([1, 1]), [1, 1]);
+        assert_eq!(MeleePick::Prop([2, 3]).entity([1, 1]), [2, 3]);
+        // The prop is only looked for when no person is in front.
+        let mut asked = false;
+        let _ = pick_melee_target(here, north, Some([100.0, 101.0, 10.0]), &[], || {
+            asked = true;
+            None
+        });
+        assert!(!asked, "no object query when the local player is the target");
+        // A spectator 100 m away still sees the swing play.
+        const { assert!(MELEE_SPECTATOR_RANGE_M >= 100.0) };
+        let mut w = MeleeSwingWatch::default();
+        let in_range = far(here, [190.0, 150.0, 10.0]) <= MELEE_SPECTATOR_RANGE_M;
+        assert!(w.step_swing(true, in_range, false, false, false, 1_000.0).issue_task);
     }
 }

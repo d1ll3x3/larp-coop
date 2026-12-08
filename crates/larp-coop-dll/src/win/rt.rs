@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use coop_ipc::{MAX_OUTFIT_ITEMS, OutfitItemSnapshot, OutfitSnapshot};
 
@@ -49,8 +49,9 @@ pub fn finish_model_load(model: u64) {
     MODEL_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).finish(model);
 }
 /// Room for every command of [`NATIVES`] and the ones later phases add.
-static HANDLERS: [AtomicUsize; 224] = [const { AtomicUsize::new(0) }; 224];
-const _: () = assert!(NATIVES.len() <= 224);
+/// (256: every value of the `u8` discriminant of [`Native`].)
+static HANDLERS: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+const _: () = assert!(NATIVES.len() <= 256);
 static SECONDARY: AtomicUsize = AtomicUsize::new(0);
 static SET_VISIBLE: AtomicUsize = AtomicUsize::new(0);
 static IS_VISIBLE: AtomicUsize = AtomicUsize::new(0);
@@ -303,6 +304,50 @@ pub unsafe fn change_player_ped(new_ped: Entity) -> bool {
     // SAFETY: verified 5-arg (6-cell) handler in build 1.0.2.1.
     let r = unsafe { call_at(h, args.cells()) };
     r[0] as u8 != 0
+}
+
+/// Asks the title's protagonist manager to stream and spawn the real story secondary
+/// protagonist ped (preserving her native player character component, 200 HP, weapon
+/// wheel inventory, and upper-body aiming clipsets).
+///
+/// # Safety
+/// On the title's script thread.
+pub unsafe fn request_story_protagonist_switch() -> bool {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || !site(Site::SwitchProtagonist) || !site(Site::CurrentProtagonistKey) {
+        return false;
+    }
+    let Some(mgr) = read::<usize>(base + layout::PROTAGONIST_MGR) else {
+        return false;
+    };
+    if mgr < 0x1_0000 || !readable(mgr, 0x1a0) {
+        return false;
+    }
+    let sec_key = read::<u32>(mgr + layout::PROTAGONIST_SECONDARY_KEY).unwrap_or(0);
+    if sec_key == 0 {
+        return false;
+    }
+    crash::push(
+        super::clock_ms() as u32,
+        crash::phase::ENGINE_CALL,
+        SITES[Site::SwitchProtagonist as usize].1 as u64,
+        u64::from(sec_key),
+    );
+    // SAFETY: script thread under `locked`; null 6th argument (`pos_info`) is explicitly
+    // checked at `+0x284aa87` / `+0x284ab55` and streams the saved protagonist record.
+    unsafe {
+        locked(|| {
+            let cur_key = at::<unsafe extern "system" fn() -> u32>(Site::CurrentProtagonistKey)();
+            if cur_key == sec_key {
+                return false;
+            }
+            let ctrl = mgr + layout::PROTAGONIST_SWITCH_CTRL;
+            at::<unsafe extern "system" fn(usize, u32, u8, u8, u8, usize)>(Site::SwitchProtagonist)(
+                ctrl, sec_key, 0, 0, 0, 0,
+            );
+            true
+        })
+    }
 }
 
 // ---- engine functions ----
@@ -835,6 +880,110 @@ pub unsafe fn destroy(entity: usize) {
     unsafe { locked(|| at::<unsafe extern "system" fn(usize, u8)>(Site::Destroy)(entity, 0)) };
 }
 
+// ---- melee action results ----
+
+/// The latest non-zero action hash read from an unarmed swing in this game: a
+/// runtime-verified fallback for stand-ins whose sender sent none.
+static LAST_OBSERVED_MELEE_ACTION: AtomicU32 = AtomicU32::new(0);
+
+fn melee_action_sites() -> bool {
+    layout::MELEE_ACTIONS.iter().all(|s| site(*s))
+}
+
+/// The action-result hash `ped` is performing right now (0: none, or unreadable),
+/// read the way the title's own melee-action query reads it.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn active_melee_action_hash(ped: Entity) -> u32 {
+    if !melee_action_sites() {
+        return 0;
+    }
+    // SAFETY: called under `SCRIPT_LOCK` just like `IS_PED_PERFORMING_MELEE_ACTION` (`+0x4bd_1310`),
+    // with each pointer checked readable before dereferencing.
+    unsafe {
+        locked(|| {
+            let Some(ped_ptr) = ped_of(ped) else { return 0 };
+            let Some(number) = read::<u32>(ped_ptr + ENTITY_NUMBER) else { return 0 };
+            let wrap = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedFromNumber)(number);
+            if wrap < 0x1_0000 {
+                return 0;
+            }
+            let Some(intel) = read::<usize>(wrap + layout::PED_INTEL) else { return 0 };
+            // The task finder reads `[intel + 0x10]` and on.
+            if intel < 0x1_0000 || !readable(intel, 0x40) {
+                return 0;
+            }
+            let task = at::<unsafe extern "system" fn(usize) -> usize>(Site::FindMeleeActionTask)(intel);
+            if task < 0x1_0000 {
+                return 0;
+            }
+            let Some(result) = read::<usize>(task + layout::MELEE_TASK_RESULT) else { return 0 };
+            if result < 0x1_0000 {
+                return 0;
+            }
+            read::<u32>(result + layout::ACTION_RESULT_HASH).unwrap_or(0)
+        })
+    }
+}
+
+/// Remembers `hash`, read from an unarmed swing, as the fallback action for stand-ins.
+pub fn observe_unarmed_melee_action(hash: u32) {
+    if hash != 0 {
+        LAST_OBSERVED_MELEE_ACTION.store(hash, Ordering::Relaxed);
+    }
+}
+
+/// The title's action-result table, checked readable as its lookup reads it (0: none).
+unsafe fn action_table() -> usize {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    let Some(mgr) = read::<usize>(base + layout::ACTION_MGR) else { return 0 };
+    if mgr < 0x1_0000 {
+        return 0;
+    }
+    let Some(table) = read::<usize>(mgr + layout::ACTION_TABLE) else { return 0 };
+    if table < 0x1_0000 || !readable(table, layout::ACTION_TABLE_COUNT + 2) {
+        return 0;
+    }
+    let count = read::<u16>(table + layout::ACTION_TABLE_COUNT).unwrap_or(0) as usize;
+    let entries = read::<usize>(table + layout::ACTION_TABLE_ENTRIES).unwrap_or(0);
+    if count == 0 || count > 16_384 || entries < 0x1_0000 || !readable(entries, count * 16) {
+        return 0;
+    }
+    table
+}
+
+/// The action hash a stand-in's swing should play: `preferred` (the sender's live hash),
+/// else the last unarmed one seen here, else the title's default human swings, the first
+/// the title's own action table knows; 0 when none is known (never a random entry).
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn resolve_melee_action_hash(preferred: u32) -> u32 {
+    if !site(Site::LookupActionResult) {
+        return 0;
+    }
+    // SAFETY: called under `SCRIPT_LOCK` like `TASK_MELEE` (`+0x44c_761f`); table checked readable.
+    unsafe {
+        locked(|| {
+            let table = action_table();
+            if table == 0 {
+                return 0;
+            }
+            let lookup = at::<unsafe extern "system" fn(usize, u32) -> usize>(Site::LookupActionResult);
+            crate::combat::pick_melee_action(
+                preferred,
+                LAST_OBSERVED_MELEE_ACTION.load(Ordering::Relaxed),
+                &layout::DEFAULT_HUMAN_MELEE_ACTIONS,
+                |hash| lookup(table, hash) >= 0x1_0000,
+            )
+        })
+    }
+}
+
 // ---- scripts & live pool telemetry ----
 
 /// The number of the script whose command is ridden on now.
@@ -849,6 +998,88 @@ pub unsafe fn script_now() -> Option<u32> {
     // SAFETY: the title's own function, which writes the running script's number.
     unsafe { at::<unsafe extern "system" fn(*mut u32)>(Site::ScriptNow)(&raw mut number) };
     (number != 0).then_some(number)
+}
+
+/// Whether a script runs on the calling thread, as the title's own
+/// `ScriptNow` reads it (thread-local script slot, then its state): safe on
+/// any thread, where a thread without a script reads `Some(false)`. `None`
+/// when that function was not found in this build.
+pub fn on_script_thread() -> Option<bool> {
+    if !site(Site::ScriptNow) {
+        return None;
+    }
+    // SAFETY: `ScriptNow` reads the thread-local script slot and returns 0
+    // without touching anything else when the calling thread has no script.
+    Some(unsafe { script_now() }.is_some())
+}
+
+/// Whether the title's pause menu, world map, or frontend settings screen is
+/// currently open (build `1.0.2.1`): used so [`crate::mission::StoryWatch`] never
+/// mistakes opening `Esc` / Map for a story cutscene (`pflag::IN_CUTSCENE`).
+pub fn is_pause_or_frontend_active() -> bool {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if base == 0 || size == 0 {
+        return false;
+    }
+    if site(Site::PauseMenuActive) {
+        // SAFETY: `CPauseMenu::IsActive` acquires its own internal lock and reads `.data` flags.
+        let active = unsafe { at::<unsafe extern "system" fn() -> u8>(Site::PauseMenuActive)() };
+        if active != 0 {
+            return true;
+        }
+    }
+    if layout::UI_FRONTEND_ACTIVE < size && read::<u8>(base + layout::UI_FRONTEND_ACTIVE).is_some_and(|b| b != 0) {
+        return true;
+    }
+    if layout::UI_STATE_MGR + 8 <= size
+        && let Some(mgr) = read::<usize>(base + layout::UI_STATE_MGR).filter(|p| *p >= 0x1_0000)
+        && read::<u32>(mgr + layout::UI_STATE_OFFSET) == Some(layout::UI_STATE_PAUSE_MENU)
+    {
+        return true;
+    }
+    false
+}
+
+/// Releases any already-held `CPauseMenu` or Frontend `StartUserPause` handle via
+/// `fwTimer::EndUserPause` when transitioning into live multiplayer.
+///
+/// # Safety
+/// The verified `1.0.2.1` image is mapped at `BASE`.
+pub unsafe fn release_active_menu_pauses() {
+    if !site(Site::EndUserPause) {
+        return;
+    }
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if base == 0 {
+        return;
+    }
+    for rva in [layout::CPAUSE_HANDLE, layout::FRONTEND_PAUSE_HANDLE] {
+        if rva + 8 <= size && read::<usize>(base + rva).is_some_and(|h| h != 0) {
+            // SAFETY: `EndUserPause` acquires `fwTimer`'s pause spinlock (`+0x744_6280`),
+            // frees the handle if non-null, and zeroes `*(base + rva)`.
+            unsafe {
+                at::<unsafe extern "system" fn(*mut usize)>(Site::EndUserPause)((base + rva) as *mut usize);
+            }
+        }
+    }
+}
+
+/// Switches `fwTimer`'s time-scale slot combine mode (`Site::SetTimeScaleCombineMode`):
+/// `true` (`1` = MAX) prevents weapon/radio wheels from slowing simulation time in
+/// live co-op; `false` (`0` = MIN) restores normal single-player slow-motion.
+///
+/// # Safety
+/// The verified `1.0.2.1` image is mapped at `BASE`.
+pub unsafe fn set_time_scale_combine_mode(no_slow_mo: bool) -> bool {
+    if !site(Site::SetTimeScaleCombineMode) {
+        return false;
+    }
+    let mode = crate::pause::time_scale_combine_mode(no_slow_mo);
+    // SAFETY: verified 7-byte setter (`mov [rip+...], ecx ; ret`) in build 1.0.2.1.
+    unsafe {
+        at::<unsafe extern "system" fn(u32)>(Site::SetTimeScaleCombineMode)(mode);
+    }
+    true
 }
 
 /// The model key of an entity's model record.
@@ -971,78 +1202,125 @@ pub unsafe fn each_vehicle(mut each: impl FnMut(usize)) {
     }
 }
 
-/// Live `(steering, brake)` inputs read safely from Vehicle ECS Component `0x0C`
-/// (`steering` in `[-1.0, 1.0]`, `brake` in `[0.0, 1.0]`), falling back to `(0.0, 0.0)`
-/// if any pointer or bounds check fails.
-pub fn vehicle_controls(veh_ptr: usize) -> (f32, f32) {
+/// Live `(steering, throttle, brake)` inputs read safely from Vehicle ECS Component `0x0C`
+/// (`steering` in `[-1.0, 1.0]`, `throttle` in `[-1.0, 1.0]`, `brake` in `[0.0, 1.0]`),
+/// falling back to `(0.0, 0.0, 0.0)` if any pointer or bounds check fails.
+pub fn vehicle_controls(veh_ptr: usize) -> (f32, f32, f32) {
     let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
     if veh_ptr < 0x1_0000
         || layout::ECS_COMP_META + 8 > size
         || layout::ECS_IDX_TABLE + 8 > size
         || layout::ECS_ROW_WIDTH + 4 > size
     {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     }
     let Some(entity_num) = read::<u32>(veh_ptr + ENTITY_NUMBER) else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     if entity_num & layout::ECS_VEH_ARCHETYPE_MASK != layout::ECS_VEH_ARCHETYPE {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     }
     let slot = (entity_num & layout::ECS_SLOT_MASK) as usize;
     let Some(row_width) = read::<u32>(base + layout::ECS_ROW_WIDTH).map(|w| w as usize) else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     if !(layout::ECS_COMP_VEH_CONTROL + 1..=0x400).contains(&row_width) {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     }
     let Some(idx_table) = read::<usize>(base + layout::ECS_IDX_TABLE).filter(|p| *p >= 0x1_0000) else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     let Some(idx_off) = slot.checked_mul(row_width).and_then(|v| v.checked_add(layout::ECS_COMP_VEH_CONTROL)).and_then(|v| v.checked_mul(2)) else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     let Some(comp_idx) = read::<u16>(idx_table.wrapping_add(idx_off)).filter(|&i| i != 0xffff) else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     let Some(comp_meta) = read::<usize>(base + layout::ECS_COMP_META).filter(|p| *p >= 0x1_0000) else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     let Some(pool_base) = read::<usize>(comp_meta + 0xc0).filter(|p| *p >= 0x1_0000) else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     let Some(pool_stride) = read::<usize>(comp_meta + 0xc8).filter(|s| (0x28..=0x4000).contains(s)) else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     let comp_ptr = pool_base.wrapping_add((comp_idx as usize).wrapping_mul(pool_stride));
     let Some(prop_count) = read::<u32>(comp_ptr + 0x1c).filter(|&n| n <= 64) else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     let Some(prop_ptr) = read::<usize>(comp_ptr + 0x20).filter(|p| *p >= 0x1_0000) else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     let prop_len = (prop_count as usize).saturating_mul(16);
     let mut prop_buf = [0u8; 64 * 16];
     if prop_len == 0 || prop_len > prop_buf.len() || !super::mem::read_into(prop_ptr, &mut prop_buf[..prop_len]) {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     }
     let mut steer = 0.0f32;
+    let mut throttle = 0.0f32;
     let mut brake = 0.0f32;
     for i in 0..prop_count as usize {
         let base_off = i * 16;
+        let key_lo = u32::from_le_bytes([prop_buf[base_off], prop_buf[base_off + 1], prop_buf[base_off + 2], prop_buf[base_off + 3]]);
+        if key_lo != 0 {
+            continue;
+        }
         let key = u32::from_le_bytes([prop_buf[base_off + 4], prop_buf[base_off + 5], prop_buf[base_off + 6], prop_buf[base_off + 7]]);
         let val = f32::from_le_bytes([prop_buf[base_off + 8], prop_buf[base_off + 9], prop_buf[base_off + 10], prop_buf[base_off + 11]]);
-        let flags = u32::from_le_bytes([prop_buf[base_off + 12], prop_buf[base_off + 13], prop_buf[base_off + 14], prop_buf[base_off + 15]]);
-        if flags != 0 || !val.is_finite() {
+        // Byte +0x0E (`[entry + 8 + 6]`): bits 0 or 1 indicate an active property value (`+0x4ec_2dfa`).
+        let state = prop_buf[base_off + 14];
+        if (state & 0x03) == 0 || !val.is_finite() {
             continue;
         }
         if key == layout::VEH_PROP_STEERING {
             steer = val.clamp(-1.0, 1.0);
+        } else if key == layout::VEH_PROP_THROTTLE {
+            throttle = val.clamp(-1.0, 1.0);
         } else if key == layout::VEH_PROP_BRAKE {
             brake = val.clamp(0.0, 1.0);
         }
     }
-    (steer, brake)
+    (steer, throttle, brake)
+}
+
+/// Injects live per-frame `(steering, throttle, brake)` control inputs into a vehicle's
+/// ECS Component `0x0C` (`0x1002` script override flags, matching `SET_VEHICLE_STEER_BIAS`)
+/// so proxies drive their wheels, drivetrain, and suspension squat/dive natively.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn set_vehicle_controls(veh_ptr: usize, steer: f32, throttle: f32, brake: f32) -> bool {
+    if veh_ptr < 0x1_0000 || !layout::VEHICLE_CONTROLS.iter().all(|s| site(*s)) {
+        return false;
+    }
+    let Some(entity_num) = read::<u32>(veh_ptr + ENTITY_NUMBER) else {
+        return false;
+    };
+    if entity_num & layout::ECS_VEH_ARCHETYPE_MASK != layout::ECS_VEH_ARCHETYPE {
+        return false;
+    }
+    // SAFETY: called under `SCRIPT_LOCK` on the script thread with verified prologues;
+    // `SetVehControlProp` clamps values internally and ignores unknown keys.
+    unsafe {
+        locked(|| {
+            let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::GetVehControlComp)(entity_num);
+            if comp < 0x1_0000 {
+                return false;
+            }
+            let set = at::<unsafe extern "system" fn(usize, u64, *const [u32; 2], u32, u32)>(Site::SetVehControlProp);
+            let flags = layout::VEH_CONTROL_OVERRIDE_FLAGS;
+            let write = |key: u32, val: f32| {
+                let v = if val.is_finite() { val } else { 0.0 };
+                let pair = [v.to_bits(), 0u32];
+                set(comp, u64::from(key) << 32, &raw const pair, flags, 0);
+            };
+            write(layout::VEH_PROP_STEERING, steer.clamp(-1.0, 1.0));
+            write(layout::VEH_PROP_THROTTLE, throttle.clamp(-1.0, 1.0));
+            write(layout::VEH_PROP_BRAKE, brake.clamp(0.0, 1.0));
+            true
+        })
+    }
 }
 
 /// Finds the vehicle pool record backing script handle `id`.

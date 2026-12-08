@@ -10,7 +10,7 @@
 //!   (`PlayerJoined`/`PlayerLeft`) + jitter-buffered `ClientState`: smooth
 //!   walking/jogging/sprinting, crouch, aim facing, death/respawn, stuck recovery.
 //!   **NO** ambient NPC mirroring, **NO** street traffic cloning, **NO** forced
-//!   `TaskClimb`, **NO** remote vehicle driving in Phase 1.
+//!   `TaskClimb`, **NO** remote vehicle driving in Phase 1 (climbs: see below).
 //! - MetaPed outfit sync (`<= 23` layers, diff-only, via reliable `Appearance`).
 //! - Friendly map/minimap blips + shared waypoints + `PAUSED` heartbeat.
 //! - Server-authoritative clock & weather sync (`WorldTick`).
@@ -24,15 +24,26 @@
 //! clones hold still while a hit reaction or their player's ragdoll plays;
 //! weapons, aiming, gunfire and explosions are shown with zero damage;
 //! revive & clean respawn; the party wanted level; the paused server clock.
+//!
+//! Stand-in fidelity (alpha.11): the exact weapon given directly
+//! (`GIVE_WEAPON_TO_PED`, only on the keeper script) and drawn visible; hip-fire
+//! aim sent with every shot; tracers that start clear of the shooter and ignore
+//! it, or its own gun fired for real when the shot passes well clear of the local
+//! player and every stand-in; swings at whatever is in front (a player, a person,
+//! a punching bag, the air) for any spectator within 120 m; copied climbs
+//! (`pflag::CLIMBING`, `TASK_CLIMB` with a 1.5 s cooldown, a post-climb settle and
+//! a curb assist; `LARP_COOP_CLIMB_SYNC=0` turns them off); and ped scenarios
+//! (`pflag::SCENARIO`: smoking, drinking, leaning, sitting) played where the
+//! remote player is and left through the title's own exit.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use coop_ipc::{
     AuthoritativeWorld, CONTROL_MUTE_TIMEOUT_MS, EventKind, InputMuteGuard, IpcEvent, Liveness, LocalSnapshot, MAX_OUTFIT_ITEMS, MAX_REMOTES,
-    OutfitSnapshot, PartyState, RemotePlayerSlot, VehicleSlot, WaypointSnapshot, feature, get_str,
+    OutfitSnapshot, PartyState, RemotePlayerSlot, VehicleSlot, WaypointSnapshot, feature, get_str, sandbox as ipc_sandbox,
 };
-use coop_proto::{ReviveKind, pflag};
+use coop_proto::{ReviveKind, mflag, pflag};
 
 use super::fight::{Fight, PartyCtx};
 use super::rt::{self, ModelHold, call};
@@ -40,7 +51,9 @@ use super::vehicles::{self, Vehicles};
 use super::world::{WorldCtx, WorldPop};
 use super::{IPC, SAMPLED_MS, clock_ms, set_phase4_telemetry, set_pool_pcts, try_publish};
 use crate::bot_cam::{BotCam, BotCamTarget, CamWorld, ControlSafety, MUTE_RESUME_MS, SafetyObs};
-use crate::combat::{self, AimOrder, GunfirePacer, HitWatch, ImpactHold, MeleeSettings, MeleeSwingWatch, WeaponClass, WeaponStep, WeaponSync};
+use crate::combat::{
+    self, AimOrder, GunfirePacer, HitWatch, ImpactHold, MeleePick, MeleeSettings, MeleeSwingWatch, WeaponClass, WeaponObs, WeaponStep, WeaponSync,
+};
 use crate::crash::{self, phase};
 use crate::map::{BLIP_STYLES, BLIPS_EVERY_MS, Keeper, OnKeeper, STYLES_AGAIN_MS, WaypointBlip, blip_at, plan_waypoint_blips, waypoint_styles};
 use crate::mission::{self, RoleGate, Signals, Story, StoryWatch};
@@ -50,6 +63,8 @@ use crate::pool::HealthGate;
 use crate::protagonist::{
     self, DedupEvent, LocalRoleSwitch, PedWorld, SecondaryDedup, StandIn, SwitchBusy, SwitchEvent, SwitchWorld,
 };
+use crate::sandbox::{self, SandboxSpawnWorld, SpawnOutcome, TeleportOutcome, VehicleSpawnQueue, WaypointTeleportWorld, WaypointTeleporter};
+use crate::scenario::{self, LocalScenario, ScenarioPlayback, ScenarioStep};
 use crate::shield::{self, PED_SPAWN_MIN_MS, RateGate};
 use crate::sky::{Sky, SkyFollow, SkyPlan};
 use crate::tune::TuneFile;
@@ -74,9 +89,11 @@ static EXACT_REMOTE_MODEL: AtomicU8 = AtomicU8::new(0);
 static AUTO_ROLE_SWITCH_OFF: AtomicU8 = AtomicU8::new(0);
 static STAND_INS: AtomicU32 = AtomicU32::new(0);
 static SHARED_VEHICLES: AtomicU32 = AtomicU32::new(0);
-/// How often a clone's weapon is checked (ms) when steady vs while equipping.
+/// How often a clone's weapon is checked (ms) when steady vs while it is given or equipped
+/// (a direct grant resolves one or two frames later: polled so it is equipped at once).
 const WEAPON_EVERY_MS: f64 = 250.0;
-const WEAPON_EQUIP_EVERY_MS: f64 = 100.0;
+const WEAPON_EQUIP_EVERY_MS: f64 = 50.0;
+static CLIMB_SYNC_OFF: AtomicU8 = AtomicU8::new(0);
 /// At most this many explosions from other games are shown per tick.
 const EXPLOSIONS_PER_TICK: usize = combat::SHOWN_PER_TICK;
 pub static TUNE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -102,6 +119,14 @@ pub fn set_exact_remote_model(exact: bool) {
 
 pub fn set_auto_role_switch_off(off: bool) {
     AUTO_ROLE_SWITCH_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+pub fn set_climb_sync_off(off: bool) {
+    CLIMB_SYNC_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+fn climb_sync_on() -> bool {
+    CLIMB_SYNC_OFF.load(Ordering::Relaxed) == 0
 }
 
 fn spawn_forced() -> Option<bool> {
@@ -201,9 +226,47 @@ pub(super) unsafe fn place(e: Entity, at: Vec3, h: f32) {
     }
 }
 
+/// Teleports a ped across interior/exterior MLO doorways or streets, forcing RAGE's
+/// portal tracker (`SetEntityCoords` + `ClearRoomForEntity`) to re-register room visibility
+/// while pinning exact foot coordinates (`SetEntityCoordsNoOffset`).
+pub(super) unsafe fn teleport_ped(e: Entity, at: Vec3, h: f32) {
+    // SAFETY: script thread; verified 9-cell SetEntityCoords and 2-cell ClearRoomForEntity.
+    unsafe {
+        call(
+            Native::SetEntityCoords,
+            Args::new().entity(e).vector(at).flag(false).flag(false).int(0).int(0).float(0.0),
+        );
+        call(Native::ClearRoomForEntity, Args::new().entity(e));
+        put(e, at);
+        call(Native::SetEntityHeading, Args::new().entity(e).float(h));
+        rt::set_visible(e, true);
+    }
+}
+
 pub(super) unsafe fn freeze(e: Entity, frozen: bool) {
     // SAFETY: script thread.
     unsafe { call(Native::FreezeEntityPosition, Args::new().entity(e).flag(frozen)) };
+}
+
+/// Locks a stand-in out of the title's own ped AI: no temporary-event reactions,
+/// no flee, no autonomous combat (never disarms or attacks an armed player), no
+/// shocking-event or explosion reactions, never agitated; keeps its given task.
+///
+/// # Safety
+/// On the script thread.
+pub(super) unsafe fn lock_stand_in_obedience(id: Entity) {
+    // SAFETY: script thread; four-cell (ped, int, bool) handlers verified in build 1.0.2.1.
+    unsafe {
+        call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
+        call(Native::SetPedFleeAttributes, Args::new().entity(id).int(0).flag(false));
+        for attr in combat::STAND_IN_COMBAT_ATTRS_OFF {
+            call(Native::SetPedCombatAttributes, Args::new().entity(id).int(attr).flag(false));
+        }
+        for (flag, value) in combat::STAND_IN_CONFIG_FLAGS {
+            call(Native::SetPedConfigFlag, Args::new().entity(id).int(flag).flag(value));
+        }
+        call(Native::SetPedKeepTask, Args::new().entity(id).flag(true));
+    }
 }
 
 pub(super) unsafe fn keep(e: Entity) {
@@ -286,10 +349,38 @@ impl SwitchWorld for Live {
             let (ped, dress) = rt::make_person(number, pos, heading, 0, outfit)?;
             let id = rt::script_id(ped)?;
             call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
+            call(Native::ClearRoomForEntity, Args::new().entity(id));
+            call(
+                Native::GiveWeaponCollectionToPed,
+                Args::new().entity(id).cell(u64::from(combat::LOADOUT_COLLECTION)).cell(u64::from(combat::LOADOUT)),
+            );
             rt::set_visible(id, true);
             let vis = rt::is_visible(id);
-            log!("auto role switch: spawned local role ped (dress {dress:?}, vis {vis:?}) at {pos:.1?}");
+            log!("auto role switch: spawned fallback role ped (dress {dress:?}, vis {vis:?}) at {pos:.1?}");
             Some((ped, id))
+        }
+    }
+    fn request_story_protagonist(&mut self, target_model: u64) -> bool {
+        if target_model != protagonist::MODEL_SECONDARY {
+            return false;
+        }
+        let ok = unsafe { rt::request_story_protagonist_switch() };
+        if ok {
+            log!("auto role switch: streaming real story secondary protagonist (preserving weapon wheel & aiming)");
+        }
+        ok
+    }
+    fn story_protagonist_ped(&mut self, target_model: u64) -> Option<Entity> {
+        unsafe {
+            let sec = rt::secondary_ped()?;
+            (exists(sec) && model_of(sec) == target_model).then_some(sec)
+        }
+    }
+    fn place_protagonist(&mut self, id: Entity, pos: Vec3, heading: f32) {
+        unsafe {
+            teleport_ped(id, pos, heading);
+            let vis = rt::is_visible(id);
+            log!("auto role switch: placed real story protagonist ped (vis {vis:?}) at {pos:.1?}");
         }
     }
     fn change_player_ped(&mut self, new_ped: Entity) -> bool {
@@ -377,6 +468,9 @@ struct Avatar {
     /// Live shared vehicle whose front-left driver door (`0`) is locked while this stand-in drives/claims seat `-1`.
     driver_locked_veh: Option<Entity>,
     driver_lock_ms: f64,
+    /// Cached dynamic `STAND_IN_NO_JACK_FLAG` (`3`) state on this stand-in (`None` = uninitialized).
+    no_jack_flag: Option<bool>,
+    no_jack_ms: f64,
     // Phase 3: the health buffer, the hit hold, in-place revive grace, and weapon/combat visuals.
     revive_grace_until_ms: f64,
     hits: HitWatch,
@@ -393,6 +487,23 @@ struct Avatar {
     last_valid_aim: Option<Vec3>,
     aim_ms: f64,
     shot_said: bool,
+    /// When the obedience lock was last applied, the last flee/fight check, and the last clear (ms).
+    obedience_ms: f64,
+    obedience_check_ms: f64,
+    obedience_clear_ms: f64,
+    /// The target picked for the swing that plays now (`[0, 0]`: an air swing).
+    melee_target: Option<Entity>,
+    /// What that target is (a person, a world object, the air): picks how the swing is played.
+    last_pick: Option<MeleePick>,
+    /// Swings played (the first few and every 50th are logged).
+    swings: u32,
+    /// Its player's scenario (a cigarette, a coffee, a bench) as the stand-in plays it.
+    scenario: ScenarioPlayback,
+    /// Cover sync state machine (`IS_PED_IN_COVER` + `TASK_SEEK_COVER_FROM_POS` + crouch fallback).
+    cover: walk::CoverController,
+    climb_said: bool,
+    cover_said: bool,
+    swim_said: bool,
 }
 
 /// What a stand-in needs to know of the local game this tick.
@@ -414,6 +525,11 @@ struct AvatarCtx<'a> {
     other_driver_locked: &'a [Entity],
     /// World position of a downed teammate this living remote player is actively reviving (if any).
     reviving_target: Option<Vec3>,
+    /// Active gameplay (or pause/map menu): safe to spawn stand-ins and mutate their inventory.
+    /// False during Replay playback, loading screens, fades, or character switches.
+    allow_mutations: bool,
+    /// The local player swung or was in melee combat lately.
+    me_melee_engaged: bool,
 }
 
 impl Avatar {
@@ -444,6 +560,8 @@ impl Avatar {
             rel_group: None,
             driver_locked_veh: None,
             driver_lock_ms: f64::MIN,
+            no_jack_flag: None,
+            no_jack_ms: f64::MIN,
             revive_grace_until_ms: f64::MIN,
             hits: HitWatch::default(),
             impact_hold: ImpactHold::default(),
@@ -459,6 +577,17 @@ impl Avatar {
             last_valid_aim: None,
             aim_ms: f64::MIN,
             shot_said: false,
+            obedience_ms: f64::MIN,
+            obedience_check_ms: f64::MIN,
+            obedience_clear_ms: f64::MIN,
+            melee_target: None,
+            last_pick: None,
+            swings: 0,
+            scenario: ScenarioPlayback::default(),
+            cover: walk::CoverController::default(),
+            climb_said: false,
+            cover_said: false,
+            swim_said: false,
         }
     }
 
@@ -508,6 +637,7 @@ impl Avatar {
         self.stage = Stage::None;
         self.forget_orders();
         self.stance.reset();
+        self.cover.reset();
         self.was_dead = false;
         self.dressing.reset();
         self.appearance_next_ms = f64::MIN;
@@ -516,6 +646,8 @@ impl Avatar {
         self.seat_remap = None;
         self.on_deck = false;
         self.rel_group = None;
+        self.no_jack_flag = None;
+        self.no_jack_ms = f64::MIN;
         self.revive_grace_until_ms = f64::MIN;
         self.hits.reset();
         self.impact_hold = ImpactHold::default();
@@ -523,6 +655,9 @@ impl Avatar {
         self.weapons.reset();
         self.gunfire = GunfirePacer::default();
         self.melee_swing.reset();
+        self.melee_target = None;
+        self.last_pick = None;
+        self.scenario.reset();
         self.held = 0;
         self.last_want_weapon = 0;
         self.aim = None;
@@ -559,7 +694,7 @@ impl Avatar {
             }
             match self.stage {
                 Stage::None => {
-                    if self.model == 0 || !rt::can_people() || !ped_pool_ok {
+                    if !ctx.allow_mutations || self.model == 0 || !rt::can_people() || !ped_pool_ok {
                         return;
                     }
                     if !protagonist::is_playable_model(self.model)
@@ -587,6 +722,9 @@ impl Avatar {
                     self.stage = Stage::Loading { number, since: now };
                 }
                 Stage::Loading { number, since } => {
+                    if !ctx.allow_mutations {
+                        return;
+                    }
                     if self.hold.loaded() {
                         if !ped_pool_ok {
                             self.hold.release();
@@ -599,9 +737,10 @@ impl Avatar {
                             Some((ped, dress, id)) => {
                                 self.hold.release();
                                 keep(id);
+                                call(Native::ClearRoomForEntity, Args::new().entity(id));
                                 rt::set_visible(id, true);
-                                call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
-                                call(Native::SetPedKeepTask, Args::new().entity(id).flag(true));
+                                lock_stand_in_obedience(id);
+                                self.obedience_ms = now;
                                 call(Native::SetPedCanRagdoll, Args::new().entity(id).flag(false));
                                 if let Some(grp) = ctx.my_rel_group {
                                     call(Native::SetPedRelationshipGroupHash, Args::new().entity(id).cell(u64::from(grp)));
@@ -624,6 +763,8 @@ impl Avatar {
                                 self.riding = None;
                                 self.seat_remap = None;
                                 self.on_deck = false;
+                                self.no_jack_flag = None;
+                                self.no_jack_ms = f64::MIN;
                                 self.was_dead = false;
                                 self.revive_grace_until_ms = f64::MIN;
                                 self.last_diag_ms = now;
@@ -655,6 +796,8 @@ impl Avatar {
                         self.stage = Stage::None;
                         self.was_dead = false;
                         self.rel_group = None;
+                        self.no_jack_flag = None;
+                        self.no_jack_ms = f64::MIN;
                         self.on_deck = false;
                         self.dressing.reset();
                         return;
@@ -676,7 +819,11 @@ impl Avatar {
                             self.on_deck = false;
                             self.forget_orders();
                             self.stance.reset();
+                            self.cover.reset();
                             self.melee_swing.reset();
+                            self.melee_target = None;
+                            self.last_pick = None;
+                            self.scenario.reset();
                             self.aim = None;
                             self.last_valid_aim = None;
                             self.gunfire.clear();
@@ -705,8 +852,10 @@ impl Avatar {
                             call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
                             call(Native::SetEntityInvincible, Args::new().entity(id).flag(!ctx.combat_on));
                             call(Native::SetPedCanRagdoll, Args::new().entity(id).flag(ctx.combat_on));
-                            call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
-                            call(Native::SetPedKeepTask, Args::new().entity(id).flag(true));
+                            lock_stand_in_obedience(id);
+                            self.obedience_ms = now;
+                            self.no_jack_flag = None;
+                            self.no_jack_ms = f64::MIN;
                             self.rel_group = None;
                             self.sync_rel_group(id, slot, ctx);
                             self.was_dead = false;
@@ -715,10 +864,14 @@ impl Avatar {
                             self.fightable = Some(ctx.combat_on);
                             self.forget_orders();
                             self.stance.reset();
+                            self.cover.reset();
                             self.boarding.reset();
                             self.riding = None;
                             self.on_deck = false;
                             self.melee_swing.reset();
+                            self.melee_target = None;
+                            self.last_pick = None;
+                            self.scenario.reset();
                             self.aim = None;
                             self.last_valid_aim = None;
                             log!(
@@ -746,8 +899,48 @@ impl Avatar {
                         log!("{}: stand-in ok vis={vis:?} paused={} dist={dist:.1?} m", self.name, slot.flags & pflag::PAUSED != 0);
                     }
 
+                    self.keep_obedient(id, slot, now);
                     self.act(id, slot, now, tune, ctx);
                 }
+            }
+        }
+    }
+
+    /// Re-applies the obedience lock every [`combat::OBEDIENCE_EVERY_MS`], and stops at
+    /// once any flee or fight the title's ped AI started on its own (a shocking event, a
+    /// player drawing a gun nearby): only its player's swings, aims and shots move it.
+    unsafe fn keep_obedient(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64) {
+        // SAFETY: script thread.
+        unsafe {
+            if now - self.obedience_ms >= combat::OBEDIENCE_EVERY_MS {
+                self.obedience_ms = now;
+                lock_stand_in_obedience(id);
+            }
+            if now - self.obedience_check_ms < combat::OBEDIENCE_CHECK_MS {
+                return;
+            }
+            self.obedience_check_ms = now;
+            let vehicle_busy = slot.flags & (pflag::IN_VEHICLE | pflag::ON_DECK) != 0 || self.riding.is_some() || self.boarding.is_active() || self.on_deck;
+            let downed = self.was_dead || walk::remote_is_downed(slot.flags, slot.revive);
+            if vehicle_busy || downed {
+                return;
+            }
+            let ordered_combat = self.melee_swing.is_active()
+                || self.aim.is_some()
+                || self.gunfire.holding_posture(now)
+                || slot.flags & (pflag::MELEE | pflag::AIM) != 0
+                || (!combat::is_unarmed(slot.weapon_hash) && self.held != slot.weapon_hash);
+            let fleeing = asks(Native::IsPedFleeing, id);
+            let in_combat = !ordered_combat
+                && now - self.obedience_clear_ms >= combat::OBEDIENCE_CLEAR_COOLDOWN_MS
+                && call(Native::IsPedInCombat, Args::new().entity(id).entity([0, 0])).is_some_and(|r| r[0] as u8 != 0);
+            if combat::stand_in_disobeys(fleeing, in_combat, ordered_combat, vehicle_busy, downed) {
+                call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                lock_stand_in_obedience(id);
+                self.obedience_ms = now;
+                self.obedience_clear_ms = now;
+                self.forget_orders();
+                log!("{}: stand-in started to {} on its own; stopped and locked obedient again", self.name, if fleeing { "flee" } else { "fight" });
             }
         }
     }
@@ -778,12 +971,15 @@ impl Avatar {
             } else {
                 (false, None)
             };
+            // A fight is on only when the local player swings (or fought lately) or this stand-in's player swings.
+            let engaged = ctx.me_melee_engaged || self.melee_swing.is_active() || slot.flags & pflag::MELEE != 0;
             let want_hostile = combat::want_hostile_melee_rel_group(
                 ctx.combat_on,
                 me_on_foot,
                 stand_in_on_foot,
                 dist_m,
                 ctx.my_class,
+                engaged,
             );
             let target_group = if want_hostile {
                 Some(combat::STAND_IN_REL_GROUP_CRIMINAL)
@@ -799,9 +995,14 @@ impl Avatar {
         }
     }
 
-    /// Locks ONLY front-left driver door `0` (`lock_status = 2`) while this stand-in claims or
-    /// sits in `DRIVER_SEAT` (`-1`), leaving passenger doors `1..3` unlocked so pressing Enter
-    /// naturally boards passenger door `1`; immediately restores `lock_status = 1` when vacated.
+    /// Locks ONLY front-left driver door `0` (`lock_status = 2`) in two anti-jacking cases:
+    /// 1. This stand-in claims or sits in `DRIVER_SEAT` (`-1`), leaving passenger doors `1..3`
+    ///    unlocked so the local player naturally boards a passenger door;
+    /// 2. The local player drives (`DRIVER_SEAT`) while this stand-in is actively boarding a
+    ///    passenger seat (`eff_seat >= 0`), forcing `TASK_ENTER_VEHICLE` to walk straight around
+    ///    to passenger door `1` instead of opening/jacking the local player's driver door.
+    ///
+    /// Immediately restores `lock_status = 1` once seated or vacated.
     unsafe fn sync_driver_door_lock(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64, ctx: &AvatarCtx) {
         // SAFETY: script thread; verified 4-cell SET_VEHICLE_INDIVIDUAL_DOORS_LOCKED(veh, door_id, lock_status).
         unsafe {
@@ -817,7 +1018,12 @@ impl Avatar {
                         Args::new().entity(vid).int(i32::from(coop_proto::DRIVER_SEAT)),
                     )
                     .and_then(entity_of);
-                    if driver_occ != Some(ctx.me) && (eff_seat == coop_proto::DRIVER_SEAT || driver_occ == Some(id)) {
+                    let teammate_driving = driver_occ != Some(ctx.me) && (eff_seat == coop_proto::DRIVER_SEAT || driver_occ == Some(id));
+                    let boarding_my_car_as_passenger = driver_occ == Some(ctx.me)
+                        && eff_seat >= 0
+                        && self.boarding.seated_in().is_none()
+                        && self.riding != Some(slot.vehicle_net_id);
+                    if teammate_driving || boarding_my_car_as_passenger {
                         want_lock_vid = Some(vid);
                     }
                 }
@@ -854,6 +1060,12 @@ impl Avatar {
                 call(Native::SetEntityInvincible, Args::new().entity(id).flag(true));
                 call(Native::SetPedCanRagdoll, Args::new().entity(id).flag(false));
                 self.fightable = Some(false);
+            }
+
+            // Seated or boarding: any swing in progress ends here (the vehicle paths below
+            // return before the melee step, which would otherwise keep it alive).
+            if (slot.flags & pflag::IN_VEHICLE != 0 || self.riding.is_some() || self.boarding.is_active()) && self.melee_swing.is_active() {
+                self.melee_swing.reset();
             }
 
             // Animated vehicle boarding & exit for shared cars, bikes, boats, and aircraft.
@@ -937,9 +1149,20 @@ impl Avatar {
                     let ref_vid = bound_vid.or(cur_vid);
                     let veh_pos = ref_vid.and_then(|v| coords(v));
                     let dist_to_vehicle = here_ped.zip(veh_pos).map(|(p, v)| walk::far(p, v));
-                    let vehicle_speed = ref_vid
+                    let entity_veh_speed = ref_vid
                         .and_then(|v| velocity_of(v))
                         .map_or(0.0, |v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+                    // A proxy still frozen by its collision gate reads 0 m/s: the wire speed of the
+                    // vehicle (else its occupant's own) says how fast it really goes.
+                    let wire_veh_speed = if slot.vehicle_net_id == 0 {
+                        0.0
+                    } else {
+                        ctx.vehicle_slots
+                            .iter()
+                            .find(|v| v.active != 0 && v.net_id == slot.vehicle_net_id)
+                            .map_or_else(|| slot.vel[0].hypot(slot.vel[1]), |v| (v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1] + v.vel[2] * v.vel[2]).sqrt())
+                    };
+                    let vehicle_speed = entity_veh_speed.max(if wire_veh_speed.is_finite() { wire_veh_speed } else { 0.0 });
                     let in_target_seat = bound_vid.is_some_and(|vid| {
                         call(Native::GetPedInVehicleSeat, Args::new().entity(vid).int(i32::from(seat)))
                             .and_then(entity_of)
@@ -976,6 +1199,21 @@ impl Avatar {
                                 let occupant = call(Native::GetPedInVehicleSeat, Args::new().entity(vid).int(i32::from(seat)))
                                     .and_then(entity_of);
                                 if occupant.is_none_or(|occ| occ == id || !ctx.protected.contains(&occ)) {
+                                    // If the local player drives this vehicle while the stand-in boards a
+                                    // passenger seat, lock driver door 0 right before TaskEnterVehicle so AI
+                                    // walks around to passenger door 1 and never attempts to pull the player out.
+                                    if seat >= 0
+                                        && call(
+                                            Native::GetPedInVehicleSeat,
+                                            Args::new().entity(vid).int(i32::from(coop_proto::DRIVER_SEAT)),
+                                        )
+                                        .and_then(entity_of)
+                                            == Some(ctx.me)
+                                    {
+                                        call(Native::SetVehicleIndividualDoorsLocked, Args::new().entity(vid).int(0).int(2));
+                                        self.driver_locked_veh = Some(vid);
+                                        self.driver_lock_ms = now;
+                                    }
                                     if self.standing || asks(Native::IsPedDucking, id) {
                                         call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
                                     }
@@ -1086,8 +1324,10 @@ impl Avatar {
             if ctx.combat_on {
                 crash::push(now as u32, phase::WEAPONS, u64::from(slot.weapon_hash), u64::from(self.player_id));
                 self.gunfire.observe_at(slot.shots, now);
-                self.arm(id, slot, now);
-                self.fire(id, slot, now);
+                if ctx.allow_mutations {
+                    self.arm(id, slot, now, ctx);
+                }
+                self.fire(id, slot, now, ctx);
             }
 
             // Standing-on-deck relative sync, BEFORE any ragdoll/hit early return: keep remote
@@ -1145,6 +1385,8 @@ impl Avatar {
                 if fell && now - self.deck_recover_ms >= 750.0 {
                     self.deck_recover_ms = now;
                     call(Native::ClearPedTasksImmediately, Args::new().entity(id).flag(false).flag(true));
+                    lock_stand_in_obedience(id);
+                    self.obedience_ms = now;
                     place(id, deck_pos, slot.heading);
                     call(Native::SetEntityVelocity, Args::new().entity(id).vector(veh_vel));
                     self.forget_orders();
@@ -1165,7 +1407,7 @@ impl Avatar {
                 }
                 let mut deck_slot = *slot;
                 deck_slot.pos = deck_pos;
-                self.move_on_foot(id, &deck_slot, now, tune, ctx.reviving_target);
+                self.move_on_foot(id, &deck_slot, now, tune, ctx.reviving_target, true);
                 return;
             }
             if self.on_deck {
@@ -1191,14 +1433,32 @@ impl Avatar {
             if asks(Native::IsPedRagdoll, id) || asks(Native::IsPedGettingUp, id) {
                 return;
             }
-            if ctx.combat_on && self.melee_swing(id, slot, now, ctx.me) {
+            // Never a melee swing while its player is seated or boarding (a swing on a
+            // motorcycle loops the kick animation on top of the rider).
+            let want_in = slot.flags & pflag::IN_VEHICLE != 0 || self.riding.is_some() || self.boarding.is_active();
+            // Its player's scenario (a cigarette, a coffee, a bench, a workout): played where they are,
+            // left through the title's own exit the moment they leave theirs.
+            if self.scenario(id, slot, now, want_in) {
+                return;
+            }
+            if want_in {
+                if self.melee_swing.is_active() {
+                    self.melee_swing.reset();
+                }
+                self.melee_target = None;
+                self.last_pick = None;
+            } else if ctx.combat_on && self.melee_swing(id, slot, now, ctx) {
                 return;
             }
             if ctx.combat_on && let Some(here) = coords(id) && self.aiming(id, slot, here, now) {
                 return;
             }
 
-            self.move_on_foot(id, slot, now, tune, ctx.reviving_target);
+            let near_vehicle = ctx
+                .vehicle_slots
+                .iter()
+                .any(|v| v.active != 0 && v.pos.iter().all(|c| c.is_finite()) && walk::far(slot.pos, v.pos) < 6.5);
+            self.move_on_foot(id, slot, now, tune, ctx.reviving_target, near_vehicle);
         }
     }
 
@@ -1254,6 +1514,8 @@ impl Avatar {
                     call(Native::ResurrectPed, Args::new().entity(id));
                     call(Native::ReviveInjuredPed, Args::new().entity(id));
                     call(Native::SetEntityHealth, Args::new().entity(id).int(want.max(200)).entity([0, 0]).flag(false).int(0));
+                    lock_stand_in_obedience(id);
+                    self.obedience_ms = now;
                     self.hits.reset();
                     return true;
                 }
@@ -1271,19 +1533,25 @@ impl Avatar {
         }
     }
 
-    /// Keeps the clone's weapon like its player's (given, then equipped).
-    unsafe fn arm(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64) {
+    /// Keeps the clone's weapon like its player's: exactly that weapon given directly
+    /// (`GIVE_WEAPON_TO_PED`, only while the script ridden on may own entities), the basic
+    /// loadout collection as the fallback, then equipped, drawn and made visible, and drawn
+    /// again whenever the title holsters it while its player still holds it.
+    unsafe fn arm(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64, ctx: &AvatarCtx) {
         let want = slot.weapon_hash;
         // SAFETY (whole body): IS_WEAPON_VALID (hash), HAS_PED_GOT_WEAPON (entity, hash, int, bool),
-        // SET_CURRENT_PED_WEAPON (entity, hash, bool, int, bool, bool, int), SET_PED_INFINITE_AMMO_CLIP
-        // (entity, bool), GIVE_WEAPON_COLLECTION_TO_PED (entity, hash, hash), SET_PED_SHOOT_RATE (entity, int).
+        // IS_PED_CURRENT_WEAPON_HOLSTERED (entity), GIVE_WEAPON_TO_PED (10 cells), GIVE_WEAPON_COLLECTION_TO_PED
+        // (entity, hash, hash), SET_CURRENT_PED_WEAPON (entity, hash, bool, int, bool, bool, int),
+        // SET_PED_CURRENT_WEAPON_VISIBLE (entity, bool, bool, bool), SET_PED_INFINITE_AMMO_CLIP (entity, bool)
+        // and SET_PED_SHOOT_RATE (entity, int), as their handlers read them.
         unsafe {
-            let urgent = self.gunfire.pending() > 0 && want != 0 && want != combat::UNARMED && self.held != want;
+            let armed_want = !combat::is_unarmed(want);
+            let urgent = self.gunfire.pending() > 0 && armed_want && self.held != want;
             if urgent {
                 self.held = held_weapon(id);
             }
             let changed = want != self.last_want_weapon;
-            let interval = if self.held != want && want != 0 && want != combat::UNARMED {
+            let interval = if (self.held != want && armed_want) || self.weapons.is_acquiring() {
                 WEAPON_EQUIP_EVERY_MS
             } else {
                 WEAPON_EVERY_MS
@@ -1294,66 +1562,119 @@ impl Avatar {
             self.last_want_weapon = want;
             self.weapon_ms = now;
             self.held = held_weapon(id);
-            let valid = want != 0
-                && want != combat::UNARMED
-                && call(Native::IsWeaponValid, Args::new().cell(u64::from(want))).is_some_and(|r| r[0] as u8 != 0);
-            let has = valid
-                && call(Native::HasPedGotWeapon, Args::new().entity(id).cell(u64::from(want)).int(0).flag(false))
-                    .is_some_and(|r| r[0] as u8 != 0);
-            let equip = |w: u32| {
-                call(
-                    Native::SetCurrentPedWeapon,
-                    Args::new().entity(id).cell(u64::from(w)).flag(true).int(0).flag(false).flag(false).int(0),
-                );
+            let valid = armed_want && call(Native::IsWeaponValid, Args::new().cell(u64::from(want))).is_some_and(|r| r[0] as u8 != 0);
+            let has_it = || {
+                call(Native::HasPedGotWeapon, Args::new().entity(id).cell(u64::from(want)).int(0).flag(false)).is_some_and(|r| r[0] as u8 != 0)
             };
-            match self.weapons.step(want, valid, has, self.held, now) {
-                WeaponStep::Collection => {
-                    call(
-                        Native::GiveWeaponCollectionToPed,
-                        Args::new().entity(id).cell(u64::from(combat::LOADOUT_COLLECTION)).cell(u64::from(combat::LOADOUT)),
-                    );
-                    // Chain immediately into Equip on the same frame if the collection already granted `want`.
-                    let got_now = valid
-                        && call(Native::HasPedGotWeapon, Args::new().entity(id).cell(u64::from(want)).int(0).flag(false))
-                            .is_some_and(|r| r[0] as u8 != 0);
-                    if got_now && let WeaponStep::Equip(w) = self.weapons.step(want, valid, true, self.held, now) {
-                        equip(w);
-                        call(Native::SetPedInfiniteAmmoClip, Args::new().entity(id).flag(true));
-                        call(Native::SetPedShootRate, Args::new().entity(id).int(combat::STAND_IN_SHOOT_RATE));
-                        self.held = held_weapon(id);
-                    }
-                }
+            let has = valid && has_it();
+            let holstered = valid && self.held == want && asks(Native::IsPedCurrentWeaponHolstered, id);
+            let obs = WeaponObs {
+                want,
+                valid,
+                has,
+                held: self.held,
+                holstered,
+                // Disabled: GIVE_WEAPON_TO_PED allocates an async script-VM GC promise via
+                // +0x192_ce10 tied to the ridden thread's stack/globals, causing 0xc0000005 in
+                // the script GC scanner (+0x558_f29b). GIVE_WEAPON_COLLECTION_TO_PED (+0x4a8_7ea0)
+                // calls +0x213_c2c0 synchronously with zero script-VM promise allocation.
+                can_direct: false,
+            };
+            let _ = ctx;
+            let mut step = self.weapons.observe(obs, now);
+            if matches!(step, WeaponStep::Collection) {
+                call(
+                    Native::GiveWeaponCollectionToPed,
+                    Args::new().entity(id).cell(u64::from(combat::LOADOUT_COLLECTION)).cell(u64::from(combat::LOADOUT)),
+                );
+            }
+            if matches!(step, WeaponStep::Collection) {
+                // Chain at once into the equip on the same tick when the grant already landed.
+                step = if valid && has_it() { self.weapons.observe(WeaponObs { has: true, ..obs }, now) } else { WeaponStep::Nothing };
+            }
+            match step {
                 WeaponStep::Equip(w) => {
-                    equip(w);
+                    call(
+                        Native::SetCurrentPedWeapon,
+                        Args::new().entity(id).cell(u64::from(w)).flag(true).int(0).flag(false).flag(false).int(0),
+                    );
+                    call(Native::SetPedCurrentWeaponVisible, Args::new().entity(id).flag(true).flag(false).flag(false));
                     call(Native::SetPedInfiniteAmmoClip, Args::new().entity(id).flag(true));
                     call(Native::SetPedShootRate, Args::new().entity(id).int(combat::STAND_IN_SHOOT_RATE));
                     self.held = held_weapon(id);
                 }
                 WeaponStep::Holster => {
-                    equip(combat::UNARMED);
+                    let unarmed = if call(Native::IsWeaponValid, Args::new().cell(u64::from(combat::DEFAULT_UNARMED))).is_some_and(|r| r[0] as u8 != 0) {
+                        combat::DEFAULT_UNARMED
+                    } else {
+                        combat::UNARMED
+                    };
+                    call(
+                        Native::SetCurrentPedWeapon,
+                        Args::new().entity(id).cell(u64::from(unarmed)).flag(true).int(0).flag(false).flag(false).int(0),
+                    );
                     self.held = held_weapon(id);
                 }
-                WeaponStep::Nothing => {}
+                WeaponStep::GiveDirect { .. } | WeaponStep::Collection | WeaponStep::Nothing => {}
             }
         }
     }
 
-    /// Plays a complete visible melee swing (`TASK_MELEE`) on `pflag::MELEE` rising edge,
-    /// retrying ~60 ms (up to 550 ms) until confirmed, holding walk/stand-still orders for
-    /// 1250..1800 ms, and gently clearing lingering AI auto-combat once finished.
-    unsafe fn melee_swing(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64, me: Entity) -> bool {
+    /// The target of a swing by this stand-in at `here` facing `heading`, inside its forward
+    /// cone: the local player, else the nearest other person, else a world object (a punching
+    /// bag, a prop: `GET_CLOSEST_OBJECT_OF_TYPE`), else the air (an untargeted swing).
+    unsafe fn pick_melee_target(&self, id: Entity, here: Vec3, heading: f32, ctx: &AvatarCtx) -> MeleePick {
+        // SAFETY (whole body): script thread; DOES_ENTITY_EXIST, IS_ENTITY_DEAD, GET_ENTITY_COORDS,
+        // GET_CURRENT_PED_WEAPON_ENTITY_INDEX (3 cells) and GET_CLOSEST_OBJECT_OF_TYPE (6 cells).
+        unsafe {
+            let me_pos = ctx.local_pos.filter(|_| ctx.my_vehicle.is_none());
+            if me_pos.is_some_and(|m| combat::in_melee_cone(here, heading, m, 0.0)) {
+                return MeleePick::Player;
+            }
+            let mut peds: Vec<(Entity, Vec3)> = Vec::new();
+            rt::each_ped(|rec| {
+                let Some(pid) = rt::script_id(rec) else { return };
+                if pid == id || pid == ctx.me || !exists(pid) || asks(Native::IsEntityDead, pid) {
+                    return;
+                }
+                if let Some(p) = coords(pid).filter(|p| combat::in_melee_cone(here, heading, *p, 0.0)) {
+                    peds.push((pid, p));
+                }
+            });
+            let own_weapon = call(Native::GetCurrentPedWeaponEntityIndex, Args::new().entity(id).int(0)).and_then(entity_of);
+            combat::pick_melee_target(here, heading, None, &peds, || {
+                let obj = call(Native::GetClosestObjectOfType, combat::closest_object_args(combat::melee_prop_probe(here, heading)))
+                    .and_then(entity_of)?;
+                if Some(obj) == own_weapon || !exists(obj) {
+                    return None;
+                }
+                coords(obj).map(|p| (obj, p))
+            })
+        }
+    }
+
+    /// Plays a complete visible melee swing (`TASK_MELEE`) on `pflag::MELEE` rising edge for
+    /// anyone within [`combat::MELEE_SPECTATOR_RANGE_M`] to see, aimed at what is in front of
+    /// the stand-in (the local player, a passer-by, a punching bag, or the air) the way its
+    /// player faces; retries ~60 ms (up to 550 ms) until confirmed, holds walk/stand-still
+    /// orders for 1250..1800 ms, and gently clears lingering AI auto-combat once finished.
+    unsafe fn melee_swing(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64, ctx: &AvatarCtx) -> bool {
         let melee_flag = slot.flags & pflag::MELEE != 0;
         if !melee_flag && !self.melee_swing.is_active() {
             let _ = self.melee_swing.step_swing(false, false, false, false, false, now);
+            self.melee_target = None;
+            self.last_pick = None;
             return false;
         }
         // SAFETY: script thread; verified handlers for IsPedPerformingMeleeAction (4 cells),
         // IsPedInMeleeCombat (2 cells), IsPedInCombat (4 cells), and TaskMelee (1-cell MeleeSettings ptr).
         unsafe {
-            let pair_coords = coords(id).zip(coords(me));
-            let in_range = pair_coords.is_some_and(|(here, target_pos)| walk::far(here, target_pos) <= combat::MELEE_PLAY_RANGE_M);
-            let performing = call(Native::IsPedPerformingMeleeAction, Args::new().entity(id).int(-1).int(0))
-                .is_some_and(|r| r[0] as u8 != 0);
+            let here = coords(id);
+            let in_range = here.zip(ctx.local_pos).is_some_and(|(h, m)| walk::far(h, m) <= combat::MELEE_SPECTATOR_RANGE_M);
+            let live_action = rt::active_melee_action_hash(id) != 0;
+            let performing = live_action
+                || call(Native::IsPedPerformingMeleeAction, Args::new().entity(id).int(-1).int(0))
+                    .is_some_and(|r| r[0] as u8 != 0);
             let in_melee_combat = asks(Native::IsPedInMeleeCombat, id);
             let in_combat = call(Native::IsPedInCombat, Args::new().entity(id).entity([0, 0]))
                 .is_some_and(|r| r[0] as u8 != 0);
@@ -1366,18 +1687,50 @@ impl Avatar {
                 now,
             );
             if step.issue_task
-                && let Some((here, target_pos)) = pair_coords
+                && let Some(here) = here
             {
-                let dx = target_pos[0] - here[0];
-                let dy = target_pos[1] - here[1];
-                if dx.hypot(dy) > 0.1 {
-                    let face = (-dx).atan2(dy).rem_euclid(std::f32::consts::TAU);
-                    call(Native::SetPedDesiredHeading, Args::new().entity(id).float(face));
+                // Face the way its player faces: the swing (and its target) is what is in front of them.
+                call(Native::SetPedDesiredHeading, Args::new().entity(id).float(slot.heading));
+                if step.clear_first || self.melee_target.is_none() {
+                    let pick = self.pick_melee_target(id, here, slot.heading, ctx);
+                    self.melee_target = Some(pick.entity(ctx.me));
+                    self.last_pick = Some(pick);
+                    self.swings += 1;
+                    if self.swings <= 5 || self.swings.is_multiple_of(50) {
+                        let what = match pick {
+                            MeleePick::Player => "the local player",
+                            MeleePick::Ped(_) => "a person in front",
+                            MeleePick::Prop(_) => "a world object in front",
+                            MeleePick::Air => "the air (untargeted)",
+                        };
+                        log!("{}: swing at {what} ({} swings)", self.name, self.swings);
+                    }
                 }
                 if step.clear_first {
                     call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
                 }
-                let mut settings = MeleeSettings::new(id, me);
+                let target = self.melee_target.filter(|t| *t == [0, 0] || exists(*t)).unwrap_or([0, 0]);
+                // A person close by: the title's own homing melee (facing, reach) connects best.
+                // The air or a world object (a hanging bag): without an explicit action result the
+                // task ends on its first tick, so the sender's move (or a validated default) is
+                // played at once along its player's heading. A person at the edge of reach gets the
+                // sender's own move when it is known.
+                let person = target != [0, 0] && matches!(self.last_pick, Some(MeleePick::Player | MeleePick::Ped(_)));
+                let action = if person {
+                    let d = coords(target).map_or(f32::INFINITY, |p| walk::far(here, p));
+                    if combat::melee_homes_on_person(d) || slot.scenario_hash == 0 {
+                        0
+                    } else {
+                        rt::resolve_melee_action_hash(slot.scenario_hash)
+                    }
+                } else {
+                    call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                    rt::resolve_melee_action_hash(slot.scenario_hash)
+                };
+                if self.swings <= 5 && step.clear_first {
+                    log!("{}: swing action {action:#010x} (sent {:#010x})", self.name, slot.scenario_hash);
+                }
+                let mut settings = MeleeSettings::with_action(id, target, action);
                 call(Native::TaskMelee, Args::new().cell(settings.bytes.as_mut_ptr() as u64));
                 self.forget_orders();
                 self.aim = None;
@@ -1386,18 +1739,28 @@ impl Avatar {
                 call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
                 self.forget_orders();
             }
+            if !step.hold_walk {
+                self.melee_target = None;
+                self.last_pick = None;
+            }
             step.hold_walk
         }
     }
 
-    /// Shows its player's new shots as the title's own bullets at zero damage,
-    /// retaining queued shots up to 750 ms while `WeaponSync` equips a newly drawn gun.
-    unsafe fn fire(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64) {
+    /// Shows its player's new shots: the stand-in's own gun fires for real (muzzle flash,
+    /// recoil, shell, tracer: `SET_PED_SHOOTS_AT_COORD`) only when the shot passes well clear
+    /// of the local player and every teammate's stand-in; otherwise a zero-damage tracer that
+    /// starts clear of the shooter and ignores it (`..._IGNORE_ENTITY`), so it flies all the
+    /// way instead of striking the stand-in's own capsule. Queued shots wait up to 750 ms
+    /// while `WeaponSync` equips a newly drawn gun.
+    unsafe fn fire(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64, ctx: &AvatarCtx) {
         if self.gunfire.pending() == 0 {
             return;
         }
-        // SAFETY (whole body): GET_CURRENT_PED_WEAPON_ENTITY_INDEX (entity, int) and
-        // SHOOT_SINGLE_BULLET_BETWEEN_COORDS (12 cells) as their handlers read them.
+        // SAFETY (whole body): GET_CURRENT_PED_WEAPON_ENTITY_INDEX (entity, int), IS_PED_CURRENT_WEAPON_HOLSTERED
+        // (entity), GET_WEAPONTYPE_GROUP (hash), SET_PED_SHOOTS_AT_COORD (4 cells),
+        // SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY (16 cells) and SHOOT_SINGLE_BULLET_BETWEEN_COORDS
+        // (12 cells) as their handlers read them.
         unsafe {
             let here_opt = coords(id);
             if let Some(here) = here_opt
@@ -1409,7 +1772,7 @@ impl Avatar {
             }
             let weapon = if is_gun(self.held) {
                 self.held
-            } else if slot.weapon_hash != 0 && slot.weapon_hash != combat::UNARMED {
+            } else if !combat::is_unarmed(slot.weapon_hash) {
                 self.held = held_weapon(id);
                 if is_gun(self.held) {
                     self.held
@@ -1429,16 +1792,35 @@ impl Avatar {
             if !self.gunfire.tick(now) {
                 return;
             }
+            let Some(here) = here_opt else { return };
+            let to = combat::resolve_aim_target(slot.aim_at, self.last_valid_aim, slot.pos, slot.heading, here);
             let muzzle = call(Native::GetCurrentPedWeaponEntityIndex, Args::new().entity(id).int(0))
                 .and_then(entity_of)
                 .and_then(|w| coords(w));
-            let Some(here) = here_opt else { return };
-            let from = muzzle.unwrap_or_else(|| combat::muzzle_fallback(here));
-            let to = combat::resolve_aim_target(slot.aim_at, self.last_valid_aim, slot.pos, slot.heading, here);
-            call(Native::ShootSingleBulletBetweenCoords, combat::shot_args(from, to, weapon, id));
+            let (raw_from, push) = match muzzle {
+                Some(m) => (m, combat::MUZZLE_PUSH_WEAPON_M),
+                None => (combat::muzzle_fallback(here), combat::MUZZLE_PUSH_BODY_M),
+            };
+            let from = combat::offset_muzzle_toward(raw_from, to, push);
+            let in_hand = weapon == self.held && is_gun(self.held) && !asks(Native::IsPedCurrentWeaponHolstered, id);
+            let real = in_hand && {
+                let group = call(Native::GetWeaponTypeGroup, Args::new().cell(u64::from(weapon))).map_or(0, |r| r[0] as u32);
+                let others: Vec<Vec3> = ctx.protected.iter().filter(|e| **e != id && **e != ctx.me).filter_map(|e| coords(*e)).collect();
+                group != combat::HEAVY_WEAPON_GROUP && combat::real_shot_allowed(raw_from, to, ctx.local_pos, &others)
+            };
+            let fired_real = real && call(Native::SetPedShootsAtCoord, Args::new().entity(id).vector(to)).is_some();
+            if !fired_real
+                && call(Native::ShootSingleBulletBetweenCoordsIgnoreEntity, combat::shot_ignore_args(from, to, weapon, id, id)).is_none()
+            {
+                call(Native::ShootSingleBulletBetweenCoords, combat::shot_args(from, to, weapon, id));
+            }
             if !self.shot_said {
                 self.shot_said = true;
-                log!("{}: shows its player's shots as zero-damage bullets (weapon {weapon:#x})", self.name);
+                log!(
+                    "{}: shows its player's shots (weapon {weapon:#x}): {}",
+                    self.name,
+                    if fired_real { "its own gun fires (muzzle flash, recoil, tracer)" } else { "zero-damage tracer clear of the shooter" }
+                );
             }
         }
     }
@@ -1507,6 +1889,82 @@ impl Avatar {
         }
     }
 
+    /// Its player's scenario (smoking, drinking, leaning, sitting, a workout): the stand-in walks
+    /// to their spot, starts the same one there (by hash in place, or the nearest world scenario
+    /// point to the spot), holds every walking order while it plays (they would cancel it),
+    /// starts it again when it stopped, and leaves it through the title's own exit the moment
+    /// its player leaves theirs. `true` while walking orders must wait.
+    unsafe fn scenario(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64, want_in: bool) -> bool {
+        let using = slot.flags & pflag::SCENARIO != 0;
+        if !using && self.scenario.active().is_none() {
+            return false;
+        }
+        // SAFETY (whole body): IS_PED_USING_ANY_SCENARIO (3 cells), PED_HAS_USE_SCENARIO_TASK (2),
+        // SET_ENTITY_HEADING (3), TASK_START_SCENARIO_IN_PLACE_HASH (8), TASK_USE_NEAREST_SCENARIO_TO_COORD (10),
+        // SET_PED_SHOULD_PLAY_NORMAL_SCENARIO_EXIT (2) and CLEAR_PED_TASKS (3), as their handlers read them.
+        unsafe {
+            let Some(here) = coords(id) else { return false };
+            let busy_flags = pflag::IN_VEHICLE | pflag::ON_DECK | pflag::RAGDOLL | pflag::CLIMBING | pflag::MELEE | pflag::DEAD;
+            let able = !want_in
+                && slot.flags & busy_flags == 0
+                && !walk::remote_is_downed(slot.flags, slot.revive)
+                && !self.was_dead
+                && !self.on_deck
+                && !self.melee_swing.is_active()
+                && !asks(Native::IsPedRagdoll, id)
+                && !asks(Native::IsPedClimbing, id);
+            let still_running = || {
+                call(Native::IsPedUsingAnyScenario, Args::new().entity(id).int(0)).is_some_and(|r| r[0] as u8 != 0)
+                    || asks(Native::PedHasUseScenarioTask, id)
+            };
+            let obs = scenario::ScenarioObs { using, hash: slot.scenario_hash, able, here, spot: slot.pos };
+            let before = self.scenario.active();
+            match self.scenario.step(obs, now, still_running) {
+                ScenarioStep::None | ScenarioStep::Approach => false,
+                ScenarioStep::Exit => {
+                    call(Native::SetPedShouldPlayNormalScenarioExit, Args::new().entity(id));
+                    call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                    self.forget_orders();
+                    log!("{}: left its player's scenario", self.name);
+                    false
+                }
+                ScenarioStep::Start(hash) => {
+                    self.stuck.pause_for_action(now);
+                    call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                    if hash != 0 {
+                        call(
+                            Native::TaskStartScenarioInPlaceHash,
+                            Args::new().entity(id).cell(u64::from(hash)).int(-1).flag(true).int(0).float(slot.heading).flag(false),
+                        );
+                    } else {
+                        call(
+                            Native::TaskUseNearestScenarioToCoord,
+                            Args::new()
+                                .entity(id)
+                                .vector(slot.pos)
+                                .float(scenario::NEAREST_RADIUS_M)
+                                .int(-1)
+                                .flag(false)
+                                .flag(false)
+                                .flag(false)
+                                .flag(false),
+                        );
+                    }
+                    self.forget_orders();
+                    self.aim = None;
+                    if before != Some(hash) {
+                        log!("{}: plays its player's scenario {hash:#x}{}", self.name, if hash == 0 { " (nearest world point)" } else { "" });
+                    }
+                    true
+                }
+                ScenarioStep::Hold => {
+                    self.stuck.pause_for_action(now);
+                    true
+                }
+            }
+        }
+    }
+
     unsafe fn move_on_foot(
         &mut self,
         id: Entity,
@@ -1514,19 +1972,26 @@ impl Avatar {
         now: f64,
         tune: &Tune,
         reviving_target: Option<Vec3>,
+        near_vehicle: bool,
     ) {
         unsafe {
             let (Some(here), Some(facing)) = (coords(id), heading(id)) else { return };
             let gap = walk::far(here, slot.pos);
+            if gap > 25.0 {
+                log!("{}: teleported {gap:.1} m; recreating stand-in at destination", self.name);
+                self.remove();
+                return;
+            }
             let warp_m = if self.stuck.paused(now) { tune.warp_m.max(walk::MELEE_WARP_M) } else { tune.warp_m };
             if gap > warp_m {
-                place(id, slot.pos, slot.heading);
+                teleport_ped(id, slot.pos, slot.heading);
                 self.forget_orders();
                 self.stance.reset();
+                self.cover.reset();
                 return;
             }
 
-            // Jump & crouch playback (safe MoveGuard + cooldown, never TaskClimb).
+            // Jump, crouch & climb playback (safe MoveGuard + cooldowns).
             let guard = walk::MoveGuard {
                 dead: asks(Native::IsEntityDead, id),
                 in_vehicle: call(Native::IsPedInAnyVehicle, Args::new().entity(id).flag(false).flag(false).flag(false))
@@ -1535,10 +2000,209 @@ impl Avatar {
                 getting_up: asks(Native::IsPedGettingUp, id),
                 jumping: asks(Native::IsPedJumping, id),
                 falling: asks(Native::IsPedFalling, id),
-                climbing: asks(Native::IsPedClimbing, id),
+                climbing: asks(Native::IsPedClimbing, id) || asks(Native::IsPedClimbingLadder, id),
                 vaulting: asks(Native::IsPedVaulting, id),
-                swimming: asks(Native::IsPedSwimming, id),
+                swimming: asks(Native::IsPedSwimming, id) || asks(Native::IsPedSwimmingUnderWater, id),
             };
+
+            // Fences, high walls, ledges and ladders: its player's climb copied (TASK_CLIMB on the flag's
+            // rising edge with forward move blend and wall-flush retry, smooth 3D ladder tracking when a
+            // ladder does not latch natively, post-climb settle when left behind, and curb assist).
+            if climb_sync_on() && !self.on_deck {
+                let walking = self.walk.is_some();
+                let actual_speed = if slot.flags & pflag::CLIMBING == 0
+                    && !near_vehicle
+                    && (self.stance.needs_speed_probe() || (walking && walk::curb_candidate(here, slot.pos)))
+                {
+                    velocity_of(id).map_or(f32::MAX, |v| v[0].hypot(v[1]))
+                } else {
+                    f32::MAX
+                };
+                let climb = self.stance.step_climb(
+                    walk::ClimbObs {
+                        flags: slot.flags,
+                        move_sub: slot.move_sub,
+                        guard,
+                        here,
+                        target: slot.pos,
+                        heading: slot.heading,
+                        walking,
+                        actual_speed,
+                    },
+                    now,
+                );
+                if climb.settle {
+                    place(id, slot.pos, slot.heading);
+                    self.forget_orders();
+                    self.cover.reset();
+                    log!("{}: left behind the obstacle after a climb (gap {gap:.1} m); put beside its player", self.name);
+                    return;
+                }
+                if climb.climb {
+                    crash::push(now as u32, phase::STANCE, 0xbcae_ed0e_7626_033d, id[0]);
+                    self.cover.reset();
+                    if let Some(at) = climb.align_to {
+                        put(id, at);
+                    }
+                    call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                    if self.standing || asks(Native::IsPedDucking, id) {
+                        call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                    }
+                    call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(2.0));
+                    call(Native::TaskClimb, Args::new().entity(id));
+                    self.walk = None;
+                    self.standing = false;
+                    if !self.climb_said || climb.assist {
+                        self.climb_said = true;
+                        let kind = if slot.move_sub & mflag::LADDER != 0 {
+                            "copies its player's ladder climb"
+                        } else if climb.assist {
+                            "curb assist climb"
+                        } else {
+                            "copies its player's climb"
+                        };
+                        log!("{}: {kind} (TASK_CLIMB, gap {gap:.1} m)", self.name);
+                    }
+                }
+                if let Some(at) = climb.ladder_track {
+                    put(id, at);
+                    call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                    self.walk = None;
+                    self.standing = false;
+                }
+                if climb.hold_walk {
+                    self.stuck.pause_for_action(now);
+                    return;
+                }
+            }
+
+            // Smooth 3D swimming & underwater diving: never issues ground TaskStandStill(-1),
+            // treads water cleanly when idle, and steers 3D underwater depth against buoyancy.
+            let remote_swimming = slot.flags & pflag::SWIMMING != 0;
+            if (remote_swimming || guard.swimming) && !guard.dead && !guard.in_vehicle && !self.on_deck {
+                self.cover.reset();
+                let swim = walk::swim_plan(slot, here, facing, tune);
+                if swim.pause_stuck {
+                    self.stuck.pause_for_action(now);
+                }
+                if let Some(at) = swim.z_blend_pos {
+                    put(id, at);
+                    call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                } else if let Some(vel) = swim.vel_assist {
+                    call(Native::SetEntityVelocity, Args::new().entity(id).vector(vel));
+                }
+                if let Some(h) = swim.face_heading {
+                    call(Native::SetPedDesiredHeading, Args::new().entity(id).float(h));
+                }
+                if let Some(next) = swim.walk {
+                    let desired_blend = swim.blend.unwrap_or(next.pace).clamp(1.0, 3.0);
+                    if self.walk.is_some() {
+                        call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(desired_blend));
+                    }
+                    let soon = now - self.told_ms < f64::from(tune.every_ms);
+                    if (!soon || walk::changes_kind(self.walk.as_ref(), &next)) && walk::worth_telling(self.walk.as_ref(), &next, tune) {
+                        let mut args = Args::new().entity(id);
+                        for cell in walk::walk_cells(&next) {
+                            args = args.cell(cell);
+                        }
+                        call(Native::TaskGoStraightToCoord, args);
+                        call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(desired_blend));
+                        self.walk = Some(next);
+                        self.standing = false;
+                        self.told_ms = now;
+                    }
+                } else if self.standing {
+                    // Never keep ground TaskStandStill(-1) active while floating/treading water.
+                    call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                    self.standing = false;
+                    self.walk = None;
+                }
+                if !self.swim_said && remote_swimming {
+                    self.swim_said = true;
+                    let mode = if slot.move_sub & (mflag::UNDERWATER | mflag::DIVING) != 0 { "underwater/diving" } else { "surface" };
+                    log!("{}: 3D swimming sync active ({mode}, gap {gap:.1} m)", self.name);
+                }
+                return;
+            }
+
+            // Cover sync (IS_PED_IN_COVER + TASK_SEEK_COVER_FROM_POS, crouch fallback & clean exit).
+            let want_cover = slot.move_sub & mflag::IN_COVER != 0;
+            if (want_cover || self.cover.is_active()) && !self.on_deck {
+                let ped_in_cover = call(Native::IsPedInCover, Args::new().entity(id).flag(false))
+                    .is_some_and(|r| r[0] as u8 != 0);
+                let cover_able = guard.allows_crouch() && reviving_target.is_none();
+                let step = self.cover.step(
+                    walk::CoverObs {
+                        want_cover,
+                        ped_in_cover,
+                        able: cover_able,
+                        here,
+                        spot: slot.pos,
+                        heading: slot.heading,
+                        aim_at: slot.aim_at,
+                        aiming: slot.flags & pflag::AIM != 0,
+                    },
+                    now,
+                );
+                match step {
+                    walk::CoverStep::Enter { align_to, threat_pos } => {
+                        crash::push(now as u32, phase::STANCE, 0x941e_0131_be8d_c6c1, id[0]);
+                        if let Some(at) = align_to {
+                            put(id, at);
+                        }
+                        call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                        if self.standing || asks(Native::IsPedDucking, id) {
+                            call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                        }
+                        // SAFETY: script thread; verified 12-cell TASK_SEEK_COVER_FROM_POS (`0x44c_7cf0`).
+                        call(
+                            Native::TaskSeekCoverFromPos,
+                            Args::new()
+                                .entity(id)
+                                .vector(threat_pos)
+                                .int(-1)
+                                .flag(true)
+                                .int(0)
+                                .int(0)
+                                .int(0)
+                                .int(0)
+                                .int(0)
+                                .flag(true),
+                        );
+                        self.walk = None;
+                        self.standing = false;
+                        self.stuck.pause_for_action(now);
+                        if !self.cover_said {
+                            self.cover_said = true;
+                            log!("{}: copies its player's cover (TASK_SEEK_COVER_FROM_POS, gap {gap:.1} m)", self.name);
+                        }
+                        return;
+                    }
+                    walk::CoverStep::Hold => {
+                        self.stuck.pause_for_action(now);
+                        return;
+                    }
+                    walk::CoverStep::FallbackCrouch { retask_duck } => {
+                        self.stuck.pause_for_action(now);
+                        if retask_duck {
+                            if self.standing {
+                                call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                            }
+                            call(Native::SetPedDesiredHeading, Args::new().entity(id).float(slot.heading));
+                            call(Native::TaskDuck, Args::new().entity(id).int(walk::DUCK_DURATION_MS));
+                            self.walk = None;
+                            self.standing = false;
+                        }
+                        return;
+                    }
+                    walk::CoverStep::Exit => {
+                        call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                        self.forget_orders();
+                    }
+                    walk::CoverStep::Approach | walk::CoverStep::None => {}
+                }
+            }
+
             let speed = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed);
             let near = gap <= walk::STANCE_NEAR_M;
             let mut stance_flags = slot.flags;
@@ -1610,9 +2274,9 @@ impl Avatar {
                 return;
             }
 
-            // Stuck recovery (NO TaskClimb in Phase 1)
+            // Stuck recovery (the curb assist above tries one climb first)
             if self.stuck.step(here, slot.pos, self.walk.is_some(), now) {
-                place(id, slot.pos, slot.heading);
+                teleport_ped(id, slot.pos, slot.heading);
                 self.forget_orders();
                 if let Some(n) = self.stuck.log_due(now) {
                     log!("{}: stuck recovery warp ({n}x, gap {:.1} m)", self.name, walk::far(here, slot.pos));
@@ -1988,6 +2652,69 @@ fn aim_point_from_cam(pos: Vec3, rot_rad: Vec3, dist: f32) -> Vec3 {
     [pos[0] + dir[0] * dist, pos[1] + dir[1] * dist, pos[2] + dir[2] * dist]
 }
 
+/// Where the local player aims (or fires from the hip): what they are locked on to or
+/// free-aim at (`aiming`), else a point [`AIM_DIST_M`] along the gameplay camera.
+///
+/// # Safety
+/// On the script thread.
+unsafe fn sample_aim(player: i32, locked: bool, aiming: bool, pos: Vec3) -> Option<Vec3> {
+    // SAFETY: script thread; the player-target and camera commands as their handlers read them.
+    unsafe {
+        let target_at = if aiming {
+            let mut target: Entity = [0, 0];
+            let how = if locked { Native::GetPlayerTargetEntity } else { Native::GetEntityPlayerIsFreeAimingAt };
+            let on = call(how, Args::new().int(player).cell(&raw mut target as u64)).is_some_and(|r| r[0] as u8 != 0);
+            if on && target != [0, 0] && exists(target) { coords(target).filter(|t| walk::far(*t, pos) >= AIM_SELF_M) } else { None }
+        } else {
+            None
+        };
+        let cam_at = call(Native::GetGameplayCamCoord, Args::new())
+            .map(vector_of)
+            .zip(call(Native::GetGameplayCamRot, Args::new().int(2)).map(vector_of))
+            .map(|(p, r)| aim_point_from_cam(p, r, AIM_DIST_M));
+        target_at.or(cam_at).filter(|v| v.iter().all(|c| c.is_finite() && c.abs() <= 20_000.0))
+    }
+}
+
+/// The local player's scenario, looked at every [`scenario::SAMPLE_EVERY_MS`] (cached between
+/// looks): `Some(hash)` while one runs (0: an unnamed world scenario point).
+///
+/// # Safety
+/// On the script thread.
+unsafe fn sample_scenario(local: &mut LocalScenario, me: Entity, able: bool, now: f64) -> Option<u32> {
+    if !able {
+        local.clear();
+        return None;
+    }
+    if !local.due(now) {
+        return local.current();
+    }
+    // SAFETY: script thread; IS_PED_USING_ANY_SCENARIO (3 cells), PED_HAS_USE_SCENARIO_TASK (2),
+    // GET_SCENARIO_POINT_TYPE_PED_IS_USING (2) and IS_PED_USING_SCENARIO_HASH (3).
+    unsafe {
+        let using = call(Native::IsPedUsingAnyScenario, Args::new().entity(me).int(0)).is_some_and(|r| r[0] as u8 != 0)
+            || asks(Native::PedHasUseScenarioTask, me);
+        let seen = using.then(|| {
+            let h = call(Native::GetScenarioPointTypePedIsUsing, Args::new().entity(me)).map_or(0, |r| r[0] as u32);
+            if h != 0 {
+                return h;
+            }
+            scenario::probe_order(local.last_probed())
+                .find(|cand| call(Native::IsPedUsingScenarioHash, Args::new().entity(me).cell(u64::from(*cand))).is_some_and(|r| r[0] as u8 != 0))
+                .unwrap_or(0)
+        });
+        let before = local.current();
+        local.seen(seen, now);
+        if seen != before {
+            match seen {
+                Some(h) => log!("local player: scenario {h:#x}{} (shown to the others)", if h == 0 { " (unnamed world point)" } else { "" }),
+                None => log!("local player: scenario ended"),
+            }
+        }
+        seen
+    }
+}
+
 unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Option<LocalSnapshot> {
     unsafe {
         let pos = coords(me)?;
@@ -2009,6 +2736,7 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
         let weapon_hash = held_weapon(me);
 
         let mut flags = 0u16;
+        let mut move_sub = 0u8;
         let in_any_veh = call(Native::IsPedInAnyVehicle, Args::new().entity(me).flag(false).flag(false).flag(false))
             .is_some_and(|r| r[0] as u8 != 0);
         if asks(Native::IsPedDucking, me) {
@@ -2028,8 +2756,19 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
         if asks(Native::IsPedFalling, me) {
             flags |= pflag::FALLING;
         }
-        if asks(Native::IsPedSwimming, me) {
+        let swimming = !in_any_veh
+            && (asks(Native::IsPedSwimming, me)
+                || asks(Native::IsPedSwimmingUnderWater, me)
+                || asks(Native::IsPedDiving, me));
+        if swimming {
             flags |= pflag::SWIMMING;
+            let submerged = call(Native::GetEntitySubmergedLevel, Args::new().entity(me)).map_or(0.0, float_of);
+            if asks(Native::IsPedSwimmingUnderWater, me) || submerged >= walk::SWIM_SUBMERGED_UNDERWATER {
+                move_sub |= mflag::UNDERWATER;
+            }
+            if asks(Native::IsPedDiving, me) {
+                move_sub |= mflag::DIVING;
+            }
         }
         if in_any_veh {
             flags |= pflag::IN_VEHICLE;
@@ -2040,33 +2779,78 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
         if story.in_cutscene {
             flags |= pflag::IN_CUTSCENE;
         }
-        if call(Native::IsPedPerformingMeleeAction, Args::new().entity(me).int(-1).int(0)).is_some_and(|r| r[0] as u8 != 0) {
+        let live_melee_hash_raw = if !in_any_veh { rt::active_melee_action_hash(me) } else { 0 };
+        if live_melee_hash_raw != 0
+            || call(Native::IsPedPerformingMeleeAction, Args::new().entity(me).int(-1).int(0)).is_some_and(|r| r[0] as u8 != 0)
+        {
             flags |= pflag::MELEE;
         }
-
-        let mut aim_at = [0.0f32; 3];
-        if is_gun(weapon_hash) {
-            let player = call(Native::GetPlayerIndex, Args::new()).map_or(0, |r| r[0] as i32);
-            let locked = asks_player(Native::IsPlayerTargettingAnything, player);
-            if locked || asks_player(Native::IsPlayerFreeAiming, player) {
-                let mut target: Entity = [0, 0];
-                let how = if locked { Native::GetPlayerTargetEntity } else { Native::GetEntityPlayerIsFreeAimingAt };
-                let on = call(how, Args::new().int(player).cell(&raw mut target as u64)).is_some_and(|r| r[0] as u8 != 0);
-                let target_at = if on && target != [0, 0] && exists(target) {
-                    coords(target).filter(|t| walk::far(*t, pos) >= AIM_SELF_M)
-                } else {
-                    None
-                };
-                let cam_at = call(Native::GetGameplayCamCoord, Args::new())
-                    .map(vector_of)
-                    .zip(call(Native::GetGameplayCamRot, Args::new().int(2)).map(vector_of))
-                    .map(|(p, r)| aim_point_from_cam(p, r, AIM_DIST_M));
-                if let Some(pt) = target_at.or(cam_at).filter(|v| v.iter().all(|c| c.is_finite() && c.abs() <= 20_000.0)) {
-                    flags |= pflag::AIM;
-                    aim_at = pt;
-                }
+        // Fences, high walls, ledges and ladders: copied by the stand-ins (TASK_CLIMB + ladder tracking).
+        let climbing_ladder = !in_any_veh && asks(Native::IsPedClimbingLadder, me);
+        let vaulting = !in_any_veh && asks(Native::IsPedVaulting, me);
+        let climbing = climbing_ladder || vaulting || (!in_any_veh && asks(Native::IsPedClimbing, me));
+        if climbing {
+            flags |= pflag::CLIMBING;
+            if climbing_ladder {
+                move_sub |= mflag::LADDER;
+            }
+            if vaulting {
+                move_sub |= mflag::VAULTING;
             }
         }
+        // Cover behind walls, barriers, and vehicles (IS_PED_IN_COVER).
+        if !in_any_veh
+            && !downed
+            && !swimming
+            && !climbing
+            && call(Native::IsPedInCover, Args::new().entity(me).flag(false)).is_some_and(|r| r[0] as u8 != 0)
+        {
+            move_sub |= mflag::IN_COVER;
+        }
+
+        let gun = is_gun(weapon_hash);
+        if flags & pflag::MELEE != 0 || (!gun && asks(Native::IsPedInMeleeCombat, me)) {
+            g.local_melee_ms = now;
+        }
+        let mut aim_at = [0.0f32; 3];
+        if gun {
+            let player = call(Native::GetPlayerIndex, Args::new()).map_or(0, |r| r[0] as i32);
+            let locked = asks_player(Native::IsPlayerTargettingAnything, player);
+            let aiming = locked || asks_player(Native::IsPlayerFreeAiming, player);
+            // Hip fire too: every shot (and 400 ms after) carries where it went, so stand-ins raise the gun.
+            let shooting = asks(Native::IsPedShooting, me);
+            if combat::sends_aim(aiming, true, shooting, now - g.last_local_shot_ms)
+                && let Some(pt) = sample_aim(player, locked, aiming, pos)
+            {
+                flags |= pflag::AIM;
+                aim_at = pt;
+            }
+        }
+
+        // The exact move being thrown (jab, hook, kick, bat swing, bag combo): its action-result
+        // hash rides `scenario_hash` while MELEE is set (the two flags never coexist).
+        let melee = flags & pflag::MELEE != 0;
+        let live_melee_hash = if melee { live_melee_hash_raw } else { 0 };
+        if melee && live_melee_hash != 0 && g.last_logged_melee_hash != live_melee_hash && g.melee_hashes_logged < 8 {
+            g.last_logged_melee_hash = live_melee_hash;
+            g.melee_hashes_logged += 1;
+            log!("local melee action hash: {live_melee_hash:#010x} (weapon {weapon_hash:#010x})");
+        }
+        if melee && combat::is_unarmed(weapon_hash) {
+            rt::observe_unarmed_melee_action(live_melee_hash);
+        }
+        let melee_hash = g.local_melee_action.step(melee, live_melee_hash);
+
+        // Cigarettes, coffee, phones, benches, workouts: the title's ped scenarios.
+        let scenario_able = !in_any_veh && !downed && flags & (pflag::DEAD | pflag::SWIMMING | pflag::CLIMBING | pflag::MELEE) == 0;
+        let scenario_hash = match sample_scenario(&mut g.local_scenario, me, scenario_able, now) {
+            Some(h) => {
+                flags |= pflag::SCENARIO;
+                h
+            }
+            None if melee => melee_hash,
+            None => 0,
+        };
 
         Some(LocalSnapshot {
             valid: 1,
@@ -2082,6 +2866,8 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
             aim_at,
             outfit_hash,
             model_key,
+            scenario_hash,
+            move_sub,
             ..LocalSnapshot::default()
         })
     }
@@ -2244,6 +3030,16 @@ struct Game {
     alloc_probe_ms: f64,
     party: PartyState,
     shots: u8,
+    /// When the local player's shot counter last moved (ms): hip fire keeps sending the aim point.
+    last_local_shot_ms: f64,
+    /// When the local player last swung or was in melee combat (ms).
+    local_melee_ms: f64,
+    /// The local player's scenario, sampled every 200 ms.
+    local_scenario: LocalScenario,
+    /// The local swing's action hash, held for the whole swing.
+    local_melee_action: combat::MeleeActionLatch,
+    last_logged_melee_hash: u32,
+    melee_hashes_logged: u8,
     local_aim: Option<Vec3>,
     local_jump_latched: bool,
     input_mute: InputMuteGuard,
@@ -2260,6 +3056,26 @@ struct Game {
     safety: ControlSafety,
     /// Friendly-carjack guard for the local player entering a teammate's vehicle.
     enter_guard: crate::vehicle::EnterGuard,
+    /// Coordinates animated local passenger boarding and dynamic `STAND_IN_NO_JACK_FLAG` (`3`).
+    passenger_board: crate::vehicle::PassengerBoardGuard,
+    /// Protects the local player from proxy boat-hull velocity bumps and crush damage while standing on a shared boat.
+    boat_deck_guard: crate::walk::LocalBoatDeckGuard,
+    /// Cooldown timestamp for anti-carjack cancel log messages (ms).
+    enter_cancel_log_ms: f64,
+    /// Cooldown timestamp for clearing a stuck `IsPedBeingJacked` task on a seated stand-in (ms).
+    jack_victim_clear_ms: f64,
+    /// Live multiplayer: the title's pause never freezes the local simulation.
+    mp_unpause: crate::pause::MpUnpause,
+    /// Live multiplayer: switches `fwTimer` time-scale combine mode to MAX so weapon/radio wheels never slow time.
+    mp_time_scale: crate::pause::MpTimeScale,
+    /// Co-op Trainer async shared vehicle spawner.
+    sandbox_spawn: VehicleSpawnQueue,
+    /// Co-op Trainer collision-safe waypoint teleporter.
+    waypoint_tp: WaypointTeleporter,
+    /// Pending post-warp passenger seat target `(vehicle_net_id, deadline_ms)` for `TP to Teammate`.
+    tp_seat_pending: Option<(u32, f64)>,
+    /// In-game `F7` Co-op / Trainer overlay menu state.
+    coop_menu: crate::menu::CoopMenu,
 }
 
 impl Default for Game {
@@ -2297,6 +3113,12 @@ impl Default for Game {
             alloc_probe_ms: f64::MIN,
             party: PartyState::default(),
             shots: 0,
+            last_local_shot_ms: f64::MIN,
+            local_melee_ms: f64::MIN,
+            local_scenario: LocalScenario::default(),
+            local_melee_action: combat::MeleeActionLatch::default(),
+            last_logged_melee_hash: 0,
+            melee_hashes_logged: 0,
             local_aim: None,
             local_jump_latched: false,
             input_mute: InputMuteGuard::default(),
@@ -2310,6 +3132,101 @@ impl Default for Game {
             last_me: None,
             safety: ControlSafety::default(),
             enter_guard: crate::vehicle::EnterGuard::default(),
+            passenger_board: crate::vehicle::PassengerBoardGuard::default(),
+            boat_deck_guard: crate::walk::LocalBoatDeckGuard::default(),
+            enter_cancel_log_ms: f64::MIN,
+            jack_victim_clear_ms: f64::MIN,
+            mp_unpause: crate::pause::MpUnpause::default(),
+            mp_time_scale: crate::pause::MpTimeScale::default(),
+            sandbox_spawn: VehicleSpawnQueue::default(),
+            waypoint_tp: WaypointTeleporter::default(),
+            tp_seat_pending: None,
+            coop_menu: crate::menu::CoopMenu::default(),
+        }
+    }
+}
+
+struct LiveSandboxSpawn;
+
+impl SandboxSpawnWorld for LiveSandboxSpawn {
+    fn can_spawn(&self) -> bool {
+        rt::can_vehicles()
+    }
+    fn model_valid(&mut self, model: u64) -> bool {
+        unsafe { asks_model(Native::IsModelValid, model) }
+    }
+    fn request_model(&mut self, model: u64) -> bool {
+        unsafe {
+            if asks_model(Native::HasModelLoaded, model) {
+                return true;
+            }
+            if !rt::begin_model_load(model) {
+                return false;
+            }
+            call(Native::RequestModel, Args::new().cell(model).flag(false));
+            true
+        }
+    }
+    fn model_loaded(&mut self, model: u64) -> bool {
+        let ok = unsafe { asks_model(Native::HasModelLoaded, model) };
+        if ok {
+            rt::finish_model_load(model);
+        }
+        ok
+    }
+    fn release_model(&mut self, model: u64) {
+        rt::finish_model_load(model);
+        unsafe { call(Native::SetModelAsNoLongerNeeded, Args::new().cell(model)) };
+    }
+    fn vehicles(&mut self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(128);
+        unsafe { rt::each_vehicle(|r| out.push(r)) };
+        out
+    }
+    fn ask_vehicle(&mut self, model: u64, at: Vec3, h: f32) -> bool {
+        unsafe { rt::ask_vehicle(model, at, h) }
+    }
+    fn vehicle_model(&mut self, record: usize) -> Option<u64> {
+        rt::model_key(record)
+    }
+    fn script_id(&mut self, record: usize) -> Option<Entity> {
+        unsafe { rt::script_id(record) }
+    }
+    fn coords(&mut self, id: Entity) -> Option<Vec3> {
+        unsafe { coords(id) }
+    }
+}
+
+struct LiveWaypointTp;
+
+impl WaypointTeleportWorld for LiveWaypointTp {
+    fn request_collision(&mut self, at: Vec3) {
+        unsafe { call(Native::RequestCollisionAtCoord, Args::new().vector(at)) };
+    }
+    fn probe_ground(&mut self, at: Vec3) -> Option<f32> {
+        unsafe { super::vehicles::probe_ground_z(at) }
+    }
+    fn set_coords(&mut self, entity: Entity, at: Vec3) {
+        unsafe {
+            call(
+                Native::SetEntityCoords,
+                Args::new().entity(entity).vector(at).flag(false).flag(false).int(0).int(0).float(0.0),
+            );
+            call(Native::ClearRoomForEntity, Args::new().entity(entity));
+        }
+    }
+    fn set_frozen(&mut self, entity: Entity, frozen: bool) {
+        unsafe {
+            if exists(entity) {
+                freeze(entity, frozen);
+            }
+        }
+    }
+    fn ground_vehicle(&mut self, entity: Entity) {
+        unsafe {
+            if exists(entity) {
+                call(Native::SetVehicleOnGroundProperly, Args::new().entity(entity).flag(false).int(0).flag(false));
+            }
         }
     }
 }
@@ -2369,6 +3286,94 @@ unsafe fn restore_rel_group_damage(g: &mut Game, me: Option<Entity>) {
     }
 }
 
+/// Foreground-guarded Win32 virtual-key reader for the in-game `F7` Co-op Menu.
+/// Resolves `user32.dll` dynamically via `GetModuleHandleA` + `GetProcAddress` (zero
+/// link-time `user32.lib` dependency, works on both Windows 11 and Wine/Proton).
+fn poll_menu_keys() -> crate::menu::MenuKeys {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+    type FnAsyncKey = unsafe extern "system" fn(i32) -> i16;
+    type FnFgWin = unsafe extern "system" fn() -> *mut c_void;
+    type FnWinPid = unsafe extern "system" fn(*mut c_void, *mut u32) -> u32;
+
+    #[derive(Clone, Copy)]
+    struct User32Keys {
+        async_key: FnAsyncKey,
+        fg_win: FnFgWin,
+        win_pid: FnWinPid,
+    }
+    static USER32: OnceLock<Option<User32Keys>> = OnceLock::new();
+    let Some(u) = *USER32.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(c"user32.dll".as_ptr().cast());
+        if h.is_null() {
+            return None;
+        }
+        let p_key = GetProcAddress(h, c"GetAsyncKeyState".as_ptr().cast())?;
+        let p_fg = GetProcAddress(h, c"GetForegroundWindow".as_ptr().cast())?;
+        let p_pid = GetProcAddress(h, c"GetWindowThreadProcessId".as_ptr().cast())?;
+        Some(User32Keys {
+            async_key: std::mem::transmute::<*const (), FnAsyncKey>(p_key as *const ()),
+            fg_win: std::mem::transmute::<*const (), FnFgWin>(p_fg as *const ()),
+            win_pid: std::mem::transmute::<*const (), FnWinPid>(p_pid as *const ()),
+        })
+    }) else {
+        return crate::menu::MenuKeys::default();
+    };
+
+    unsafe {
+        let hwnd = (u.fg_win)();
+        if hwnd.is_null() {
+            return crate::menu::MenuKeys::default();
+        }
+        let mut fg_pid = 0u32;
+        (u.win_pid)(hwnd, &mut fg_pid);
+        if fg_pid != GetCurrentProcessId() {
+            return crate::menu::MenuKeys::default();
+        }
+        let down = |vk: i32| ((u.async_key)(vk) as u16 & 0x8000) != 0;
+        crate::menu::MenuKeys {
+            toggle: down(0x76) || down(0x6A), // VK_F7 || VK_MULTIPLY
+            up: down(0x26) || down(0x68),     // VK_UP || VK_NUMPAD8
+            down: down(0x28) || down(0x62),   // VK_DOWN || VK_NUMPAD2
+            left: down(0x25) || down(0x64),   // VK_LEFT || VK_NUMPAD4
+            right: down(0x27) || down(0x66),  // VK_RIGHT || VK_NUMPAD6
+            accept: down(0x0D) || down(0x65), // VK_RETURN || VK_NUMPAD5
+            back: down(0x08) || down(0x60),   // VK_BACK || VK_NUMPAD0
+        }
+    }
+}
+
+/// Authoritatively synchronizes `CPED_CONFIG_FLAG_DontDragMeOutCar` (`3`) on all live
+/// stand-ins: `false` while the local player is idle on foot (so tapping Enter initiates
+/// frame-0 entry detection), and `true` while boarding or riding alongside a teammate
+/// (blocking both external carjacking and the 3.17 s seat-shuffle jack loop).
+///
+/// # Safety
+/// On the script thread.
+unsafe fn sync_stand_ins_no_jack(avatars: &mut [Avatar], want: bool, now: f64) {
+    // SAFETY: script thread; verified 4-cell SET_PED_CONFIG_FLAG(ped, 3, bool).
+    unsafe {
+        for av in avatars.iter_mut() {
+            let Some(id) = av.id().filter(|id| exists(*id)) else {
+                av.no_jack_flag = None;
+                av.no_jack_ms = f64::MIN;
+                continue;
+            };
+            if av.no_jack_flag != Some(want) || (want && now - av.no_jack_ms >= 500.0) {
+                call(
+                    Native::SetPedConfigFlag,
+                    Args::new().entity(id).int(combat::STAND_IN_NO_JACK_FLAG).flag(want),
+                );
+                av.no_jack_flag = Some(want);
+                av.no_jack_ms = now;
+            }
+        }
+    }
+}
+
 /// Instant script-thread recovery called if a tick panics: cuts immediately
 /// back to gameplay cam (`ease=false, 0`), destroys the Bot camera globally,
 /// clears streaming focus, and unfreezes any muted entities.
@@ -2381,6 +3386,8 @@ pub unsafe fn emergency_teardown_on_script_thread() {
     {
         g.bot_cam.teardown(&mut LiveCam, false);
         g.bot_cam_logged = false;
+        g.sandbox_spawn.cancel(&mut LiveSandboxSpawn);
+        g.waypoint_tp.cancel(&mut LiveWaypointTp);
         // SAFETY: script thread.
         unsafe {
             g.hud.clear();
@@ -2389,7 +3396,23 @@ pub unsafe fn emergency_teardown_on_script_thread() {
             for av in &mut g.avatars {
                 av.release_driver_door_lock(&[]);
             }
+            g.passenger_board.reset();
+            sync_stand_ins_no_jack(&mut g.avatars, false, clock_ms());
+            if let Some(ped) = g.boat_deck_guard.release()
+                && exists(ped)
+            {
+                call(Native::SetEntityProofs, Args::new().entity(ped).int(0).flag(false));
+                call(Native::SetPedCanRagdoll, Args::new().entity(ped).flag(true));
+            }
             g.fight.party_release();
+            g.world_pop.restore_road_population();
+            super::ride::set_mp_unpause_live(false);
+            if g.mp_unpause.release() {
+                call(Native::SetGamePaused, Args::new().flag(false));
+            }
+            if g.mp_time_scale.release() {
+                rt::set_time_scale_combine_mode(false);
+            }
         }
         g.input_mute.reset();
         g.input_muted_logged = false;
@@ -2403,11 +3426,17 @@ pub fn clear_mute_state_on_stop() {
         && let Some(g) = guard.as_mut()
     {
         let has_locked_doors = g.avatars.iter().any(|av| av.driver_locked_veh.is_some());
+        let has_no_jack_flags = g.passenger_board.want_no_jack() || g.avatars.iter().any(|av| av.no_jack_flag == Some(true));
         if g.bot_cam.has_resources()
             || g.rel_damage_guarded_ped.is_some()
             || g.hud.has_resources()
             || g.fight.holds_party()
             || has_locked_doors
+            || has_no_jack_flags
+            || g.world_pop.road_pop_disabled()
+            || g.mp_unpause.held()
+            || g.mp_time_scale.active()
+            || g.boat_deck_guard.guarded().is_some()
         {
             // Instant teardown (`ease=false, 0`, `destroy_globally=true`, `ClearFocus`).
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -2423,7 +3452,22 @@ pub fn clear_mute_state_on_stop() {
                     for av in &mut g.avatars {
                         av.release_driver_door_lock(&[]);
                     }
+                    g.passenger_board.reset();
+                    sync_stand_ins_no_jack(&mut g.avatars, false, clock_ms());
+                    if let Some(ped) = g.boat_deck_guard.release()
+                        && exists(ped)
+                    {
+                        call(Native::SetEntityProofs, Args::new().entity(ped).int(0).flag(false));
+                        call(Native::SetPedCanRagdoll, Args::new().entity(ped).flag(true));
+                    }
                     g.fight.party_release();
+                    g.world_pop.restore_road_population();
+                    if g.mp_unpause.release() {
+                        call(Native::SetGamePaused, Args::new().flag(false));
+                    }
+                    if g.mp_time_scale.release() {
+                        rt::set_time_scale_combine_mode(false);
+                    }
                 });
             }));
         }
@@ -2435,9 +3479,12 @@ pub fn clear_mute_state_on_stop() {
         g.mute_frozen_veh = None;
         g.rel_damage_guarded_ped = None;
         g.rel_damage_guard_ms = f64::MIN;
+        g.passenger_board.reset();
         for av in &mut g.avatars {
             av.driver_locked_veh = None;
             av.driver_lock_ms = f64::MIN;
+            av.no_jack_flag = None;
+            av.no_jack_ms = f64::MIN;
         }
     }
 }
@@ -2460,6 +3507,10 @@ pub unsafe fn on_new_render_frame(frame_timer: u32) {
                 call(Native::DisableAllControlActions, Args::new().int(2));
             }
             g.fight.hold_downed_controls();
+            if g.mp_unpause.held() {
+                call(Native::SetGamePaused, Args::new().flag(false));
+            }
+            g.world_pop.hold_zero_density();
             if g.hud.has_drawables() {
                 crash::push(clock_ms() as u32, phase::HUD, u64::from(frame_timer), 1);
                 g.hud.draw_cached_for_frame(Some(frame_timer));
@@ -2531,11 +3582,13 @@ unsafe fn tick_inner() {
     };
     let player_switching = unsafe { asks0(Native::IsPlayerSwitchInProgress) };
     let gameplay_cam_raw = unsafe { asks0(Native::IsGameplayCamRendering) };
+    let pause_or_frontend = rt::is_pause_or_frontend_active();
     let signals = Signals {
         mission_flag: unsafe { asks0(Native::GetMissionFlag) },
-        // Our own Bot spectate script camera replaces the gameplay camera while active;
-        // do not mistake it for a story cutscene (real cutscenes still trigger via faded/loading/cinematic).
-        gameplay_cam: gameplay_cam_raw || g.bot_cam.is_rendering(),
+        // Neither our Bot spectate script camera nor opening the `Esc` pause/map/settings
+        // menu is a story cutscene (real cutscenes still trigger via faded/loading/cinematic
+        // or non-gameplay camera when no pause/frontend menu is open).
+        gameplay_cam: gameplay_cam_raw || g.bot_cam.is_rendering() || pause_or_frontend,
         cinematic_cam: unsafe { asks0(Native::IsCinematicCamRendering) },
         faded_out: unsafe { asks0(Native::IsScreenFadedOut) },
         fading_out: unsafe { asks0(Native::IsScreenFadingOut) },
@@ -2549,6 +3602,7 @@ unsafe fn tick_inner() {
     let mut impacts: Vec<IpcEvent> = Vec::new();
     let mut pop_impacts: Vec<IpcEvent> = Vec::new();
     let mut explosions: Vec<IpcEvent> = Vec::new();
+    let mut sandbox_cmds: Vec<(u8, u64)> = Vec::new();
     let local_id = IPC.get().map_or(0, |ipc| ipc.header().local_player_id);
     let (client_alive, server_connected, assigned_role, feature_flags, client_state, remote_pop) = match IPC.get() {
         Some(ipc) => {
@@ -2590,6 +3644,7 @@ unsafe fn tick_inner() {
                         }
                     }
                     EventKind::WantedLevel => log!("event: party wanted level {} (epoch {})", ev.flags, ev.u32_a),
+                    EventKind::LocalSandboxCmd => sandbox_cmds.push((ev.flags, ev.u64_a)),
                     _ => {}
                 }
             }
@@ -2617,6 +3672,55 @@ unsafe fn tick_inner() {
             log!("player ped changed ({:#x} -> {:#x}); freezes, Bot control and focus released", prev[0], me[0]);
         }
         g.last_me = Some(me);
+    }
+
+    // 4b-pause. Live multiplayer: the title's single-player pause (pause menu, map,
+    // settings) never freezes the local simulation while the other players keep
+    // moving. The script this tick rides on is made unpausable too; once the session
+    // ends each such script gets pausing back and single-player pause works again.
+    let script_number = unsafe { rt::script_now() };
+    let mp_live = !signals.loading && crate::pause::live_multiplayer(server_connected, world_settled, local_id);
+    match g.mp_unpause.step(mp_live) {
+        crate::pause::MpUnpauseStep::Hold { first } => unsafe {
+            super::ride::set_mp_unpause_live(true);
+            if first {
+                rt::release_active_menu_pauses();
+                log!("multiplayer: the game keeps running under its pause and map menus");
+            }
+            if let Some(n) = script_number {
+                g.mp_unpause.mark_script(n);
+            }
+            call(Native::SetThisScriptCanBePaused, Args::new().flag(false));
+            call(Native::SetGamePaused, Args::new().flag(false));
+        },
+        crate::pause::MpUnpauseStep::Release => unsafe {
+            super::ride::set_mp_unpause_live(false);
+            call(Native::SetGamePaused, Args::new().flag(false));
+            log!("multiplayer ended: single-player pause restored");
+        },
+        crate::pause::MpUnpauseStep::Idle => {
+            super::ride::set_mp_unpause_live(false);
+        }
+    }
+    if let Some(n) = script_number
+        && g.mp_unpause.restore_script(n)
+    {
+        unsafe { call(Native::SetThisScriptCanBePaused, Args::new().flag(true)) };
+    }
+    let want_real_time = mp_live && !story.in_cutscene;
+    if let Some(max_mode) = g.mp_time_scale.step(want_real_time) {
+        // SAFETY: verified 7-byte setter `Site::SetTimeScaleCombineMode` (`+0x222_6a90`).
+        let ok = unsafe { rt::set_time_scale_combine_mode(max_mode) };
+        if ok {
+            log!(
+                "multiplayer time-scale: {}",
+                if max_mode {
+                    "real-time MAX mode (weapon/radio wheel slow-motion disabled)"
+                } else {
+                    "restored normal single-player MIN mode"
+                }
+            );
+        }
     }
 
     // 4c. Exclusive 1-gamepad isolation: combine PAD::DISABLE_ALL_CONTROL_ACTIONS(0 + 2)
@@ -2776,6 +3880,7 @@ unsafe fn tick_inner() {
                 || asks(Native::IsPedFalling, me)
                 || asks(Native::IsPedClimbing, me)
                 || asks(Native::IsPedVaulting, me)
+                || asks(Native::IsPedClimbingLadder, me)
         };
         let busy = protagonist::switch_busy(&SwitchBusy {
             in_vehicle: in_veh,
@@ -2829,6 +3934,7 @@ unsafe fn tick_inner() {
         // A cutscene or character switch: proxies wait where they are.
         vehicles::Published::default()
     } else {
+        let mirrors = g.world_pop.mirror_vehicles();
         let ctx = vehicles::Ctx {
             me,
             local_pos,
@@ -2839,6 +3945,8 @@ unsafe fn tick_inner() {
             slots: &vehicle_slots,
             on_foot: &on_foot,
             in_mission: story.in_mission,
+            mirrors: &mirrors,
+            boarding_veh: g.passenger_board.boarding_veh(),
             now,
         };
         unsafe { g.vehicles.tick(&ctx) }
@@ -2872,6 +3980,15 @@ unsafe fn tick_inner() {
                 .filter(|h| *h != 0)
         };
         let me_entering_veh = g.vehicles.entering.is_some() || unsafe { asks(Native::IsPedGettingIntoAVehicle, me) };
+        let allow_mutations = mission::allows_stand_in_mutations(
+            gameplay_cam_raw,
+            g.bot_cam.is_rendering(),
+            pause_or_frontend,
+            signals.loading,
+            signals.faded_out || signals.fading_out,
+            player_switching,
+        );
+        let me_melee_engaged = combat_on && now - g.local_melee_ms < combat::MELEE_ENGAGED_HOLD_MS;
         let mut protected: Vec<Entity> = g.avatars.iter().filter_map(Avatar::id).collect();
         protected.push(me);
 
@@ -2927,6 +4044,8 @@ unsafe fn tick_inner() {
                     protected: &protected,
                     other_driver_locked: &other_driver_locked,
                     reviving_target,
+                    allow_mutations,
+                    me_melee_engaged,
                 };
                 unsafe {
                     av.update(slot, wanted, fallback_outfit, outfits_on, local_pos, &mut g.spawn_gate, g.ped_pool_ok, now, &g.tune, &ctx);
@@ -2943,6 +4062,39 @@ unsafe fn tick_inner() {
     // on PlayerPedId, which the player entry controller ignores) and seat directly into the free
     // passenger seat when within 5.5 m.
     let can_guard_enter = !mute_active && !g.fight.is_downed() && (live_stand_ins > 0 || !active_slots.is_empty());
+    // Local boat-deck safety: when the local player stands or stumbles on a shared moving
+    // boat deck, suppress proxy hull-collision crush damage (`ENTITY_PROOF_COLLISION = 0x08`)
+    // and velocity-correction ragdoll loops while keeping bullets/melee/explosions intact.
+    let want_boat_deck_guard = vehicles_on
+        && !in_veh
+        && !mute_active
+        && !g.fight.is_downed()
+        && !signals.loading
+        && !player_switching
+        && local_pos.is_some_and(|lp| unsafe {
+            let swimming = asks(Native::IsPedSwimming, me);
+            if swimming {
+                return false;
+            }
+            let cands = g.vehicles.deck_candidates();
+            walk::on_shared_boat_deck(lp, true, false, &cands)
+        });
+    let deck_guard_step = g.boat_deck_guard.step(me, want_boat_deck_guard, now);
+    unsafe {
+        if let Some(old_ped) = deck_guard_step.clear
+            && exists(old_ped)
+        {
+            call(Native::SetEntityProofs, Args::new().entity(old_ped).int(0).flag(false));
+            call(Native::SetPedCanRagdoll, Args::new().entity(old_ped).flag(true));
+        }
+        if let Some(new_ped) = deck_guard_step.set {
+            call(
+                Native::SetEntityProofs,
+                Args::new().entity(new_ped).int(walk::ENTITY_PROOF_COLLISION).flag(false),
+            );
+            call(Native::SetPedCanRagdoll, Args::new().entity(new_ped).flag(false));
+        }
+    }
     let me_jacking = can_guard_enter && unsafe { asks(Native::IsPedJacking, me) };
     let jacked_teammate = if can_guard_enter {
         g.avatars
@@ -3002,8 +4154,36 @@ unsafe fn tick_inner() {
                         .iter()
                         .any(|sl| sl.flags & pflag::IN_VEHICLE != 0 && sl.vehicle_net_id == net && sl.seat == s)
             };
-            let mut fix = g.enter_guard.step(Some(vid), trying, holder, claimed, max, now);
-            if matches!(fix, crate::vehicle::EnterFix::Nothing) && (me_jacking || jacked_teammate.is_some()) {
+            let local_already_passenger = g.vehicles.local.is_some_and(|l| l.id == vid && l.seat >= 0)
+                || (0..(max as i8)).any(|s| matches!(holder(s), crate::vehicle::SeatHolder::Itself));
+            let clear_stuck_victim = |victim: Entity, last_clear_ms: &mut f64| {
+                if now - *last_clear_ms < 500.0 || !exists(victim) {
+                    return;
+                }
+                *last_clear_ms = now;
+                let victim_seat = (-1..(max as i8))
+                    .find(|&s| {
+                        call(Native::GetPedInVehicleSeat, Args::new().entity(vid).int(i32::from(s)))
+                            .and_then(entity_of)
+                            == Some(victim)
+                    })
+                    .unwrap_or(coop_proto::DRIVER_SEAT);
+                call(Native::ClearPedTasksImmediately, Args::new().entity(victim).flag(false).flag(true));
+                call(Native::SetPedConfigFlag, Args::new().entity(victim).int(combat::STAND_IN_NO_JACK_FLAG).flag(true));
+                call(Native::SetPedIntoVehicle, Args::new().entity(victim).entity(vid).int(i32::from(victim_seat)));
+                call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(victim).int(1));
+            };
+            let mut fix = if local_already_passenger {
+                // Once seated in a passenger seat, NEVER bounce the local player between seats or cancel
+                // their tasks. If the stand-in's `IsPedBeingJacked` reaction stayed stuck, clear it cleanly.
+                if let Some(victim) = jacked_teammate {
+                    clear_stuck_victim(victim, &mut g.jack_victim_clear_ms);
+                }
+                crate::vehicle::EnterFix::Nothing
+            } else {
+                g.enter_guard.step(Some(vid), trying, holder, claimed, max, now)
+            };
+            if matches!(fix, crate::vehicle::EnterFix::Nothing) && !local_already_passenger && (me_jacking || jacked_teammate.is_some()) {
                 let teammate_in_vid = jacked_teammate.is_some()
                     || (-1..=(max as i8)).any(|s| matches!(holder(s), crate::vehicle::SeatHolder::Teammate) || claimed(s));
                 if teammate_in_vid {
@@ -3018,28 +4198,60 @@ unsafe fn tick_inner() {
                 crate::vehicle::EnterFix::Nothing => {}
                 crate::vehicle::EnterFix::Redirect { seat } => {
                     crash::push(now as u32, phase::VEHICLE_SEAT, u64::from(net), 0xc1ea);
+                    // Lock Flag 3 ON on all live stand-ins FIRST so neither external jacking nor
+                    // the 3.17 s CTaskInVehicleSeatShuffle can ever fire while boarding or riding.
+                    let action = g.passenger_board.start_boarding(vid, seat, local_pos, now);
+                    sync_stand_ins_no_jack(&mut g.avatars, true, now);
                     call(Native::ClearPedTasksImmediately, Args::new().entity(me).flag(false).flag(true));
-                    if coords(me).zip(coords(vid)).is_some_and(|(a, b)| walk::far(a, b) <= 5.5) {
-                        call(Native::SetPedIntoVehicle, Args::new().entity(me).entity(vid).int(i32::from(seat)));
+                    if let crate::vehicle::PassengerBoardAction::StartTask { vid: bvid, seat: bseat } = action
+                        && coords(me)
+                            .zip(coords(bvid))
+                            .is_some_and(|(a, b)| walk::far(a, b) <= crate::vehicle::PASSENGER_BOARD_MAX_DIST_M)
+                    {
+                        call(
+                            Native::TaskEnterVehicle,
+                            Args::new()
+                                .entity(me)
+                                .entity(bvid)
+                                .int(crate::vehicle::PASSENGER_BOARD_TASK_TIMEOUT_MS)
+                                .int(i32::from(bseat))
+                                .float(crate::vehicle::PASSENGER_BOARD_MOVE_BLEND)
+                                .int(1),
+                        );
+                    }
+                    if let Some(victim) = jacked_teammate {
+                        clear_stuck_victim(victim, &mut g.jack_victim_clear_ms);
                     }
                     for av in &mut g.avatars {
                         av.seat_ms = f64::MIN;
                     }
-                    log!("vehicle #{net}: a teammate holds seat {trying}; placed in free passenger seat {seat} without jack");
+                    log!(
+                        "vehicle #{net}: a teammate holds seat {trying}; starting animated passenger entry into seat {seat} (Flag 3 locked)"
+                    );
                 }
                 crate::vehicle::EnterFix::Cancel => {
                     crash::push(now as u32, phase::VEHICLE_SEAT, u64::from(net), 0xc1eb);
+                    g.passenger_board.hold_cancel(now);
+                    sync_stand_ins_no_jack(&mut g.avatars, true, now);
                     call(Native::ClearPedTasksImmediately, Args::new().entity(me).flag(false).flag(true));
+                    if let Some(victim) = jacked_teammate {
+                        clear_stuck_victim(victim, &mut g.jack_victim_clear_ms);
+                    }
                     for av in &mut g.avatars {
                         av.seat_ms = f64::MIN;
                     }
-                    log!("vehicle #{net}: no free seat without pulling a teammate out; entry cancelled immediately");
+                    if now - g.enter_cancel_log_ms >= 2_000.0 {
+                        g.enter_cancel_log_ms = now;
+                        log!("vehicle #{net}: no free seat without pulling a teammate out; entry cancelled immediately");
+                    }
                 }
             }
         },
         None => {
             if me_jacking && jacked_teammate.is_some() {
                 unsafe {
+                    g.passenger_board.hold_cancel(now);
+                    sync_stand_ins_no_jack(&mut g.avatars, true, now);
                     call(Native::ClearPedTasksImmediately, Args::new().entity(me).flag(false).flag(true));
                 }
                 for av in &mut g.avatars {
@@ -3048,6 +4260,61 @@ unsafe fn tick_inner() {
             }
             let _ = g.enter_guard.step(None, -1, |_| crate::vehicle::SeatHolder::Empty, |_| false, 0, now);
         }
+    }
+    if can_guard_enter {
+        unsafe {
+            let seated_passenger_with_teammate = g.vehicles.local.and_then(|l| {
+                if l.seat < 0 || !exists(l.id) {
+                    return None;
+                }
+                let teammate_in_same = g.avatars.iter().any(|av| {
+                    if l.net_id != 0 && av.riding == Some(l.net_id) {
+                        return true;
+                    }
+                    av.id().is_some_and(|tid| {
+                        exists(tid)
+                            && call(Native::GetVehiclePedIsUsing, Args::new().entity(tid).flag(false))
+                                .and_then(entity_of)
+                                == Some(l.id)
+                    })
+                }) || (l.net_id != 0
+                    && active_slots
+                        .iter()
+                        .any(|sl| sl.flags & pflag::IN_VEHICLE != 0 && sl.vehicle_net_id == l.net_id));
+                teammate_in_same.then_some(l.id)
+            });
+            let (target_veh_pos, target_seat_free) = match g.passenger_board.boarding_target() {
+                Some((bvid, bseat)) if exists(bvid) => {
+                    let occ = call(
+                        Native::GetPedInVehicleSeat,
+                        Args::new().entity(bvid).int(i32::from(bseat)),
+                    )
+                    .and_then(entity_of);
+                    (coords(bvid), occ.is_none() || occ == Some(me))
+                }
+                _ => (None, false),
+            };
+            let obs = crate::vehicle::PassengerBoardObs {
+                seated_passenger_with_teammate,
+                me_getting_in: asks(Native::IsPedGettingIntoAVehicle, me),
+                me_pos: local_pos,
+                target_veh_pos,
+                target_seat_free,
+            };
+            if let crate::vehicle::PassengerBoardAction::SeatFallback { vid, seat } = g.passenger_board.step(obs, now)
+                && exists(vid)
+            {
+                sync_stand_ins_no_jack(&mut g.avatars, true, now);
+                call(Native::ClearPedTasksImmediately, Args::new().entity(me).flag(false).flag(true));
+                call(Native::SetPedIntoVehicle, Args::new().entity(me).entity(vid).int(i32::from(seat)));
+                let net = g.vehicles.net_id_of(vid);
+                log!("vehicle #{net}: animated passenger entry fell back to direct seat {seat} (Flag 3 held, no jack)");
+            }
+            sync_stand_ins_no_jack(&mut g.avatars, g.passenger_board.want_no_jack(), now);
+        }
+    } else {
+        g.passenger_board.reset();
+        unsafe { sync_stand_ins_no_jack(&mut g.avatars, false, now) };
     }
 
     // 8a-cam. 3rd-person Bot spectate/control camera (tied to live `mute_local_input`).
@@ -3139,9 +4406,14 @@ unsafe fn tick_inner() {
     let mut protected_peds: Vec<Entity> = g.avatars.iter().filter_map(Avatar::id).collect();
     protected_peds.push(me);
     let protected_vehs = g.vehicles.bound_entities();
+    let pending_vehicle_asks = g.vehicles.pending_asks();
     let wctx = WorldCtx {
         me,
         local_pos,
+        server_connected: world_settled && server_connected,
+        local_veh: g.vehicles.local.map(|l| l.id),
+        entering_veh: g.vehicles.entering,
+        pending_vehicle_asks: &pending_vehicle_asks,
         open_world_on,
         police_ai_on,
         mission_wingman_on,
@@ -3188,14 +4460,62 @@ unsafe fn tick_inner() {
     let waypoints_on = world_settled && server_connected && feature_flags & feature::WAYPOINTS != 0;
     unsafe { show_on_map(&mut g.map, &active_slots, blips_on, waypoints_on, now) };
 
-    // 10b. In-game HUD, 3D objective/revive beacons & activity radar blips.
+    // 10b. In-game `F7` Co-op / Trainer menu + HUD, 3D teammate nameplates, 3D objective/revive beacons & radar blips.
+    let (synced_ff, synced_nameplates) = IPC.get().map_or((true, true), |ipc| (ipc.friendly_fire(), ipc.nameplates_enabled()));
+    if world_settled && !signals.loading && !in_cutscene && !player_switching && !mute_active {
+        let keys = poll_menu_keys();
+        match g.coop_menu.step(keys, synced_ff, synced_nameplates, now) {
+            crate::menu::MenuAction::None => {}
+            crate::menu::MenuAction::TeleportTeammate => sandbox_cmds.push((ipc_sandbox::CMD_TELEPORT_TEAMMATE, 0)),
+            crate::menu::MenuAction::TeleportWaypoint => sandbox_cmds.push((ipc_sandbox::CMD_TELEPORT_WAYPOINT, 0)),
+            crate::menu::MenuAction::HealClearWanted => {
+                if let Some(ipc) = IPC.get() {
+                    ipc.submit_sandbox_cmd(ipc_sandbox::CMD_HEAL_CLEAR_WANTED, 0);
+                } else {
+                    sandbox_cmds.push((ipc_sandbox::CMD_HEAL_CLEAR_WANTED, 0));
+                }
+            }
+            crate::menu::MenuAction::SpawnVehicle(model) => sandbox_cmds.push((ipc_sandbox::CMD_SPAWN_VEHICLE, model)),
+            crate::menu::MenuAction::SetTime { hour, minute } => {
+                if let Some(ipc) = IPC.get() {
+                    ipc.submit_world_cmd(Some(hour), Some(minute), None, None, None);
+                }
+            }
+            crate::menu::MenuAction::SetFreezeClock(frozen) => {
+                if let Some(ipc) = IPC.get() {
+                    ipc.submit_world_cmd(None, None, Some(frozen), None, None);
+                }
+            }
+            crate::menu::MenuAction::SetWeather(hash) => {
+                if let Some(ipc) = IPC.get() {
+                    ipc.submit_world_cmd(None, None, None, Some(hash), None);
+                }
+            }
+            crate::menu::MenuAction::SetFriendlyFire(ff) => {
+                if let Some(ipc) = IPC.get() {
+                    ipc.set_friendly_fire(ff);
+                    ipc.submit_world_cmd(None, None, None, None, Some(ff));
+                }
+            }
+            crate::menu::MenuAction::SetNameplates(on) => {
+                if let Some(ipc) = IPC.get() {
+                    ipc.set_nameplates_enabled(on);
+                }
+            }
+            crate::menu::MenuAction::Resync => sandbox_cmds.push((ipc_sandbox::CMD_RESYNC, 0)),
+        }
+    } else if in_cutscene || signals.loading {
+        g.coop_menu.close();
+    }
+    let menu_view = g.coop_menu.view(now);
+    let nameplates_on = IPC.get().map_or(synced_nameplates, |ipc| ipc.nameplates_enabled());
     crash::push(
         now as u32,
         phase::HUD,
         u64::from(g.party.local_revive),
         remote_pop.as_ref().map_or(0, |rp| u64::from(rp.activity.state)),
     );
-    let hud_on = world_settled && server_connected && !signals.loading && !(signals.faded_out || signals.fading_out);
+    let hud_on = world_settled && !signals.loading && !(signals.faded_out || signals.fading_out) && (server_connected || menu_view.open);
     let hud_ctx = super::hud::HudCtx {
         enabled: hud_on,
         in_cutscene,
@@ -3203,6 +4523,8 @@ unsafe fn tick_inner() {
         party: &g.party,
         remotes: &active_slots,
         activity: remote_pop.as_ref().map(|rp| &rp.activity),
+        nameplates_enabled: server_connected && nameplates_on,
+        menu: Some(&menu_view),
         now,
     };
     unsafe { g.hud.tick(&hud_ctx) };
@@ -3221,9 +4543,196 @@ unsafe fn tick_inner() {
         unsafe { release_authoritative_world(g) };
     }
 
+    // 11b. Co-op Trainer local sandbox commands (shared vehicle spawn, heal & clear wanted, waypoint TP).
+    if world_settled && !signals.loading && !in_cutscene && !player_switching {
+        for (cmd, arg) in sandbox_cmds {
+            match cmd {
+                ipc_sandbox::CMD_SPAWN_VEHICLE => {
+                    if !g.veh_pool_ok {
+                        log!("sandbox: vehicle spawn skipped (vehicle pool near capacity)");
+                    } else if let (Some(pos), Some(h)) = (local_pos, unsafe { heading(me) }) {
+                        let dist = if unsafe { rt::vehicle_kind_of_model(arg) } == Some(coop_proto::VehicleKind::Air) {
+                            sandbox::SPAWN_AHEAD_AIR_M
+                        } else {
+                            sandbox::SPAWN_AHEAD_M
+                        };
+                        let at = sandbox::ahead_spawn_point(pos, h, dist);
+                        if let Some(err) = g.sandbox_spawn.start(&mut LiveSandboxSpawn, arg, at, h, now) {
+                            log!("sandbox: vehicle spawn {arg:#x} failed ({err})");
+                        } else {
+                            log!("sandbox: loading vehicle model {arg:#x} ahead at {at:.1?}...");
+                        }
+                    }
+                }
+                ipc_sandbox::CMD_HEAL_CLEAR_WANTED => unsafe {
+                    g.fight.heal_and_clear_wanted(me);
+                    if let Some(ride) = g.vehicles.local
+                        && exists(ride.id)
+                    {
+                        call(Native::SetVehicleFixed, Args::new().entity(ride.id));
+                        call(Native::SetVehicleEngineHealth, Args::new().entity(ride.id).float(1_000.0));
+                    }
+                },
+                ipc_sandbox::CMD_TELEPORT_WAYPOINT => {
+                    if let Some(wp) = unsafe { rt::waypoint() } {
+                        let (ent, is_veh) = match g.vehicles.local {
+                            Some(ride) if ride.seat == coop_proto::DRIVER_SEAT && unsafe { exists(ride.id) } => (ride.id, true),
+                            _ => (me, false),
+                        };
+                        match g.waypoint_tp.start(&mut LiveWaypointTp, ent, is_veh, wp, now) {
+                            TeleportOutcome::Landed { at } => {
+                                log!("sandbox: teleported to waypoint at {at:.1?}");
+                            }
+                            TeleportOutcome::Streaming => {
+                                log!("sandbox: streaming ground collision at waypoint {wp:.1?}...");
+                            }
+                            TeleportOutcome::TimedOut { at } => {
+                                log!("sandbox: waypoint teleport released at {at:.1?}");
+                            }
+                            TeleportOutcome::Idle => {}
+                        }
+                    } else {
+                        log!("sandbox: no active map waypoint set");
+                        g.coop_menu.set_toast("NO WAYPOINT SET", now);
+                    }
+                }
+                ipc_sandbox::CMD_TELEPORT_TEAMMATE => unsafe {
+                    let target_slot = if arg != 0 {
+                        active_slots.iter().find(|s| u64::from(s.player_id) == arg)
+                    } else {
+                        active_slots.first()
+                    };
+                    let Some(slot) = target_slot else {
+                        log!("sandbox: no remote teammate online to teleport to");
+                        g.coop_menu.set_toast("NO TEAMMATE ONLINE", now);
+                        continue;
+                    };
+                    let mate_name = get_str(&slot.name);
+                    let mate_veh_net = if slot.flags & pflag::IN_VEHICLE != 0 { slot.vehicle_net_id } else { 0 };
+                    let mut seated_directly = false;
+                    if mate_veh_net != 0
+                        && let Some(vid) = g.vehicles.bound(mate_veh_net).filter(|v| exists(*v))
+                    {
+                        let max = call(Native::GetVehicleMaxNumberOfPassengers, Args::new().entity(vid))
+                            .map_or(3, |r| r[0] as i32)
+                            .clamp(0, crate::vehicle::MAX_PASSENGER_SEATS);
+                        let free_seat = (0..(max as i8)).find(|&s| {
+                            call(Native::GetPedInVehicleSeat, Args::new().entity(vid).int(i32::from(s)))
+                                .and_then(entity_of)
+                                .is_none()
+                        });
+                        if let Some(seat) = free_seat {
+                            sync_stand_ins_no_jack(&mut g.avatars, true, now);
+                            call(Native::ClearPedTasksImmediately, Args::new().entity(me).flag(false).flag(true));
+                            call(Native::SetPedIntoVehicle, Args::new().entity(me).entity(vid).int(i32::from(seat)));
+                            g.tp_seat_pending = None;
+                            seated_directly = true;
+                            log!("sandbox: warped into teammate '{mate_name}' vehicle #{mate_veh_net} (seat {seat})");
+                            g.coop_menu.set_toast("SEATED WITH TEAMMATE", now);
+                        }
+                    }
+                    if !seated_directly {
+                        let (sh, ch) = slot.heading.sin_cos();
+                        let dest = [slot.pos[0] + 2.2 * ch, slot.pos[1] + 2.2 * sh, slot.pos[2] + 0.5];
+                        let (ent, is_veh) = if mate_veh_net == 0 {
+                            match g.vehicles.local {
+                                Some(ride) if ride.seat == coop_proto::DRIVER_SEAT && exists(ride.id) => (ride.id, true),
+                                _ => (me, false),
+                            }
+                        } else {
+                            (me, false)
+                        };
+                        g.tp_seat_pending = (mate_veh_net != 0).then_some((mate_veh_net, now + 3_500.0));
+                        match g.waypoint_tp.start(&mut LiveWaypointTp, ent, is_veh, dest, now) {
+                            TeleportOutcome::Landed { at } => {
+                                log!("sandbox: teleported beside teammate '{mate_name}' at {at:.1?}");
+                            }
+                            TeleportOutcome::Streaming => {
+                                log!("sandbox: streaming collision beside teammate '{mate_name}' at {dest:.1?}...");
+                            }
+                            TeleportOutcome::TimedOut { at } => {
+                                log!("sandbox: teammate teleport released at {at:.1?}");
+                            }
+                            TeleportOutcome::Idle => {}
+                        }
+                    }
+                },
+                ipc_sandbox::CMD_RESYNC => unsafe {
+                    g.sandbox_spawn.cancel(&mut LiveSandboxSpawn);
+                    g.waypoint_tp.cancel(&mut LiveWaypointTp);
+                    g.tp_seat_pending = None;
+                    g.passenger_board.reset();
+                    for mut av in g.avatars.drain(..) {
+                        av.remove();
+                    }
+                    g.vehicles.release_proxies_for_resync(local_pos);
+                    if let Some(ped) = g.boat_deck_guard.release()
+                        && exists(ped)
+                    {
+                        call(Native::SetEntityProofs, Args::new().entity(ped).int(0).flag(false));
+                        call(Native::SetPedCanRagdoll, Args::new().entity(ped).flag(true));
+                    }
+                    log!("sandbox: co-op resync complete (stand-ins and proxy vehicles refreshed cleanly)");
+                    g.coop_menu.set_toast("CO-OP RESYNCED", now);
+                },
+                _ => {}
+            }
+        }
+        if let Some((nid, deadline)) = g.tp_seat_pending
+            && !g.waypoint_tp.is_active()
+        {
+            if now >= deadline || g.vehicles.local.is_some() {
+                g.tp_seat_pending = None;
+            } else if let Some(vid) = g.vehicles.bound(nid).filter(|v| unsafe { exists(*v) }) {
+                unsafe {
+                    let max = call(Native::GetVehicleMaxNumberOfPassengers, Args::new().entity(vid))
+                        .map_or(3, |r| r[0] as i32)
+                        .clamp(0, crate::vehicle::MAX_PASSENGER_SEATS);
+                    let free_seat = (0..(max as i8)).find(|&s| {
+                        call(Native::GetPedInVehicleSeat, Args::new().entity(vid).int(i32::from(s)))
+                            .and_then(entity_of)
+                            .is_none()
+                    });
+                    if let Some(seat) = free_seat {
+                        sync_stand_ins_no_jack(&mut g.avatars, true, now);
+                        call(Native::ClearPedTasksImmediately, Args::new().entity(me).flag(false).flag(true));
+                        call(Native::SetPedIntoVehicle, Args::new().entity(me).entity(vid).int(i32::from(seat)));
+                        g.tp_seat_pending = None;
+                        log!("sandbox: seated into teammate vehicle #{nid} (seat {seat}) after cross-map warp");
+                        g.coop_menu.set_toast("SEATED WITH TEAMMATE", now);
+                    }
+                }
+            }
+        }
+        match g.sandbox_spawn.tick(&mut LiveSandboxSpawn, now) {
+            SpawnOutcome::Spawned { id, model, at, heading } => unsafe {
+                g.vehicles.register_spawned(id, model, local_id, at, heading, now);
+            },
+            SpawnOutcome::Failed { model, reason } => {
+                log!("sandbox: vehicle spawn {model:#x} aborted ({reason})");
+            }
+            SpawnOutcome::Idle | SpawnOutcome::Working => {}
+        }
+        match g.waypoint_tp.tick(&mut LiveWaypointTp, now) {
+            TeleportOutcome::Landed { at } => {
+                log!("sandbox: waypoint teleport landed cleanly at {at:.1?}");
+            }
+            TeleportOutcome::TimedOut { at } => {
+                log!("sandbox: waypoint ground probe timed out; released at {at:.1?}");
+            }
+            TeleportOutcome::Idle | TeleportOutcome::Streaming => {}
+        }
+    } else if g.waypoint_tp.is_active() {
+        g.waypoint_tp.cancel(&mut LiveWaypointTp);
+    }
+
     // The shot counter and brief jump edge are observed every tick so 30 Hz sampling never misses them.
     let aim_hint = g.local_aim;
+    let shots_before = g.shots;
     g.shots = unsafe { g.fight.local_shots(me, held_weapon(me), aim_hint, local_pos, combat_on, now) };
+    if g.shots != shots_before {
+        g.last_local_shot_ms = now;
+    }
     let me_vz = unsafe { physics_velocity_of(me).map_or(0.0, |v| v[2]) };
     if unsafe { asks(Native::IsPedJumping, me) || (!in_veh && asks(Native::IsEntityInAir, me) && me_vz > 1.8) } {
         g.local_jump_latched = true;

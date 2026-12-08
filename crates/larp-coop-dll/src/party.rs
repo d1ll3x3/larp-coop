@@ -23,8 +23,11 @@ use crate::walk::Vec3;
 /// Hidden raw-health cushion kept under the visible bar while co-op revive is
 /// live: the local ped's most health is raised by this much, a visible `0`
 /// is raw [`HEALTH_RESERVE`], and the title's own death (raw `0`) needs a
-/// single hit worth more than the whole cushion.
-pub const HEALTH_RESERVE: i32 = 120;
+/// single hit worth more than the whole cushion. Large enough (2,000 HP) that a
+/// headshot, a burst, a crash, a fall or an explosion lands in co-op Downed
+/// first: the title's death (and its resurrect, which can bring back the
+/// default protagonist for a frame or two) never happens.
+pub const HEALTH_RESERVE: i32 = 2_000;
 /// Raw health held every tick while co-op Downed (visible `0`; never the title's death).
 pub const DOWNED_HEALTH_FLOOR: i32 = HEALTH_RESERVE;
 /// The largest most-health accepted as a real reading (anything above is a bad read).
@@ -41,7 +44,7 @@ pub const DOWN_DUCK_MS: i32 = 2_000;
 pub const DOWNED_ORPHAN_MS: f64 = 60_000.0;
 /// A title death while a teammate could help is undone this soon (ms): long
 /// before the title's own wasted screen and hospital respawn (~7.6 s).
-pub const CATCH_DEATH_MS: f64 = 300.0;
+pub const CATCH_DEATH_MS: f64 = 80.0;
 
 /// Controls disabled (pad group 0) while Downed: no moving, shooting, entering
 /// or switching weapons; the camera stays free so the player can watch the rescue.
@@ -84,12 +87,18 @@ pub struct HealthReserve {
 }
 
 impl HealthReserve {
-    /// `(ped, visible most health)` the cushion currently sits on (when accepted by the title).
+    /// `(ped, visible most health)` the cushion currently sits on (only once confirmed
+    /// accepted by the title: both most health AND raw health above the Downed floor).
     pub fn applied(&self) -> Option<(Entity, i32)> {
-        (!self.rejected).then_some(self.on).flatten()
+        (self.confirmed && !self.rejected).then_some(self.on).flatten()
     }
 
-    /// The raw Downed floor on `me`, when the cushion sits on it.
+    /// Whether the cushion was just confirmed on the latest [`HealthReserve::step`].
+    pub fn is_confirmed(&self) -> bool {
+        self.confirmed && !self.rejected && self.on.is_some()
+    }
+
+    /// The raw Downed floor on `me`, when the cushion is confirmed on it.
     pub fn floor(&self, me: Entity) -> Option<i32> {
         self.applied().filter(|(p, _)| *p == me).map(|_| DOWNED_HEALTH_FLOOR)
     }
@@ -98,7 +107,15 @@ impl HealthReserve {
     pub fn visible(&self, me: Entity, raw: i32, max: i32) -> (i32, i32) {
         match self.applied() {
             Some((p, base)) if p == me => ((raw - HEALTH_RESERVE).clamp(0, base), base),
-            _ => (raw.max(0), max.max(0)),
+            _ => {
+                // While an unconfirmed Apply is still being probed (or was clamped in max only),
+                // report the clean pre-cushion base instead of a 2,200 max bar.
+                let clean_max = match self.on {
+                    Some((p, base)) if p == me && max >= base + HEALTH_RESERVE => base,
+                    _ => max,
+                };
+                (raw.clamp(0, clean_max.max(0)), clean_max.max(0))
+            }
         }
     }
 
@@ -121,14 +138,25 @@ impl HealthReserve {
     pub fn step(&mut self, want: bool, me: Entity, raw: i32, max: i32, dead: bool) -> Option<ReserveAction> {
         if let Some((ped, base)) = self.on {
             if ped != me || !want {
-                let was_rejected = self.rejected;
+                let need_release = !self.rejected || max > base;
                 self.forget();
-                return (!was_rejected).then_some(ReserveAction::Release { ped, base });
+                return need_release.then_some(ReserveAction::Release { ped, base });
+            }
+            if self.rejected {
+                return None;
             }
             if !dead && max >= base + HEALTH_RESERVE && max <= MAX_SANE_HEALTH {
-                self.confirmed = true;
-                self.rejected = false;
-                return None;
+                if self.confirmed || raw > DOWNED_HEALTH_FLOOR {
+                    self.confirmed = true;
+                    self.rejected = false;
+                    return None;
+                }
+                // The title raised `max` (e.g. 2,200) but clamped `raw` health (e.g. 200 <= floor):
+                // never arm `floor` (which would falsely Down a healthy player!), restore `base`
+                // max health immediately, and latch `rejected` so in-place death catch handles Downed.
+                self.rejected = true;
+                self.confirmed = false;
+                return Some(ReserveAction::Release { ped, base });
             }
             if !dead && max > 0 && max <= MAX_SANE_HEALTH && max < base + HEALTH_RESERVE {
                 if self.confirmed {
@@ -242,6 +270,19 @@ impl LocalDowned {
     /// Forgets being down without any action (the ped changed or the session ended hard).
     pub fn reset(&mut self) {
         self.phase = DownPhase::Up;
+    }
+
+    /// Enters co-op Downed directly after an in-place lethal-hit catch (used even when
+    /// the title caps ped health at `200` and rejects the raw `HEALTH_RESERVE` cushion).
+    pub fn enter_caught_death(&mut self, now: f64) -> DownedStep {
+        self.phase = DownPhase::Down { since: now, ducked: now, acked: false, dead_seen: None };
+        DownedStep {
+            go_down: true,
+            hold: true,
+            duck: true,
+            get_up: None,
+            why: Some("lethal hit caught in place: Downed (waiting for a teammate)"),
+        }
     }
 
     pub fn step(&mut self, i: &DownedInput) -> DownedStep {
@@ -687,27 +728,64 @@ mod tests {
         assert_eq!(r.step(false, ME, 200, 200, false), None, "solo: no cushion");
         assert_eq!(r.step(true, ME, 0, 200, true), None, "never applied to a dead ped");
         assert_eq!(r.step(true, ME, 150, 200, false), Some(ReserveAction::Apply { ped: ME, base: 200 }));
-        assert_eq!(reserve_applied_health(150, 200), 270);
+        assert_eq!(HEALTH_RESERVE, 2_000);
+        const { assert!(200 + HEALTH_RESERVE <= MAX_SANE_HEALTH, "a cushioned most health still reads as real") };
+        assert_eq!(reserve_applied_health(150, 200), 2_150);
         assert_eq!(reserve_applied_health(200, 200), 200 + HEALTH_RESERVE);
+        // Never arms the Downed floor until the next tick confirms `raw > DOWNED_HEALTH_FLOOR`.
+        assert_eq!(r.floor(ME), None);
+        assert_eq!(r.step(true, ME, 2_150, 2_200, false), None, "confirmed on next tick");
         assert_eq!(r.floor(ME), Some(DOWNED_HEALTH_FLOOR));
         assert_eq!(r.floor(OTHER), None);
-        // Visible health maps floor..max onto 0..base.
-        assert_eq!(r.visible(ME, 270, 320), (150, 200));
-        assert_eq!(r.visible(ME, 60, 320), (0, 200), "below the floor still reads 0, never negative");
+        // Visible health maps floor..max onto 0..base (1:1, the HUD and network never see the cushion).
+        assert_eq!(r.visible(ME, 2_150, 2_200), (150, 200));
+        assert_eq!(r.visible(ME, 2_200, 2_200), (200, 200));
+        assert_eq!(r.visible(ME, 60, 2_200), (0, 200), "below the floor still reads 0, never negative");
+        // A 1,500 HP burst from full lands inside the cushion: visible 0 (Downed), raw still alive.
+        assert_eq!(r.visible(ME, 2_200 - 1_500, 2_200), (0, 200));
         assert_eq!(r.visible(OTHER, 90, 100), (90, 100));
-        assert_eq!(r.step(true, ME, 270, 320, false), None, "steady");
+        assert_eq!(r.step(true, ME, 2_150, 2_200, false), None, "steady");
         // The title reset the most health (a mission start): cushion again on top.
         assert_eq!(r.step(true, ME, 180, 180, false), Some(ReserveAction::Apply { ped: ME, base: 180 }));
         // Character switch: the old ped gets its most back, the new one is cushioned next tick.
         assert_eq!(r.step(true, OTHER, 200, 200, false), Some(ReserveAction::Release { ped: ME, base: 180 }));
         assert_eq!(r.applied(), None);
         assert_eq!(r.step(true, OTHER, 200, 200, false), Some(ReserveAction::Apply { ped: OTHER, base: 200 }));
-        assert_eq!(r.step(true, OTHER, 320, 320, false), None, "confirmed cushion");
-        assert_eq!(r.step(false, OTHER, 320, 320, false), Some(ReserveAction::Release { ped: OTHER, base: 200 }));
-        assert_eq!(reserve_released_health(320, 200), 200);
+        assert_eq!(r.step(true, OTHER, 2_200, 2_200, false), None, "confirmed cushion");
+        assert_eq!(r.step(false, OTHER, 2_200, 2_200, false), Some(ReserveAction::Release { ped: OTHER, base: 200 }));
+        assert_eq!(reserve_released_health(2_200, 200), 200);
         assert_eq!(reserve_released_health(100, 200), 1, "released never kills");
         assert_eq!(raw_for_visible_pct(200, 100, true), 200 + HEALTH_RESERVE);
         assert_eq!(raw_for_visible_pct(200, 50, false), 100);
+    }
+
+    #[test]
+    fn health_reserve_releases_immediately_and_never_false_downs_when_raw_health_is_capped_at_200() {
+        let mut r = HealthReserve::default();
+        let mut d = LocalDowned::default();
+        assert_eq!(r.step(true, ME, 200, 200, false), Some(ReserveAction::Apply { ped: ME, base: 200 }));
+        assert_eq!(r.floor(ME), None, "floor must stay None before confirmation");
+        // Engine accepts SetPedMaxHealth(2200) but clamps SetEntityHealth(2200) -> raw = 200!
+        assert_eq!(r.step(true, ME, 200, 2_200, false), Some(ReserveAction::Release { ped: ME, base: 200 }));
+        assert_eq!(r.floor(ME), None);
+        assert_eq!(r.applied(), None);
+        assert_eq!(r.visible(ME, 200, 200), (200, 200));
+        // Healthy player at 200 HP NEVER enters false Downed!
+        let step = d.step(&DownedInput {
+            enabled: true,
+            partners: 1,
+            floor: r.floor(ME),
+            raw: 200,
+            dead: false,
+            server: ReviveKind::Alive,
+            now: 100.0,
+        });
+        assert!(!step.go_down && !d.is_down());
+        // Steady thereafter with zero spin-looping.
+        assert_eq!(r.step(true, ME, 200, 200, false), None);
+        // And when a real lethal hit is caught in place, enter_caught_death puts them cleanly into Downed.
+        let caught = d.enter_caught_death(250.0);
+        assert!(caught.go_down && caught.hold && caught.duck && d.is_down());
     }
 
     #[test]
@@ -719,14 +797,15 @@ mod tests {
         assert_eq!(r.step(true, ME, 190, 200, false), None);
         assert_eq!(r.floor(ME), None);
         assert_eq!(r.visible(ME, 190, 200), (190, 200));
-        // Releasing a rejected cushion does not subtract 120 HP from an uncushioned ped.
+        // Releasing a rejected cushion does not subtract the reserve from an uncushioned ped.
         assert_eq!(r.step(false, ME, 190, 200, false), None);
     }
 
     #[test]
     fn downed_at_the_floor_is_revived_in_place_by_the_servers_word_only() {
         let mut d = LocalDowned::default();
-        assert_eq!(d.step(&downed_in(200, ReviveKind::Alive, 0.0)), DownedStep::default());
+        // Full health with the cushion on: raw base + reserve.
+        assert_eq!(d.step(&downed_in(DOWNED_HEALTH_FLOOR + 200, ReviveKind::Alive, 0.0)), DownedStep::default());
         // A lethal hit lands on the cushion: Downed instead of the title's death.
         let s = d.step(&downed_in(DOWNED_HEALTH_FLOOR - 40, ReviveKind::Alive, 100.0));
         assert!(s.go_down && s.hold && s.duck && d.is_down());
@@ -793,10 +872,10 @@ mod tests {
         let back = r.step_with(ReviveKind::Alive, true, here, true, 1_000.0 + CATCH_DEATH_MS).expect("caught");
         assert!(back.downed && CATCH_DEATH_MS <= 400.0);
         assert_eq!(back.at, [3.0, 4.0, 5.0 + RESURRECT_Z_OFFSET_M]);
-        assert!(!r.shield_active(1_400.0), "Downed is invincible itself; no shield edge");
+        assert!(!r.shield_active(1_000.0 + CATCH_DEATH_MS + 100.0), "Downed is invincible itself; no shield edge");
         // Did not take on this frame: tried again quickly, still into Downed.
-        assert_eq!(r.step_with(ReviveKind::Downed, true, here, true, 1_500.0), None);
-        assert!(r.step_with(ReviveKind::Downed, true, here, true, 1_300.0 + RESURRECT_RETRY_MS).is_some_and(|b| b.downed));
+        assert_eq!(r.step_with(ReviveKind::Downed, true, here, true, 1_000.0 + CATCH_DEATH_MS + 200.0), None);
+        assert!(r.step_with(ReviveKind::Downed, true, here, true, 1_000.0 + CATCH_DEATH_MS + RESURRECT_RETRY_MS).is_some_and(|b| b.downed));
         // Without a teammate the old rules hold (the server's word).
         let mut r = LocalRevive::default();
         assert_eq!(r.step_with(ReviveKind::Alive, true, here, false, 1_000.0 + CATCH_DEATH_MS), None);

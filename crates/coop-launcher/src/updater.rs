@@ -22,6 +22,7 @@ use crate::mod_files;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/d1ll3x3/larp-coop/releases/latest";
+pub const RELEASES_LIST_API_URL: &str = "https://api.github.com/repos/d1ll3x3/larp-coop/releases?per_page=20";
 pub const CHECKSUMS_ASSET: &str = "PACKAGES-SHA256SUMS.txt";
 
 #[cfg(windows)]
@@ -98,7 +99,9 @@ impl Updater {
         }
         let target = Arc::clone(&self.state);
         let _ = thread::Builder::new().name("update-check".into()).spawn(move || {
-            let next = match check_latest_blocking(RELEASES_API_URL, PLATFORM_ASSET, CURRENT_VERSION) {
+            let include_pre = is_prerelease_version(CURRENT_VERSION);
+            let url = if include_pre { RELEASES_LIST_API_URL } else { RELEASES_API_URL };
+            let next = match check_latest_blocking(url, PLATFORM_ASSET, CURRENT_VERSION, include_pre) {
                 Ok(Some(info)) => UpdateState::Available(info),
                 Ok(None) => UpdateState::UpToDate { version: CURRENT_VERSION.to_owned() },
                 Err(e) => UpdateState::Error(e),
@@ -134,11 +137,50 @@ impl Updater {
     }
 }
 
+/// Returns `true` if `raw` carries a SemVer pre-release tag (e.g. `2.0.0-alpha.24`).
+pub fn is_prerelease_version(raw: &str) -> bool {
+    parse_semver_full(raw).is_some_and(|(_, pre)| !pre.is_empty())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreId {
+    Num(u64),
+    Text(String),
+}
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (PreId::Num(a), PreId::Num(b)) => a.cmp(b),
+            (PreId::Num(_), PreId::Text(_)) => Ordering::Less,
+            (PreId::Text(_), PreId::Num(_)) => Ordering::Greater,
+            (PreId::Text(a), PreId::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Parses a `major.minor.patch` semantic version string (with optional `v`/`V`
 /// prefix and optional `-prerelease`/`+build` suffix).
+#[cfg(test)]
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim().strip_prefix('v').or_else(|| raw.trim().strip_prefix('V')).unwrap_or(raw.trim());
-    let core = trimmed.split(['-', '+']).next()?;
+    parse_semver_full(raw).map(|(core, _)| core)
+}
+
+fn parse_semver_full(raw: &str) -> Option<((u32, u32, u32), Vec<PreId>)> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+    let no_build = trimmed.split('+').next()?;
+    let (core, pre_raw) = match no_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (no_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next()?.parse::<u32>().ok()?;
@@ -146,24 +188,63 @@ pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    let mut pre = Vec::new();
+    if let Some(p) = pre_raw {
+        if p.is_empty() {
+            return None;
+        }
+        for seg in p.split('.') {
+            if seg.is_empty() {
+                return None;
+            }
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                pre.push(PreId::Num(seg.parse::<u64>().ok()?));
+            } else {
+                pre.push(PreId::Text(seg.to_ascii_lowercase()));
+            }
+        }
+    }
+    Some(((major, minor, patch), pre))
 }
 
-/// Returns `true` when `candidate` is strictly newer than `current`.
-pub fn is_newer(candidate: &str, current: &str) -> bool {
-    match (parse_semver(candidate), parse_semver(current)) {
-        (Some(c), Some(cur)) => c > cur,
-        _ => false,
+fn normalized_version(raw: &str) -> Option<String> {
+    let ((maj, min, pat), pre) = parse_semver_full(raw)?;
+    if pre.is_empty() {
+        Some(format!("{maj}.{min}.{pat}"))
+    } else {
+        let trimmed = raw.trim();
+        let trimmed = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+        let no_build = trimmed.split('+').next()?;
+        let pre_str = no_build.split_once('-')?.1;
+        Some(format!("{maj}.{min}.{pat}-{pre_str}"))
     }
 }
 
-/// Pure, zero-dependency parser for the GitHub Releases `/releases/latest` JSON
-/// payload. Extracts `tag_name`, the platform archive download URL, and the
+/// Returns `true` when `candidate` is strictly newer than `current` (full SemVer 2.0
+/// precedence: `2.0.0-alpha.25 > 2.0.0-alpha.24`, `2.0.0-alpha.10 > 2.0.0-alpha.9`,
+/// and stable `2.0.0 > 2.0.0-alpha.25`).
+pub fn is_newer(candidate: &str, current: &str) -> bool {
+    use std::cmp::Ordering;
+    let (Some((c_core, c_pre)), Some((cur_core, cur_pre))) = (parse_semver_full(candidate), parse_semver_full(current)) else {
+        return false;
+    };
+    match c_core.cmp(&cur_core) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => match (c_pre.is_empty(), cur_pre.is_empty()) {
+            (true, false) => true,
+            (false, true) | (true, true) => false,
+            (false, false) => c_pre > cur_pre,
+        },
+    }
+}
+
+/// Pure, zero-dependency parser for one GitHub Release JSON object.
+/// Extracts `tag_name`, the platform archive download URL, and the
 /// `PACKAGES-SHA256SUMS.txt` download URL.
 pub fn parse_latest_release(json: &str, wanted_asset: &str) -> Result<ReleaseInfo, String> {
     let tag = extract_top_level_string(json, "tag_name").ok_or_else(|| "Release response missing tag_name.".to_owned())?;
-    let (maj, min, pat) = parse_semver(&tag).ok_or_else(|| format!("Unrecognized release tag: {tag}"))?;
-    let version = format!("{maj}.{min}.{pat}");
+    let version = normalized_version(&tag).ok_or_else(|| format!("Unrecognized release tag: {tag}"))?;
 
     let assets_slice = extract_top_level_array(json, "assets").ok_or_else(|| "Release response missing assets list.".to_owned())?;
     let mut asset_url: Option<String> = None;
@@ -185,6 +266,50 @@ pub fn parse_latest_release(json: &str, wanted_asset: &str) -> Result<ReleaseInf
     let asset_url = asset_url.ok_or_else(|| format!("Release {tag} does not include {wanted_asset}."))?;
     let checksums_url = checksums_url.ok_or_else(|| format!("Release {tag} does not include {CHECKSUMS_ASSET}."))?;
     Ok(ReleaseInfo { version, tag, asset_name: wanted_asset.to_owned(), asset_url, checksums_url })
+}
+
+/// Parses either a single GitHub Release object (`/releases/latest`) or a release list
+/// array (`/releases?per_page=20`) and selects the highest SemVer release strictly newer
+/// than `current` (honoring `include_prereleases` and skipping drafts).
+pub fn parse_best_release(json: &str, wanted_asset: &str, current: &str, include_prereleases: bool) -> Result<Option<ReleaseInfo>, String> {
+    let trimmed = json.trim_start();
+    if trimmed.starts_with('{') {
+        if extract_top_level_bool(trimmed, "draft") == Some(true) {
+            return Ok(None);
+        }
+        if !include_prereleases && extract_top_level_bool(trimmed, "prerelease") == Some(true) {
+            return Ok(None);
+        }
+        let info = parse_latest_release(trimmed, wanted_asset)?;
+        return Ok(is_newer(&info.version, current).then_some(info));
+    }
+    if !trimmed.starts_with('[') {
+        return Err("Unexpected GitHub Releases response.".to_owned());
+    }
+
+    let mut best: Option<ReleaseInfo> = None;
+    for obj in iter_json_objects(trimmed) {
+        if extract_top_level_bool(obj, "draft") == Some(true) {
+            continue;
+        }
+        let is_pre = extract_top_level_bool(obj, "prerelease") == Some(true);
+        if !include_prereleases && is_pre {
+            continue;
+        }
+        let Ok(info) = parse_latest_release(obj, wanted_asset) else {
+            continue;
+        };
+        if !include_prereleases && is_prerelease_version(&info.version) {
+            continue;
+        }
+        if !is_newer(&info.version, current) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| is_newer(&info.version, &b.version)) {
+            best = Some(info);
+        }
+    }
+    Ok(best)
 }
 
 /// Extracts the expected lowercase 64-hex SHA-256 digest for `filename` from
@@ -262,10 +387,9 @@ pub fn is_larp_running(ipc_game_live: bool) -> bool {
     }
 }
 
-fn check_latest_blocking(api_url: &str, asset: &str, current: &str) -> Result<Option<ReleaseInfo>, String> {
+fn check_latest_blocking(api_url: &str, asset: &str, current: &str, include_prereleases: bool) -> Result<Option<ReleaseInfo>, String> {
     let body = fetch_text(api_url)?;
-    let info = parse_latest_release(&body, asset)?;
-    if is_newer(&info.version, current) { Ok(Some(info)) } else { Ok(None) }
+    parse_best_release(&body, asset, current, include_prereleases)
 }
 
 fn apply_update_blocking(
@@ -615,6 +739,41 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
 
 // ---- minimal, strict JSON helpers (zero serde) ----
 
+/// Extracts a top-level boolean value for `key` from a JSON object slice.
+fn extract_top_level_bool(obj: &str, key: &str) -> Option<bool> {
+    let bytes = obj.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = skip_ws(bytes, i);
+        if i >= bytes.len() || bytes[i] == b'}' {
+            return None;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let (k, next) = parse_json_string(bytes, i)?;
+        i = skip_ws(bytes, next);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(bytes, i + 1);
+        let end = skip_json_value(bytes, i)?;
+        if k == key {
+            return match &obj[i..end] {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+        i = end;
+    }
+}
+
 /// Extracts a top-level string value for `key` from a JSON object slice.
 fn extract_top_level_string(obj: &str, key: &str) -> Option<String> {
     let bytes = obj.as_bytes();
@@ -893,6 +1052,70 @@ mod tests {
         assert!(is_newer("1.0.0", "0.9.9"));
         assert!(!is_newer("v0.3.2", "0.3.2"));
         assert!(!is_newer("v0.3.1", "0.3.2"));
+
+        // Alpha / pre-release SemVer 2.0 precedence.
+        assert!(is_prerelease_version("2.0.0-alpha.24"));
+        assert!(!is_prerelease_version("2.0.0"));
+        assert!(is_newer("v2.0.0-alpha.25", "2.0.0-alpha.24"));
+        assert!(is_newer("v2.0.0-alpha.10", "2.0.0-alpha.9"));
+        assert!(!is_newer("v2.0.0-alpha.9", "2.0.0-alpha.10"));
+        assert!(!is_newer("v2.0.0-alpha.24", "2.0.0-alpha.24"));
+        assert!(is_newer("v2.0.0-beta.1", "2.0.0-alpha.99"));
+        assert!(is_newer("v2.0.0", "2.0.0-alpha.25"));
+        assert!(!is_newer("v2.0.0-alpha.25", "2.0.0"));
+    }
+
+    #[test]
+    fn selects_newest_alpha_from_releases_list_and_skips_drafts() {
+        let list = r#"[
+            {
+                "tag_name": "v2.0.0-alpha.26",
+                "draft": true,
+                "prerelease": true,
+                "assets": [
+                    {"name": "larp-coop-windows-x86_64.zip", "browser_download_url": "https://example.com/a26.zip"},
+                    {"name": "PACKAGES-SHA256SUMS.txt", "browser_download_url": "https://example.com/a26.txt"}
+                ]
+            },
+            {
+                "tag_name": "v2.0.0-alpha.25",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {"name": "larp-coop-windows-x86_64.zip", "browser_download_url": "https://example.com/a25.zip"},
+                    {"name": "PACKAGES-SHA256SUMS.txt", "browser_download_url": "https://example.com/a25.txt"}
+                ]
+            },
+            {
+                "tag_name": "v2.0.0-alpha.24",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {"name": "larp-coop-windows-x86_64.zip", "browser_download_url": "https://example.com/a24.zip"},
+                    {"name": "PACKAGES-SHA256SUMS.txt", "browser_download_url": "https://example.com/a24.txt"}
+                ]
+            },
+            {
+                "tag_name": "v0.4.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "larp-coop-windows-x86_64.zip", "browser_download_url": "https://example.com/040.zip"},
+                    {"name": "PACKAGES-SHA256SUMS.txt", "browser_download_url": "https://example.com/040.txt"}
+                ]
+            }
+        ]"#;
+
+        // Alpha user on 2.0.0-alpha.24 gets 2.0.0-alpha.25 (skips draft alpha.26).
+        let picked = parse_best_release(list, "larp-coop-windows-x86_64.zip", "2.0.0-alpha.24", true).unwrap().unwrap();
+        assert_eq!(picked.version, "2.0.0-alpha.25");
+        assert_eq!(picked.tag, "v2.0.0-alpha.25");
+
+        // Already on 2.0.0-alpha.25 -> Up to date.
+        assert_eq!(parse_best_release(list, "larp-coop-windows-x86_64.zip", "2.0.0-alpha.25", true).unwrap(), None);
+
+        // Stable user on 0.4.0 does not receive prereleases.
+        assert_eq!(parse_best_release(list, "larp-coop-windows-x86_64.zip", "0.4.0", false).unwrap(), None);
     }
 
     #[test]

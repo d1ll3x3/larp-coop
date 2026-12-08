@@ -33,6 +33,8 @@ pub struct HudCtx<'a> {
     pub party: &'a coop_ipc::PartyState,
     pub remotes: &'a [coop_ipc::RemotePlayerSlot],
     pub activity: Option<&'a coop_ipc::ActivityState>,
+    pub nameplates_enabled: bool,
+    pub menu: Option<&'a crate::menu::MenuView>,
     pub now: f64,
 }
 
@@ -97,7 +99,7 @@ impl Hud {
             activity: ctx.activity,
             now_ms: ctx.now,
         };
-        self.engine.build(&input, &mut self.plan, |world_pos| {
+        self.engine.build_with_extras(&input, ctx.nameplates_enabled, ctx.menu, &mut self.plan, |world_pos| {
             // SAFETY: script thread; stack `f32` outputs live across the synchronous handler call.
             unsafe { project_world_to_screen(world_pos) }
         });

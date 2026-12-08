@@ -164,6 +164,22 @@ pub fn dedup_allowed(want: bool, story: Story) -> bool {
     want && !story.busy()
 }
 
+/// Whether stand-in spawning and inventory/weapon mutations are safe this tick:
+/// requires an active gameplay camera (or our Bot spectate camera, or an open
+/// pause/map menu where the live world keeps ticking) and no loading screen,
+/// screen fade, or character switch. Blocks mutations during Replay playback
+/// and other non-gameplay camera modes.
+pub fn allows_stand_in_mutations(
+    gameplay_cam_raw: bool,
+    bot_cam_rendering: bool,
+    pause_or_frontend: bool,
+    loading: bool,
+    faded: bool,
+    player_switching: bool,
+) -> bool {
+    (gameplay_cam_raw || bot_cam_rendering || pause_or_frontend) && !loading && !faded && !player_switching
+}
+
 /// The host as a guest's hold sees them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HostView {
@@ -467,5 +483,18 @@ mod tests {
         assert!(matches!(h.state(), Hold::Held { .. }));
         assert!(h.reset());
         assert!(!h.reset());
+    }
+
+    #[test]
+    fn stand_in_mutations_blocked_outside_gameplay_and_during_replay() {
+        assert!(allows_stand_in_mutations(true, false, false, false, false, false));
+        assert!(allows_stand_in_mutations(false, true, false, false, false, false));
+        assert!(allows_stand_in_mutations(false, false, true, false, false, false));
+        // Replay or cutscene (no gameplay cam, no bot cam, no pause menu): blocked.
+        assert!(!allows_stand_in_mutations(false, false, false, false, false, false));
+        // Loading, fade, or player switch: blocked even if cam reports true.
+        assert!(!allows_stand_in_mutations(true, false, false, true, false, false));
+        assert!(!allows_stand_in_mutations(true, false, false, false, true, false));
+        assert!(!allows_stand_in_mutations(true, false, false, false, false, true));
     }
 }

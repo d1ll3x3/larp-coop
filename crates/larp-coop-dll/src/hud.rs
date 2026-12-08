@@ -16,8 +16,11 @@ use core::fmt::{self, Write};
 use coop_ipc::{ActivityState, PartyState, RemotePlayerSlot, get_str};
 use coop_proto::{activity, pflag};
 
-/// Hard per-frame cap on `DrawRectRt` primitives (`< 0.05 ms` on the script thread).
-pub const MAX_RECTS_PER_FRAME: usize = 340;
+/// Hard per-frame cap on `DrawRectRt` primitives (`< 0.15 ms` on the script thread,
+/// roomy enough for activities, 3D teammate nameplates, and the in-game `F7` overlay menu).
+pub const MAX_RECTS_PER_FRAME: usize = 1_600;
+/// Maximum distance (m) at which floating 3D nameplates render above alive teammates.
+pub const NAMEPLATE_MAX_DIST_M: f32 = 150.0;
 /// Maximum 3D `DrawLightWithRange` point-light beacons emitted per frame.
 pub const MAX_WORLD_LIGHTS: usize = 5;
 
@@ -338,6 +341,18 @@ impl HudEngine {
         &mut self,
         input: &HudInput<'_>,
         plan: &mut HudPlan,
+        project: impl FnMut([f32; 3]) -> Option<[f32; 2]>,
+    ) {
+        self.build_with_extras(input, false, None, plan, project);
+    }
+
+    /// Full HUD build including floating 3D teammate nameplates and the in-game `F7` Co-op Menu.
+    pub fn build_with_extras(
+        &mut self,
+        input: &HudInput<'_>,
+        nameplates_enabled: bool,
+        menu: Option<&crate::menu::MenuView>,
+        plan: &mut HudPlan,
         mut project: impl FnMut([f32; 3]) -> Option<[f32; 2]>,
     ) {
         plan.clear();
@@ -466,6 +481,40 @@ impl HudEngine {
                     && is_outside_holdout(input.local_pos, act.target_pos, &act.label);
                 emit_waypoint_badge(act.kind, dist_opt, outside_holdout, screen, fast_pulse, plan);
             }
+        }
+
+        // 7. Priority 5: Floating 3D Teammate Nameplates (name + HP bar + PAUSED / distance).
+        if nameplates_enabled {
+            for r in input.remotes.iter() {
+                if plan.remaining_rects() < 40 {
+                    break;
+                }
+                if r.active == 0
+                    || r.player_id == 0
+                    || r.age_ms == u32::MAX
+                    || !r.pos.iter().all(|c| c.is_finite())
+                    || is_remote_downed(r)
+                {
+                    continue;
+                }
+                let dist_opt = input.local_pos.map(|lp| dist3(lp, r.pos));
+                if dist_opt.is_some_and(|d| d > NAMEPLATE_MAX_DIST_M) {
+                    continue;
+                }
+                let z_off = if r.flags & pflag::IN_VEHICLE != 0 { 1.45 } else { 1.12 };
+                let anchor = [r.pos[0], r.pos[1], r.pos[2] + z_off];
+                if let Some(screen) = project(anchor) {
+                    emit_teammate_nameplate(r, dist_opt, screen, plan);
+                }
+            }
+        }
+
+        // 8. Priority 6: In-Game `F7` Co-op / Trainer Overlay Menu (top-left glass panel).
+        if let Some(mv) = menu
+            && mv.open
+            && plan.remaining_rects() >= 80
+        {
+            emit_coop_menu(mv, plan);
         }
     }
 
@@ -888,6 +937,94 @@ fn emit_waypoint_badge(
     plan.push_rect(pill_cx, pill_cy - 0.5 * pill_h + 1.0 * PX_H, pill_w, 2.0 * PX_H, accent);
     let text_top = pill_cy - 0.5 * (GLYPH_H as f32 * scale * PX_H) + 0.5 * PX_H;
     draw_text_centered(plan, badge_copy.as_bytes(), pill_cx, text_top, scale, COL_TEXT_SUB);
+}
+
+fn emit_teammate_nameplate(r: &RemotePlayerSlot, dist_opt: Option<f32>, screen: [f32; 2], plan: &mut HudPlan) {
+    let raw_name = get_str(&r.name);
+    let mut label = HudText::<28>::new();
+    if raw_name.trim().is_empty() {
+        let _ = write!(label, "P{}", r.player_id);
+    } else {
+        label.push_ascii_upper(raw_name.trim());
+        label.trim_end();
+    }
+    if r.flags & pflag::PAUSED != 0 {
+        let _ = write!(label, " PAUSED");
+    } else if let Some(d) = dist_opt
+        && d >= 15.0
+    {
+        let _ = write!(label, " {}M", d.round() as u32);
+    }
+
+    let hp_pct = r.health_pct().min(100);
+    let hp_col = if hp_pct > 60 {
+        COL_EMERALD
+    } else if hp_pct > 30 {
+        COL_AMBER
+    } else {
+        COL_CRIMSON
+    };
+    let accent = if r.flags & pflag::PAUSED != 0 { COL_AMBER } else { COL_CYAN };
+
+    let scale = 1.4;
+    let text_w = measure_text_w(label.len(), scale);
+    let pill_w = (text_w + 18.0 * PX_W).max(76.0 * PX_W);
+    let pill_h = 27.0 * PX_H;
+    let cx = screen[0].clamp(0.05 + 0.5 * pill_w, 0.95 - 0.5 * pill_w);
+    let cy = (screen[1] - 18.0 * PX_H).clamp(0.06, 0.84);
+
+    plan.push_rect(cx, cy, pill_w, pill_h, COL_BG_BADGE);
+    plan.push_rect(cx, cy - 0.5 * pill_h + 1.0 * PX_H, pill_w, 2.0 * PX_H, accent);
+    let text_top = cy - 0.5 * pill_h + 5.0 * PX_H;
+    draw_text_centered(plan, label.as_bytes(), cx, text_top, scale, COL_TEXT);
+    draw_progress_bar(plan, cx, cy + 0.5 * pill_h - 5.0 * PX_H, pill_w - 14.0 * PX_W, 3.5 * PX_H, hp_pct, hp_col);
+}
+
+fn emit_coop_menu(mv: &crate::menu::MenuView, plan: &mut HudPlan) {
+    let left_x = 0.022;
+    let top_y = 0.055;
+    let panel_w = 410.0 * PX_W;
+    let header_h = 30.0 * PX_H;
+    let row_h = 25.0 * PX_H;
+    let footer_h = 26.0 * PX_H;
+    let pad_y = 6.0 * PX_H;
+    let body_h = (crate::menu::MENU_ROWS as f32) * row_h + 2.0 * pad_y;
+    let total_h = header_h + body_h + footer_h;
+    let cx = left_x + 0.5 * panel_w;
+    let cy = top_y + 0.5 * total_h;
+
+    // Translucent dark glass backdrop + top cyan accent strip + header fill.
+    plan.push_rect(cx, cy, panel_w, total_h, COL_BG_DARK);
+    plan.push_rect(cx, top_y + 0.5 * header_h, panel_w, header_h, Rgba::new(22, 34, 52, 238));
+    plan.push_rect(cx, top_y + 1.5 * PX_H, panel_w, 3.0 * PX_H, COL_CYAN);
+    let header_text_y = top_y + 0.5 * (header_h - (GLYPH_H as f32) * 1.7 * PX_H) + 1.0 * PX_H;
+    draw_text_left(plan, b"CO-OP MENU [F7]", left_x + 14.0 * PX_W, header_text_y, 1.7, COL_TEXT);
+
+    let rows_top = top_y + header_h + pad_y;
+    let row_scale = 1.45;
+    let glyph_h_px = (GLYPH_H as f32) * row_scale * PX_H;
+    for (idx, row) in mv.rows.iter().enumerate() {
+        let ry = rows_top + (idx as f32 + 0.5) * row_h;
+        let selected = idx == mv.selected;
+        if selected {
+            plan.push_rect(cx, ry, panel_w - 8.0 * PX_W, row_h - 2.0 * PX_H, Rgba::new(56, 189, 248, 72));
+            plan.push_rect(left_x + 5.5 * PX_W, ry, 3.5 * PX_W, row_h - 2.0 * PX_H, COL_CYAN);
+        }
+        let col = if selected { COL_TEXT } else { COL_TEXT_SUB };
+        let ty = ry - 0.5 * glyph_h_px;
+        draw_text_left(plan, row.as_bytes(), left_x + 16.0 * PX_W, ty, row_scale, col);
+    }
+
+    // Footer separator + either active toast or control hint.
+    let footer_top = top_y + header_h + body_h;
+    plan.push_rect(cx, footer_top, panel_w - 16.0 * PX_W, 1.5 * PX_H, Rgba::new(56, 189, 248, 100));
+    let footer_scale = 1.25;
+    let footer_ty = footer_top + 0.5 * (footer_h - (GLYPH_H as f32) * footer_scale * PX_H);
+    if !mv.toast.is_empty() {
+        draw_text_left(plan, mv.toast.as_bytes(), left_x + 14.0 * PX_W, footer_ty, footer_scale, COL_EMERALD);
+    } else {
+        draw_text_left(plan, b"ARROWS/NUM  ENTER  F7:CLOSE", left_x + 14.0 * PX_W, footer_ty, footer_scale, COL_AMBER);
+    }
 }
 
 fn draw_progress_bar(
@@ -1380,6 +1517,8 @@ pub const fn glyph_rows(ch: u8) -> Option<[u8; GLYPH_H]> {
         b')' => [0x0C, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0C],
         b'?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
         b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
         _ => return None,
     };
     Some(rows)
@@ -1510,8 +1649,8 @@ mod tests {
         );
         assert!(plan.rects.len() <= MAX_RECTS_PER_FRAME);
 
-        // Hammer `draw_text_left` directly past the cap and verify strict clamping at 340.
-        for _ in 0..20 {
+        // Hammer `draw_text_left` directly past the cap and verify strict clamping at MAX_RECTS_PER_FRAME.
+        for _ in 0..40 {
             draw_text_left(&mut plan, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 0.1, 0.5, 1.5, COL_TEXT);
         }
         assert_eq!(plan.rects.len(), MAX_RECTS_PER_FRAME);
@@ -1949,6 +2088,61 @@ mod tests {
             },
             &mut plan,
             |_| None,
+        );
+        assert!(plan.rects.is_empty());
+    }
+
+    #[test]
+    fn floating_3d_nameplates_and_f7_coop_menu_render_within_budget() {
+        let mut eng = HudEngine::default();
+        let mut plan = HudPlan::default();
+        let party = PartyState::default();
+        let mut alive = make_remote(2, [20.0, 0.0, 0.0], 0, 0, false);
+        put_str(&mut alive.name, "Buddy");
+        alive.health = 150;
+        alive.max_health = 200;
+        let remotes = [alive];
+
+        let mut menu = crate::menu::CoopMenu::default();
+        let _ = menu.step(crate::menu::MenuKeys { toggle: true, ..Default::default() }, true, true, 100.0);
+        let mv = menu.view(120.0);
+        assert!(mv.open);
+
+        eng.build_with_extras(
+            &HudInput {
+                in_cutscene: false,
+                local_pos: Some([0.0, 0.0, 0.0]),
+                party: &party,
+                remotes: &remotes,
+                activity: None,
+                now_ms: 120.0,
+            },
+            true,
+            Some(&mv),
+            &mut plan,
+            |_| Some([0.55, 0.45]),
+        );
+        assert!(plan.rects.len() > 200 && plan.rects.len() <= MAX_RECTS_PER_FRAME, "rects={}", plan.rects.len());
+        for r in &plan.rects {
+            assert!((0.0..=1.0).contains(&r.cx) && (0.0..=1.0).contains(&r.cy));
+            assert!(r.w > 0.0 && r.h > 0.0);
+        }
+
+        // Disabling nameplates and closing the menu emits zero rects.
+        let closed = crate::menu::MenuView::default();
+        eng.build_with_extras(
+            &HudInput {
+                in_cutscene: false,
+                local_pos: Some([0.0, 0.0, 0.0]),
+                party: &party,
+                remotes: &remotes,
+                activity: None,
+                now_ms: 140.0,
+            },
+            false,
+            Some(&closed),
+            &mut plan,
+            |_| Some([0.55, 0.45]),
         );
         assert!(plan.rects.is_empty());
     }

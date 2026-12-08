@@ -111,6 +111,30 @@ fn creates_attaches_and_roundtrips_header_seqlocks_and_events() {
     assert_eq!(a.poll_activity_cmd(0), Some((1, 1, 3, 42)));
     assert_eq!(a.poll_activity_cmd(1), None);
 
+    assert_eq!(a.poll_sandbox_cmd(0), None);
+    b.submit_sandbox_cmd(coop_ipc::sandbox::CMD_SPAWN_VEHICLE, 0x3d45_e1e6_9ec0_9232);
+    assert_eq!(a.poll_sandbox_cmd(0), Some((1, coop_ipc::sandbox::CMD_SPAWN_VEHICLE, 0x3d45_e1e6_9ec0_9232)));
+    assert_eq!(a.poll_sandbox_cmd(1), None);
+
+    assert_eq!(a.poll_world_cmd(0), None);
+    b.submit_world_cmd(Some(19), Some(30), Some(true), Some(0x36a8_3d84), Some(false));
+    assert_eq!(
+        a.poll_world_cmd(0),
+        Some(coop_ipc::WorldCmd {
+            seq: 1,
+            clock_hour: Some(19),
+            clock_minute: Some(30),
+            freeze_clock: Some(true),
+            weather_hash: Some(0x36a8_3d84),
+            friendly_fire: Some(false),
+        })
+    );
+    assert!(a.friendly_fire() && a.nameplates_enabled(), "defaults ON");
+    b.set_friendly_fire(false);
+    b.set_nameplates_enabled(false);
+    assert!(!a.friendly_fire() && !a.nameplates_enabled());
+    assert_eq!(a.poll_world_cmd(1), None);
+
     // Test Bot camera orbit through the header (no IPC version bump, same 22,016 B file).
     assert_eq!(a.bot_cam_orbit(), (0.0, 0.0));
     b.set_bot_cam_orbit(-1.25, 0.3);

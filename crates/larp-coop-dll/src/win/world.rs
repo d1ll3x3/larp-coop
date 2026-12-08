@@ -6,8 +6,14 @@
 //!   10 Hz, prioritizes `MissionHostile > Police > Combat > Driver > Traffic >
 //!   Ambient`, publishes into `LocalPopSnapshot`, and applies incoming
 //!   `PopEntityImpact` via `APPLY_DAMAGE_TO_PED` (guarding friendly mission NPCs).
-//! - **Non-Owner in shared cell**: progressively suppresses ambient density
-//!   (`0 -> 1.0`, `1..=2 -> 0.25`, `>= 3 -> 0.0`) and duplicate random cops
+//! - **Hard ambient suppression** ([`crate::pool::should_suppress_local_ambient`]):
+//!   connected with the open world off (every client), or a non-owner in a
+//!   shared cell (from frame 0): road population and random boats disabled,
+//!   every density at `0.0` each frame, and an ambient sweeper removing the
+//!   title's own random peds and vehicles (population types `1..=5` only)
+//!   within 280 m, so no local street car ever doubles an owner's mirror.
+//!   Always restored on solo/owner/disconnect/teardown.
+//! - **Non-Owner in shared cell**: suppresses duplicate random cops
 //!   (always restored on solo/disconnect/unload!), spawns/recycles mirrored
 //!   vehicles & peds through [`EntityRecyclePool`], seats linked occupants,
 //!   drives police/hostile tasks (`TASK_COMBAT_PED` 8 cells, `TASK_VEHICLE_CHASE`
@@ -23,14 +29,16 @@ use coop_proto::{DRIVER_SEAT, PopPedKind, PopVehKind, VehicleKind, pop_pflag, vf
 use super::game::{
     asks, asks_model, collision_loaded, coords, exists, freeze, heading, held_weapon, place, push_game_event, put, velocity_of,
 };
+use super::vehicles::unanchor_boat;
 use super::rt::{self, ModelHold, call};
 use crate::combat::{self, HitWatch};
 use crate::crash::{self, phase};
 use crate::native::{Args, Entity, Native, entity_of, float_of, vector_of};
 use crate::pool::{
     DormantEntity, EntityRecyclePool, HealthGate, NEARBY_UNBOUND_VEH_RANGE_M, NEARBY_UNBOUND_VEH_SCAN_MS, PopPedInput, PopPedPlan,
-    PopPedSmoother, PopVehInput, PopVehPlan, PopVehSmoother, ambient_density_multiplier, holding_anchor, min_anchor_distance,
-    should_suppress_local_cops, street_vehicle_flags,
+    AMBIENT_SWEEP_ASK_GUARD_M, AMBIENT_SWEEP_MAX_PER_PASS, AMBIENT_SWEEP_RANGE_M, PopPedSmoother, PopVehInput, PopVehPlan, PopVehSmoother,
+    ambient_sweep_due, holding_anchor, is_ambient_population, min_anchor_distance, should_suppress_local_ambient, should_suppress_local_cops,
+    street_vehicle_flags,
 };
 use crate::vehicle::{self, CollisionGate, CollisionMode, RotationPlan};
 use crate::walk::{self, Vec3, far};
@@ -40,6 +48,21 @@ const MODEL_WAIT_MS: f64 = 5_000.0;
 const OWNER_SCAN_RANGE_M: f32 = 120.0;
 const MIRROR_DESPAWN_RANGE_M: f32 = 195.0;
 const VEH_ASK_POLL_MS: f64 = 4_000.0;
+/// A mirror promoted to a shared vehicle is never mirrored again while its owner
+/// still lists it, for at most this long (ms).
+const PROMOTED_FORGET_MS: f64 = 15_000.0;
+/// Seats looked at for occupants when sweeping an ambient vehicle.
+const SWEEP_MAX_SEATS: i32 = 8;
+/// Horizontal speed (m/s) above which an ambient road vehicle outranks empty parked cars.
+const MOVING_TRAFFIC_SPEED_MPS: f32 = 0.4;
+/// Interval between concise shared-cell population telemetry lines in `larp-coop.log` (ms).
+const STATUS_LOG_EVERY_MS: f64 = 15_000.0;
+
+/// `GET_ENTITY_POPULATION_TYPE` (0 unknown).
+unsafe fn population_type(e: Entity) -> u32 {
+    // SAFETY: as the caller's (script thread).
+    unsafe { call(Native::GetEntityPopulationType, Args::new().entity(e)) }.map_or(0, |r| r[0] as u32)
+}
 
 /// Reads accurate world-space 3D physics velocity via `GET_ENTITY_VELOCITY(id, 0)`,
 /// falling back to `velocity_of` only if unavailable.
@@ -89,12 +112,21 @@ struct MirrorVeh {
     engine_on: Option<bool>,
     seeded_motion: bool,
     hits: HitWatch,
+    /// The title's boat anchor released on this mirror (boats only).
+    unanchored: bool,
 }
 
 /// Context passed into [`WorldPop::tick`] each script frame.
 pub struct WorldCtx<'a> {
     pub me: Entity,
     pub local_pos: Option<Vec3>,
+    /// Connected to a server with the world settled (a live session).
+    pub server_connected: bool,
+    /// The vehicle the local player sits in, and the one being entered.
+    pub local_veh: Option<Entity>,
+    pub entering_veh: Option<Entity>,
+    /// Shared-vehicle proxies asked of the title and not yet taken (model, where).
+    pub pending_vehicle_asks: &'a [(u64, Vec3)],
     pub open_world_on: bool,
     pub police_ai_on: bool,
     pub mission_wingman_on: bool,
@@ -132,6 +164,20 @@ pub struct WorldPop {
     last_nearby_veh_scan_ms: f64,
     cops_suppressed: bool,
     last_zone: ZoneControlState,
+    /// Road population and random boats disabled (hard ambient suppression).
+    road_pop_disabled: bool,
+    /// Last ambient sweep pass (`f64::MIN`: the first one runs at once).
+    sweep_ms: f64,
+    swept_total: u32,
+    /// The last vehicle the local player sat in (never swept from under them).
+    last_local_veh: Option<Entity>,
+    /// Vehicles this module must never pool, hide or destroy: shared (owned or
+    /// proxy), ridden or being entered by the local player (refreshed each tick).
+    hands_off: Vec<Entity>,
+    /// Mirrors promoted in place to shared vehicles: net id -> when (ms).
+    promoted: HashMap<u16, f64>,
+    /// Timestamp of the last shared-cell status log entry (ms).
+    last_status_log_ms: f64,
 }
 
 /// Collects `c.local_pos` plus live positions of every stand-in / protected ped so nearby
@@ -235,7 +281,8 @@ impl WorldPop {
                 match &mut mv.stage {
                     MirrorVehStage::Loading { hold, .. } | MirrorVehStage::Asking { hold, .. } => hold.release(),
                     MirrorVehStage::Here { record, id, .. } => {
-                        if exists(*id) && *record >= 0x1_0000 {
+                        // Shared, ridden or being entered: left in the world untouched.
+                        if exists(*id) && *record >= 0x1_0000 && !self.hands_off.contains(id) {
                             rt::destroy(*record);
                         }
                     }
@@ -261,6 +308,258 @@ impl WorldPop {
         self.owner_veh_ids.clear();
         self.owner_id_to_ped.clear();
         self.owner_id_to_veh.clear();
+        self.promoted.clear();
+    }
+
+    /// Whether the title's road population is held off by this module.
+    pub fn road_pop_disabled(&self) -> bool {
+        self.road_pop_disabled
+    }
+
+    /// Gives road population and random boats back to the title (idempotent).
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn restore_road_population(&mut self) {
+        if !std::mem::take(&mut self.road_pop_disabled) {
+            return;
+        }
+        unsafe {
+            call(Native::EnableAmbientRoadPopulation, Args::new());
+            call(Native::SetRandomBoats, Args::new().flag(true));
+        }
+        log!("phase4: local ambient population restored (road traffic, parked cars, boats, pedestrians)");
+    }
+
+    /// Every ambient density at `0.0` for this frame (also called per render frame
+    /// between ticks, as the title reads them each frame).
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn hold_zero_density(&self) {
+        if !self.road_pop_disabled {
+            return;
+        }
+        unsafe {
+            call(Native::SetPedDensityMultiplierThisFrame, Args::new().float(0.0));
+            call(Native::SetScenarioPedDensityMultiplierThisFrame, Args::new().float(0.0));
+            call(Native::SetAmbientPedDensityMultiplierThisFrame, Args::new().float(0.0));
+            call(Native::SetVehicleDensityMultiplierThisFrame, Args::new().float(0.0));
+            call(Native::SetRandomVehicleDensityMultiplierThisFrame, Args::new().float(0.0));
+            call(Native::SetParkedVehicleDensityMultiplierThisFrame, Args::new().float(0.0));
+        }
+    }
+
+    /// Hard suppression on and off (transitions), held each tick, and the sweeper.
+    unsafe fn sync_ambient_suppression(&mut self, c: &WorldCtx, suppress: bool) {
+        unsafe {
+            if !suppress {
+                self.restore_road_population();
+                return;
+            }
+            if !self.road_pop_disabled {
+                self.road_pop_disabled = true;
+                self.sweep_ms = f64::MIN;
+                call(Native::DisableAmbientRoadPopulation, Args::new().flag(true).flag(true));
+                call(Native::SetRandomBoats, Args::new().flag(false));
+                log!(
+                    "phase4: local ambient population off ({}); only shared and mirrored entities exist here",
+                    if c.open_world_on { "non-owner in a shared cell" } else { "open world off while connected" }
+                );
+            }
+            self.hold_zero_density();
+            if !c.in_cutscene && ambient_sweep_due(self.sweep_ms, c.now) {
+                self.sweep_ms = c.now;
+                crash::push(c.now as u32, phase::WORLD_POP_SCAN, 0x5eef, 0);
+                self.sweep_ambient(c);
+            }
+        }
+    }
+
+    /// Removes the title's own random ambient vehicles (with their ambient occupants)
+    /// and peds near the local player, at most [`AMBIENT_SWEEP_MAX_PER_PASS`] a pass.
+    /// Never the local player, a stand-in, a player, a mirror, a pooled entity, a
+    /// shared / ridden / entered vehicle, a vehicle a protected ped sits in, a mission
+    /// entity during a mission, the answer to a pending vehicle request, or anything
+    /// whose population type is not random ambient (`1..=5`).
+    unsafe fn sweep_ambient(&mut self, c: &WorldCtx) {
+        let Some(center) = c.local_pos else { return };
+        let mirror_vehs: Vec<Entity> = self
+            .mirror_vehs
+            .values()
+            .filter_map(|v| match v.stage {
+                MirrorVehStage::Here { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let mirror_peds: Vec<Entity> = self
+            .mirror_peds
+            .values()
+            .filter_map(|p| match p.stage {
+                MirrorPedStage::Here { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let pending: Vec<(u64, Vec3)> = c
+            .pending_vehicle_asks
+            .iter()
+            .copied()
+            .chain(self.mirror_vehs.values().filter_map(|v| match v.stage {
+                MirrorVehStage::Asking { model, at, .. } => Some((model, at)),
+                _ => None,
+            }))
+            .collect();
+        let protected_ped = |p: Entity| p == c.me || c.protected_peds.contains(&p) || mirror_peds.contains(&p);
+        let mut budget = AMBIENT_SWEEP_MAX_PER_PASS;
+        let mut removed = 0u32;
+        unsafe {
+            // 1. Vehicles (occupants first).
+            let mut cands: Vec<(usize, Entity)> = Vec::new();
+            rt::each_vehicle(|rec| {
+                if cands.len() >= AMBIENT_SWEEP_MAX_PER_PASS * 2 {
+                    return;
+                }
+                let Some(id) = rt::script_id(rec) else { return };
+                if self.hands_off.contains(&id)
+                    || self.last_local_veh == Some(id)
+                    || mirror_vehs.contains(&id)
+                    || self.pool.is_dormant(id)
+                    || !exists(id)
+                {
+                    return;
+                }
+                let Some(pos) = coords(id) else { return };
+                if far(pos, center) > AMBIENT_SWEEP_RANGE_M {
+                    return;
+                }
+                let model = rt::model_key(rec);
+                if pending.iter().any(|(m, at)| Some(*m) == model && far(pos, *at) < AMBIENT_SWEEP_ASK_GUARD_M) {
+                    return;
+                }
+                cands.push((rec, id));
+            });
+            for (rec, id) in cands {
+                if budget == 0 {
+                    break;
+                }
+                if !exists(id) || !is_ambient_population(population_type(id)) {
+                    continue;
+                }
+                if c.in_mission && asks(Native::IsEntityAMissionEntity, id) {
+                    continue;
+                }
+                let max = call(Native::GetVehicleMaxNumberOfPassengers, Args::new().entity(id))
+                    .map_or(SWEEP_MAX_SEATS, |r| r[0] as i32)
+                    .clamp(0, SWEEP_MAX_SEATS);
+                let mut occupants: Vec<Entity> = Vec::new();
+                let mut keep = false;
+                for seat in i32::from(DRIVER_SEAT)..max {
+                    let Some(occ) = call(Native::GetPedInVehicleSeat, Args::new().entity(id).int(seat)).and_then(entity_of) else {
+                        continue;
+                    };
+                    if protected_ped(occ) || asks(Native::IsPedAPlayer, occ) || !is_ambient_population(population_type(occ)) {
+                        keep = true;
+                        break;
+                    }
+                    if !occupants.contains(&occ) {
+                        occupants.push(occ);
+                    }
+                }
+                if keep || occupants.len() + 1 > budget {
+                    continue;
+                }
+                for occ in occupants {
+                    if let Some(prec) = rt::ped_of(occ) {
+                        call(Native::SetEntityAsMissionEntity, Args::new().entity(occ).flag(true).flag(true));
+                        rt::destroy(prec);
+                        budget -= 1;
+                        removed += 1;
+                    }
+                }
+                call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
+                rt::destroy(rec);
+                budget -= 1;
+                removed += 1;
+            }
+            // 2. Peds on foot.
+            if budget > 0 {
+                let mut peds: Vec<(usize, Entity)> = Vec::new();
+                rt::each_ped(|rec| {
+                    if peds.len() >= AMBIENT_SWEEP_MAX_PER_PASS * 2 {
+                        return;
+                    }
+                    let Some(id) = rt::script_id(rec) else { return };
+                    if protected_ped(id) || self.pool.is_dormant(id) || !exists(id) {
+                        return;
+                    }
+                    if coords(id).is_none_or(|p| far(p, center) > AMBIENT_SWEEP_RANGE_M) {
+                        return;
+                    }
+                    peds.push((rec, id));
+                });
+                for (rec, id) in peds {
+                    if budget == 0 {
+                        break;
+                    }
+                    if !exists(id)
+                        || asks(Native::IsPedAPlayer, id)
+                        || !is_ambient_population(population_type(id))
+                        || (c.in_mission && asks(Native::IsEntityAMissionEntity, id))
+                        || call(Native::IsPedInAnyVehicle, Args::new().entity(id).flag(false).flag(false).flag(false)).is_some_and(|r| r[0] as u8 != 0)
+                    {
+                        continue;
+                    }
+                    call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
+                    rt::destroy(rec);
+                    budget -= 1;
+                    removed += 1;
+                }
+            }
+        }
+        if removed > 0 {
+            let before = self.swept_total;
+            self.swept_total = self.swept_total.saturating_add(removed);
+            if before == 0 || before / 100 != self.swept_total / 100 {
+                log!("phase4: ambient sweeper removed {removed} local entities ({} so far)", self.swept_total);
+            }
+        }
+    }
+
+    /// A mirror the local player rides or enters, or that shared vehicles adopted, is
+    /// forgotten in place (never pooled, hidden or destroyed); its mirrored occupants go.
+    unsafe fn detach_promoted(&mut self, c: &WorldCtx) {
+        let promoted: Vec<u16> = self
+            .mirror_vehs
+            .iter()
+            .filter(|(_, mv)| matches!(mv.stage, MirrorVehStage::Here { id, .. } if self.hands_off.contains(&id)))
+            .map(|(&nid, _)| nid)
+            .collect();
+        for nid in promoted {
+            if let Some(mv) = self.mirror_vehs.remove(&nid) {
+                if let MirrorVehStage::Here { id, .. } = mv.stage {
+                    log!("phase4: mirrored vehicle #{nid} promoted in place to a shared / ridden vehicle ({:#x})", id[0]);
+                }
+                self.promoted.insert(nid, c.now);
+                let riders: Vec<u16> = self.mirror_peds.iter().filter(|(_, mp)| mp.seated_veh == Some(nid)).map(|(&pid, _)| pid).collect();
+                for pid in riders {
+                    if let Some(mp) = self.mirror_peds.remove(&pid) {
+                        unsafe { self.release_mirror_ped(mp, c.local_pos, c.now) };
+                    }
+                }
+            }
+        }
+        self.promoted.retain(|_, at| c.now - *at < PROMOTED_FORGET_MS);
+    }
+
+    /// Mirrored street vehicles here `(entity, record, model)` for in-place promotion.
+    pub fn mirror_vehicles(&self) -> Vec<(Entity, usize, u64)> {
+        self.mirror_vehs
+            .values()
+            .filter_map(|v| match v.stage {
+                MirrorVehStage::Here { record, id, model } => Some((id, record, model)),
+                _ => None,
+            })
+            .collect()
     }
 
     unsafe fn restore_local_cops(&mut self, me: Option<Entity>) {
@@ -302,6 +601,26 @@ impl WorldPop {
     /// # Safety
     /// On the script thread.
     pub unsafe fn tick(&mut self, c: &WorldCtx) -> (Option<LocalPopSnapshot>, WorldTelemetry) {
+        // 0. What is never this module's to pool or destroy, mirrors promoted in place,
+        // and the hard ambient suppression (with its sweeper).
+        if c.local_veh.is_some() {
+            self.last_local_veh = c.local_veh;
+        }
+        self.hands_off.clear();
+        self.hands_off.extend(c.protected_vehs.iter().copied().chain(c.local_veh).chain(c.entering_veh).chain(self.last_local_veh));
+        unsafe { self.detach_promoted(c) };
+        let zone = c.remote_pop.filter(|_| c.open_world_on).map(|r| r.zone);
+        let suppress = match zone {
+            None => should_suppress_local_ambient(c.server_connected, c.open_world_on, true, false),
+            Some(z) => {
+                // Until the server assigns a cell (owner 0) the client reports solo.
+                let assigned = z.owner_id != 0;
+                let open = c.open_world_on && !(assigned && z.profile == 0);
+                should_suppress_local_ambient(c.server_connected, open, z.solo != 0 || !assigned, z.is_owner != 0)
+            }
+        };
+        unsafe { self.sync_ambient_suppression(c, suppress) };
+
         // 1. Always pump paced dormant-pool evictions (<= 1 Destroy / 250 ms).
         crash::push(c.now as u32, phase::WORLD_POP_POOL, self.pool.pending_evictions() as u64, 0);
         if let Some(evict) = self.pool.poll_next_destroy(c.health, c.now) {
@@ -361,26 +680,27 @@ impl WorldPop {
             };
             let peds_live = snap.as_ref().map_or(self.owner_id_to_ped.len(), |s| usize::from(s.ped_count)).min(255) as u8;
             let vehs_live = snap.as_ref().map_or(self.owner_id_to_veh.len(), |s| usize::from(s.veh_count)).min(255) as u8;
+            if let Some(ref s) = snap
+                && (self.last_status_log_ms == 0.0 || c.now - self.last_status_log_ms >= STATUS_LOG_EVERY_MS)
+            {
+                self.last_status_log_ms = c.now;
+                let moving_vehs = s.vehs[..usize::from(s.veh_count).min(MAX_POP_VEHS)]
+                    .iter()
+                    .filter(|v| v.active != 0 && v.vel[0].hypot(v.vel[1]) >= MOVING_TRAFFIC_SPEED_MPS)
+                    .count();
+                log!(
+                    "phase4 (owner): sharing {} vehicles ({moving_vehs} moving), {} peds in shared cell (profile {})",
+                    s.veh_count,
+                    s.ped_count,
+                    z.profile
+                );
+            }
             return (snap, WorldTelemetry { peds_live, vehs_live, pool_hits: self.pool.reuse_hits() });
         }
 
         // 3. Non-Owner inside an active shared cell: mirror owner's population + progressive suppression!
         crash::push(c.now as u32, phase::WORLD_POP_MIRROR, u64::from(z.ped_count), u64::from(z.veh_count));
-        let live_peds = self.mirror_peds.values().filter(|p| matches!(p.stage, MirrorPedStage::Here { .. })).count();
-        let live_vehs = self.mirror_vehs.values().filter(|v| matches!(v.stage, MirrorVehStage::Here { .. })).count();
-        let live_total = live_peds + live_vehs;
-
-        let density = ambient_density_multiplier(c.open_world_on, solo, is_owner, live_total);
-        if density < 0.99 {
-            unsafe {
-                call(Native::SetPedDensityMultiplierThisFrame, Args::new().float(density));
-                call(Native::SetScenarioPedDensityMultiplierThisFrame, Args::new().float(density));
-                call(Native::SetAmbientPedDensityMultiplierThisFrame, Args::new().float(density));
-                call(Native::SetVehicleDensityMultiplierThisFrame, Args::new().float(density));
-                call(Native::SetRandomVehicleDensityMultiplierThisFrame, Args::new().float(density));
-                call(Native::SetParkedVehicleDensityMultiplierThisFrame, Args::new().float(density));
-            }
-        }
+        // (Ambient densities are already held at 0.0 from frame 0 by the hard suppression.)
 
         let police_live = self
             .mirror_peds
@@ -404,6 +724,16 @@ impl WorldPop {
         let snap = unsafe { self.maybe_scan_nearby_unbound_vehicles(c) };
         let peds_live = self.mirror_peds.values().filter(|p| matches!(p.stage, MirrorPedStage::Here { .. })).count().min(255) as u8;
         let vehs_live = self.mirror_vehs.values().filter(|v| matches!(v.stage, MirrorVehStage::Here { .. })).count().min(255) as u8;
+        if self.last_status_log_ms == 0.0 || c.now - self.last_status_log_ms >= STATUS_LOG_EVERY_MS {
+            self.last_status_log_ms = c.now;
+            let remote_vehs = remote.vehs.iter().filter(|v| v.active != 0 && v.net_id != 0).count();
+            let remote_peds = remote.peds.iter().filter(|p| p.active != 0 && p.net_id != 0).count();
+            let loading_vehs = self.mirror_vehs.len().saturating_sub(usize::from(vehs_live));
+            log!(
+                "phase4 (mirror): {vehs_live}/{remote_vehs} vehicles here ({loading_vehs} loading), {peds_live}/{remote_peds} peds here (pool hits {})",
+                self.pool.reuse_hits()
+            );
+        }
         (snap, WorldTelemetry { peds_live, vehs_live, pool_hits: self.pool.reuse_hits() })
     }
 
@@ -478,8 +808,9 @@ impl WorldPop {
 
                 let vel = world_velocity_of(id).unwrap_or([0.0; 3]);
                 let rot = call(Native::GetEntityRotation, Args::new().entity(id).int(2)).map_or([0.0; 3], vector_of);
-                let (steer_f, brake_f) = rt::vehicle_controls(rec);
-                let flags = street_vehicle_flags(has_driver, siren, brake_f, vel[0].hypot(vel[1]), is_mission);
+                let (steer_f, throttle_f, brake_f) = rt::vehicle_controls(rec);
+                let flags = street_vehicle_flags(has_driver, siren, brake_f, vel[0].hypot(vel[1]), is_mission)
+                    | vflag::pack_throttle(throttle_f);
                 let vk = rt::vehicle_type_of_record(rec).and_then(VehicleKind::from_vehicle_type).unwrap_or(VehicleKind::Ground);
                 veh_cands.push((
                     prio,
@@ -545,10 +876,14 @@ impl WorldPop {
                 let is_mission = asks(Native::IsEntityAMissionEntity, id);
                 let driver = call(Native::GetPedInVehicleSeat, Args::new().entity(id).int(i32::from(DRIVER_SEAT))).and_then(entity_of);
                 let has_driver = driver.is_some();
+                let vel = world_velocity_of(id).unwrap_or([0.0; 3]);
+                let speed_xy = vel[0].hypot(vel[1]);
                 let (kind, prio) = if is_mission && c.mission_wingman_on && c.in_mission {
                     (PopVehKind::MissionLocked, 0u8)
                 } else if siren && c.police_ai_on {
                     (PopVehKind::Police, 1u8)
+                } else if has_driver || speed_xy >= MOVING_TRAFFIC_SPEED_MPS {
+                    (PopVehKind::Ambient, 2u8)
                 } else {
                     (PopVehKind::Ambient, 3u8)
                 };
@@ -573,10 +908,10 @@ impl WorldPop {
                 seen_vehs.push(id);
                 veh_entity_to_id.insert(id, net_id);
 
-                let vel = world_velocity_of(id).unwrap_or([0.0; 3]);
                 let rot = call(Native::GetEntityRotation, Args::new().entity(id).int(2)).map_or([0.0; 3], vector_of);
-                let (steer_f, brake_f) = rt::vehicle_controls(rec);
-                let flags = street_vehicle_flags(has_driver, siren, brake_f, vel[0].hypot(vel[1]), is_mission);
+                let (steer_f, throttle_f, brake_f) = rt::vehicle_controls(rec);
+                let flags = street_vehicle_flags(has_driver, siren, brake_f, speed_xy, is_mission)
+                    | vflag::pack_throttle(throttle_f);
                 let vk = rt::vehicle_type_of_record(rec).and_then(VehicleKind::from_vehicle_type).unwrap_or(VehicleKind::Ground);
                 veh_cands.push((
                     prio,
@@ -772,9 +1107,10 @@ impl WorldPop {
         }
 
         // 2. Spawn/recycle and steer each active mirrored vehicle.
+        self.promoted.retain(|nid, _| active_ids.contains(nid));
         for slot in slots.iter().filter(|s| s.active != 0 && s.net_id != 0 && s.model_hash != 0) {
             if !self.mirror_vehs.contains_key(&slot.net_id) {
-                if c.in_cutscene {
+                if c.in_cutscene || self.promoted.contains_key(&slot.net_id) {
                     continue;
                 }
                 // Try 0-allocation recycle pool HIT first!
@@ -812,6 +1148,7 @@ impl WorldPop {
                             engine_on: Some(want_engine),
                             seeded_motion: false,
                             hits: HitWatch::default(),
+                            unanchored: false,
                         },
                     );
                 } else {
@@ -838,6 +1175,7 @@ impl WorldPop {
                             engine_on: None,
                             seeded_motion: false,
                             hits: HitWatch::default(),
+                            unanchored: false,
                         },
                     );
                 }
@@ -900,6 +1238,7 @@ impl WorldPop {
                                 mv.smoother.reset();
                                 mv.engine_on = Some(want_engine);
                                 mv.seeded_motion = false;
+                                mv.unanchored = false;
                             } else if c.now - *since > VEH_ASK_POLL_MS {
                                 hold.release();
                                 remove_this = true;
@@ -926,6 +1265,11 @@ impl WorldPop {
         unsafe {
             match &mut mv.stage {
                 MirrorVehStage::Loading { hold, .. } | MirrorVehStage::Asking { hold, .. } => hold.release(),
+                MirrorVehStage::Here { id, .. } if self.hands_off.contains(id) => {
+                    // Promoted (shared, ridden or being entered): only forgotten, the
+                    // entity stays live where it is for shared vehicles and the player.
+                    log!("phase4: mirrored vehicle #{} released in place (shared / ridden)", mv.net_id);
+                }
                 MirrorVehStage::Here { record, id, model } => {
                     if exists(*id) && *record >= 0x1_0000 {
                         call(Native::SetVehicleSiren, Args::new().entity(*id).flag(false));
@@ -999,9 +1343,12 @@ impl WorldPop {
                     && unsafe { exists(d.id) }
                 {
                     unsafe {
-                        call(Native::ClearPedTasksImmediately, Args::new().entity(d.id));
+                        call(Native::ClearPedTasksImmediately, Args::new().entity(d.id).flag(false).flag(true));
                         call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(d.id).flag(true));
                         call(Native::SetPedKeepTask, Args::new().entity(d.id).flag(true));
+                        if slot.kind == PopPedKind::Ambient as u8 {
+                            calm_ambient_mirror(d.id);
+                        }
                         if slot.kind == PopPedKind::Police as u8 {
                             call(Native::SetPedLawBehaviour, Args::new().entity(d.id).int(1));
                             call(Native::SetDriverAggressiveness, Args::new().entity(d.id).float(1.0));
@@ -1068,6 +1415,9 @@ impl WorldPop {
                                         call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
                                         call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
                                         call(Native::SetPedKeepTask, Args::new().entity(id).flag(true));
+                                        if slot.kind == PopPedKind::Ambient as u8 {
+                                            calm_ambient_mirror(id);
+                                        }
                                         rt::set_visible(id, true);
                                         if slot.kind == PopPedKind::Police as u8 {
                                             call(Native::SetPedLawBehaviour, Args::new().entity(id).int(1));
@@ -1122,7 +1472,7 @@ impl WorldPop {
                             freeze(*id, true);
                             self.pool.schedule_destroy(dormant);
                         } else {
-                            call(Native::ClearPedTasksImmediately, Args::new().entity(*id));
+                            call(Native::ClearPedTasksImmediately, Args::new().entity(*id).flag(false).flag(true));
                             rt::set_visible(*id, false);
                             freeze(*id, true);
                             if let Some(lp) = local_pos {
@@ -1137,9 +1487,24 @@ impl WorldPop {
     }
 }
 
+/// A mirrored non-hostile pedestrian follows its owner's stream only: no temporary
+/// events, no shocking-event reactions, never flees on one screen alone.
+unsafe fn calm_ambient_mirror(id: Entity) {
+    // SAFETY: as the caller's (script thread).
+    unsafe {
+        call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
+        call(Native::SetPedConfigFlag, Args::new().entity(id).int(294).flag(true));
+        call(Native::SetPedFleeAttributes, Args::new().entity(id).int(0).flag(false));
+    }
+}
+
 unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlot, me: Entity, now: f64) {
     unsafe {
         let Some(here) = coords(vid) else { return };
+        if mv.veh_kind == VehicleKind::Boat && !mv.unanchored {
+            unanchor_boat(vid);
+            mv.unanchored = true;
+        }
         let target_heading = slot.rot[2].rem_euclid(std::f32::consts::TAU);
 
         let gate = mv.gate.step(vid, collision_loaded(vid), true, now);
@@ -1249,12 +1614,20 @@ unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlo
             }
             PopVehPlan::Drive { velocity, steer_bias, handbrake, rotation } => {
                 let want_hb = handbrake || (!want_engine && (slot.flags & vflag::HANDBRAKE != 0) && speed < 0.5);
-                call(Native::SetVehicleSteerBias, Args::new().entity(vid).float(steer_bias));
+                let cur_h = if cur_rot[2].is_finite() { cur_rot[2].rem_euclid(std::f32::consts::TAU) } else { slot.rot[2] };
+                let drive = vehicle::proxy_drive_controls(mv.veh_kind, slot.flags, slot.vel, cur_vel, velocity, cur_h, on_ground, want_hb);
+                let rec = match mv.stage {
+                    MirrorVehStage::Here { record, .. } => record,
+                    _ => 0,
+                };
+                if rec == 0 || !rt::set_vehicle_controls(rec, steer_bias, drive.throttle, drive.brake) {
+                    call(Native::SetVehicleSteerBias, Args::new().entity(vid).float(steer_bias));
+                }
                 if mv.handbrake != Some(want_hb) {
                     mv.handbrake = Some(want_hb);
                     call(Native::SetVehicleHandbrake, Args::new().entity(vid).flag(want_hb));
                 }
-                call(Native::SetEntityVelocity, Args::new().entity(vid).vector(velocity));
+                // Rotation first, wheel wake + velocity last: the collider keeps the velocity written last.
                 match rotation {
                     RotationPlan::Nothing => {}
                     RotationPlan::Heading(h) => {
@@ -1264,6 +1637,10 @@ unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlo
                         call(Native::SetEntityRotation, Args::new().entity(vid).vector(r).int(2).flag(true));
                     }
                 }
+                if let Some(fwd_speed) = drive.wheel_wake_speed {
+                    call(Native::SetVehicleForwardSpeed, Args::new().entity(vid).float(fwd_speed).flag(false));
+                }
+                call(Native::SetEntityVelocity, Args::new().entity(vid).vector(velocity));
             }
         }
     }

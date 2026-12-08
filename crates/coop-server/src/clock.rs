@@ -14,6 +14,8 @@ pub struct AuthoritativeClock {
     /// Total in-game seconds elapsed since midnight (`0.0 .. 86400.0`).
     game_secs: f64,
     scale: f64,
+    /// Non-zero scale restored when unfreezing the clock via Co-op Trainer.
+    resume_scale: f64,
     weather_hash: u32,
     wind_speed: f32,
     wind_dir: f32,
@@ -26,15 +28,51 @@ impl AuthoritativeClock {
         let h = u32::from(start_hour % 24);
         let m = u32::from(start_min % 60);
         let (weather_hash, wind_speed, rain, snow) = weather_preset(weather);
+        let clamped = scale.clamp(0.0, 120.0);
         AuthoritativeClock {
             game_secs: f64::from(h * 3600 + m * 60),
-            scale: scale.clamp(0.0, 120.0),
+            scale: clamped,
+            resume_scale: if clamped > 0.0 { clamped } else { 1.0 },
             weather_hash,
             wind_speed,
             wind_dir: 1.15,
             rain,
             snow,
         }
+    }
+
+    /// Jumps the authoritative server clock to `hour:min:00` (24-hour).
+    pub fn set_time(&mut self, hour: u8, min: u8) {
+        let h = u32::from(hour % 24);
+        let m = u32::from(min % 60);
+        self.game_secs = f64::from(h * 3600 + m * 60);
+    }
+
+    /// Freezes (`frozen = true`) or resumes (`frozen = false`) authoritative clock progression.
+    pub fn set_frozen(&mut self, frozen: bool) {
+        self.scale = if frozen { 0.0 } else { self.resume_scale };
+    }
+
+    /// Overrides the authoritative weather hash and sets matching wind/rain/snow parameters.
+    pub fn set_weather_hash(&mut self, weather_hash: u32) {
+        if weather_hash == 0 {
+            return;
+        }
+        self.weather_hash = weather_hash;
+        let (wind_speed, rain, snow) = sky_for_weather_hash(weather_hash);
+        self.wind_speed = wind_speed;
+        self.rain = rain;
+        self.snow = snow;
+    }
+
+    /// Current `(hour, minute)` of the authoritative clock.
+    pub fn hour_min(&self) -> (u8, u8) {
+        let total = self.game_secs as u32;
+        (((total / 3600) % 24) as u8, ((total / 60) % 60) as u8)
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.scale <= 0.0
     }
 
     /// Advances the server clock by `dt_ms` real milliseconds.
@@ -99,6 +137,29 @@ pub fn weather_preset(name: &str) -> (u32, f32, f32, f32) {
     }
 }
 
+/// Derives sensible `(wind_speed, rain, snow)` for a weather hash.
+pub fn sky_for_weather_hash(hash: u32) -> (f32, f32, f32) {
+    if hash == joaat("EXTRASUNNY") {
+        (2.0, 0.0, 0.0)
+    } else if hash == joaat("CLEAR") {
+        (3.0, 0.0, 0.0)
+    } else if hash == joaat("CLOUDS") {
+        (4.5, 0.0, 0.0)
+    } else if hash == joaat("OVERCAST") {
+        (6.0, 0.0, 0.0)
+    } else if hash == joaat("RAIN") {
+        (8.5, 0.75, 0.0)
+    } else if hash == joaat("THUNDER") {
+        (14.0, 1.0, 0.0)
+    } else if hash == joaat("FOGGY") {
+        (2.5, 0.0, 0.0)
+    } else if hash == joaat("SNOW") {
+        (5.0, 0.0, 0.8)
+    } else {
+        (3.5, 0.0, 0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +173,24 @@ mod tests {
         let t = c.tick_snapshot(10);
         assert_eq!((t.clock_hour, t.clock_min, t.clock_sec), (0, 0, 0));
         assert_eq!(t.weather_hash, joaat("CLEAR"));
+    }
+
+    #[test]
+    fn admin_overrides_update_clock_freeze_and_weather_hash() {
+        let mut c = AuthoritativeClock::new(12, 0, 1.0, "clear");
+        c.set_time(19, 30);
+        c.set_frozen(true);
+        c.set_weather_hash(joaat("RAIN"));
+        assert!(c.is_frozen());
+        c.advance(60_000.0); // frozen: time does not move
+        let t = c.tick_snapshot(1);
+        assert_eq!((t.clock_hour, t.clock_min), (19, 30));
+        assert_eq!(t.weather_hash, joaat("RAIN"));
+        assert!(t.rain > 0.5);
+        c.set_frozen(false);
+        assert!(!c.is_frozen());
+        c.advance(2000.0);
+        assert_eq!(c.hour_min(), (19, 31));
     }
 
     #[test]

@@ -103,3 +103,31 @@ fn a_page_near_any_image_is_found() {
     let distance = page.abs_diff(base);
     assert!(distance < (1 << 31), "{distance:#x}");
 }
+
+#[test]
+fn user_pause_hook_suppresses_menu_pause_only_when_multiplayer_is_live() {
+    let mut code = crate::layout::USER_PAUSE_HEAD.to_vec();
+    // movzx eax, cl ; add eax, 0x7700 ; add rsp, 0x30 ; pop rbx ; pop rdi ; pop rsi ; ret
+    code.extend([
+        0x0f, 0xb6, 0xc1, 0x05, 0x00, 0x77, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x30, 0x5b, 0x5f, 0x5e, 0xc3,
+    ]);
+    // SAFETY: fresh executable stand-in with `fwTimer::StartUserPause`'s exact 7-byte prologue.
+    unsafe {
+        let handler = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+        assert!(!handler.is_null());
+        std::ptr::copy_nonoverlapping(code.as_ptr(), handler, code.len());
+        let f: unsafe extern "system" fn(u8) -> usize = std::mem::transmute(handler);
+        assert_eq!(f(1), 0x7701, "unhooked stand-in returns non-zero handle");
+        assert!(ride::testing::user_pause_stand_in(handler), "diverted cleanly");
+        assert_eq!(*handler, 0xe9, "begins with 5-byte rel32 jump");
+
+        ride::set_mp_unpause_live(false);
+        assert_eq!(f(1), 0x7701, "solo / offline passes UI pause through untouched");
+        assert_eq!(f(2), 0x7702);
+
+        ride::set_mp_unpause_live(true);
+        assert_eq!(f(1), 0, "live multiplayer returns null handle for UI/focus pause mask 1");
+        assert_eq!(f(2), 0x7702, "non-UI engine pause masks still pass through");
+        ride::set_mp_unpause_live(false);
+    }
+}

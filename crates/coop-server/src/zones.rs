@@ -76,6 +76,8 @@ pub const HEADING_EPSILON_RAD: f32 = 0.04;
 pub const MAX_WORLD_CHUNK_BYTES: usize = 1050;
 /// Driver seat index (matches `coop_proto::DRIVER_SEAT`).
 pub const DRIVER_SEAT: i8 = -1;
+/// Horizontal speed (m/s) above which an ambient street vehicle is treated as active moving traffic.
+pub const MOVING_TRAFFIC_SPEED_MPS: f32 = 0.4;
 
 /// Canonical server-assigned identifier for a replicated world entity.
 pub type WorldEntityId = u32;
@@ -204,6 +206,9 @@ pub struct PlayerZoneInput {
     pub fps_ok: bool,
     pub paused: bool,
     pub in_cutscene: bool,
+    /// A headless test client (no game behind it: it streams no traffic and no people) that has
+    /// not claimed "Simulate Open World". Any real game client outranks it for every cell.
+    pub is_headless_bot: bool,
 }
 
 impl PlayerZoneInput {
@@ -217,6 +222,7 @@ impl PlayerZoneInput {
             fps_ok: true,
             paused: false,
             in_cutscene: false,
+            is_headless_bot: false,
         }
     }
 
@@ -251,6 +257,8 @@ pub enum MigrationReason {
     OwnerLowFps,
     OwnerLeftCell,
     CloserCandidate,
+    /// A real game client is in scope: a headless test client never keeps its cells.
+    RealPlayerPriority,
 }
 
 /// Authoritative ownership assignment for one active cell.
@@ -383,11 +391,21 @@ impl WorldEntity {
         }
     }
 
-    /// Priority rank (lower value = higher priority).
+    /// Horizontal ground speed (m/s).
+    pub fn speed_xy(&self) -> f32 {
+        self.vel[0].hypot(self.vel[1])
+    }
+
+    /// True when this entity is an ambient street vehicle moving at or above [`MOVING_TRAFFIC_SPEED_MPS`].
+    pub fn is_moving_traffic(&self) -> bool {
+        self.kind == WorldEntityKind::TrafficVehicle && self.speed_xy() >= MOVING_TRAFFIC_SPEED_MPS
+    }
+
+    /// Priority rank taking into account whether any registered ped is seated inside this vehicle.
     ///
-    /// Order: `Mission` > `Police` > `CombatNpc` > `VehicleDriver` >
-    /// `NearbyTraffic` > `Passenger` > `CalmPedestrian`.
-    pub fn priority_rank(&self) -> u8 {
+    /// Order: `Mission` > `Police` > `CombatNpc` > `VehicleDriver / MovingOrDrivenTraffic` >
+    /// `ParkedTraffic` > `Passenger` > `CalmPedestrian`.
+    pub fn priority_rank_with_driver(&self, has_occupant: bool) -> u8 {
         match self.kind {
             WorldEntityKind::MissionVehicle => 0,
             WorldEntityKind::MissionNpc => 1,
@@ -395,10 +413,19 @@ impl WorldEntity {
             WorldEntityKind::PoliceNpc => 3,
             WorldEntityKind::Npc if self.in_combat => 4,
             WorldEntityKind::Npc if self.vehicle_net_id.is_some() && self.seat_index == DRIVER_SEAT => 5,
+            WorldEntityKind::TrafficVehicle if has_occupant || self.is_moving_traffic() => 5,
             WorldEntityKind::TrafficVehicle => 6,
             WorldEntityKind::Npc if self.vehicle_net_id.is_some() => 7,
             WorldEntityKind::Npc => 8,
         }
+    }
+
+    /// Priority rank (lower value = higher priority).
+    ///
+    /// Order: `Mission` > `Police` > `CombatNpc` > `VehicleDriver / MovingTraffic` >
+    /// `ParkedTraffic` > `Passenger` > `CalmPedestrian`.
+    pub fn priority_rank(&self) -> u8 {
+        self.priority_rank_with_driver(false)
     }
 }
 
@@ -687,13 +714,25 @@ impl ZoneAuthority {
         old_owner: Option<u8>,
         members: &[u8],
     ) -> (u8, MigrationReason) {
-        // Priority lock (active story mission host or Test Bot sim-owner).
-        if let Some(prio) = members
-            .iter()
-            .copied()
-            .find(|id| self.priority_owners.contains(id) && self.players[id].is_healthy_owner())
-        {
+        // Priority lock (active story mission host or Test Bot sim-owner). A headless test
+        // client only ever holds it through its sim-owner claim (then it is not headless here).
+        if let Some(prio) = members.iter().copied().find(|id| {
+            let p = &self.players[id];
+            self.priority_owners.contains(id) && !p.is_headless_bot && p.is_healthy_owner()
+        }) {
             return (prio, MigrationReason::Initial);
+        }
+
+        // A real game client always outranks a headless test client: with one in scope, only
+        // real clients are candidates, and a headless incumbent yields at once.
+        let real: Vec<u8> = members.iter().copied().filter(|id| !self.players[id].is_headless_bot).collect();
+        if !real.is_empty() && real.len() < members.len() {
+            let (owner, reason) = self.select_cell_owner(cell, old_owner, &real);
+            let reason = match old_owner {
+                Some(old) if old != owner && self.players.get(&old).is_some_and(|p| p.is_headless_bot) => MigrationReason::RealPlayerPriority,
+                _ => reason,
+            };
+            return (owner, reason);
         }
 
         let cell_center = cell.center();
@@ -1001,6 +1040,13 @@ impl ZoneAuthority {
         let mut cur_veh = recip_state.known.values().filter(|e| e.kind.is_vehicle()).count();
         let mut cur_ped = recip_state.known.values().filter(|e| e.kind.is_ped()).count();
 
+        let occupied_vehicles: BTreeSet<WorldEntityId> = self
+            .entities
+            .values()
+            .filter(|e| e.kind.is_ped())
+            .filter_map(|e| e.vehicle_net_id)
+            .collect();
+
         let mut candidates: Vec<(u8, f32, WorldEntityId)> = self
             .entities
             .values()
@@ -1009,7 +1055,13 @@ impl ZoneAuthority {
                     && !recip_state.known.contains_key(&e.id)
                     && dist_xy(e.pos, recip_player.pos) <= SHARED_SCOPE_DIST_M
             })
-            .map(|e| (e.priority_rank(), dist_xy(e.pos, recip_player.pos), e.id))
+            .map(|e| {
+                (
+                    e.priority_rank_with_driver(occupied_vehicles.contains(&e.id)),
+                    dist_xy(e.pos, recip_player.pos),
+                    e.id,
+                )
+            })
             .collect();
 
         candidates.sort_by(|a, b| {
@@ -1018,11 +1070,14 @@ impl ZoneAuthority {
                 .then_with(|| a.2.cmp(&b.2))
         });
 
-        let can_spawn_veh = |state: &RecipientSyncState, cur: usize| -> bool {
-            cur < target_veh_cap
+        let veh_timer_ready = |state: &RecipientSyncState| -> bool {
+            target_veh_cap > 0
                 && state
                     .last_veh_spawn_ms
                     .is_none_or(|t| now_ms.saturating_sub(t) >= veh_interval)
+        };
+        let can_spawn_veh = |state: &RecipientSyncState, cur: usize| -> bool {
+            cur < target_veh_cap && veh_timer_ready(state)
         };
         let can_spawn_ped = |state: &RecipientSyncState, cur: usize| -> bool {
             cur < target_ped_cap
@@ -1030,6 +1085,25 @@ impl ZoneAuthority {
                     .last_ped_spawn_ms
                     .is_none_or(|t| now_ms.saturating_sub(t) >= ped_interval)
         };
+        let find_evictable_parked_car =
+            |state: &RecipientSyncState, entities: &BTreeMap<WorldEntityId, WorldEntity>| -> Option<WorldEntityId> {
+                state
+                    .known
+                    .keys()
+                    .copied()
+                    .filter(|kid| {
+                        let Some(ke) = entities.get(kid) else { return false };
+                        ke.kind == WorldEntityKind::TrafficVehicle
+                            && !ke.is_moving_traffic()
+                            && !occupied_vehicles.contains(kid)
+                            && !state.known.values().any(|s| s.kind.is_ped() && s.vehicle_net_id == Some(*kid))
+                    })
+                    .max_by(|a, b| {
+                        let da = entities.get(a).map_or(0.0, |e| dist_xy(e.pos, recip_player.pos));
+                        let db = entities.get(b).map_or(0.0, |e| dist_xy(e.pos, recip_player.pos));
+                        da.total_cmp(&db).then_with(|| a.cmp(b))
+                    })
+            };
 
         for (_, _, id) in candidates {
             if recip_state.known.contains_key(&id) {
@@ -1040,6 +1114,16 @@ impl ZoneAuthority {
             };
 
             if ent.kind.is_vehicle() {
+                let veh_rank = ent.priority_rank_with_driver(occupied_vehicles.contains(&ent.id));
+                if cur_veh >= target_veh_cap
+                    && veh_rank < 6
+                    && veh_timer_ready(recip_state)
+                    && let Some(evict_id) = find_evictable_parked_car(recip_state, &self.entities)
+                {
+                    recip_state.known.remove(&evict_id);
+                    cur_veh = cur_veh.saturating_sub(1);
+                    ops.push(WorldWireOp::Despawn { id: evict_id });
+                }
                 if !can_spawn_veh(recip_state, cur_veh) {
                     continue;
                 }
@@ -1056,6 +1140,18 @@ impl ZoneAuthority {
                         // Referenced vehicle does not exist in registry; defer ped.
                         continue;
                     };
+                    let veh_rank = veh
+                        .priority_rank_with_driver(true)
+                        .min(ent.priority_rank_with_driver(false));
+                    if cur_veh >= target_veh_cap
+                        && veh_rank < 6
+                        && veh_timer_ready(recip_state)
+                        && let Some(evict_id) = find_evictable_parked_car(recip_state, &self.entities)
+                    {
+                        recip_state.known.remove(&evict_id);
+                        cur_veh = cur_veh.saturating_sub(1);
+                        ops.push(WorldWireOp::Despawn { id: evict_id });
+                    }
                     if !can_spawn_veh(recip_state, cur_veh) {
                         // Vehicle ramp budget or pool cap blocks spawning the vehicle right now.
                         continue;
@@ -1396,6 +1492,52 @@ mod tests {
         // Non-owner cannot register entities in a cell owned by Player 1.
         assert!(z.register_entity(2, ped_spec(WorldEntityKind::Npc, [60.0, 60.0, 0.0], false), 2_000).is_none());
         assert!(z.register_entity(1, ped_spec(WorldEntityKind::Npc, [60.0, 60.0, 0.0], false), 2_000).is_some());
+    }
+
+    #[test]
+    fn a_real_player_outranks_the_headless_test_client_unless_it_simulates_the_world() {
+        let cell = CellId { cx: 0, cy: 0 };
+        let mut z = ZoneAuthority::new(PopulationProfile::Light);
+        let bot = PlayerZoneInput { is_headless_bot: true, ..PlayerZoneInput::healthy(1, [60.0, 60.0, 0.0]) };
+        let real = PlayerZoneInput::healthy(2, [40.0, 30.0, 0.0]);
+        // The bot alone: nobody else could populate the cell, so it holds it.
+        z.update_players(&[bot], 1_000);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 1);
+        // A real game joins later (the bot was first in the cell and nearer its center): it takes
+        // over at once.
+        let ev = z.update_players(&[bot, real], 2_000);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 2);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            ZoneEvent::OwnerChanged { old_owner: Some(1), new_owner: 2, reason: MigrationReason::RealPlayerPriority, .. }
+        )));
+        // Sticky: the bot never wins it back, even with the real player paused or under pressure.
+        let paused = PlayerZoneInput { paused: true, ..real };
+        z.update_players(&[bot, paused], 3_000);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 2);
+        let busy = PlayerZoneInput { ped_pool_pct: 99, ..real };
+        z.update_players(&[bot, busy], 3_500);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 2);
+        // A bot with a mission-like priority lock but no sim claim is still headless: ignored.
+        z.set_priority_owner(1, true);
+        z.update_players(&[bot, real], 4_000);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 2);
+        // "Simulate Open World: ON": the claim makes it a real candidate with the priority lock.
+        let simulating = PlayerZoneInput { is_headless_bot: false, ..bot };
+        z.update_players(&[simulating, real], 5_000);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 1);
+        // "OFF": ownership goes straight back to the real player.
+        z.set_priority_owner(1, false);
+        let ev = z.update_players(&[bot, real], 6_000);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 2);
+        assert!(ev.iter().any(|e| matches!(e, ZoneEvent::OwnerChanged { new_owner: 2, reason: MigrationReason::RealPlayerPriority, .. })));
+        // Two real players: the headless flag changes nothing between them (first in cell wins).
+        let mut z = ZoneAuthority::new(PopulationProfile::Light);
+        let a = PlayerZoneInput::healthy(3, [30.0, 30.0, 0.0]);
+        let b = PlayerZoneInput::healthy(4, [64.0, 64.0, 0.0]);
+        z.update_players(&[a], 1_000);
+        z.update_players(&[a, b, bot], 2_000);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 3);
     }
 
     #[test]
@@ -1873,5 +2015,63 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn moving_and_driven_street_traffic_outranks_and_preempts_parked_cars() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Light); // 6 vehicles cap
+        let p1 = PlayerZoneInput::healthy(1, [20.0, 20.0, 0.0]);
+        let p2 = PlayerZoneInput::healthy(2, [25.0, 20.0, 0.0]);
+        z.update_players(&[p1, p2], 0);
+
+        // 1. Register 6 nearby empty parked cars (10..20 m from Player 2) and ramp them to cap.
+        let mut parked_ids = Vec::new();
+        for i in 0..6u32 {
+            let dist = 10.0 + i as f32 * 2.0; // farthest parked car is i=5 at x=45.0 (20 m from p2)
+            let id = z
+                .register_entity(
+                    1,
+                    veh_spec(WorldEntityKind::TrafficVehicle, [25.0 + dist, 20.0, 0.0], [0.0; 3]),
+                    0,
+                )
+                .unwrap();
+            parked_ids.push(id);
+        }
+        for step in 0..8u64 {
+            let _ = z.plan_recipient_ops(2, 1_000 + step * 500);
+        }
+        assert_eq!(z.recipient_known_count(2), 6);
+
+        // 2. A moving driven road car enters the street 60 m away (12 m/s) while all 6 slots are full of parked cars.
+        let road_car = z
+            .register_entity(
+                1,
+                veh_spec(WorldEntityKind::TrafficVehicle, [85.0, 20.0, 0.0], [12.0, 0.0, 0.0]),
+                5_500,
+            )
+            .unwrap();
+        let mut drv = ped_spec(WorldEntityKind::Npc, [85.0, 20.0, 0.0], false);
+        drv.vehicle_net_id = Some(road_car);
+        drv.seat_index = DRIVER_SEAT;
+        let road_drv = z.register_entity(1, drv, 5_500).unwrap();
+
+        let ops = z.plan_recipient_ops(2, 6_000);
+        let farthest_parked = parked_ids[5];
+        assert!(
+            ops.contains(&WorldWireOp::Despawn { id: farthest_parked }),
+            "farthest empty parked car must be evicted to make room for moving traffic: {ops:?}"
+        );
+        let spawned_ids: Vec<WorldEntityId> = ops
+            .iter()
+            .filter_map(|op| match op {
+                WorldWireOp::Spawn(e) => Some(e.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            spawned_ids,
+            vec![road_car, road_drv],
+            "moving road car and its driver must spawn immediately after parked-car eviction"
+        );
     }
 }

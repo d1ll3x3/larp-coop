@@ -92,11 +92,36 @@ pub fn looks_like_larp_folder(folder: &Path) -> bool {
         return false;
     }
     let markers = ["larp.exe", "bin/larp.exe", "amd/bin/larp.exe", "play.sh", "series-x.cmd", "series-s.cmd"];
-    markers.iter().any(|m| folder.join(m).is_file())
+    markers.iter().any(|m| folder.join(m).is_file()) || dev_release_dir(folder).join("larp.exe").is_file()
+}
+
+/// The release output of a `larp` source-tree build
+/// (`<larp_folder>/src/target/x86_64-pc-windows-msvc/release`), which is the
+/// build `play.sh` starts unless `LARP_BUILD=amd`.
+pub fn dev_release_dir(larp_folder: &Path) -> PathBuf {
+    larp_folder.join("src").join("target").join("x86_64-pc-windows-msvc").join("release")
+}
+
+/// Whether `LARP_BUILD` selects the prebuilt `amd/` package (as `play.sh` reads it).
+fn amd_build_selected() -> bool {
+    std::env::var("LARP_BUILD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("amd"))
 }
 
 /// Resolves the target `mods/` directory inside a `larp` folder.
+///
+/// A source-tree build (`src/target/x86_64-pc-windows-msvc/release/larp.exe`)
+/// wins unless `LARP_BUILD=amd`: that is the executable `play.sh` starts by
+/// default, so the DLL is installed to (and scanned in) the `mods/` folder the
+/// running game actually loads.
 pub fn resolve_mods_dir(larp_folder: &Path) -> PathBuf {
+    resolve_mods_dir_for(larp_folder, amd_build_selected())
+}
+
+fn resolve_mods_dir_for(larp_folder: &Path, amd_selected: bool) -> PathBuf {
+    let dev = dev_release_dir(larp_folder);
+    if !amd_selected && dev.join("larp.exe").is_file() {
+        return dev.join("mods");
+    }
     let amd_bin = larp_folder.join("amd").join("bin");
     if amd_bin.is_dir() {
         return amd_bin.join("mods");
@@ -162,6 +187,7 @@ pub fn all_mod_scan_dirs(larp_folder: &Path) -> Vec<PathBuf> {
             larp_folder.join("mods"),
             larp_folder.join("bin").join("mods"),
             larp_folder.join("amd").join("bin").join("mods"),
+            dev_release_dir(larp_folder).join("mods"),
         ] {
             if !dirs.contains(&cand) {
                 dirs.push(cand);
@@ -327,7 +353,11 @@ pub fn find_game_entrypoint(larp_folder: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
     let candidates = ["play.sh", "coop.sh", "larp.sh", "larp.exe", "bin/larp.exe", "amd/bin/larp.exe"];
 
-    candidates.iter().map(|rel| larp_folder.join(rel)).find(|p| p.is_file())
+    candidates
+        .iter()
+        .map(|rel| larp_folder.join(rel))
+        .chain(std::iter::once(dev_release_dir(larp_folder).join("larp.exe")))
+        .find(|p| p.is_file())
 }
 
 #[cfg(test)]
@@ -402,6 +432,40 @@ mod tests {
         assert_eq!(disabled.len(), 1);
         assert_eq!(restore_disabled_mods(&disabled).unwrap(), 1);
         assert_eq!(find_conflicting_mods(&larp), vec![trainer]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_tree_build_mods_dir_is_installed_to_and_scanned() {
+        let root = temp_dir("devtree");
+        let larp = root.join("larp");
+        let release = dev_release_dir(&larp);
+        fs::create_dir_all(release.join("mods")).unwrap();
+        fs::create_dir_all(larp.join("amd").join("bin").join("mods")).unwrap();
+        fs::write(release.join("larp.exe"), b"stub").unwrap();
+        assert!(release.ends_with(Path::new("src").join("target").join("x86_64-pc-windows-msvc").join("release")));
+        assert!(looks_like_larp_folder(&larp));
+        assert_eq!(find_game_entrypoint(&larp), Some(release.join("larp.exe")));
+
+        // The source-tree build wins over `amd/bin` unless `LARP_BUILD=amd`.
+        assert_eq!(resolve_mods_dir_for(&larp, false), release.join("mods"));
+        assert_eq!(resolve_mods_dir_for(&larp, true), larp.join("amd").join("bin").join("mods"));
+        assert!(all_mod_scan_dirs(&larp).contains(&release.join("mods")));
+
+        // A leftover third-party mod in the source-tree `mods/` is found.
+        let leftover = release.join("mods").join("leftover_trainer.dll");
+        fs::write(&leftover, b"trainer").unwrap();
+        if !amd_build_selected() {
+            fs::write(release.join("mods").join(DLL_NAME), b"coop").unwrap();
+            assert_eq!(find_conflicting_mods(&larp), vec![leftover.clone()]);
+        } else {
+            assert!(find_conflicting_mods(&larp).contains(&leftover));
+        }
+
+        // Without the executable, the folder layout falls back as before.
+        fs::remove_file(release.join("larp.exe")).unwrap();
+        assert_eq!(resolve_mods_dir_for(&larp, false), larp.join("amd").join("bin").join("mods"));
 
         let _ = fs::remove_dir_all(&root);
     }

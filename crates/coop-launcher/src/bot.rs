@@ -45,8 +45,22 @@ const SECONDARY_MODEL_KEY: u64 = 0x6b13_b6b4_3f95_9856;
 const PRIMARY_MODEL_KEY: u64 = 0xfbf1_dae4_1545_b75d;
 /// Pistol weapon hash for visual gunfire testing.
 const WEAPON_PISTOL: u32 = 0x1b06_d571;
+/// Verified lower-case Joaat hash for `"world_human_smoking"` (`0xe6b7_7638`).
+pub const SCENARIO_SMOKING_HASH: u32 = 0xe6b7_7638;
+/// Initial stationary `pflag::CLIMBING` lead-in so the stand-in receives `TASK_CLIMB` right at the fence (ms).
+pub const CLIMB_LEAD_IN_MS: u64 = 250;
+/// Total duration `pflag::CLIMBING` is held while vaulting/climbing real walls and fences (ms).
+pub const CLIMB_TOTAL_MS: u64 = 1_850;
+/// Forward speed while advancing across a fence/wall after the lead-in (`~1.92 m` over `1.6 s`, m/s).
+pub const CLIMB_ADVANCE_SPEED_MS: f32 = 1.2;
 
-const RECORDING_MAGIC: &[u8; 8] = b"LCRBOT01";
+/// Legacy recordings (movement and vehicle model/rotation only); still read.
+const RECORDING_MAGIC_V1: &[u8; 8] = b"LCRBOT01";
+/// Full-fidelity recordings (every player and vehicle state field).
+const RECORDING_MAGIC_V2: &[u8; 8] = b"LCRBOT02";
+/// Verified live unarmed melee action hash (build `1.0.2.1`): sent while the Bot
+/// swings without a recorded one, so stand-ins play a real punch at props or air.
+pub const DEFAULT_MELEE_ACTION_HASH: u32 = 0x1368_4847;
 const TICK_MS: u64 = 33;
 const HELLO_EVERY_MS: u64 = 500;
 const PING_EVERY_MS: u64 = 1000;
@@ -118,6 +132,7 @@ pub enum DriveMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct VehicleKinematics {
     pub speed: f32,
+    pub throttle: f32,
     pub steer: f32,
     pub vel_xy: [f32; 2],
     pub vel_seeded: bool,
@@ -134,7 +149,7 @@ pub struct VehicleKinematics {
 
 impl VehicleKinematics {
     /// Builds an authoritative 30 Hz [`VehicleState`] snapshot with spring-damped `[pitch, roll, heading]`,
-    /// smoothed wheel/counter-steer `steer_i8`, `yaw_rate_mrad`, brake lights, and handbrake/drift flags.
+    /// smoothed wheel/counter-steer `steer_i8`, `yaw_rate_mrad`, throttle/reverse bits, brake lights, and handbrake/drift flags.
     #[allow(clippy::too_many_arguments)]
     pub fn to_vehicle_state(
         self,
@@ -153,6 +168,8 @@ impl VehicleKinematics {
         }
         if self.braking {
             flags |= vflag::BRAKE_LIGHTS;
+        } else if horiz_speed >= 0.25 || self.throttle.abs() >= 0.08 {
+            flags |= vflag::pack_throttle(self.throttle);
         }
         VehicleState {
             net_id,
@@ -269,9 +286,15 @@ impl GamepadRouter {
 #[derive(Debug, Clone)]
 pub enum BotAction {
     TeleportBeside,
+    /// Places the Bot 1.5 m beside the player facing the exact same direction (ideal for testing Climb Fence on a real wall).
+    PlaceBesideCopyFacing,
     SetFollow(bool),
     ToggleCrouch,
     TriggerJump,
+    /// `V` / `Climb Fence`: pulse `pflag::CLIMBING` and advance smoothly over a fence/wall/curb in front.
+    TriggerClimb,
+    /// `B` / `Smoke (Scenario)`: toggle `pflag::SCENARIO` (`world_human_smoking`, `0xe6b7_7638`) in place.
+    ToggleScenario,
     TogglePause,
     SpawnVehicle,
     SetDriveCircle(bool),
@@ -285,6 +308,8 @@ pub enum BotAction {
     ExitVehicle,
     DespawnVehicle,
     PunchPlayer,
+    /// `U` / `Punch Prop / Air`: throw an untargeted forward melee swing at a world prop (e.g. punching bag), NPC, or air without hitting you.
+    PunchForward,
     ShootPlayer,
     ExplosionNear,
     SetDowned(bool),
@@ -453,6 +478,13 @@ impl BotCombatAction {
         BotCombatAction::PunchSwing { started_ms: now_ms, impact_sent: false, lands }
     }
 
+    /// Untargeted forward melee swing where the Bot stands (`Punch Prop / Air` / `U`):
+    /// holds `pflag::MELEE` along the Bot's current facing without turning toward or damaging
+    /// the human player, letting the stand-in strike a world prop (e.g. punching bag), NPC, or air.
+    pub fn punch_forward(now_ms: u64) -> BotCombatAction {
+        BotCombatAction::PunchSwing { started_ms: now_ms, impact_sent: true, lands: false }
+    }
+
     /// `Shoot Me` (`shots = 3`, at the player) or one trigger pull; `aimed` skips the pre-aim.
     pub fn shoot(now_ms: u64, shots: u8, at_player: bool, aimed: bool) -> BotCombatAction {
         let next_shot_ms = if aimed { now_ms } else { now_ms + SHOOT_PRE_AIM_MS };
@@ -497,7 +529,9 @@ impl BotCombatAction {
             BotCombatAction::PunchSwing { started_ms, impact_sent, lands } => {
                 let t = now_ms.saturating_sub(started_ms);
                 out.hold_still = true;
-                out.face = player;
+                if lands {
+                    out.face = player;
+                }
                 if t >= PUNCH_MELEE_HOLD_MS {
                     *self = BotCombatAction::Idle;
                     return out;
@@ -545,6 +579,59 @@ impl BotCombatAction {
         }
         out
     }
+}
+
+/// Timed on-foot climb sequence (`Climb Fence` / `V`): holds `pflag::CLIMBING` stationary
+/// for [`CLIMB_LEAD_IN_MS`] so the stand-in receives `TASK_CLIMB` directly in front of the
+/// fence/wall/curb, then advances smoothly across it (`~1.62 m`) over the remaining window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BotClimbAction {
+    started_ms: Option<u64>,
+}
+
+impl BotClimbAction {
+    pub fn is_active(&self) -> bool {
+        self.started_ms.is_some()
+    }
+
+    pub fn start(&mut self, now_ms: u64) {
+        self.started_ms = Some(now_ms);
+    }
+
+    pub fn cancel(&mut self) {
+        self.started_ms = None;
+    }
+
+    /// Advances one tick of the climb sequence, returning `(new_pos, new_vel, move_speed)`
+    /// while `pflag::CLIMBING` should remain raised, or `None` once finished.
+    pub fn step(&mut self, now_ms: u64, pos: [f32; 3], heading: f32, dt: f32) -> Option<([f32; 3], [f32; 3], f32)> {
+        let started = self.started_ms?;
+        let elapsed = now_ms.saturating_sub(started);
+        if elapsed >= CLIMB_TOTAL_MS {
+            self.started_ms = None;
+            return None;
+        }
+        if elapsed < CLIMB_LEAD_IN_MS {
+            return Some((pos, [0.0; 3], 0.0));
+        }
+        let step_dt = dt.clamp(0.0, 0.1);
+        let npos = beside_point(pos, heading, CLIMB_ADVANCE_SPEED_MS * step_dt);
+        let nvel = [-heading.sin() * CLIMB_ADVANCE_SPEED_MS, heading.cos() * CLIMB_ADVANCE_SPEED_MS, 0.0];
+        Some((npos, nvel, CLIMB_ADVANCE_SPEED_MS))
+    }
+}
+
+/// Whether an active in-place scenario (`pflag::SCENARIO`) must exit automatically this tick.
+pub fn scenario_should_cancel(
+    manual_walk: bool,
+    on_foot: bool,
+    crouching: bool,
+    jumping: bool,
+    climbing: bool,
+    combat_busy: bool,
+    aim_held: bool,
+) -> bool {
+    manual_walk || !on_foot || crouching || jumping || climbing || combat_busy || aim_held
 }
 
 /// `Y` held at least this long is a long press (boat deck), else a short press (ms).
@@ -903,6 +990,8 @@ pub struct BotStatus {
     pub cruise_speed_ms: f32,
     pub auto_demo: bool,
     pub crouching: bool,
+    pub climbing: bool,
+    pub smoking: bool,
     pub paused: bool,
     pub downed: bool,
     pub revive_state: ReviveKind,
@@ -953,6 +1042,8 @@ impl Default for BotStatus {
             cruise_speed_ms: CAR_CRUISE_DEFAULT_MS,
             auto_demo: false,
             crouching: false,
+            climbing: false,
+            smoking: false,
             paused: false,
             downed: false,
             revive_state: ReviveKind::Alive,
@@ -979,7 +1070,9 @@ impl Default for BotStatus {
     }
 }
 
-/// One recorded sample of the real player's movement (and optional vehicle).
+/// One recorded sample of the real player: everything their [`PlayerState`] carries (movement,
+/// weapon, shots, aim, scenario or melee action, deck) and, while they ride, the real engine
+/// [`VehicleState`] of their vehicle (suspension pitch/roll, steering, yaw rate).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecordedFrame {
     pub dt_ms: u32,
@@ -987,55 +1080,292 @@ pub struct RecordedFrame {
     pub vel: [f32; 3],
     pub heading: f32,
     pub flags: u16,
+    /// Optional on-foot movement sub-state bitmask (`coop_proto::mflag`).
+    pub move_sub: u8,
     pub move_speed: f32,
+    pub weapon_hash: u32,
+    /// Shots fired since the previous recorded frame (wrapping delta of `PlayerState::shots`).
+    pub shots_delta: u8,
+    pub seat: i8,
+    pub aim_at: [f32; 3],
+    /// The scenario hash while `pflag::SCENARIO`, or the melee action hash while `pflag::MELEE`.
+    pub scenario_hash: u32,
+    pub deck_offset: [f32; 3],
+    /// The vehicle stood on while `pflag::ON_DECK` (0 = none).
+    pub deck_vehicle_net_id: u32,
     pub in_vehicle: bool,
     pub vehicle_model: u64,
     pub vehicle_kind: VehicleKind,
+    pub vehicle_pos: [f32; 3],
+    pub vehicle_vel: [f32; 3],
+    /// `[pitch, roll, heading]` in radians, as the title reported them.
     pub vehicle_rot: [f32; 3],
     pub vehicle_flags: u16,
+    pub vehicle_steer_i8: i8,
+    pub vehicle_yaw_rate_mrad: i16,
+}
+
+impl Default for RecordedFrame {
+    fn default() -> RecordedFrame {
+        RecordedFrame {
+            dt_ms: TICK_MS as u32,
+            pos: [0.0; 3],
+            vel: [0.0; 3],
+            heading: 0.0,
+            flags: 0,
+            move_sub: 0,
+            move_speed: 0.0,
+            weapon_hash: 0,
+            shots_delta: 0,
+            seat: DRIVER_SEAT,
+            aim_at: [0.0; 3],
+            scenario_hash: 0,
+            deck_offset: [0.0; 3],
+            deck_vehicle_net_id: 0,
+            in_vehicle: false,
+            vehicle_model: 0,
+            vehicle_kind: VehicleKind::Ground,
+            vehicle_pos: [0.0; 3],
+            vehicle_vel: [0.0; 3],
+            vehicle_rot: [0.0; 3],
+            vehicle_flags: 0,
+            vehicle_steer_i8: 0,
+            vehicle_yaw_rate_mrad: 0,
+        }
+    }
+}
+
+/// The flags a replayed frame keeps from the recording (the rest, such as pause, death, mission
+/// or cutscene, belong to the moment it was recorded, not to the Bot replaying it).
+pub const REPLAY_KEPT_FLAGS: u16 = pflag::MELEE
+    | pflag::CLIMBING
+    | pflag::SWIMMING
+    | pflag::SCENARIO
+    | pflag::AIM
+    | pflag::CROUCH
+    | pflag::JUMPING
+    | pflag::SPRINT
+    | pflag::ON_DECK;
+
+/// The `scenario_hash` the Bot sends. Replaying (`recorded` is `Some`): the recorded scenario
+/// hash as is (0 = the nearest world scenario point), or the recorded melee action hash (the
+/// engine's default human swing when none was read). Otherwise its own defaults: smoking, and
+/// the default swing.
+pub fn bot_scenario_hash(flags: u16, recorded: Option<u32>) -> u32 {
+    if flags & pflag::SCENARIO != 0 {
+        recorded.unwrap_or(SCENARIO_SMOKING_HASH)
+    } else if flags & pflag::MELEE != 0 {
+        recorded.filter(|h| *h != 0).unwrap_or(DEFAULT_MELEE_ACTION_HASH)
+    } else {
+        0
+    }
+}
+
+/// One recorded frame of the real player's state `ps`, with the engine state of the vehicle
+/// they ride (from `vehicles`; else `fallback` model and kind, riding where they are).
+pub fn record_frame(
+    ps: &PlayerState,
+    dt_ms: u32,
+    shots_delta: u8,
+    vehicles: &BTreeMap<u32, KnownVehicle>,
+    fallback: (u64, VehicleKind),
+) -> RecordedFrame {
+    let in_vehicle = ps.has(pflag::IN_VEHICLE) && ps.vehicle_net_id != 0;
+    let on_deck = ps.has(pflag::ON_DECK) && !in_vehicle && ps.vehicle_net_id != 0;
+    let mut f = RecordedFrame {
+        dt_ms,
+        pos: ps.pos,
+        vel: ps.vel,
+        heading: ps.heading,
+        flags: ps.flags,
+        move_sub: ps.move_sub & coop_proto::mflag::KNOWN,
+        move_speed: ps.move_speed,
+        weapon_hash: ps.weapon_hash,
+        shots_delta,
+        seat: ps.seat,
+        aim_at: ps.aim_at,
+        scenario_hash: if ps.flags & pflag::HASH_CARRIERS != 0 { ps.scenario_hash } else { 0 },
+        deck_offset: if on_deck { ps.deck_offset } else { [0.0; 3] },
+        deck_vehicle_net_id: if on_deck { ps.vehicle_net_id } else { 0 },
+        in_vehicle,
+        ..RecordedFrame::default()
+    };
+    if in_vehicle {
+        match vehicles.get(&ps.vehicle_net_id) {
+            Some(v) => {
+                f.vehicle_model = v.model;
+                f.vehicle_kind = v.kind;
+                f.vehicle_pos = v.pos;
+                f.vehicle_vel = v.vel;
+                f.vehicle_rot = v.rot;
+                f.vehicle_flags = v.flags;
+                f.vehicle_steer_i8 = v.steer_i8;
+                f.vehicle_yaw_rate_mrad = v.yaw_rate_mrad;
+            }
+            None => {
+                (f.vehicle_model, f.vehicle_kind) = fallback;
+                f.vehicle_pos = ps.pos;
+                f.vehicle_vel = ps.vel;
+                f.vehicle_rot = [0.0, 0.0, ps.heading];
+                f.vehicle_flags = vflag::ENGINE_ON | if fallback.1.on_wheels() { vflag::ON_WHEELS } else { 0 };
+            }
+        }
+    }
+    f
+}
+
+struct FrameWriter<'a>(&'a mut Vec<u8>);
+
+impl FrameWriter<'_> {
+    fn bytes(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(b);
+    }
+    fn v3(&mut self, v: [f32; 3]) {
+        for c in v {
+            self.bytes(&c.to_le_bytes());
+        }
+    }
+}
+
+struct FrameReader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl FrameReader<'_> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let out = self.b.get(self.at..self.at + N)?.try_into().ok()?;
+        self.at += N;
+        Some(out)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take::<1>()?[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take()?))
+    }
+    fn i16(&mut self) -> Option<i16> {
+        Some(i16::from_le_bytes(self.take()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take()?))
+    }
+    fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_le_bytes(self.take()?))
+    }
+    fn v3(&mut self) -> Option<[f32; 3]> {
+        Some([self.f32()?, self.f32()?, self.f32()?])
+    }
 }
 
 impl RecordedFrame {
-    const WIRE_BYTES: usize = 68;
+    /// Bytes of one legacy `LCRBOT01` frame (movement and vehicle model, kind, rotation, flags).
+    const WIRE_BYTES_V1: usize = 68;
+    /// Bytes of one `LCRBOT02` frame (full player and vehicle state).
+    const WIRE_BYTES: usize = 128;
 
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.dt_ms.to_le_bytes());
-        for v in self.pos {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in self.vel {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.extend_from_slice(&self.heading.to_le_bytes());
-        out.extend_from_slice(&self.flags.to_le_bytes());
-        out.extend_from_slice(&self.move_speed.to_le_bytes());
-        out.push(u8::from(self.in_vehicle));
-        out.push(self.vehicle_kind as u8);
-        out.extend_from_slice(&self.vehicle_flags.to_le_bytes());
-        out.extend_from_slice(&self.vehicle_model.to_le_bytes());
-        for v in self.vehicle_rot {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
+        let start = out.len();
+        let mut w = FrameWriter(out);
+        w.bytes(&self.dt_ms.to_le_bytes());
+        w.v3(self.pos);
+        w.v3(self.vel);
+        w.bytes(&self.heading.to_le_bytes());
+        w.bytes(&self.flags.to_le_bytes());
+        w.bytes(&self.move_speed.to_le_bytes());
+        w.bytes(&self.weapon_hash.to_le_bytes());
+        w.bytes(&[self.shots_delta, self.seat as u8]);
+        w.v3(self.aim_at);
+        w.bytes(&self.scenario_hash.to_le_bytes());
+        w.v3(self.deck_offset);
+        w.bytes(&[u8::from(self.in_vehicle), self.vehicle_kind as u8]);
+        w.bytes(&self.vehicle_flags.to_le_bytes());
+        w.bytes(&self.vehicle_model.to_le_bytes());
+        w.v3(self.vehicle_pos);
+        w.v3(self.vehicle_vel);
+        w.v3(self.vehicle_rot);
+        w.bytes(&[self.vehicle_steer_i8 as u8, self.move_sub & coop_proto::mflag::KNOWN]);
+        w.bytes(&self.vehicle_yaw_rate_mrad.to_le_bytes());
+        w.bytes(&self.deck_vehicle_net_id.to_le_bytes());
+        out.resize(start + Self::WIRE_BYTES, 0);
     }
 
     pub fn decode(b: &[u8]) -> Option<RecordedFrame> {
         if b.len() < Self::WIRE_BYTES {
             return None;
         }
-        let f32_at = |i: usize| -> Option<f32> { Some(f32::from_le_bytes(b[i..i + 4].try_into().ok()?)) };
-        let dt_ms = u32::from_le_bytes(b[0..4].try_into().ok()?);
-        let pos = [f32_at(4)?, f32_at(8)?, f32_at(12)?];
-        let vel = [f32_at(16)?, f32_at(20)?, f32_at(24)?];
-        let heading = f32_at(28)?;
-        let flags = u16::from_le_bytes(b[32..34].try_into().ok()?);
-        let move_speed = f32_at(34)?;
-        let in_vehicle = b[38] != 0;
-        let vehicle_kind = VehicleKind::from_u8(b[39]).unwrap_or(VehicleKind::Ground);
-        let vehicle_flags = u16::from_le_bytes(b[40..42].try_into().ok()?);
-        let vehicle_model = u64::from_le_bytes(b[42..50].try_into().ok()?);
-        let vehicle_rot = [f32_at(50)?, f32_at(54)?, f32_at(58)?];
-        // Remaining 6 bytes reserved for future expansion.
-        let _ = &b[62..Self::WIRE_BYTES];
+        let mut r = FrameReader { b, at: 0 };
+        let dt_ms = r.u32()?;
+        let pos = r.v3()?;
+        let vel = r.v3()?;
+        let heading = r.f32()?;
+        let flags = r.u16()?;
+        let move_speed = r.f32()?;
+        let weapon_hash = r.u32()?;
+        let shots_delta = r.u8()?;
+        let seat = (r.u8()? as i8).clamp(DRIVER_SEAT, coop_proto::MAX_SEAT);
+        let aim_at = r.v3()?;
+        let scenario_hash = r.u32()?;
+        let deck_offset = r.v3()?;
+        let in_vehicle = r.u8()? != 0;
+        let vehicle_kind = VehicleKind::from_u8(r.u8()?).unwrap_or(VehicleKind::Ground);
+        let vehicle_flags = r.u16()?;
+        let vehicle_model = r.u64()?;
+        let vehicle_pos = r.v3()?;
+        let vehicle_vel = r.v3()?;
+        let vehicle_rot = r.v3()?;
+        let vehicle_steer_i8 = r.u8()? as i8;
+        let move_sub = r.u8()? & coop_proto::mflag::KNOWN;
+        let vehicle_yaw_rate_mrad = r.i16()?;
+        let deck_vehicle_net_id = r.u32()?;
+        Some(RecordedFrame {
+            dt_ms,
+            pos,
+            vel,
+            heading,
+            flags,
+            move_sub,
+            move_speed,
+            weapon_hash,
+            shots_delta,
+            seat,
+            aim_at,
+            scenario_hash,
+            deck_offset,
+            deck_vehicle_net_id,
+            in_vehicle,
+            vehicle_model,
+            vehicle_kind,
+            vehicle_pos,
+            vehicle_vel,
+            vehicle_rot,
+            vehicle_flags,
+            vehicle_steer_i8,
+            vehicle_yaw_rate_mrad,
+        })
+    }
+
+    /// One legacy `LCRBOT01` frame: what it lacks is left neutral (unarmed, no shots, no aim,
+    /// no scenario), and its vehicle rides where the player was.
+    pub fn decode_v1(b: &[u8]) -> Option<RecordedFrame> {
+        if b.len() < Self::WIRE_BYTES_V1 {
+            return None;
+        }
+        let mut r = FrameReader { b, at: 0 };
+        let dt_ms = r.u32()?;
+        let pos = r.v3()?;
+        let vel = r.v3()?;
+        let heading = r.f32()?;
+        let flags = r.u16()?;
+        let move_speed = r.f32()?;
+        let in_vehicle = r.u8()? != 0;
+        let vehicle_kind = VehicleKind::from_u8(r.u8()?).unwrap_or(VehicleKind::Ground);
+        let vehicle_flags = r.u16()?;
+        let vehicle_model = r.u64()?;
+        let vehicle_rot = r.v3()?;
         Some(RecordedFrame {
             dt_ms,
             pos,
@@ -1046,40 +1376,64 @@ impl RecordedFrame {
             in_vehicle,
             vehicle_model,
             vehicle_kind,
+            vehicle_pos: pos,
+            vehicle_vel: vel,
             vehicle_rot,
             vehicle_flags,
+            ..RecordedFrame::default()
         })
+    }
+
+    /// The recorded engine state of the vehicle, sent as the Bot's own vehicle `net_id`.
+    pub fn vehicle_state(&self, net_id: u32, owner_id: u8, seq: u32, time_ms: u32) -> VehicleState {
+        VehicleState {
+            net_id,
+            owner_id,
+            seq,
+            time_ms,
+            pos: self.vehicle_pos,
+            vel: self.vehicle_vel,
+            rot: self.vehicle_rot,
+            flags: self.vehicle_flags,
+            steer_i8: self.vehicle_steer_i8,
+            yaw_rate_mrad: self.vehicle_yaw_rate_mrad,
+        }
     }
 }
 
 pub fn save_recording(path: &Path, frames: &[RecordedFrame]) -> Result<(), String> {
     let mut bytes = Vec::with_capacity(12 + frames.len() * RecordedFrame::WIRE_BYTES);
-    bytes.extend_from_slice(RECORDING_MAGIC);
+    bytes.extend_from_slice(RECORDING_MAGIC_V2);
     bytes.extend_from_slice(&(frames.len() as u32).to_le_bytes());
     for f in frames {
-        let start = bytes.len();
         f.encode(&mut bytes);
-        bytes.resize(start + RecordedFrame::WIRE_BYTES, 0);
     }
     fs::write(path, bytes).map_err(|e| format!("failed to save recording: {e}"))
 }
 
+/// Reads a recording: `LCRBOT02` (full fidelity) or a legacy `LCRBOT01` file.
 pub fn load_recording(path: &Path) -> Result<Vec<RecordedFrame>, String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read recording: {e}"))?;
-    if bytes.len() < 12 || &bytes[0..8] != RECORDING_MAGIC {
+    if bytes.len() < 12 {
         return Err("invalid recording file".into());
     }
+    type Decode = fn(&[u8]) -> Option<RecordedFrame>;
+    let (frame_bytes, decode): (usize, Decode) = match &bytes[0..8] {
+        m if m == RECORDING_MAGIC_V2 => (RecordedFrame::WIRE_BYTES, RecordedFrame::decode),
+        m if m == RECORDING_MAGIC_V1 => (RecordedFrame::WIRE_BYTES_V1, RecordedFrame::decode_v1),
+        _ => return Err("invalid recording file".into()),
+    };
     let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4])) as usize;
     let mut out = Vec::with_capacity(count.min(100_000));
     let mut off = 12;
     for _ in 0..count {
-        if off + RecordedFrame::WIRE_BYTES > bytes.len() {
+        if off + frame_bytes > bytes.len() {
             break;
         }
-        if let Some(frame) = RecordedFrame::decode(&bytes[off..off + RecordedFrame::WIRE_BYTES]) {
+        if let Some(frame) = decode(&bytes[off..off + frame_bytes]) {
             out.push(frame);
         }
-        off += RecordedFrame::WIRE_BYTES;
+        off += frame_bytes;
     }
     if out.is_empty() {
         return Err("recording has no frames".into());
@@ -1371,6 +1725,69 @@ pub struct KnownVehicle {
     pub vel: [f32; 3],
     pub rot: [f32; 3],
     pub flags: u16,
+    /// Quantized front-wheel steering from the newest state (`-127..=127`, positive = left).
+    pub steer_i8: i8,
+    /// Angular yaw rate from the newest state (milliradians/second).
+    pub yaw_rate_mrad: i16,
+}
+
+/// How replay acquires its vehicle for a recorded `in_vehicle` frame without
+/// stacking duplicate vehicles across repeated replays or loop wraps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayVehiclePlan {
+    /// Keep reusing the existing bot-owned replay vehicle (`net_id`).
+    Reuse(u32),
+    /// Despawn stale replay vehicle `net_id` first, then register a fresh one.
+    DespawnAndSpawn(u32),
+    /// Register a fresh replay vehicle (nothing stale to despawn).
+    SpawnNew,
+}
+
+/// Returns the replay vehicle `net_id` to despawn when starting/stopping a replay or
+/// shutting down, or `None` if there is no bot-owned replay vehicle safe to remove
+/// (never despawns a vehicle the real player is currently sitting inside).
+pub fn replay_vehicle_to_despawn(
+    replay_veh_id: u32,
+    bot_player_id: u8,
+    vehicles: &BTreeMap<u32, KnownVehicle>,
+    real_player: Option<&PlayerState>,
+) -> Option<u32> {
+    if replay_veh_id == 0 {
+        return None;
+    }
+    let v = vehicles.get(&replay_veh_id)?;
+    if v.owner_id != bot_player_id {
+        return None;
+    }
+    let real_inside = real_player.is_some_and(|rp| rp.has(pflag::IN_VEHICLE) && rp.vehicle_net_id == replay_veh_id);
+    if real_inside {
+        return None;
+    }
+    Some(replay_veh_id)
+}
+
+/// Decides whether replay can reuse `replay_veh_id` or must despawn it and register
+/// a fresh one for `(want_model, want_kind)`.
+pub fn plan_replay_vehicle(
+    replay_veh_id: u32,
+    want_model: u64,
+    want_kind: VehicleKind,
+    bot_player_id: u8,
+    vehicles: &BTreeMap<u32, KnownVehicle>,
+    real_player: Option<&PlayerState>,
+) -> ReplayVehiclePlan {
+    if replay_veh_id != 0
+        && let Some(v) = vehicles.get(&replay_veh_id)
+        && v.owner_id == bot_player_id
+    {
+        if v.model == want_model && v.kind == want_kind {
+            return ReplayVehiclePlan::Reuse(replay_veh_id);
+        }
+        if let Some(old_id) = replay_vehicle_to_despawn(replay_veh_id, bot_player_id, vehicles, real_player) {
+            return ReplayVehiclePlan::DespawnAndSpawn(old_id);
+        }
+    }
+    ReplayVehiclePlan::SpawnNew
 }
 
 /// Active state while the Test Bot stands on foot atop a shared boat or vehicle deck (`pflag::ON_DECK`).
@@ -1442,6 +1859,7 @@ impl DeckRideState {
             action,
             BotAction::StepOffDeck
                 | BotAction::TeleportBeside
+                | BotAction::PlaceBesideCopyFacing
                 | BotAction::SetFollow(_)
                 | BotAction::DriveToMe
                 | BotAction::RideWithMe
@@ -1452,6 +1870,14 @@ impl DeckRideState {
                 | BotAction::StartReplay
         )
     }
+}
+
+/// Returns a point `right_m` metres to the right of `pos` relative to `heading`
+/// (`right = [cos(h), sin(h)]`), keeping the same elevation so two characters stand
+/// side-by-side facing the exact same fence or wall.
+pub fn side_by_side_point(pos: [f32; 3], heading: f32, right_m: f32) -> [f32; 3] {
+    let (sh, ch) = heading.sin_cos();
+    [pos[0] + right_m * ch, pos[1] + right_m * sh, pos[2]]
 }
 
 /// Converts a vehicle-local `[right, forward, up]` offset into world coordinates using RAGE's
@@ -1477,6 +1903,7 @@ pub fn select_deck_target_vehicle(
     if let Some(rp) = real_player
         && rp.vehicle_net_id != 0
         && let Some(v) = vehicles.get(&rp.vehicle_net_id)
+        && v.kind != VehicleKind::Bike
     {
         return Some((rp.vehicle_net_id, v.kind));
     }
@@ -1497,7 +1924,7 @@ pub fn select_deck_target_vehicle(
     let max_d2 = DECK_SEARCH_RADIUS_M * DECK_SEARCH_RADIUS_M;
     vehicles
         .iter()
-        .filter(|(_, v)| dist_sq(v.pos) <= max_d2)
+        .filter(|(_, v)| v.kind != VehicleKind::Bike && dist_sq(v.pos) <= max_d2)
         .min_by(|(_, a), (_, b)| dist_sq(a.pos).total_cmp(&dist_sq(b.pos)))
         .map(|(&nid, v)| (nid, v.kind))
 }
@@ -1540,6 +1967,8 @@ fn run_bot_loop(
     let mut bot_cam_ref_heading: Option<f32> = None;
     let mut car_kin = VehicleKinematics::default();
     let mut crouching = false;
+    let mut climb = BotClimbAction::default();
+    let mut smoking = false;
     let mut paused = false;
     let mut downed = false;
     let mut jump_until: Option<Instant> = None;
@@ -1593,6 +2022,11 @@ fn run_bot_loop(
     let mut replaying = false;
     let mut replay_idx: usize = 0;
     let mut replay_next_at = Instant::now();
+    // The frame being replayed now (its weapon, aim, scenario/melee hash, deck, vehicle state).
+    let mut replay_frame: Option<RecordedFrame> = None;
+    let mut replay_veh_id: u32 = 0;
+    let mut pending_replay_spawn = false;
+    let mut rec_last_shots: Option<u8> = None;
 
     // Exclusive 1-gamepad isolation (`/dev/input/js0` default on Linux, target defaults to Player)
     let mut gamepad_index: Option<u8> = if cfg!(target_os = "linux") { Some(0) } else { None };
@@ -1648,28 +2082,9 @@ fn run_bot_loop(
                                                 .map(|t| now.duration_since(t).as_millis().clamp(16, 250) as u32)
                                                 .unwrap_or(TICK_MS as u32);
                                             rec_last_at = Some(now);
-                                            let in_v = ps.has(pflag::IN_VEHICLE) && ps.vehicle_net_id != 0;
-                                            let (vm, vk, vrot, vfl) = if in_v {
-                                                vehicles.get(&ps.vehicle_net_id).map_or(
-                                                    (last_real_veh_model, last_real_veh_kind, [0.0, 0.0, ps.heading], vflag::ENGINE_ON | vflag::ON_WHEELS),
-                                                    |v| (v.model, v.kind, v.rot, v.flags),
-                                                )
-                                            } else {
-                                                (0, VehicleKind::Ground, [0.0; 3], 0)
-                                            };
-                                            recorded.push(RecordedFrame {
-                                                dt_ms,
-                                                pos: ps.pos,
-                                                vel: ps.vel,
-                                                heading: ps.heading,
-                                                flags: ps.flags,
-                                                move_speed: ps.move_speed,
-                                                in_vehicle: in_v,
-                                                vehicle_model: vm,
-                                                vehicle_kind: vk,
-                                                vehicle_rot: vrot,
-                                                vehicle_flags: vfl,
-                                            });
+                                            let shots_delta = rec_last_shots.map_or(0, |prev| ps.shots.wrapping_sub(prev));
+                                            rec_last_shots = Some(ps.shots);
+                                            recorded.push(record_frame(&ps, dt_ms, shots_delta, &vehicles, (last_real_veh_model, last_real_veh_kind)));
                                         }
                                     }
                                 }
@@ -1680,6 +2095,8 @@ fn run_bot_loop(
                                         v.vel = vs.vel;
                                         v.rot = vs.rot;
                                         v.flags = vs.flags;
+                                        v.steer_i8 = vs.steer_i8;
+                                        v.yaw_rate_mrad = vs.yaw_rate_mrad;
                                         if bot_veh_id == vs.net_id && vs.owner_id != player_id {
                                             pos = vs.pos;
                                             vel = vs.vel;
@@ -1730,6 +2147,8 @@ fn run_bot_loop(
                                                     vel: [0.0; 3],
                                                     rot: [0.0, 0.0, vh_norm],
                                                     flags: vflag::ENGINE_ON | if kind.on_wheels() { vflag::ON_WHEELS } else { 0 },
+                                                    steer_i8: 0,
+                                                    yaw_rate_mrad: 0,
                                                 },
                                             );
                                             if owner_id != player_id {
@@ -1740,7 +2159,10 @@ fn run_bot_loop(
                                                 pending_reg_tag = None;
                                                 following = false;
                                                 auto_demo = false;
-                                                replaying = false;
+                                                let was_replay_spawn = std::mem::take(&mut pending_replay_spawn);
+                                                if !was_replay_spawn {
+                                                    replaying = false;
+                                                }
                                                 combat = BotCombatAction::Idle;
                                                 car_kin = VehicleKinematics::default();
                                                 if pending_deck_on_spawn {
@@ -1763,18 +2185,24 @@ fn run_bot_loop(
                                                     deck_ride = None;
                                                     bot_veh_id = net_id;
                                                     bot_seat = DRIVER_SEAT;
-                                                    pos = vp;
-                                                    heading = vh_norm;
-                                                    vel = [0.0; 3];
-                                                    circle_center = [vp[0] + CIRCLE_RADIUS_M * vh_norm.cos(), vp[1] + CIRCLE_RADIUS_M * vh_norm.sin(), vp[2]];
-                                                    circle_angle = (vp[1] - circle_center[1]).atan2(vp[0] - circle_center[0]);
-                                                    if pending_drive_to_me {
-                                                        pending_drive_to_me = false;
-                                                        drive_mode = DriveMode::DriveToMe;
-                                                        last_event = format!("Shared car #{net_id} driving to pick you up!");
-                                                    } else {
+                                                    if was_replay_spawn {
+                                                        replay_veh_id = net_id;
                                                         drive_mode = DriveMode::Manual;
-                                                        last_event = format!("Shared {} #{net_id} ready (bot driving)", kind.name());
+                                                        last_event = format!("Replay {} #{net_id} active", kind.name());
+                                                    } else {
+                                                        pos = vp;
+                                                        heading = vh_norm;
+                                                        vel = [0.0; 3];
+                                                        circle_center = [vp[0] + CIRCLE_RADIUS_M * vh_norm.cos(), vp[1] + CIRCLE_RADIUS_M * vh_norm.sin(), vp[2]];
+                                                        circle_angle = (vp[1] - circle_center[1]).atan2(vp[0] - circle_center[0]);
+                                                        if pending_drive_to_me {
+                                                            pending_drive_to_me = false;
+                                                            drive_mode = DriveMode::DriveToMe;
+                                                            last_event = format!("Shared car #{net_id} driving to pick you up!");
+                                                        } else {
+                                                            drive_mode = DriveMode::Manual;
+                                                            last_event = format!("Shared {} #{net_id} ready (bot driving)", kind.name());
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1804,6 +2232,9 @@ fn run_bot_loop(
                                         }
                                         ReliableMsg::VehicleDespawn { net_id } => {
                                             vehicles.remove(&net_id);
+                                            if replay_veh_id == net_id {
+                                                replay_veh_id = 0;
+                                            }
                                             if bot_veh_id == net_id {
                                                 bot_veh_id = 0;
                                                 drive_mode = DriveMode::Manual;
@@ -1958,6 +2389,24 @@ fn run_bot_loop(
                         last_event = "Waiting for real player position...".into();
                     }
                 }
+                BotAction::PlaceBesideCopyFacing => {
+                    if let Some(rp) = real_player {
+                        following = false;
+                        drive_mode = DriveMode::Manual;
+                        pending_drive_to_me = false;
+                        auto_demo = false;
+                        replaying = false;
+                        smoking = false;
+                        climb.cancel();
+                        pos = side_by_side_point(rp.pos, rp.heading, 1.5);
+                        heading = rp.heading.rem_euclid(std::f32::consts::TAU);
+                        vel = [0.0; 3];
+                        car_kin = VehicleKinematics::default();
+                        last_event = "Placed beside player copying exact facing (ready for Climb Fence)".into();
+                    } else {
+                        last_event = "Waiting for real player position...".into();
+                    }
+                }
                 BotAction::SetFollow(on) => {
                     following = on;
                     if on {
@@ -1970,11 +2419,57 @@ fn run_bot_loop(
                 }
                 BotAction::ToggleCrouch => {
                     crouching = !crouching;
+                    if crouching {
+                        smoking = false;
+                        climb.cancel();
+                    }
                     last_event = if crouching { "Crouching" } else { "Standing" }.into();
                 }
                 BotAction::TriggerJump => {
+                    smoking = false;
+                    climb.cancel();
                     jump_until = Some(now + Duration::from_millis(650));
                     last_event = "Jump".into();
+                }
+                BotAction::TriggerClimb => {
+                    if bot_veh_id != 0 || deck_ride.is_some() {
+                        last_event = "Climb Fence: on foot only (exit vehicle / deck first)".into();
+                    } else if paused || downed {
+                        last_event = "Climb Fence: stand up / unpause first".into();
+                    } else {
+                        following = false;
+                        auto_demo = false;
+                        replaying = false;
+                        crouching = false;
+                        smoking = false;
+                        jump_until = None;
+                        combat = BotCombatAction::Idle;
+                        climb.start(now_ms);
+                        last_event = "Climb Fence: pulsing pflag::CLIMBING & vaulting forward (face a fence/wall/ledge)".into();
+                    }
+                }
+                BotAction::ToggleScenario => {
+                    if smoking {
+                        smoking = false;
+                        last_event = "Scenario stopped (playing normal exit)".into();
+                    } else if bot_veh_id != 0 || deck_ride.is_some() {
+                        last_event = "Smoke (Scenario): on foot only (exit vehicle / deck first)".into();
+                    } else if paused || downed {
+                        last_event = "Smoke (Scenario): stand up / unpause first".into();
+                    } else {
+                        following = false;
+                        auto_demo = false;
+                        replaying = false;
+                        crouching = false;
+                        jump_until = None;
+                        climb.cancel();
+                        combat = BotCombatAction::Idle;
+                        bot_weapon = BotWeapon::Unarmed;
+                        weapon_until = None;
+                        vel = [0.0; 3];
+                        smoking = true;
+                        last_event = "Scenario: smoking cigarette (0xe6b77638 — click again, press B, or walk to exit)".into();
+                    }
                 }
                 BotAction::TogglePause => {
                     paused = !paused;
@@ -2237,6 +2732,8 @@ fn run_bot_loop(
                         drive_mode = DriveMode::Manual;
                         auto_demo = false;
                         replaying = false;
+                        smoking = false;
+                        climb.cancel();
                         deck_ride = None;
                         combat = BotCombatAction::punch_me(now_ms);
                         last_event = format!("Punch Me: running up to Player #{real_player_id}...");
@@ -2244,6 +2741,26 @@ fn run_bot_loop(
                         last_event = "Punch Me: exit the vehicle first (Y / F)".into();
                     } else {
                         last_event = "No real player connected to hit".into();
+                    }
+                }
+                BotAction::PunchForward => {
+                    if bot_veh_id != 0 || deck_ride.is_some() {
+                        last_event = "Punch Prop / Air: on foot only (exit vehicle / deck first)".into();
+                    } else if paused || downed {
+                        last_event = "Punch Prop / Air: stand up / unpause first".into();
+                    } else if !combat.is_idle() {
+                        // One swing/burst at a time.
+                    } else {
+                        following = false;
+                        auto_demo = false;
+                        replaying = false;
+                        crouching = false;
+                        smoking = false;
+                        climb.cancel();
+                        bot_weapon = BotWeapon::Unarmed;
+                        weapon_until = None;
+                        combat = BotCombatAction::punch_forward(now_ms);
+                        last_event = "Punch Prop / Air: swinging forward (hits punching bag / prop / NPC in front)".into();
                     }
                 }
                 BotAction::ShootPlayer => {
@@ -2558,6 +3075,7 @@ fn run_bot_loop(
                 BotAction::StartRecording => {
                     recorded.clear();
                     rec_last_at = None;
+                    rec_last_shots = None;
                     recording = true;
                     replaying = false;
                     last_event = "Recording real player movement & driving...".into();
@@ -2580,13 +3098,26 @@ fn run_bot_loop(
                         recorded = loaded;
                     }
                     if !recorded.is_empty() {
+                        if connected
+                            && let Some(old_id) = replay_vehicle_to_despawn(replay_veh_id, player_id, &vehicles, real_player.as_ref())
+                        {
+                            queue_rel(&ReliableMsg::VehicleDespawn { net_id: old_id }, &mut reliable);
+                            vehicles.remove(&old_id);
+                            if bot_veh_id == old_id {
+                                bot_veh_id = 0;
+                            }
+                            replay_veh_id = 0;
+                        }
                         recording = false;
                         following = false;
+                        deck_ride = None;
                         drive_mode = DriveMode::Manual;
                         auto_demo = false;
                         replaying = true;
+                        pending_replay_spawn = false;
                         replay_idx = 0;
                         replay_next_at = now;
+                        replay_frame = None;
                         last_event = format!("Replaying {} frames in loop", recorded.len());
                     } else {
                         last_event = "No recording found — click Record first".into();
@@ -2594,7 +3125,22 @@ fn run_bot_loop(
                 }
                 BotAction::StopReplay => {
                     replaying = false;
-                    last_event = "Stopped replay".into();
+                    pending_replay_spawn = false;
+                    replay_frame = None;
+                    deck_ride = None;
+                    if connected
+                        && let Some(old_id) = replay_vehicle_to_despawn(replay_veh_id, player_id, &vehicles, real_player.as_ref())
+                    {
+                        queue_rel(&ReliableMsg::VehicleDespawn { net_id: old_id }, &mut reliable);
+                        vehicles.remove(&old_id);
+                        if bot_veh_id == old_id {
+                            bot_veh_id = 0;
+                        }
+                        replay_veh_id = 0;
+                        last_event = format!("Stopped replay (cleaned up vehicle #{old_id})");
+                    } else {
+                        last_event = "Stopped replay".into();
+                    }
                 }
                 BotAction::SetGamepadTarget(target) => {
                     gamepad_router.set_target(target);
@@ -2803,6 +3349,28 @@ fn run_bot_loop(
             }
             if !on_foot {
                 combat = BotCombatAction::Idle;
+                climb.cancel();
+            }
+            let manual_walk = forward_in.abs() > 0.05 || strafe_in.abs() > 0.05;
+            if manual_walk {
+                climb.cancel();
+            }
+            let jumping_now = jump_until.is_some_and(|t| now < t);
+            if smoking
+                && scenario_should_cancel(
+                    manual_walk || following || auto_demo || replaying,
+                    on_foot,
+                    crouching,
+                    jumping_now,
+                    climb.is_active(),
+                    !combat.is_idle(),
+                    aim_held || bot_weapon == BotWeapon::Pistol,
+                )
+            {
+                smoking = false;
+                if manual_walk {
+                    last_event = "Scenario exited (walking)".into();
+                }
             }
             let player_pos = real_player.map(|rp| rp.pos);
             let locked_on = aim_held && player_pos.is_some_and(|p| aim_lock_on(pos, heading, p));
@@ -2879,22 +3447,56 @@ fn run_bot_loop(
                     pos = f.pos;
                     vel = f.vel;
                     heading = f.heading;
-                    flags = f.flags & !pflag::IN_VEHICLE;
                     move_speed = f.move_speed;
+                    shots = shots.wrapping_add(f.shots_delta);
+                    replay_frame = Some(f);
                     if f.in_vehicle && bot_veh_id == 0 && pending_reg_tag.is_none() && connected {
-                        let tag = (u32::from(player_id) << 24) | next_reg_tag;
-                        next_reg_tag = next_reg_tag.wrapping_add(1).max(1);
-                        pending_reg_tag = Some(tag);
                         let m = if f.vehicle_model != 0 { f.vehicle_model } else { DEFAULT_BOT_VEHICLE_MODEL };
-                        queue_rel(
-                            &ReliableMsg::VehicleRegister { tag, model: m, kind: f.vehicle_kind, pos: f.pos, heading: f.heading },
-                            &mut reliable,
-                        );
+                        match plan_replay_vehicle(replay_veh_id, m, f.vehicle_kind, player_id, &vehicles, real_player.as_ref()) {
+                            ReplayVehiclePlan::Reuse(existing_id) => {
+                                bot_veh_id = existing_id;
+                                bot_seat = DRIVER_SEAT;
+                            }
+                            ReplayVehiclePlan::DespawnAndSpawn(old_id) => {
+                                queue_rel(&ReliableMsg::VehicleDespawn { net_id: old_id }, &mut reliable);
+                                vehicles.remove(&old_id);
+                                replay_veh_id = 0;
+                                let tag = (u32::from(player_id) << 24) | next_reg_tag;
+                                next_reg_tag = next_reg_tag.wrapping_add(1).max(1);
+                                pending_reg_tag = Some(tag);
+                                pending_replay_spawn = true;
+                                queue_rel(
+                                    &ReliableMsg::VehicleRegister { tag, model: m, kind: f.vehicle_kind, pos: f.pos, heading: f.heading },
+                                    &mut reliable,
+                                );
+                            }
+                            ReplayVehiclePlan::SpawnNew => {
+                                let tag = (u32::from(player_id) << 24) | next_reg_tag;
+                                next_reg_tag = next_reg_tag.wrapping_add(1).max(1);
+                                pending_reg_tag = Some(tag);
+                                pending_replay_spawn = true;
+                                queue_rel(
+                                    &ReliableMsg::VehicleRegister { tag, model: m, kind: f.vehicle_kind, pos: f.pos, heading: f.heading },
+                                    &mut reliable,
+                                );
+                            }
+                        }
                     } else if !f.in_vehicle && bot_veh_id != 0 {
                         bot_veh_id = 0;
                     }
                     replay_idx = (replay_idx + 1) % recorded.len();
                     replay_next_at = now + Duration::from_millis(u64::from(f.dt_ms.max(16)));
+                }
+                if let Some(f) = replay_frame {
+                    // Swings, climbs, scenarios, aim, crouch, jumps, sprint as recorded; a deck only
+                    // while the recorded boat still exists in this session (never stick to a bike).
+                    flags |= f.flags & REPLAY_KEPT_FLAGS & !pflag::ON_DECK;
+                    if f.flags & pflag::ON_DECK != 0
+                        && bot_veh_id == 0
+                        && vehicles.get(&f.deck_vehicle_net_id).is_some_and(|v| v.kind == VehicleKind::Boat)
+                    {
+                        flags |= pflag::ON_DECK;
+                    }
                 }
             } else if let Some(mut dr) = deck_ride {
                 if let Some(v) = vehicles.get(&dr.vehicle_net_id) {
@@ -2973,6 +3575,15 @@ fn run_bot_loop(
                     heading = rp.heading;
                     move_speed = vel[0].hypot(vel[1]);
                 }
+            } else if bot_veh_id == 0
+                && let Some((npos, nvel, spd)) = climb.step(now_ms, pos, heading, dt)
+            {
+                pos = npos;
+                vel = nvel;
+                move_speed = spd;
+                flags |= pflag::CLIMBING;
+                let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_ref(), real_player.as_ref());
+                pos[2] = slew_ground_z(pos[2], z_hint, move_speed, dt);
             } else if bot_veh_id == 0 && following {
                 if let Some(rp) = real_player {
                     let goal = beside_point(rp.pos, rp.heading + std::f32::consts::PI, 3.0);
@@ -3031,6 +3642,11 @@ fn run_bot_loop(
                 }
             }
 
+            if smoking && on_foot {
+                vel = [0.0; 3];
+                move_speed = 0.0;
+                flags |= pflag::SCENARIO;
+            }
             if crouching && bot_veh_id == 0 {
                 flags |= pflag::CROUCH;
             }
@@ -3063,7 +3679,13 @@ fn run_bot_loop(
                     }
                 };
                 let punching = matches!(combat, BotCombatAction::PunchApproach { .. } | BotCombatAction::PunchSwing { .. });
-                let armed_now = !punching && (bot_weapon == BotWeapon::Pistol || combat_out.armed || weapon_until.is_some_and(|t| now < t));
+                let armed_now = !punching
+                    && !smoking
+                    && !climb.is_active()
+                    && (bot_weapon == BotWeapon::Pistol || combat_out.armed || weapon_until.is_some_and(|t| now < t));
+                // Replaying: the recorded weapon, aim, seat, deck and scenario/melee hash, never the
+                // Bot's own defaults.
+                let replay_now = if replaying { replay_frame } else { None };
                 let mut ps = PlayerState {
                     player_id,
                     seq: state_seq,
@@ -3072,18 +3694,35 @@ fn run_bot_loop(
                     vel,
                     heading,
                     flags,
-                    weapon_hash: if armed_now && bot_veh_id == 0 { WEAPON_PISTOL } else { 0 },
+                    weapon_hash: match replay_now {
+                        Some(f) => f.weapon_hash,
+                        None if armed_now && bot_veh_id == 0 => WEAPON_PISTOL,
+                        None => 0,
+                    },
                     health: if downed { 0 } else { 200 },
                     max_health: 200,
                     move_speed,
                     model_key,
                     outfit_hash: 0,
                     shots,
-                    aim_at,
+                    aim_at: replay_now.map_or(aim_at, |f| f.aim_at),
                     vehicle_net_id: bot_veh_id,
-                    seat: if bot_veh_id != 0 { bot_seat } else { DRIVER_SEAT },
+                    seat: match replay_now {
+                        Some(f) if bot_veh_id != 0 && f.in_vehicle => f.seat,
+                        _ if bot_veh_id != 0 => bot_seat,
+                        _ => DRIVER_SEAT,
+                    },
                     deck_offset: [0.0; 3],
+                    scenario_hash: bot_scenario_hash(flags, replay_now.map(|f| f.scenario_hash)),
+                    move_sub: replay_now.map_or(0, |f| f.move_sub & coop_proto::mflag::KNOWN),
                 };
+                if let Some(f) = replay_now
+                    && flags & pflag::ON_DECK != 0
+                {
+                    ps.vehicle_net_id = f.deck_vehicle_net_id;
+                    ps.seat = DECK_SEAT;
+                    ps.deck_offset = f.deck_offset;
+                }
                 if let Some(dr) = &deck_ride {
                     dr.apply_to_player_state(&mut ps);
                 }
@@ -3091,7 +3730,12 @@ fn run_bot_loop(
                 send_unrel(player_id, &UnreliableMsg::PlayerState(ps), &mut wire_seq, &mut outq, now);
 
                 if bot_owns_vehicle {
-                    let vs = car_kin.to_vehicle_state(bot_veh_id, player_id, veh_seq, now_ms as u32, pos, vel, heading);
+                    // Replaying a ride: the real engine state recorded (suspension pitch/roll, wheel
+                    // steer, yaw rate), not the Bot's synthetic kinematics.
+                    let vs = match replay_now.filter(|f| f.in_vehicle) {
+                        Some(f) => f.vehicle_state(bot_veh_id, player_id, veh_seq, now_ms as u32),
+                        None => car_kin.to_vehicle_state(bot_veh_id, player_id, veh_seq, now_ms as u32, pos, vel, heading),
+                    };
                     veh_seq = veh_seq.wrapping_add(1);
                     if let Some(v) = vehicles.get_mut(&bot_veh_id) {
                         v.pos = vs.pos;
@@ -3190,6 +3834,8 @@ fn run_bot_loop(
                 cruise_speed_ms,
                 auto_demo,
                 crouching,
+                climbing: climb.is_active(),
+                smoking,
                 paused,
                 downed,
                 revive_state,
@@ -3244,6 +3890,12 @@ fn run_bot_loop(
         }
         if bot_veh_id != 0 && vehicles.get(&bot_veh_id).is_some_and(|v| v.owner_id == player_id) {
             queue_rel(&ReliableMsg::VehicleDespawn { net_id: bot_veh_id }, &mut reliable);
+        }
+        if replay_veh_id != 0
+            && replay_veh_id != bot_veh_id
+            && let Some(old_id) = replay_vehicle_to_despawn(replay_veh_id, player_id, &vehicles, real_player.as_ref())
+        {
+            queue_rel(&ReliableMsg::VehicleDespawn { net_id: old_id }, &mut reliable);
         }
         queue_rel(&ReliableMsg::Goodbye { player_id }, &mut reliable);
         for frame in reliable.poll_sends(now_ms) {
@@ -3609,6 +4261,11 @@ pub fn step_vehicle_dynamics(
     let speed_abs = kin.speed.abs();
     let a_long = (kin.speed - prev_speed) / dt;
     kin.braking = actively_braking || (prev_speed > 0.4 && a_long < -5.5);
+    kin.throttle = if handbrake || kin.braking {
+        0.0
+    } else {
+        throttle.clamp(-1.0, 1.0)
+    };
 
     let steer_dir = if kin.speed < -0.15 { kin.steer } else { -kin.steer };
     let yaw_boost = if handbrake && speed_abs > 5.0 { 1.25 } else { 1.0 };
@@ -3678,6 +4335,7 @@ pub fn step_drive_to_target(
         kin.slip_angle *= (-LAT_GRIP_STRAIGHT * dt).exp();
         kin.drifting = false;
         kin.braking = true;
+        kin.throttle = 0.0;
         kin.wheel_steer_bias = approach(kin.wheel_steer_bias, 0.0, 9.0 * dt);
         step_suspension_pitch_roll(kin, a_long, 0.0, dt);
         let vx = -heading.sin() * kin.speed;
@@ -3714,6 +4372,7 @@ pub fn step_circle_drive_dynamic(
     kin.speed = approach(kin.speed, target_speed.max(0.0), rate * dt);
     let a_long = (kin.speed - prev_speed) / dt;
     kin.braking = prev_speed > 0.4 && a_long < -1.5;
+    kin.throttle = if kin.braking { 0.0 } else { (target_speed / 22.0).clamp(0.25, 1.0) };
 
     let travel_speed = kin.speed.max(0.5);
     let r = radius.max(1.0);
@@ -4233,13 +4892,33 @@ mod tests {
                 pos: [10.5, -20.25, 3.0],
                 vel: [1.0, 2.0, 0.0],
                 heading: 1.25,
-                flags: pflag::SPRINT,
+                flags: pflag::MELEE | pflag::SPRINT,
                 move_speed: 6.5,
-                in_vehicle: false,
-                vehicle_model: 0,
-                vehicle_kind: VehicleKind::Ground,
-                vehicle_rot: [0.0; 3],
-                vehicle_flags: 0,
+                weapon_hash: 0xa2719263,
+                shots_delta: 0,
+                seat: DRIVER_SEAT,
+                aim_at: [11.0, -19.0, 4.0],
+                scenario_hash: 0xc286_b52a,
+                ..RecordedFrame::default()
+            },
+            RecordedFrame {
+                dt_ms: 40,
+                pos: [11.0, -20.0, 3.0],
+                heading: 1.3,
+                flags: pflag::AIM,
+                weapon_hash: WEAPON_PISTOL,
+                shots_delta: 3,
+                aim_at: [30.0, 5.0, 2.5],
+                ..RecordedFrame::default()
+            },
+            RecordedFrame {
+                dt_ms: 33,
+                pos: [5.0, 6.0, 2.0],
+                flags: pflag::ON_DECK,
+                seat: DECK_SEAT,
+                deck_offset: [0.5, -1.25, 1.5],
+                deck_vehicle_net_id: 9,
+                ..RecordedFrame::default()
             },
             RecordedFrame {
                 dt_ms: 33,
@@ -4248,17 +4927,132 @@ mod tests {
                 heading: 0.75,
                 flags: pflag::IN_VEHICLE,
                 move_speed: 8.9,
+                seat: 0,
                 in_vehicle: true,
                 vehicle_model: DEFAULT_BOT_VEHICLE_MODEL,
-                vehicle_kind: VehicleKind::Ground,
-                vehicle_rot: [0.01, -0.02, 0.75],
+                vehicle_kind: VehicleKind::Bike,
+                vehicle_pos: [12.1, -18.2, 3.0],
+                vehicle_vel: [8.1, 4.1, 0.2],
+                vehicle_rot: [0.21, -0.35, 0.75],
                 vehicle_flags: vflag::ENGINE_ON | vflag::ON_WHEELS,
+                vehicle_steer_i8: -90,
+                vehicle_yaw_rate_mrad: -1_250,
+                ..RecordedFrame::default()
             },
         ];
         save_recording(&path, &frames).unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(&raw[0..8], b"LCRBOT02");
+        assert_eq!(raw.len(), 12 + frames.len() * RecordedFrame::WIRE_BYTES);
         let loaded = load_recording(&path).unwrap();
         assert_eq!(loaded, frames);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_recording_still_loads_and_replays() {
+        let dir = std::env::temp_dir().join(format!("coop-bot-rec-v1-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("legacy.bin");
+        // A 68-byte LCRBOT01 frame, as earlier versions wrote it.
+        let mut bytes = b"LCRBOT01".to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let start = bytes.len();
+        bytes.extend_from_slice(&33u32.to_le_bytes());
+        for v in [12.0f32, -18.0, 3.1, 8.0, 4.0, 0.0, 0.75] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(&pflag::IN_VEHICLE.to_le_bytes());
+        bytes.extend_from_slice(&8.9f32.to_le_bytes());
+        bytes.extend_from_slice(&[1, VehicleKind::Ground as u8]);
+        bytes.extend_from_slice(&(vflag::ENGINE_ON | vflag::ON_WHEELS).to_le_bytes());
+        bytes.extend_from_slice(&DEFAULT_BOT_VEHICLE_MODEL.to_le_bytes());
+        for v in [0.01f32, -0.02, 0.75] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.resize(start + 68, 0);
+        fs::write(&path, &bytes).unwrap();
+        let loaded = load_recording(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let f = loaded[0];
+        assert_eq!((f.dt_ms, f.pos, f.vel, f.heading, f.flags), (33, [12.0, -18.0, 3.1], [8.0, 4.0, 0.0], 0.75, pflag::IN_VEHICLE));
+        assert!(f.in_vehicle && f.vehicle_model == DEFAULT_BOT_VEHICLE_MODEL);
+        assert_eq!(f.vehicle_rot, [0.01, -0.02, 0.75]);
+        assert_eq!((f.vehicle_pos, f.vehicle_vel), (f.pos, f.vel), "its vehicle rides where the player was");
+        assert_eq!((f.weapon_hash, f.shots_delta, f.scenario_hash, f.seat), (0, 0, 0, DRIVER_SEAT));
+        let vs = f.vehicle_state(4, 2, 7, 1_000);
+        assert_eq!((vs.net_id, vs.owner_id, vs.pos, vs.rot, vs.steer_i8), (4, 2, f.pos, f.vehicle_rot, 0));
+        // Neither magic: refused.
+        bytes[0..8].copy_from_slice(b"LCRBOT09");
+        fs::write(&path, &bytes).unwrap();
+        assert!(load_recording(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recorded_frame_keeps_every_player_and_vehicle_field() {
+        let mut vehicles = BTreeMap::new();
+        vehicles.insert(
+            7,
+            KnownVehicle {
+                owner_id: 1,
+                model: 0xdead_beef,
+                kind: VehicleKind::Bike,
+                pos: [100.0, 50.0, 2.0],
+                vel: [12.0, 0.0, 0.5],
+                rot: [0.3, -0.2, 1.5],
+                flags: vflag::ENGINE_ON | vflag::ON_WHEELS,
+                steer_i8: 64,
+                yaw_rate_mrad: 900,
+            },
+        );
+        let riding = PlayerState {
+            player_id: 1,
+            pos: [100.0, 50.5, 2.6],
+            vel: [12.0, 0.0, 0.5],
+            heading: 1.5,
+            flags: pflag::IN_VEHICLE | pflag::AIM,
+            weapon_hash: WEAPON_PISTOL,
+            aim_at: [120.0, 60.0, 3.0],
+            vehicle_net_id: 7,
+            seat: 0,
+            ..PlayerState::default()
+        };
+        let f = record_frame(&riding, 33, 2, &vehicles, (DEFAULT_BOT_VEHICLE_MODEL, VehicleKind::Ground));
+        assert!(f.in_vehicle);
+        assert_eq!((f.weapon_hash, f.shots_delta, f.aim_at, f.seat), (WEAPON_PISTOL, 2, [120.0, 60.0, 3.0], 0));
+        assert_eq!((f.vehicle_model, f.vehicle_kind), (0xdead_beef, VehicleKind::Bike));
+        assert_eq!((f.vehicle_pos, f.vehicle_vel, f.vehicle_rot), ([100.0, 50.0, 2.0], [12.0, 0.0, 0.5], [0.3, -0.2, 1.5]));
+        assert_eq!((f.vehicle_steer_i8, f.vehicle_yaw_rate_mrad), (64, 900));
+        let vs = f.vehicle_state(3, 2, 11, 5_000);
+        assert_eq!((vs.rot, vs.steer_i8, vs.yaw_rate_mrad, vs.flags), ([0.3, -0.2, 1.5], 64, 900, vflag::ENGINE_ON | vflag::ON_WHEELS));
+        // An unknown vehicle: the fallback model, riding where the player is.
+        let f = record_frame(&PlayerState { vehicle_net_id: 8, ..riding }, 33, 0, &vehicles, (DEFAULT_BOT_VEHICLE_MODEL, VehicleKind::Ground));
+        assert_eq!((f.vehicle_model, f.vehicle_pos, f.vehicle_rot), (DEFAULT_BOT_VEHICLE_MODEL, riding.pos, [0.0, 0.0, 1.5]));
+        // A swing: its action hash; a deck: its offset and vehicle; a stray hash without a carrier: dropped.
+        let swing = PlayerState { flags: pflag::MELEE, scenario_hash: 0x820c_f16f, ..PlayerState::default() };
+        assert_eq!(record_frame(&swing, 33, 0, &vehicles, (0, VehicleKind::Ground)).scenario_hash, 0x820c_f16f);
+        let stray = PlayerState { scenario_hash: 0x1234, ..PlayerState::default() };
+        assert_eq!(record_frame(&stray, 33, 0, &vehicles, (0, VehicleKind::Ground)).scenario_hash, 0);
+        let deck = PlayerState { flags: pflag::ON_DECK, vehicle_net_id: 7, seat: DECK_SEAT, deck_offset: [0.2, -2.0, 1.4], ..PlayerState::default() };
+        let f = record_frame(&deck, 33, 0, &vehicles, (0, VehicleKind::Ground));
+        assert!(!f.in_vehicle);
+        assert_eq!((f.deck_vehicle_net_id, f.deck_offset), (7, [0.2, -2.0, 1.4]));
+        // What the Bot sends as scenario_hash, replaying or not.
+        assert_eq!(bot_scenario_hash(pflag::MELEE, None), DEFAULT_MELEE_ACTION_HASH);
+        assert_eq!(bot_scenario_hash(pflag::MELEE, Some(0)), DEFAULT_MELEE_ACTION_HASH);
+        assert_eq!(bot_scenario_hash(pflag::MELEE, Some(0xc286_b52a)), 0xc286_b52a);
+        assert_eq!(bot_scenario_hash(pflag::SCENARIO, None), SCENARIO_SMOKING_HASH);
+        assert_eq!(bot_scenario_hash(pflag::SCENARIO, Some(0)), 0, "a recorded world scenario point stays 0");
+        assert_eq!(bot_scenario_hash(pflag::SPRINT, Some(0x1234)), 0);
+        assert_eq!(DEFAULT_MELEE_ACTION_HASH, 0x1368_4847);
+        // A replayed frame keeps its moves, never pause/death/mission or the vehicle bit.
+        for keep in [pflag::MELEE, pflag::CLIMBING, pflag::SCENARIO, pflag::AIM, pflag::CROUCH, pflag::JUMPING, pflag::SPRINT, pflag::ON_DECK] {
+            assert_eq!(REPLAY_KEPT_FLAGS & keep, keep);
+        }
+        for drop in [pflag::PAUSED, pflag::DEAD, pflag::IN_MISSION, pflag::IN_CUTSCENE, pflag::IN_VEHICLE] {
+            assert_eq!(REPLAY_KEPT_FLAGS & drop, 0);
+        }
     }
 
     #[test]
@@ -4388,6 +5182,8 @@ mod tests {
             vel: [0.0; 3],
             rot: [0.0; 3],
             flags: 0,
+            steer_i8: 0,
+            yaw_rate_mrad: 0,
         };
         let mut vehicles = BTreeMap::new();
         vehicles.insert(3, car([5.0, 0.0, 0.0], 1));
@@ -4427,6 +5223,8 @@ mod tests {
             vel: [0.0; 3],
             rot: [0.0; 3],
             flags: vflag::ENGINE_ON,
+            steer_i8: 0,
+            yaw_rate_mrad: 0,
         };
         let bot = [0.0, 0.0, 0.0];
         // Bot faces east (heading -pi/2: forward (-sin, cos) = (+1, 0)).
@@ -4563,6 +5361,8 @@ mod tests {
                 vel: [0.0; 3],
                 rot: [0.0, 0.0, 0.5],
                 flags: 0,
+                steer_i8: 0,
+                yaw_rate_mrad: 0,
             },
         );
         assert_eq!(
@@ -5031,6 +5831,8 @@ mod tests {
                 vel: [0.0; 3],
                 rot: [0.0; 3],
                 flags: vflag::ENGINE_ON,
+                steer_i8: 0,
+                yaw_rate_mrad: 0,
             },
         );
         let rp_on_foot = PlayerState { player_id: 1, pos: [0.0, 0.0, 2.0], ..Default::default() };
@@ -5047,6 +5849,8 @@ mod tests {
                 vel: [0.0; 3],
                 rot: [0.0; 3],
                 flags: vflag::ENGINE_ON,
+                steer_i8: 0,
+                yaw_rate_mrad: 0,
             },
         );
         assert_eq!(select_deck_target_vehicle(&vehicles, Some(&rp_on_foot), [0.0; 3]), Some((3, VehicleKind::Ground)));
@@ -5062,6 +5866,8 @@ mod tests {
                 vel: [0.0, 9.0, 0.0],
                 rot: [0.0, 0.0, 0.0],
                 flags: vflag::ENGINE_ON,
+                steer_i8: 0,
+                yaw_rate_mrad: 0,
             },
         );
         assert_eq!(select_deck_target_vehicle(&vehicles, Some(&rp_on_foot), [0.0; 3]), Some((4, VehicleKind::Boat)));
@@ -5224,6 +6030,7 @@ mod tests {
         );
         let vs_brake = brk_kin.to_vehicle_state(9, 2, 11, 900, p, v, h);
         assert!(vs_brake.has(vflag::BRAKE_LIGHTS), "braking sets vflag::BRAKE_LIGHTS");
+        assert_eq!(vflag::unpack_throttle(vs_brake.flags), 0.0, "braking clears throttle bits");
 
         // Hold handbrake to full stop and verify HANDBRAKE flag + pitch return toward zero.
         for _ in 0..60 {
@@ -5234,6 +6041,143 @@ mod tests {
         }
         let vs_parked = brk_kin.to_vehicle_state(9, 2, 12, 3_000, p, v, h);
         assert!(vs_parked.has(vflag::HANDBRAKE));
+        assert_eq!(vflag::unpack_throttle(vs_parked.flags), 0.0, "parked clears throttle bits");
         assert!(brk_kin.pitch.abs() < 0.005, "pitch settles level when parked: {:.4}", brk_kin.pitch);
+
+        // Reverse driving packs negative throttle + vflag::REVERSE.
+        for _ in 0..15 {
+            let (np, nv, nh, _) = step_vehicle_dynamics(p, h, &mut brk_kin, -0.8, 0.0, 16.0, false, false, 0.033);
+            p = np;
+            v = nv;
+            h = nh;
+        }
+        let vs_rev = brk_kin.to_vehicle_state(9, 2, 13, 3_500, p, v, h);
+        assert!(vflag::unpack_throttle(vs_rev.flags) < -0.5 && vs_rev.has(vflag::REVERSE));
+    }
+
+    #[test]
+    fn wave_b_bot_climb_smoke_scenario_and_forward_prop_punch_behave_cleanly() {
+        // 1. Climb Fence: stationary lead-in right at the fence, then smooth ~1.62 m forward advance, then finishes.
+        let mut climb = BotClimbAction::default();
+        assert!(!climb.is_active());
+        climb.start(1_000);
+        assert!(climb.is_active());
+        let mut pos = [10.0, 20.0, 1.5];
+        let heading = 0.0; // north (+Y)
+        let (p0, v0, s0) = climb.step(1_050, pos, heading, 0.033).expect("lead-in active");
+        assert_eq!(p0, pos);
+        assert_eq!(v0, [0.0; 3]);
+        assert_eq!(s0, 0.0);
+
+        for t in (1_000 + CLIMB_LEAD_IN_MS..1_000 + CLIMB_TOTAL_MS).step_by(30) {
+            let (np, nv, spd) = climb.step(t, pos, heading, 0.03).expect("advancing across obstacle");
+            pos = np;
+            assert!((nv[1] - CLIMB_ADVANCE_SPEED_MS).abs() < 1e-4);
+            assert!((spd - CLIMB_ADVANCE_SPEED_MS).abs() < 1e-4);
+        }
+        let expected_advance = CLIMB_ADVANCE_SPEED_MS * ((CLIMB_TOTAL_MS - CLIMB_LEAD_IN_MS) as f32 / 1000.0);
+        assert!(
+            (pos[1] - 20.0 - expected_advance).abs() < 0.15,
+            "advanced ~{expected_advance:.2} m north past the fence: {:?}",
+            pos
+        );
+        assert!(climb.step(1_000 + CLIMB_TOTAL_MS, pos, heading, 0.033).is_none());
+        assert!(!climb.is_active());
+        assert_eq!(side_by_side_point([10.0, 20.0, 1.5], 0.0, 1.5), [11.5, 20.0, 1.5]);
+
+        // 2. Smoke (Scenario): verified Joaat hash + stays active while standing idle, cancels on walk/action.
+        assert_eq!(SCENARIO_SMOKING_HASH, 0xe6b7_7638);
+        assert!(!scenario_should_cancel(false, true, false, false, false, false, false));
+        assert!(scenario_should_cancel(true, true, false, false, false, false, false));
+        assert!(scenario_should_cancel(false, false, false, false, false, false, false));
+        assert!(scenario_should_cancel(false, true, true, false, false, false, false));
+        assert!(scenario_should_cancel(false, true, false, true, false, false, false));
+        assert!(scenario_should_cancel(false, true, false, false, true, false, false));
+        assert!(scenario_should_cancel(false, true, false, false, false, true, false));
+        assert!(scenario_should_cancel(false, true, false, false, false, false, true));
+
+        // 3. Punch Prop / Air: holds pflag::MELEE along Bot's own facing without turning toward or damaging nearby player.
+        let nearby_player = [1.0, 0.0, 0.0]; // 1.0 m to the right of the Bot while Bot faces north at a punching bag
+        let mut pf = BotCombatAction::punch_forward(5_000);
+        let o0 = pf.step(5_000, [0.0, 0.0, 0.0], 0.0, Some(nearby_player));
+        assert!(o0.flags & pflag::MELEE != 0);
+        assert!(o0.hold_still);
+        assert_eq!(o0.face, None, "PunchForward must never spin the Bot away from the punching bag toward the player");
+        assert!(o0.impact.is_none());
+        let o_mid = pf.step(5_000 + PUNCH_IMPACT_DELAY_MS + 10, [0.0, 0.0, 0.0], 0.0, Some(nearby_player));
+        assert!(o_mid.flags & pflag::MELEE != 0);
+        assert!(o_mid.impact.is_none(), "PunchForward must never deal melee damage to the human player");
+        assert_eq!(o_mid.face, None);
+        let o_end = pf.step(5_000 + PUNCH_MELEE_HOLD_MS, [0.0, 0.0, 0.0], 0.0, Some(nearby_player));
+        assert!(o_end.flags & pflag::MELEE == 0 && pf.is_idle());
+    }
+
+    #[test]
+    fn replay_vehicle_reuses_same_model_and_cleans_up_without_stacking() {
+        let mut vehicles = BTreeMap::new();
+        let biplane = 0xa445_99a2_25b9_44eeu64;
+        let car = 0x3d45_e1e6_9ec0_9232u64;
+        let bot_id = 2u8;
+
+        // First replay with no prior vehicle -> SpawnNew.
+        assert_eq!(plan_replay_vehicle(0, biplane, VehicleKind::Air, bot_id, &vehicles, None), ReplayVehiclePlan::SpawnNew);
+        assert_eq!(replay_vehicle_to_despawn(0, bot_id, &vehicles, None), None);
+
+        vehicles.insert(
+            5,
+            KnownVehicle {
+                owner_id: bot_id,
+                model: biplane,
+                kind: VehicleKind::Air,
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                rot: [0.0; 3],
+                flags: 0,
+                steer_i8: 0,
+                yaw_rate_mrad: 0,
+            },
+        );
+
+        // Looping replay with the same biplane model reuses vehicle #5 instead of stacking duplicates.
+        assert_eq!(plan_replay_vehicle(5, biplane, VehicleKind::Air, bot_id, &vehicles, None), ReplayVehiclePlan::Reuse(5));
+        assert_eq!(replay_vehicle_to_despawn(5, bot_id, &vehicles, None), Some(5));
+
+        // Switching to a different vehicle model despawns #5 first, then spawns fresh.
+        assert_eq!(
+            plan_replay_vehicle(5, car, VehicleKind::Ground, bot_id, &vehicles, None),
+            ReplayVehiclePlan::DespawnAndSpawn(5)
+        );
+
+        // Never despawn while the real player is riding inside the replay vehicle.
+        let real_inside = PlayerState { flags: pflag::IN_VEHICLE, vehicle_net_id: 5, ..PlayerState::default() };
+        assert_eq!(replay_vehicle_to_despawn(5, bot_id, &vehicles, Some(&real_inside)), None);
+        assert_eq!(
+            plan_replay_vehicle(5, car, VehicleKind::Ground, bot_id, &vehicles, Some(&real_inside)),
+            ReplayVehiclePlan::SpawnNew
+        );
+
+        // Never despawn if ownership already transferred to the real player.
+        vehicles.get_mut(&5).unwrap().owner_id = 1;
+        assert_eq!(replay_vehicle_to_despawn(5, bot_id, &vehicles, None), None);
+        assert_eq!(plan_replay_vehicle(5, biplane, VehicleKind::Air, bot_id, &vehicles, None), ReplayVehiclePlan::SpawnNew);
+
+        // Motorbikes are never valid walkable deck targets even when the human player rides one.
+        let mut bike_only = BTreeMap::new();
+        bike_only.insert(
+            4,
+            KnownVehicle {
+                owner_id: 1,
+                model: 0x5021_84dc_cead_ec47,
+                kind: VehicleKind::Bike,
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                rot: [0.0; 3],
+                flags: 0,
+                steer_i8: 0,
+                yaw_rate_mrad: 0,
+            },
+        );
+        let riding_bike = PlayerState { flags: pflag::IN_VEHICLE, vehicle_net_id: 4, ..PlayerState::default() };
+        assert_eq!(select_deck_target_vehicle(&bike_only, Some(&riding_bike), [0.0; 3]), None);
     }
 }

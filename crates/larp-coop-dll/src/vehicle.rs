@@ -36,7 +36,7 @@
 //! `sixm` (GPL-3.0-or-later): the stop for someone ahead and the
 //! suspension-friendly rotation rule.
 
-use coop_proto::VehicleKind;
+use coop_proto::{VehicleKind, vflag};
 
 use crate::native::Entity;
 use crate::walk::{Vec3, far};
@@ -51,6 +51,20 @@ pub const RETRY_MS: f64 = 5_000.0;
 pub const SPAWN_RANGE_M: f32 = 110.0;
 /// A proxy farther than this from the local player is taken away again (m).
 pub const DESPAWN_RANGE_M: f32 = 170.0;
+/// Wider streaming bubble for fixed-wing aircraft and helicopters so takeoffs,
+/// airfield circuits, and landings stay visible without popping out at 170 m (m).
+pub const SPAWN_RANGE_AIR_M: f32 = 450.0;
+pub const DESPAWN_RANGE_AIR_M: f32 = 600.0;
+
+/// Streaming spawn distance (m) for a shared vehicle of `kind`.
+pub fn spawn_range(kind: VehicleKind) -> f32 {
+    if kind == VehicleKind::Air { SPAWN_RANGE_AIR_M } else { SPAWN_RANGE_M }
+}
+
+/// Streaming despawn distance (m) for a shared vehicle of `kind`.
+pub fn despawn_range(kind: VehicleKind) -> f32 {
+    if kind == VehicleKind::Air { DESPAWN_RANGE_AIR_M } else { DESPAWN_RANGE_M }
+}
 /// The new vehicle is looked for this near where it was asked for (m).
 pub const FIND_WITHIN_M: f32 = 25.0;
 /// An empty vehicle of the model this near is adopted instead of a new one (m).
@@ -125,18 +139,40 @@ pub const AIR_VZ_MAX: f32 = 25.0;
 /// Below this owner speed (m/s) and within [`PARKED_GAP_M`], a wheeled proxy stands on its handbrake.
 pub const PARKED_SPEED_MS: f32 = 0.35;
 pub const PARKED_GAP_M: f32 = 0.75;
+/// A motorcycle in a wheelie or stoppie (one wheel up) still holds the road with the
+/// other: owner pitch up to ~75 degrees, roll (cornering lean) up to ~58 degrees,
+/// within this height (m) and below this vertical speed (m/s).
+pub const BIKE_WHEELIE_PITCH_MAX_RAD: f32 = 75.0 * std::f32::consts::PI / 180.0;
+pub const BIKE_LEAN_ROLL_MAX_RAD: f32 = 58.0 * std::f32::consts::PI / 180.0;
+pub const BIKE_GROUNDED_DZ_MAX_M: f32 = 1.35;
+pub const BIKE_GROUNDED_VZ_MAX: f32 = 4.0;
+/// A motorcycle's whole rotation eases at this rate (1/s), frame-rate independent.
+pub const BIKE_ROT_RATE: f32 = 20.0;
+/// Each of a motorcycle's three axes within this (1.5 degrees): its rotation is left alone.
+pub const BIKE_ROT_DEADBAND_RAD: f32 = 1.5 * std::f32::consts::PI / 180.0;
 /// Pitch or roll off by more than this (18 degrees): airborne or rollover snaps full 3D rotation.
 pub const TILT_SNAP_RAD: f32 = 18.0 * std::f32::consts::PI / 180.0;
 /// The heading is eased this share of the way each 60 Hz tick, when off by more than [`YAW_DEADBAND_RAD`].
 pub const YAW_EASE: f32 = 0.22;
-/// Rolling grounded heading deadband (4.5 degrees) letting front wheels & tires turn the chassis naturally.
-pub const YAW_DEADBAND_RAD: f32 = 4.5 * std::f32::consts::PI / 180.0;
+/// Rolling grounded heading deadband (6.5 degrees) letting front wheels & tires turn the chassis
+/// naturally with real body roll instead of 60 Hz heading resets fighting the suspension.
+pub const YAW_DEADBAND_RAD: f32 = 6.5 * std::f32::consts::PI / 180.0;
 /// Tighter heading deadband (1.2 degrees) while actively drifting so slip angle stays visibly held.
 pub const DRIFT_YAW_DEADBAND_RAD: f32 = 1.2 * std::f32::consts::PI / 180.0;
 /// Exponential yaw blend rates (1/s) for normal tracking and active powerslides/drifts.
-pub const YAW_BLEND_RATE_BASE: f32 = 4.5;
-pub const YAW_BLEND_RATE_FAST: f32 = 11.5;
+pub const YAW_BLEND_RATE_BASE: f32 = 3.8;
+pub const YAW_BLEND_RATE_FAST: f32 = 11.0;
 pub const YAW_BLEND_RATE_DRIFT: f32 = 13.5;
+/// Minimum signed forward speed (m/s) that wakes the wheel/drivetrain motion component.
+pub const WHEEL_WAKE_MIN_SPEED_MS: f32 = 0.45;
+/// Below this live forward speed (m/s), grounded wheels receive a drivetrain wake pulse.
+pub const WHEEL_WAKE_LAUNCH_SPEED_MS: f32 = 1.8;
+/// Forward speed lag (m/s) that re-triggers a wheel/drivetrain wake pulse while rolling.
+pub const WHEEL_WAKE_LAG_MS: f32 = 2.8;
+/// Bike pitch/roll thresholds (radians) separating normal suspension-free riding from
+/// explicit stunts (wheelies, stoppies, deep cornering leans > 16 deg).
+pub const BIKE_STUNT_PITCH_RAD: f32 = 14.0 * std::f32::consts::PI / 180.0;
+pub const BIKE_STUNT_ROLL_RAD: f32 = 16.0 * std::f32::consts::PI / 180.0;
 /// Fast low-pass smoothing rate (1/s) for front-wheel `SET_VEHICLE_STEER_BIAS`.
 pub const STEER_SMOOTH_RATE: f32 = 18.0;
 /// Minimum horizontal speed (m/s) to evaluate tire slip angle.
@@ -188,6 +224,14 @@ pub fn wide(kind: VehicleKind) -> bool {
     matches!(kind, VehicleKind::Boat | VehicleKind::Air)
 }
 
+/// Whether `SpawnHold` / `RuntimeHold` (frozen while ground collision streams)
+/// must preserve full 3D pitch/roll/yaw instead of flattening to yaw-only heading.
+/// Keeps distant aircraft banking/pitching smoothly past ground-collision range (~150 m)
+/// and boats keeping wave tilt instead of snapping flat horizontally.
+pub fn hold_rotation_3d(kind: VehicleKind) -> bool {
+    wide(kind)
+}
+
 pub fn adopt_within(kind: VehicleKind) -> f32 {
     if wide(kind) { ADOPT_WITHIN_WIDE_M } else { ADOPT_WITHIN_M }
 }
@@ -224,6 +268,90 @@ pub struct Steer {
     pub velocity: Vec3,
     /// Stand on the handbrake (the owner's stands).
     pub handbrake: bool,
+}
+
+/// Native drivetrain and wheel-spin controls derived for a vehicle proxy this tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProxyDriveControls {
+    /// ECS `throttle` (`-1.0..=1.0`, positive = forward, negative = reverse).
+    pub throttle: f32,
+    /// ECS `brake` (`0.0..=1.0`).
+    pub brake: f32,
+    /// Signed forward speed (m/s) for `SET_VEHICLE_FORWARD_SPEED` to wake the
+    /// wheel/drivetrain motion component on grounded wheeled proxies, or `None`
+    /// when parked, airborne, or non-wheeled.
+    pub wheel_wake_speed: Option<f32>,
+}
+
+/// Computes native ECS `throttle`, `brake`, and wheel-spin wake speed for a proxy so
+/// wheels spin at ground speed, engine revs match motion, and suspension squats/dives
+/// naturally instead of sliding like an unpowered rigid body.
+///
+/// `wheel_wake_speed` is emitted only when wheels actually need a drivetrain wake-up
+/// (launch from rest, forward/reverse reversal, or large speed lag), avoiding 60 Hz
+/// `SET_VEHICLE_FORWARD_SPEED` impulses that can bounce the suspension during smooth cruising.
+#[allow(clippy::too_many_arguments)]
+pub fn proxy_drive_controls(
+    kind: VehicleKind,
+    slot_flags: u16,
+    slot_vel: Vec3,
+    cur_vel: Vec3,
+    steer_vel: Vec3,
+    cur_heading: f32,
+    on_ground: bool,
+    handbrake: bool,
+) -> ProxyDriveControls {
+    if handbrake {
+        return ProxyDriveControls { throttle: 0.0, brake: 0.0, wheel_wake_speed: None };
+    }
+    let (sh, ch) = if cur_heading.is_finite() { cur_heading.sin_cos() } else { (0.0, 1.0) };
+    let v_fwd = if steer_vel[0].is_finite() && steer_vel[1].is_finite() {
+        -steer_vel[0] * sh + steer_vel[1] * ch
+    } else {
+        0.0
+    };
+    let cur_fwd = if cur_vel[0].is_finite() && cur_vel[1].is_finite() {
+        -cur_vel[0] * sh + cur_vel[1] * ch
+    } else {
+        0.0
+    };
+    let owner_fwd = if slot_vel[0].is_finite() && slot_vel[1].is_finite() {
+        -slot_vel[0] * sh + slot_vel[1] * ch
+    } else {
+        0.0
+    };
+
+    let wire_throttle = vflag::unpack_throttle(slot_flags);
+    let reverse_flag = slot_flags & vflag::REVERSE != 0;
+    let brake_lights = slot_flags & vflag::BRAKE_LIGHTS != 0;
+
+    // Braking slows and dips the nose; ignore brake lights while actively reversing.
+    let brake = if brake_lights && !reverse_flag && wire_throttle >= -0.05 { 0.85 } else { 0.0 };
+
+    let throttle = if wire_throttle.abs() > 0.05 {
+        wire_throttle
+    } else if brake < 0.1 && kind.on_wheels() && on_ground {
+        if owner_fwd > WHEEL_WAKE_MIN_SPEED_MS {
+            (owner_fwd / 18.0).clamp(0.18, 0.90)
+        } else if owner_fwd < -WHEEL_WAKE_MIN_SPEED_MS {
+            -((-owner_fwd) / 10.0).clamp(0.20, 0.75)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let needs_wake = cur_fwd.abs() < WHEEL_WAKE_LAUNCH_SPEED_MS
+        || (cur_fwd * v_fwd) < -0.25
+        || (v_fwd - cur_fwd).abs() > WHEEL_WAKE_LAG_MS;
+    let wheel_wake_speed = if kind.on_wheels() && on_ground && v_fwd.abs() >= WHEEL_WAKE_MIN_SPEED_MS && needs_wake {
+        Some(v_fwd.clamp(-35.0, 90.0))
+    } else {
+        None
+    };
+
+    ProxyDriveControls { throttle, brake, wheel_wake_speed }
 }
 
 /// Quantizes steering angle (`-1.0..=1.0`, positive = left) to wire `i8`.
@@ -292,6 +420,17 @@ pub fn is_wheeled_grounded(
         return true;
     }
     let dz = (want_z - here_z).abs();
+    if kind == VehicleKind::Bike {
+        // A wheelie, a stoppie or a deep cornering lean: one wheel is up, the other
+        // still drives, so horizontal tracking stays the grounded one.
+        return want_rot[0].is_finite()
+            && want_rot[1].is_finite()
+            && want_rot[0].abs() < BIKE_WHEELIE_PITCH_MAX_RAD
+            && want_rot[1].abs() < BIKE_LEAN_ROLL_MAX_RAD
+            && dz < BIKE_GROUNDED_DZ_MAX_M
+            && want_vz.is_finite()
+            && want_vz.abs() < BIKE_GROUNDED_VZ_MAX;
+    }
     let level = want_rot[0].is_finite()
         && want_rot[1].is_finite()
         && want_rot[0].abs() < GROUNDED_TILT_MAX_RAD
@@ -561,6 +700,30 @@ pub enum RotationPlan {
     Full(Vec3),
 }
 
+/// A motorcycle's rotation: all three axes (pitch for wheelies and stoppies, roll for
+/// cornering lean, heading) eased together at [`BIKE_ROT_RATE`], frame-rate
+/// independent; left alone only when every axis is within [`BIKE_ROT_DEADBAND_RAD`].
+/// Never `SET_ENTITY_HEADING`, which stands a tilted bike upright.
+pub fn bike_rotation(current: Vec3, want: Vec3, dt_s: f32) -> RotationPlan {
+    if !current.iter().all(|c| c.is_finite()) {
+        return RotationPlan::Full(want);
+    }
+    if !want.iter().all(|c| c.is_finite()) {
+        return RotationPlan::Nothing;
+    }
+    let (dp, dr, dh) = (turn(current[0], want[0]), turn(current[1], want[1]), turn(current[2], want[2]));
+    if dp.abs() <= BIKE_ROT_DEADBAND_RAD && dr.abs() <= BIKE_ROT_DEADBAND_RAD && dh.abs() <= BIKE_ROT_DEADBAND_RAD {
+        return RotationPlan::Nothing;
+    }
+    let dt = if dt_s.is_finite() { dt_s.clamp(0.001, 0.15) } else { DEFAULT_DT_S };
+    let ease = (1.0 - (-BIKE_ROT_RATE * dt).exp()).clamp(0.05, 1.0);
+    RotationPlan::Full([
+        current[0] + dp * ease,
+        current[1] + dr * ease,
+        (current[2] + dh * ease).rem_euclid(std::f32::consts::TAU),
+    ])
+}
+
 /// The suspension-friendly rotation rule: on its wheels and roughly level
 /// with the owner's, only the heading is eased (outside [`YAW_DEADBAND_RAD`]);
 /// airborne, a boat, an aircraft, or a pitch or roll off by more than
@@ -568,6 +731,9 @@ pub enum RotationPlan {
 pub fn rotation_plan(kind: VehicleKind, airborne: bool, current: Vec3, want: Vec3) -> RotationPlan {
     if !current.iter().all(|c| c.is_finite()) {
         return RotationPlan::Full(want);
+    }
+    if kind == VehicleKind::Bike {
+        return if airborne { RotationPlan::Full(want) } else { bike_rotation(current, want, DEFAULT_DT_S) };
     }
     let (dp, dr, dh) = (turn(current[0], want[0]), turn(current[1], want[1]), turn(current[2], want[2]));
     match kind {
@@ -606,6 +772,33 @@ pub fn rotation_plan_with_dynamics(
 ) -> RotationPlan {
     if !current.iter().all(|c| c.is_finite()) {
         return RotationPlan::Full(want);
+    }
+    if kind == VehicleKind::Bike {
+        if !want.iter().all(|c| c.is_finite()) {
+            return RotationPlan::Nothing;
+        }
+        let (dp, dr, dh) = (turn(current[0], want[0]), turn(current[1], want[1]), turn(current[2], want[2]));
+        let stunt_or_air = airborne
+            || want[0].abs() > BIKE_STUNT_PITCH_RAD
+            || want[1].abs() > BIKE_STUNT_ROLL_RAD
+            || dp.abs() > TILT_SNAP_RAD
+            || dr.abs() > BIKE_STUNT_ROLL_RAD;
+        if stunt_or_air {
+            return bike_rotation(current, want, dt_s);
+        }
+        // Normal grounded riding: leave fork pitch and natural cornering lean 100% to
+        // the bike's suspension; only gently ease heading (preserving live pitch/roll
+        // because SET_ENTITY_HEADING would stand a tilted bike upright).
+        if dh.abs() <= YAW_DEADBAND_RAD {
+            return RotationPlan::Nothing;
+        }
+        let dt = if dt_s.is_finite() { dt_s.clamp(0.001, 0.15) } else { DEFAULT_DT_S };
+        let excess = ((dh.abs() - YAW_DEADBAND_RAD) / (15.0 * std::f32::consts::PI / 180.0)).clamp(0.0, 1.0);
+        let k = YAW_BLEND_RATE_BASE + (YAW_BLEND_RATE_FAST - YAW_BLEND_RATE_BASE) * excess;
+        let alpha = (1.0 - (-k * dt).exp()).clamp(0.0, 1.0);
+        let dh_eff = dh - dh.signum() * YAW_DEADBAND_RAD * (1.0 - excess);
+        let h = (current[2] + dh_eff * alpha).rem_euclid(std::f32::consts::TAU);
+        return RotationPlan::Full([current[0], current[1], h]);
     }
     let dt = if dt_s.is_finite() { dt_s.clamp(0.001, 0.15) } else { DEFAULT_DT_S };
     let (dp, dr, dh) = (turn(current[0], want[0]), turn(current[1], want[1]), turn(current[2], want[2]));
@@ -770,6 +963,10 @@ pub fn should_preserve_vehicle(vid: Entity, local_vehicle: Option<Entity>, enter
 /// Whether a freshly had proxy may be put on its wheels once
 /// (`SET_VEHICLE_ON_GROUND_PROPERLY`): wheeled, made here (never adopted),
 /// and never one the local player sits in or gets into.
+/// A new proxy on already-loaded ground is set on its wheels only below this speed (m/s):
+/// a moving car keeps the pose its owner sent.
+pub const SETTLE_GROUND_MAX_SPEED_MS: f32 = 1.5;
+
 pub fn may_ground(kind: VehicleKind, adopted: bool, local_inside: bool) -> bool {
     kind.on_wheels() && !adopted && !local_inside
 }
@@ -982,8 +1179,25 @@ impl Car {
         }
     }
 
+    pub fn record(&self) -> Option<usize> {
+        match *self {
+            Car::Here { entity, .. } if entity >= 0x1_0000 => Some(entity),
+            _ => None,
+        }
+    }
+
     pub fn adopted(&self) -> bool {
         matches!(self, Car::Here { adopted: true, .. })
+    }
+
+    /// A vehicle asked of the title and not yet taken (model and where): the
+    /// vehicle that shows up there must be left for this car to adopt.
+    pub fn pending_ask(&self) -> Option<(u64, Vec3)> {
+        match self {
+            Car::Asked { model, at, .. } => Some((*model, *at)),
+            Car::Failed { model, late: Some((at, _)), .. } => Some((*model, *at)),
+            _ => None,
+        }
     }
 
     /// One step towards having a vehicle of `model` at `at`; the vehicle once here.
@@ -1301,12 +1515,22 @@ impl EnterGuard {
             self.last = None;
             return EnterFix::Nothing;
         };
+        // Sentinel values below `-2` ("any seat"), such as `-3` ("not actively entering a seat"),
+        // must NEVER be remapped to DRIVER_SEAT: doing so re-triggers the guard right after
+        // seating into passenger seat 0 (bumping cars to rear seat 1 and looping Cancel on bikes).
+        if trying_seat < -2 {
+            return EnterFix::Nothing;
+        }
         let seat = if trying_seat <= i32::from(DRIVER_SEAT_INDEX) { DRIVER_SEAT_INDEX } else { trying_seat.min(i32::from(i8::MAX)) as i8 };
+        let capped_max = max_passengers.clamp(0, MAX_PASSENGER_SEATS);
+        if holder(seat) == SeatHolder::Itself || (0..capped_max).any(|s| holder(s as i8) == SeatHolder::Itself) {
+            return EnterFix::Nothing;
+        }
         let teammate_there = |s: i8| holder(s) == SeatHolder::Teammate || claimed(s);
         if !teammate_there(seat) {
             return EnterFix::Nothing;
         }
-        let fix = (0..max_passengers.clamp(0, MAX_PASSENGER_SEATS))
+        let fix = (0..capped_max)
             .map(|s| s as i8)
             .find(|s| holder(*s) == SeatHolder::Empty && !claimed(*s))
             .map_or(EnterFix::Cancel, |seat| EnterFix::Redirect { seat });
@@ -1319,6 +1543,227 @@ impl EnterGuard {
         }
         self.last = Some((vid, fix, now));
         fix
+    }
+}
+
+/// Task timeout (ms) passed to `TASK_ENTER_VEHICLE` for animated local passenger boarding.
+pub const PASSENGER_BOARD_TASK_TIMEOUT_MS: i32 = 8_000;
+/// Movement blend speed passed to `TASK_ENTER_VEHICLE` (`2.0` = brisk jog to passenger door).
+pub const PASSENGER_BOARD_MOVE_BLEND: f32 = 2.0;
+/// Grace window (ms) for `TASK_ENTER_VEHICLE` to flip `IS_PED_GETTING_INTO_A_VEHICLE` to `true`
+/// before falling back to direct `SET_PED_INTO_VEHICLE` (when the player has not walked away).
+pub const PASSENGER_BOARD_GRACE_MS: f64 = 550.0;
+/// Brief settle window (ms) after an active `TASK_ENTER_VEHICLE` stops reporting `getting_in`
+/// before treating the attempt as cancelled by player input.
+pub const PASSENGER_BOARD_ABORT_SETTLE_MS: f64 = 250.0;
+/// Hard timeout (ms) for an obstructed animated boarding attempt before seating directly.
+pub const PASSENGER_BOARD_TIMEOUT_MS: f64 = 5_500.0;
+/// Grace window (ms) after exiting or cancelling before clearing `STAND_IN_NO_JACK_FLAG` (`3`)
+/// on stand-ins so the next Enter tap initiates frame-0 detection again.
+pub const PASSENGER_EXIT_GRACE_MS: f64 = 1_000.0;
+/// Maximum distance from the vehicle (m) to keep an animated passenger boarding attempt alive
+/// (covers the title's ~10-12 m Enter-key run-up radius).
+pub const PASSENGER_BOARD_MAX_DIST_M: f32 = 14.0;
+/// Maximum distance from the vehicle (m) to execute direct-seat fallback.
+pub const PASSENGER_FALLBACK_MAX_DIST_M: f32 = 5.5;
+/// If the player moved farther than this (m) from where they pressed Enter without
+/// `IS_PED_GETTING_INTO_A_VEHICLE` ever engaging, treat it as walking away and cancel.
+pub const PASSENGER_WALKED_AWAY_M: f32 = 1.25;
+
+/// Per-tick observation fed into [`PassengerBoardGuard::step`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PassengerBoardObs {
+    /// Vehicle the local player currently rides as a passenger (`seat >= 0`) alongside a teammate.
+    pub seated_passenger_with_teammate: Option<Entity>,
+    /// Whether `IS_PED_GETTING_INTO_A_VEHICLE(me)` is currently true.
+    pub me_getting_in: bool,
+    /// Current local player world coordinates.
+    pub me_pos: Option<Vec3>,
+    /// Current world coordinates of the targeted boarding vehicle (`None` if vanished/not boarding).
+    pub target_veh_pos: Option<Vec3>,
+    /// Whether the targeted passenger seat is still empty/available (or already holds `me`).
+    pub target_seat_free: bool,
+}
+
+/// Action emitted by [`PassengerBoardGuard`] for the script-thread caller to execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassengerBoardAction {
+    None,
+    /// Set `STAND_IN_NO_JACK_FLAG = true` on all stand-ins first, then
+    /// `ClearPedTasksImmediately(me)` + `TaskEnterVehicle(me, vid, timeout, seat, blend, 1)`.
+    StartTask { vid: Entity, seat: i8 },
+    /// `TaskEnterVehicle` did not start or timed out while the player stood beside the vehicle:
+    /// `ClearPedTasksImmediately(me)` + `SetPedIntoVehicle(me, vid, seat)` (with `Flag 3` held).
+    SeatFallback { vid: Entity, seat: i8 },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum PassengerBoardState {
+    #[default]
+    Idle,
+    Boarding {
+        vid: Entity,
+        seat: i8,
+        started_ms: f64,
+        start_pos: Option<Vec3>,
+        seen_getting_in: bool,
+        not_getting_in_since: Option<f64>,
+        fallback_used: bool,
+    },
+    Seated {
+        vid: Entity,
+    },
+    ExitGrace {
+        until_ms: f64,
+    },
+}
+
+/// Coordinates animated local passenger boarding into teammate-driven vehicles with dynamic
+/// `CPED_CONFIG_FLAG_DontDragMeOutCar` (`3`) management:
+/// - `Idle`: `want_no_jack() == false` so single-player Enter still triggers frame-0 detection
+///   on cars, bikes, boats, and aircraft.
+/// - `Boarding`: `want_no_jack() == true` immediately on frame 0; plays native `TASK_ENTER_VEHICLE`
+///   to the free passenger seat, with an automatic `SET_PED_INTO_VEHICLE` fallback if the engine
+///   rejects or obstructs the entry while the player remains beside the vehicle.
+/// - `Seated`: holds `want_no_jack() == true` for the entire shared ride, eliminating the 3.17 s
+///   `CTaskInVehicleSeatShuffle` jack loop while leaving native passenger exit untouched.
+/// - `ExitGrace`: holds `want_no_jack() == true` for [`PASSENGER_EXIT_GRACE_MS`] after exit or
+///   cancel before returning to `Idle`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PassengerBoardGuard {
+    state: PassengerBoardState,
+}
+
+impl PassengerBoardGuard {
+    /// Whether live stand-ins should hold `STAND_IN_NO_JACK_FLAG` (`3`) = `true` right now.
+    pub fn want_no_jack(&self) -> bool {
+        !matches!(self.state, PassengerBoardState::Idle)
+    }
+
+    /// Active `(vehicle, seat)` while animated local passenger boarding is in progress.
+    pub fn boarding_target(&self) -> Option<(Entity, i8)> {
+        match self.state {
+            PassengerBoardState::Boarding { vid, seat, .. } => Some((vid, seat)),
+            _ => None,
+        }
+    }
+
+    /// Active vehicle being boarded as a local passenger (held steady by proxy steering).
+    pub fn boarding_veh(&self) -> Option<Entity> {
+        self.boarding_target().map(|(vid, _)| vid)
+    }
+
+    /// Resets immediately to `Idle` (used on mute/downed/cleanup).
+    pub fn reset(&mut self) {
+        self.state = PassengerBoardState::Idle;
+    }
+
+    /// Begins animated local passenger boarding into `(vid, seat)` on frame 0.
+    pub fn start_boarding(&mut self, vid: Entity, seat: i8, me_pos: Option<Vec3>, now: f64) -> PassengerBoardAction {
+        self.state = PassengerBoardState::Boarding {
+            vid,
+            seat,
+            started_ms: now,
+            start_pos: me_pos,
+            seen_getting_in: false,
+            not_getting_in_since: None,
+            fallback_used: false,
+        };
+        PassengerBoardAction::StartTask { vid, seat }
+    }
+
+    /// Holds `want_no_jack() == true` briefly after cancelling a full-vehicle entry (e.g., 1-seater).
+    pub fn hold_cancel(&mut self, now: f64) {
+        if !matches!(self.state, PassengerBoardState::Seated { .. }) {
+            self.state = PassengerBoardState::ExitGrace { until_ms: now + PASSENGER_EXIT_GRACE_MS };
+        }
+    }
+
+    /// Advances the state machine one tick.
+    pub fn step(&mut self, obs: PassengerBoardObs, now: f64) -> PassengerBoardAction {
+        if let Some(vid) = obs.seated_passenger_with_teammate {
+            self.state = PassengerBoardState::Seated { vid };
+            return PassengerBoardAction::None;
+        }
+        match self.state {
+            PassengerBoardState::Idle => PassengerBoardAction::None,
+            PassengerBoardState::Seated { .. } => {
+                self.state = PassengerBoardState::ExitGrace { until_ms: now + PASSENGER_EXIT_GRACE_MS };
+                PassengerBoardAction::None
+            }
+            PassengerBoardState::ExitGrace { until_ms } => {
+                if now >= until_ms {
+                    self.state = PassengerBoardState::Idle;
+                }
+                PassengerBoardAction::None
+            }
+            PassengerBoardState::Boarding {
+                vid,
+                seat,
+                started_ms,
+                start_pos,
+                mut seen_getting_in,
+                mut not_getting_in_since,
+                mut fallback_used,
+            } => {
+                let dist = obs.me_pos.zip(obs.target_veh_pos).map(|(a, b)| far(a, b));
+                if obs.target_veh_pos.is_none() || !obs.target_seat_free || dist.is_none_or(|d| d > PASSENGER_BOARD_MAX_DIST_M) {
+                    self.state = PassengerBoardState::ExitGrace { until_ms: now + PASSENGER_EXIT_GRACE_MS };
+                    return PassengerBoardAction::None;
+                }
+                if obs.me_getting_in {
+                    seen_getting_in = true;
+                    not_getting_in_since = None;
+                }
+                let elapsed = now - started_ms;
+                let walked_away = start_pos.zip(obs.me_pos).is_some_and(|(s, p)| far(s, p) > PASSENGER_WALKED_AWAY_M);
+                let mut action = PassengerBoardAction::None;
+                let mut cancel = false;
+
+                if !obs.me_getting_in {
+                    if !seen_getting_in {
+                        if elapsed >= PASSENGER_BOARD_GRACE_MS {
+                            if !fallback_used && !walked_away && dist.is_some_and(|d| d <= PASSENGER_FALLBACK_MAX_DIST_M) {
+                                fallback_used = true;
+                                action = PassengerBoardAction::SeatFallback { vid, seat };
+                            } else if (fallback_used && elapsed >= PASSENGER_BOARD_GRACE_MS + 450.0)
+                                || walked_away
+                                || dist.is_none_or(|d| d > PASSENGER_FALLBACK_MAX_DIST_M)
+                            {
+                                cancel = true;
+                            }
+                        }
+                    } else {
+                        let since = *not_getting_in_since.get_or_insert(now);
+                        if now - since >= PASSENGER_BOARD_ABORT_SETTLE_MS {
+                            cancel = true;
+                        }
+                    }
+                } else if elapsed >= PASSENGER_BOARD_TIMEOUT_MS {
+                    if !fallback_used && dist.is_some_and(|d| d <= PASSENGER_FALLBACK_MAX_DIST_M) {
+                        fallback_used = true;
+                        action = PassengerBoardAction::SeatFallback { vid, seat };
+                    } else {
+                        cancel = true;
+                    }
+                }
+
+                if cancel {
+                    self.state = PassengerBoardState::ExitGrace { until_ms: now + PASSENGER_EXIT_GRACE_MS };
+                } else {
+                    self.state = PassengerBoardState::Boarding {
+                        vid,
+                        seat,
+                        started_ms,
+                        start_pos,
+                        seen_getting_in,
+                        not_getting_in_since,
+                        fallback_used,
+                    };
+                }
+                action
+            }
+        }
     }
 }
 
@@ -1374,6 +1819,74 @@ mod tests {
         assert!(warp_limit_for_speed(false, 0.0) <= CAR_WARP_M);
         assert!(warp_limit_for_speed(false, 40.0) > warp_limit_for_speed(false, 0.0));
         assert!(warp_limit_for_speed(true, 10.0) >= PASSENGER_WARP_M);
+    }
+
+    #[test]
+    fn motorcycle_wheelies_stoppies_and_leans_stay_grounded_and_glide_in_3d() {
+        let deg = std::f32::consts::PI / 180.0;
+        // A 35 degree wheelie: front wheel up (not all wheels down), 0.35 m off: still grounded.
+        assert!(is_wheeled_grounded(VehicleKind::Bike, false, 10.0, 10.35, [35.0 * deg, 0.0, 1.0], 0.4));
+        // A 30 degree cornering lean and a stoppie.
+        assert!(is_wheeled_grounded(VehicleKind::Bike, false, 10.0, 10.1, [0.0, 30.0 * deg, 1.0], 0.0));
+        assert!(is_wheeled_grounded(VehicleKind::Bike, false, 10.0, 9.8, [-25.0 * deg, 5.0 * deg, 1.0], -0.5));
+        // A car at the same tilt is not (rollover / jump), nor a bike truly in the air.
+        assert!(!is_wheeled_grounded(VehicleKind::Ground, false, 10.0, 10.35, [35.0 * deg, 0.0, 1.0], 0.4));
+        assert!(!is_wheeled_grounded(VehicleKind::Bike, false, 10.0, 12.0, [35.0 * deg, 0.0, 1.0], 0.4));
+        assert!(!is_wheeled_grounded(VehicleKind::Bike, false, 10.0, 10.3, [80.0 * deg, 0.0, 1.0], 0.0));
+        assert!(!is_wheeled_grounded(VehicleKind::Bike, false, 10.0, 10.3, [10.0 * deg, 0.0, 1.0], 6.0));
+
+        // Rotation during the wheelie: the full 3D rotation eases (never a heading-only write).
+        let dt = 1.0 / 60.0;
+        let ease = 1.0 - (-BIKE_ROT_RATE * dt).exp();
+        let current = [0.0, 0.0, 1.0];
+        let want = [35.0 * deg, 0.0, 1.0];
+        for plan in [
+            rotation_plan_with_dynamics(VehicleKind::Bike, false, current, want, [8.0, 0.0, 0.0], 0.0, dt),
+            rotation_plan_with_dynamics(VehicleKind::Bike, true, current, want, [8.0, 0.0, 0.0], 0.0, dt),
+            rotation_plan(VehicleKind::Bike, false, current, want),
+        ] {
+            match plan {
+                RotationPlan::Full(r) => {
+                    assert!((r[0] - 35.0 * deg * ease).abs() < 1e-4, "{r:?}");
+                    assert!(r[1].abs() < 1e-6 && (r[2] - 1.0).abs() < 1e-6, "{r:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // A 30 degree lean below the old 18 degree snap is kept (never flattened by a heading write).
+        match rotation_plan_with_dynamics(VehicleKind::Bike, false, [0.0, 10.0 * deg, 1.0], [0.0, 30.0 * deg, 1.2], [8.0, 0.0, 0.0], 0.0, dt) {
+            RotationPlan::Full(r) => {
+                assert!(r[1] > 10.0 * deg && r[1] < 30.0 * deg, "{r:?}");
+                assert!(r[2] > 1.0 && r[2] < 1.2, "{r:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Everything within 1.5 degrees: left alone. Converges, frame-rate independent.
+        assert_eq!(bike_rotation([0.01, 0.01, 1.0], [0.0, 0.0, 1.01], dt), RotationPlan::Nothing);
+        let mut cur = [0.0, 0.0, 1.0];
+        for _ in 0..60 {
+            if let RotationPlan::Full(r) = bike_rotation(cur, [35.0 * deg, 20.0 * deg, 1.5], dt) {
+                cur = r;
+            }
+        }
+        assert!((cur[0] - 35.0 * deg).abs() < 1.5 * deg && (cur[1] - 20.0 * deg).abs() < 1.5 * deg && (cur[2] - 1.5).abs() < 1.5 * deg, "{cur:?}");
+        // Ground vehicles keep the suspension-friendly heading-only rule.
+        assert!(matches!(
+            rotation_plan_with_dynamics(VehicleKind::Ground, false, [0.0, 0.0, 1.0], [0.0, 0.0, 1.4], [8.0, 0.0, 0.0], 0.0, dt),
+            RotationPlan::Heading(_)
+        ));
+        // Normal grounded bike riding within YAW_DEADBAND_RAD leaves fork pitch & corner lean 100% free.
+        assert_eq!(
+            rotation_plan_with_dynamics(VehicleKind::Bike, false, [0.06, -0.10, 1.0], [0.0, 0.0, 1.05], [10.0, 0.0, 0.0], 0.0, dt),
+            RotationPlan::Nothing
+        );
+        // When grounded bike heading diverges past deadband without a stunt, live pitch/roll stay untouched.
+        match rotation_plan_with_dynamics(VehicleKind::Bike, false, [0.07, -0.12, 1.0], [0.0, 0.0, 1.35], [10.0, 0.0, 0.0], 0.0, dt) {
+            RotationPlan::Full(r) => {
+                assert!((r[0] - 0.07).abs() < 1e-6 && (r[1] + 0.12).abs() < 1e-6 && r[2] > 1.0 && r[2] < 1.35, "{r:?}");
+            }
+            other => panic!("expected pitch/roll-preserving Full on grounded bike heading ease, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2003,4 +2516,197 @@ mod tests {
         assert!(b_blend.velocity[2] > 0.4, "boat vertical correction blends in past 0.85 m: {}", b_blend.velocity[2]);
     }
 
+    #[test]
+    fn enter_guard_ignores_sentinel_seat_minus_three_on_cars_and_bikes() {
+        let car: Entity = [42, 1];
+        let bike: Entity = [43, 1];
+        let mut g = EnterGuard::default();
+
+        // Car: teammate drives (-1), player enters -> redirected to front passenger seat 0.
+        let before = |s: i8| if s == -1 { SeatHolder::Teammate } else { SeatHolder::Empty };
+        assert_eq!(g.step(Some(car), -1, before, |_| false, 3, 100.0), EnterFix::Redirect { seat: 0 });
+        // 60 ms later: player is now seated in 0 and engine reports sentinel trying_seat = -3.
+        // Must NEVER bump player to rear seat 1!
+        let after_car = |s: i8| match s {
+            -1 => SeatHolder::Teammate,
+            0 => SeatHolder::Itself,
+            _ => SeatHolder::Empty,
+        };
+        assert_eq!(g.step(Some(car), -3, after_car, |_| false, 3, 160.0), EnterFix::Nothing);
+
+        // Bike (1 passenger seat): teammate drives (-1), player enters -> seat 0, then -3 stays Nothing (no Cancel loop!).
+        let mut gb = EnterGuard::default();
+        assert_eq!(gb.step(Some(bike), -1, before, |_| false, 1, 100.0), EnterFix::Redirect { seat: 0 });
+        assert_eq!(gb.step(Some(bike), -3, after_car, |_| false, 1, 160.0), EnterFix::Nothing);
+
+        // Air vehicles get the wider airfield streaming bubble while road/water vehicles keep standard ranges.
+        assert_eq!((spawn_range(VehicleKind::Air), despawn_range(VehicleKind::Air)), (450.0, 600.0));
+        assert_eq!((spawn_range(VehicleKind::Ground), despawn_range(VehicleKind::Ground)), (110.0, 170.0));
+        assert_eq!((spawn_range(VehicleKind::Boat), despawn_range(VehicleKind::Boat)), (110.0, 170.0));
+    }
+
+    #[test]
+    fn proxy_drive_controls_spin_wheels_and_preserve_braking_and_reverse() {
+        // Heading 0 = +Y north: launching from rest wakes wheels + injects throttle.
+        let fwd_flags = vflag::ENGINE_ON | vflag::ON_WHEELS | vflag::pack_throttle(0.85);
+        let launch = proxy_drive_controls(VehicleKind::Ground, fwd_flags, [0.0, 15.0, 0.0], [0.0, 0.5, 0.0], [0.0, 14.5, 0.0], 0.0, true, false);
+        assert!(launch.throttle > 0.65 && launch.brake == 0.0);
+        assert_eq!(launch.wheel_wake_speed, Some(14.5));
+
+        // Smooth cruising at matching forward speed keeps ECS throttle alive WITHOUT per-tick wheel wake bounce!
+        let cruise = proxy_drive_controls(VehicleKind::Ground, fwd_flags, [0.0, 15.0, 0.0], [0.0, 14.2, 0.0], [0.0, 14.5, 0.0], 0.0, true, false);
+        assert!(cruise.throttle > 0.65 && cruise.brake == 0.0);
+        assert_eq!(cruise.wheel_wake_speed, None);
+
+        // Moving proxy without wire throttle bits still derives gentle throttle and wakes wheels on lag.
+        let inferred = proxy_drive_controls(VehicleKind::Ground, vflag::ENGINE_ON | vflag::ON_WHEELS, [0.0, 9.0, 0.0], [0.0, 5.0, 0.0], [0.0, 9.0, 0.0], 0.0, true, false);
+        assert!((inferred.throttle - 0.5).abs() < 1e-5 && inferred.brake == 0.0);
+        assert_eq!(inferred.wheel_wake_speed, Some(9.0));
+
+        // Reverse driving from forward/rest injects negative throttle, zero brake, and negative wheel wake speed.
+        let rev_flags = vflag::ENGINE_ON | vflag::ON_WHEELS | vflag::BRAKE_LIGHTS | vflag::pack_throttle(-0.7);
+        let rev = proxy_drive_controls(VehicleKind::Ground, rev_flags, [0.0, -5.0, 0.0], [0.0, 0.5, 0.0], [0.0, -4.8, 0.0], 0.0, true, false);
+        assert!(rev.throttle < -0.5 && rev.brake == 0.0);
+        assert_eq!(rev.wheel_wake_speed, Some(-4.8));
+
+        // Forward braking with BRAKE_LIGHTS injects brake dive and drops inferred throttle.
+        let brk = proxy_drive_controls(VehicleKind::Ground, vflag::ENGINE_ON | vflag::ON_WHEELS | vflag::BRAKE_LIGHTS, [0.0, 8.0, 0.0], [0.0, 7.0, 0.0], [0.0, 6.0, 0.0], 0.0, true, false);
+        assert!(brk.brake > 0.8 && brk.throttle == 0.0);
+        assert_eq!(brk.wheel_wake_speed, None);
+
+        // Parked (handbrake) and airborne / boat vehicles never wake ground wheels.
+        let parked = proxy_drive_controls(VehicleKind::Ground, vflag::HANDBRAKE, [0.0; 3], [0.0; 3], [0.0; 3], 0.0, true, true);
+        assert_eq!(parked, ProxyDriveControls { throttle: 0.0, brake: 0.0, wheel_wake_speed: None });
+
+        let air = proxy_drive_controls(VehicleKind::Ground, fwd_flags, [0.0, 18.0, 2.0], [0.0; 3], [0.0, 18.0, 2.0], 0.0, false, false);
+        assert_eq!(air.wheel_wake_speed, None);
+
+        let boat = proxy_drive_controls(VehicleKind::Boat, fwd_flags, [0.0, 12.0, 0.0], [0.0; 3], [0.0, 12.0, 0.0], 0.0, true, false);
+        assert_eq!(boat.wheel_wake_speed, None);
+    }
+
+    #[test]
+    fn runtime_hold_keeps_3d_rotation_for_aircraft_and_boats() {
+        assert!(hold_rotation_3d(VehicleKind::Air));
+        assert!(hold_rotation_3d(VehicleKind::Boat));
+        assert!(!hold_rotation_3d(VehicleKind::Ground));
+        assert!(!hold_rotation_3d(VehicleKind::Bike));
+    }
+
+    #[test]
+    fn passenger_board_guard_manages_dynamic_flag3_animated_entry_and_fallback() {
+        let car: Entity = [55, 1];
+        let bike: Entity = [56, 1];
+        let mut g = PassengerBoardGuard::default();
+
+        // 1. Idle: Flag 3 is OFF so pressing Enter on foot triggers frame-0 detection.
+        assert!(!g.want_no_jack());
+        assert_eq!(g.boarding_veh(), None);
+
+        // 2. Frame 0 redirect: immediately locks Flag 3 ON and starts TaskEnterVehicle.
+        assert_eq!(
+            g.start_boarding(car, 0, Some([0.0, 0.0, 0.0]), 1_000.0),
+            PassengerBoardAction::StartTask { vid: car, seat: 0 }
+        );
+        assert!(g.want_no_jack());
+        assert_eq!(g.boarding_veh(), Some(car));
+
+        // Native animation walks around car (me_getting_in == true) -> lets full animation play.
+        let walk_obs = PassengerBoardObs {
+            seated_passenger_with_teammate: None,
+            me_getting_in: true,
+            me_pos: Some([2.5, 0.0, 0.0]),
+            target_veh_pos: Some([1.0, 0.0, 0.0]),
+            target_seat_free: true,
+        };
+        assert_eq!(g.step(walk_obs, 1_100.0), PassengerBoardAction::None);
+        assert_eq!(g.step(walk_obs, 3_000.0), PassengerBoardAction::None);
+        assert!(g.want_no_jack());
+
+        // Seated in passenger seat -> holds Flag 3 ON for the whole ride (blocks 3.17 s shuffle).
+        let seated_obs = PassengerBoardObs {
+            seated_passenger_with_teammate: Some(car),
+            me_getting_in: false,
+            me_pos: Some([1.0, 0.0, 0.0]),
+            target_veh_pos: None,
+            target_seat_free: false,
+        };
+        assert_eq!(g.step(seated_obs, 3_200.0), PassengerBoardAction::None);
+        assert!(g.want_no_jack());
+        assert_eq!(g.boarding_veh(), None);
+        assert_eq!(g.step(seated_obs, 20_000.0), PassengerBoardAction::None);
+        assert!(g.want_no_jack());
+
+        // Local player exits passenger seat -> holds Flag 3 during 1.0 s exit grace, then clears to Idle.
+        let out_obs = PassengerBoardObs::default();
+        assert_eq!(g.step(out_obs, 20_100.0), PassengerBoardAction::None);
+        assert!(g.want_no_jack(), "held during exit grace");
+        assert_eq!(g.step(out_obs, 20_900.0), PassengerBoardAction::None);
+        assert!(g.want_no_jack());
+        assert_eq!(g.step(out_obs, 21_100.0), PassengerBoardAction::None);
+        assert!(!g.want_no_jack(), "cleared after exit grace so next Enter works");
+
+        // 3. Fallback when TaskEnterVehicle never engages (me_getting_in stays false for 550 ms)
+        // while the player stays right beside the bike.
+        assert_eq!(
+            g.start_boarding(bike, 0, Some([0.0, 0.0, 0.0]), 30_000.0),
+            PassengerBoardAction::StartTask { vid: bike, seat: 0 }
+        );
+        let stuck_obs = PassengerBoardObs {
+            seated_passenger_with_teammate: None,
+            me_getting_in: false,
+            me_pos: Some([0.2, 0.0, 0.0]),
+            target_veh_pos: Some([1.8, 0.0, 0.0]),
+            target_seat_free: true,
+        };
+        assert_eq!(g.step(stuck_obs, 30_400.0), PassengerBoardAction::None);
+        assert_eq!(g.step(stuck_obs, 30_550.0), PassengerBoardAction::SeatFallback { vid: bike, seat: 0 });
+        assert!(g.want_no_jack(), "Flag 3 stays ON through fallback");
+        // Never repeats SeatFallback twice for the same attempt.
+        assert_eq!(g.step(stuck_obs, 30_700.0), PassengerBoardAction::None);
+
+        // 4. Walking away cancels cleanly without warping the player back into the vehicle.
+        g.reset();
+        let _ = g.start_boarding(car, 0, Some([0.0, 0.0, 0.0]), 40_000.0);
+        let walked_obs = PassengerBoardObs {
+            seated_passenger_with_teammate: None,
+            me_getting_in: false,
+            me_pos: Some([2.0, 0.0, 0.0]),
+            target_veh_pos: Some([0.0, 2.0, 0.0]),
+            target_seat_free: true,
+        };
+        assert_eq!(g.step(walked_obs, 40_600.0), PassengerBoardAction::None);
+        assert_eq!(g.boarding_veh(), None, "cancelled instead of fallback warp");
+
+        // 5. Player cancels mid-walk (WASD after getting_in was true) -> cancels after settle, no warp.
+        g.reset();
+        let _ = g.start_boarding(car, 0, Some([0.0, 0.0, 0.0]), 50_000.0);
+        assert_eq!(g.step(walk_obs, 50_100.0), PassengerBoardAction::None);
+        let aborted_obs = PassengerBoardObs { me_getting_in: false, ..walk_obs };
+        assert_eq!(g.step(aborted_obs, 50_200.0), PassengerBoardAction::None);
+        assert_eq!(g.boarding_veh(), Some(car), "brief settle protects against 1-frame flicker");
+        assert_eq!(g.step(aborted_obs, 50_460.0), PassengerBoardAction::None);
+        assert_eq!(g.boarding_veh(), None, "player-aborted animation cancels cleanly without warp");
+
+        // 6. Obstructed door timeout (5.5 s) falls back cleanly.
+        g.reset();
+        let _ = g.start_boarding(car, 0, Some([0.0, 0.0, 0.0]), 60_000.0);
+        assert_eq!(g.step(walk_obs, 60_100.0), PassengerBoardAction::None);
+        assert_eq!(g.step(walk_obs, 65_500.0), PassengerBoardAction::SeatFallback { vid: car, seat: 0 });
+
+        // 7. Already seated as passenger directly from Idle locks Flag 3 immediately.
+        g.reset();
+        assert!(!g.want_no_jack());
+        assert_eq!(g.step(seated_obs, 70_000.0), PassengerBoardAction::None);
+        assert!(g.want_no_jack());
+
+        // 8. Full 1-seater cancel holds Flag 3 briefly then returns to Idle.
+        g.reset();
+        g.hold_cancel(80_000.0);
+        assert!(g.want_no_jack());
+        assert_eq!(g.step(out_obs, 80_500.0), PassengerBoardAction::None);
+        assert!(g.want_no_jack());
+        assert_eq!(g.step(out_obs, 81_000.0), PassengerBoardAction::None);
+        assert!(!g.want_no_jack());
+    }
 }
