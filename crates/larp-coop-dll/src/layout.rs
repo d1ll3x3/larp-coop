@@ -347,6 +347,20 @@ pub const MODEL_KIND_OFFSET: usize = 0x99;
 pub const MODEL_KIND_MASK: u8 = 0x7;
 pub const MODEL_KIND_VEHICLE: u8 = 5;
 pub const VEHICLE_TYPE_OFFSET: usize = 0x1dc;
+/// Verified build `1.0.2.1` `m_vehicleType` value for helicopters (`0x213_bd70` / `IsThisModelAHeli`).
+pub const VEHICLE_TYPE_HELI: u32 = 5;
+/// Verified build `1.0.2.1` `CModelInfo` store & hash-table globals (`0x0bf_810`, `0x4e9_29d0`).
+pub const MODEL_INFO_PTRS: usize = 0x76d_5c98;
+pub const MODEL_INFO_STRIDE: usize = 0x76d_5ca0;
+pub const MODEL_INFO_BITMAP: usize = 0x76d_5cc0;
+pub const MODEL_INFO_HT_BASE: usize = 0x76d_5cd0;
+pub const MODEL_INFO_HT_BUCKETS: usize = 0x76d_5cd4;
+pub const MODEL_INFO_HT_BUCKET_START: usize = 0x08;
+pub const MODEL_INFO_HT_BUCKET_STRIDE: usize = 0x58;
+pub const MODEL_INFO_HT_COUNT_OFF: usize = 0x04;
+pub const MODEL_INFO_HT_KEYS_OFF: usize = 0x08;
+pub const MODEL_INFO_HT_INDICES_OFF: usize = 0x18;
+pub const MODEL_INFO_INDEX_MASK: u32 = 0x003f_ffff;
 /// Entity kinds at [`ENTITY_KIND`].
 pub const KIND_VEHICLE: u8 = 2;
 pub const KIND_PED: u8 = 3;

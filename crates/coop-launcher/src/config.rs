@@ -219,6 +219,7 @@ pub struct LauncherConfig {
     pub larp_folder: String,
     pub ipc_path: String,
     pub auto_sync_save: bool,
+    pub auto_restore_save: bool,
     pub toggles: FeatureToggles,
 }
 
@@ -238,6 +239,7 @@ impl Default for LauncherConfig {
             larp_folder: String::new(),
             ipc_path: String::new(),
             auto_sync_save: true,
+            auto_restore_save: true,
             toggles: FeatureToggles::default(),
         }
     }
@@ -282,6 +284,7 @@ impl LauncherConfig {
              larp_folder={}\n\
              ipc_path={}\n\
              auto_sync_save={}\n\
+             auto_restore_save={}\n\
              players={}\n\
              outfits={}\n\
              blips={}\n\
@@ -309,6 +312,7 @@ impl LauncherConfig {
             clean(&self.larp_folder),
             clean(&self.ipc_path),
             b(self.auto_sync_save),
+            b(self.auto_restore_save),
             b(self.toggles.players),
             b(self.toggles.outfits),
             b(self.toggles.blips),
@@ -381,6 +385,11 @@ impl LauncherConfig {
                 "auto_sync_save" => {
                     if let Some(v) = parse_bool(val) {
                         cfg.auto_sync_save = v;
+                    }
+                }
+                "auto_restore_save" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.auto_restore_save = v;
                     }
                 }
                 "players" => {
@@ -697,6 +706,7 @@ mod tests {
             larp_folder: "/opt/larp".into(),
             ipc_path: "/tmp/custom-v2.ipc".into(),
             auto_sync_save: false,
+            auto_restore_save: false,
             toggles: FeatureToggles {
                 players: true,
                 outfits: false,

@@ -58,7 +58,7 @@ enum LogView {
 }
 
 /// Verified build 1.0.2.1 64-bit vehicle model keys with neutral Zero-Leak labels.
-const TRAINER_VEHICLES: [(&str, &str, u64); 8] = [
+const TRAINER_VEHICLES: [(&str, &str, u64); 9] = [
     ("Standard Coupe", "Ground", 0x3d45_e1e6_9ec0_9232),
     ("City Sedan", "Ground", 0x65a4_6d35_b8a9_cfad),
     ("Street Motorbike", "Bike", 0x5021_84dc_cead_ec47),
@@ -67,6 +67,7 @@ const TRAINER_VEHICLES: [(&str, &str, u64); 8] = [
     ("Biplane (2-Seat)", "Air", 0xa445_99a2_25b9_44ee),
     ("Seaplane (Multi-Seat)", "Air", 0xafbe_2516_20da_f34d),
     ("Light Prop Plane", "Air", 0x67a1_cbfe_0add_fd54),
+    ("Helicopter (Cycle)", "Air", ipc_sandbox::MODEL_ANY_HELI),
 ];
 
 /// Authoritative weather presets mapped via Joaat hash.
@@ -287,6 +288,68 @@ fn build_activity_scoreboard(st: &ipc_watch::LiveStatus, mem: &ActivityFinishMem
     })
 }
 
+/// Grace window after `larp.exe` exits before automatically restoring the Guest's solo save (ms)
+/// so any final XGameSave flush settles cleanly on disk.
+const SAVE_RESTORE_SETTLE_MS: u64 = 1_500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoRestoreAction {
+    None,
+    WaitingForGameExit,
+    RestoreNow,
+}
+
+/// Pure state machine governing automatic restoration of a Guest's backed-up singleplayer save
+/// (`saves.solo-backup`) once their co-op session ends and `larp.exe` is no longer running.
+#[derive(Debug, Clone, Copy, Default)]
+struct AutoSaveRestoreWatch {
+    saw_larp_live: bool,
+    armed_on_stop: bool,
+    larp_stopped_at_ms: Option<u64>,
+}
+
+impl AutoSaveRestoreWatch {
+    fn reset(&mut self) {
+        self.saw_larp_live = false;
+        self.armed_on_stop = false;
+        self.larp_stopped_at_ms = None;
+    }
+
+    fn on_host_save_synced(&mut self) {
+        self.reset();
+    }
+
+    fn on_session_stopped(&mut self) {
+        self.armed_on_stop = true;
+    }
+
+    fn step(&mut self, enabled: bool, has_synced_backup: bool, larp_running: bool, now_ms: u64) -> AutoRestoreAction {
+        if !enabled || !has_synced_backup {
+            self.reset();
+            return AutoRestoreAction::None;
+        }
+        if larp_running {
+            self.saw_larp_live = true;
+            self.larp_stopped_at_ms = None;
+            return if self.armed_on_stop {
+                AutoRestoreAction::WaitingForGameExit
+            } else {
+                AutoRestoreAction::None
+            };
+        }
+        if self.armed_on_stop && !self.saw_larp_live {
+            return AutoRestoreAction::RestoreNow;
+        }
+        if self.saw_larp_live || self.armed_on_stop {
+            let stopped_at = *self.larp_stopped_at_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(stopped_at) >= SAVE_RESTORE_SETTLE_MS {
+                return AutoRestoreAction::RestoreNow;
+            }
+        }
+        AutoRestoreAction::None
+    }
+}
+
 struct LauncherApp {
     launcher_dir: PathBuf,
     config_path: PathBuf,
@@ -305,6 +368,9 @@ struct LauncherApp {
     has_solo_backup: bool,
     sync_marker_cache: Option<String>,
     save_sync_note: Option<(String, Color32)>,
+    save_restore: AutoSaveRestoreWatch,
+    started_at: Instant,
+    last_save_restore_poll: Instant,
     addrs: Arc<Mutex<HostAddresses>>,
     addrs_busy: Arc<Mutex<bool>>,
     procs: ProcessManager,
@@ -373,6 +439,9 @@ impl LauncherApp {
             has_solo_backup: false,
             sync_marker_cache: None,
             save_sync_note: None,
+            save_restore: AutoSaveRestoreWatch::default(),
+            started_at: Instant::now(),
+            last_save_restore_poll: Instant::now() - Duration::from_secs(5),
             addrs: Arc::new(Mutex::new(HostAddresses::default())),
             addrs_busy: Arc::new(Mutex::new(false)),
             procs: ProcessManager::default(),
@@ -401,6 +470,10 @@ impl LauncherApp {
         app.refresh_addresses();
         app.refresh_dll_status();
         app.refresh_file_logs();
+        // Recover any Guest solo save left backed up from a previous crashed or unclean session.
+        if app.has_synced_solo_backup() && app.cfg.auto_restore_save && !updater::is_larp_running(false) {
+            app.try_auto_restore_solo_save("recovered previous session", false);
+        }
         app
     }
 
@@ -534,6 +607,16 @@ impl LauncherApp {
         bot::clear_ipc_input_mute(self.ipc.path());
         self.procs.stop_all();
         self.procs.clear_error();
+        self.save_restore.on_session_stopped();
+        if self.has_synced_solo_backup() && self.cfg.auto_restore_save {
+            let larp_running = updater::is_larp_running(self.ipc.status().game_live);
+            if !self.try_auto_restore_solo_save("session stopped", larp_running) && larp_running {
+                let msg = "Stopped. Waiting for larp to close before auto-restoring your solo save...";
+                self.save_sync_note = Some((msg.into(), ACCENT_AMBER));
+                self.set_toast(msg, ACCENT_AMBER);
+                return;
+            }
+        }
         self.set_toast("Stopped.", STATUS_GRAY);
     }
 
@@ -630,6 +713,7 @@ impl LauncherApp {
                         backup_tag
                     );
                     self.procs.append_info(&format!("save-sync: {summary}"));
+                    self.save_restore.on_host_save_synced();
                     self.refresh_dll_status();
                     self.save_sync_note = Some((summary.clone(), ACCENT_GREEN));
                     self.set_toast(summary, ACCENT_GREEN);
@@ -711,6 +795,38 @@ impl LauncherApp {
         }
     }
 
+    fn has_synced_solo_backup(&self) -> bool {
+        self.has_solo_backup && self.sync_marker_cache.is_some()
+    }
+
+    fn try_auto_restore_solo_save(&mut self, reason: &str, larp_running: bool) -> bool {
+        if !self.cfg.auto_restore_save || !self.has_synced_solo_backup() || larp_running {
+            return false;
+        }
+        let larp_dir = PathBuf::from(self.cfg.larp_folder.trim());
+        let Some(saves_dir) = mod_files::resolve_saves_dir(&larp_dir) else {
+            return false;
+        };
+        match coop_proto::save_sync::restore_solo_saves(&saves_dir) {
+            Ok(n) => {
+                let msg = format!("Auto-restored your solo save ({n} files; {reason}).");
+                self.procs.append_info(&format!("save-sync: {msg}"));
+                self.save_restore.reset();
+                self.refresh_dll_status();
+                self.save_sync_note = Some((msg.clone(), ACCENT_GREEN));
+                self.set_toast(msg, ACCENT_GREEN);
+                true
+            }
+            Err(e) => {
+                let msg = format!("Auto-restore solo save failed: {e}");
+                self.procs.append_info(&format!("save-sync error: {msg}"));
+                self.save_sync_note = Some((msg.clone(), ACCENT_RED));
+                self.set_toast(msg, ACCENT_RED);
+                false
+            }
+        }
+    }
+
     fn restore_solo_save_now(&mut self) {
         if updater::is_larp_running(self.ipc.status().game_live) {
             self.set_toast("Close larp before restoring your solo save.", ACCENT_AMBER);
@@ -724,6 +840,7 @@ impl LauncherApp {
             Ok(n) => {
                 let msg = format!("Restored solo save ({n} files); profile settings preserved.");
                 self.procs.append_info(&format!("save-sync: {msg}"));
+                self.save_restore.reset();
                 self.refresh_dll_status();
                 self.save_sync_note = Some((msg.clone(), ACCENT_GREEN));
                 self.set_toast(msg, ACCENT_GREEN);
@@ -1072,6 +1189,10 @@ impl LauncherApp {
                         if ui.add(btn).clicked() {
                             self.cfg.set_mode(mode);
                             self.mark_dirty();
+                            if mode == Mode::HostPlay && self.has_synced_solo_backup() && self.cfg.auto_restore_save {
+                                let larp_running = updater::is_larp_running(self.ipc.status().game_live);
+                                self.try_auto_restore_solo_save("switched to Host mode", larp_running);
+                            }
                         }
                     }
                 });
@@ -1387,6 +1508,13 @@ impl LauncherApp {
                             if ui
                                 .checkbox(&mut self.cfg.auto_sync_save, "Auto-sync Host Save on Launch")
                                 .on_hover_text("Backs up your solo save once to saves.solo-backup and syncs the Host's campaign progress before starting larp (keeps your own display & control settings).")
+                                .changed()
+                            {
+                                self.mark_dirty();
+                            }
+                            if ui
+                                .checkbox(&mut self.cfg.auto_restore_save, "Auto-restore Solo Save on Exit")
+                                .on_hover_text("Automatically restores your original solo save from saves.solo-backup as soon as larp closes, you click Stop, or you close the launcher.")
                                 .changed()
                             {
                                 self.mark_dirty();
@@ -1938,16 +2066,18 @@ impl LauncherApp {
                 ui.add_enabled_ui(can_sandbox, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for (label, kind, model) in TRAINER_VEHICLES {
-                            if ui
-                                .button(format!("{label} ({kind})"))
-                                .on_hover_text(format!("Verified build 1.0.2.1 model {model:#x}; spawns 4.5 m ahead and registers as a shared vehicle"))
-                                .clicked()
-                            {
-                                self.send_sandbox_cmd(
-                                    ipc_sandbox::CMD_SPAWN_VEHICLE,
-                                    model,
-                                    format!("Spawning shared {label} ({model:#x}) ahead..."),
-                                );
+                            let tip = if model == ipc_sandbox::MODEL_ANY_HELI {
+                                "Discovers and cycles verified build 1.0.2.1 helicopter models from the live title registry; spawns 9.5 m ahead as a shared vehicle".to_string()
+                            } else {
+                                format!("Verified build 1.0.2.1 model {model:#x}; spawns ahead and registers as a shared vehicle")
+                            };
+                            if ui.button(format!("{label} ({kind})")).on_hover_text(tip).clicked() {
+                                let toast = if model == ipc_sandbox::MODEL_ANY_HELI {
+                                    "Spawning next verified shared helicopter ahead...".to_string()
+                                } else {
+                                    format!("Spawning shared {label} ({model:#x}) ahead...")
+                                };
+                                self.send_sandbox_cmd(ipc_sandbox::CMD_SPAWN_VEHICLE, model, toast);
                             }
                         }
                     });
@@ -2704,6 +2834,23 @@ impl eframe::App for LauncherApp {
         if matches!(self.log_view, LogView::Game | LogView::Crash) && self.last_file_log_poll.elapsed() >= Duration::from_secs(1) {
             self.refresh_file_logs();
         }
+        if self.cfg.auto_restore_save
+            && self.has_synced_solo_backup()
+            && self.last_save_restore_poll.elapsed() >= Duration::from_millis(1_500)
+        {
+            self.last_save_restore_poll = Instant::now();
+            let larp_running = updater::is_larp_running(self.ipc.status().game_live);
+            let now_ms = self.started_at.elapsed().as_millis() as u64;
+            match self.save_restore.step(true, true, larp_running, now_ms) {
+                AutoRestoreAction::RestoreNow => {
+                    self.try_auto_restore_solo_save("larp closed", false);
+                }
+                AutoRestoreAction::WaitingForGameExit => {
+                    self.save_sync_note = Some(("Waiting for larp to close before auto-restoring your solo save...".into(), ACCENT_AMBER));
+                }
+                AutoRestoreAction::None => {}
+            }
+        }
         self.save_if_dirty(false);
         if !self.restarting && matches!(self.updater.state(), UpdateState::Restarting { .. }) {
             self.restarting = true;
@@ -2753,6 +2900,10 @@ impl eframe::App for LauncherApp {
         self.bot.stop();
         bot::clear_ipc_input_mute(self.ipc.path());
         self.procs.stop_all();
+        if self.cfg.auto_restore_save && self.has_synced_solo_backup() {
+            let larp_running = updater::is_larp_running(self.ipc.status().game_live);
+            self.try_auto_restore_solo_save("launcher closed", larp_running);
+        }
     }
 }
 
@@ -2932,5 +3083,37 @@ mod tests {
         assert_eq!(parse_hex_u64("0x3d45e1e69ec09232"), Some(0x3d45_e1e6_9ec0_9232));
         assert_eq!(parse_hex_u64("0"), None);
         assert!(TRAINER_VEHICLES.iter().all(|(_, _, m)| *m != 0));
+    }
+
+    #[test]
+    fn auto_save_restore_watch_handles_launch_exit_stop_and_manual_sync() {
+        let mut w = AutoSaveRestoreWatch::default();
+        // 1. Manual "Sync Host Save Now" before launching larp MUST NOT restore prematurely.
+        w.on_host_save_synced();
+        assert_eq!(w.step(true, true, false, 1_000), AutoRestoreAction::None);
+        assert_eq!(w.step(true, true, false, 10_000), AutoRestoreAction::None);
+
+        // 2. Game starts, runs, and exits -> waits 1.5 s settle window, then restores.
+        assert_eq!(w.step(true, true, true, 12_000), AutoRestoreAction::None);
+        assert_eq!(w.step(true, true, false, 20_000), AutoRestoreAction::None);
+        assert_eq!(w.step(true, true, false, 21_000), AutoRestoreAction::None);
+        assert_eq!(w.step(true, true, false, 21_500), AutoRestoreAction::RestoreNow);
+
+        // 3. Clicking Stop while larp is still running waits safely, then restores after exit + settle.
+        w.on_host_save_synced();
+        assert_eq!(w.step(true, true, true, 30_000), AutoRestoreAction::None);
+        w.on_session_stopped();
+        assert_eq!(w.step(true, true, true, 31_000), AutoRestoreAction::WaitingForGameExit);
+        assert_eq!(w.step(true, true, false, 32_000), AutoRestoreAction::None);
+        assert_eq!(w.step(true, true, false, 33_500), AutoRestoreAction::RestoreNow);
+
+        // 4. Clicking Stop when larp was never running restores immediately.
+        w.on_host_save_synced();
+        w.on_session_stopped();
+        assert_eq!(w.step(true, true, false, 40_000), AutoRestoreAction::RestoreNow);
+
+        // 5. Disabled toggle or absent backup never restores.
+        assert_eq!(w.step(false, true, false, 50_000), AutoRestoreAction::None);
+        assert_eq!(w.step(true, false, false, 50_000), AutoRestoreAction::None);
     }
 }

@@ -9,7 +9,14 @@ use coop_ipc::{MAX_POSE_BONES, PoseBone, PoseSlot};
 use coop_proto::pose::{encode_delta_mm, normalize_quat, pack_quat, slerp_quat};
 
 /// Maximum age (ms) of a remote pose slot before it fades out cleanly.
-pub const POSE_MAX_AGE_MS: u32 = 420;
+/// Sized for intercontinental links (`150-220 ms` RTT + jitter buffer + occasional packet drop)
+/// so transient jitter never dips `pose_w` to `0.5` mid-stride.
+pub const POSE_MAX_AGE_MS: u32 = 950;
+/// Unarmed running/sprinting speed (m/s) above which skeletal overlay yields cleanly to RAGE's
+/// native 812-bone locomotion so unsynced roll/muscle/cloth helper bones stay 100% in phase.
+pub const POSE_SPRINT_YIELD_SPEED_MS: f32 = 2.8;
+/// Hysteresis speed (m/s) below which unarmed locomotion resumes full skeletal pose overlay.
+pub const POSE_SPRINT_RESUME_SPEED_MS: f32 = 2.2;
 /// Smooth fade-in / fade-out duration (ms) when enabling or disabling skeletal overlay.
 pub const POSE_BLEND_RATE_PER_S: f32 = 7.5;
 /// Heading deadband (rad, ~1.5 deg) inside which `SetEntityHeading` is skipped so RAGE's
@@ -350,35 +357,21 @@ pub fn build_pose_slot(bones: &[SampledBone], time_ms: u32) -> PoseSlot {
         ]);
     }
 
-    // Score and select up to MAX_POSE_BONES non-facial body bones.
-    let mut order: Vec<usize> = (0..n).filter(|&i| !excluded_facial[i]).collect();
-    let tier = |i: usize| -> u8 {
-        if descendants[i] >= 3 || (descendants[i] >= 1 && default_len[i] >= 0.08) {
-            0
-        } else if descendants[i] > 0 {
-            1
-        } else {
-            2
-        }
-    };
+    // Score and select ONLY core structural body joints (`tier 0`: `descendants >= 3`, or
+    // `descendants >= 1` with limb length `>= 0.08 m`) so shallow outfit/cloth/roll/muscle
+    // helper stubs (`RB_*`, `MH_*`, jumpsuit cloth pins) are NEVER overwritten onto a remote
+    // stand-in and the streamed bone ID set stays 100% deterministic across frames.
+    let is_core = |i: usize| -> bool { descendants[i] >= 3 || (descendants[i] >= 1 && default_len[i] >= 0.08) };
+    let mut order: Vec<usize> = (0..n).filter(|&i| !excluded_facial[i] && is_core(i)).collect();
+    if order.is_empty() {
+        // Fallback only for minimal synthetic rigs with fewer than 4 joints.
+        order = (0..n).filter(|&i| !excluded_facial[i] && descendants[i] > 0).collect();
+    }
     order.sort_by(|&a, &b| {
-        let ta = tier(a);
-        let tb = tier(b);
-        ta.cmp(&tb).then_with(|| match ta {
-            0 | 1 => descendants[b]
-                .cmp(&descendants[a])
-                .then_with(|| depth[a].cmp(&depth[b]))
-                .then_with(|| bones[a].bone_idx.cmp(&bones[b].bone_idx)),
-            _ => {
-                let limb_a = default_len[a] >= 0.04;
-                let limb_b = default_len[b] >= 0.04;
-                limb_b.cmp(&limb_a).then_with(|| {
-                    let da = quat_departure(bones[a].local_quat, bones[a].default_quat);
-                    let db = quat_departure(bones[b].local_quat, bones[b].default_quat);
-                    db.total_cmp(&da)
-                })
-            }
-        })
+        descendants[b]
+            .cmp(&descendants[a])
+            .then_with(|| depth[a].cmp(&depth[b]))
+            .then_with(|| bones[a].bone_idx.cmp(&bones[b].bone_idx))
     });
 
     let mut count = 0usize;
@@ -390,14 +383,6 @@ pub fn build_pose_slot(bones: &[SampledBone], time_ms: u32) -> PoseSlot {
     out.count = count as u8;
     out.active = u8::from(count > 0);
     out
-}
-
-#[inline]
-fn quat_departure(q: [f32; 4], rest: [f32; 4]) -> f32 {
-    let q = normalize_quat(q);
-    let r = normalize_quat(rest);
-    let dot = (q[0] * r[0] + q[1] * r[1] + q[2] * r[2] + q[3] * r[3]).abs().clamp(0.0, 1.0);
-    1.0 - dot
 }
 
 /// Blends an incoming pose onto a stand-in's local `QTransform` buffer (rotations + absolute
@@ -586,6 +571,48 @@ impl PoseBlendState {
     }
 }
 
+/// Hysteresis gate that yields skeletal pose overlay back to RAGE's native full-rig
+/// locomotion during pure fast unarmed running/sprinting (`>= 2.8 m/s`, re-engaging at
+/// `<= 2.2 m/s`). Over high-latency links (`150+ ms`), the stand-in's local sprint phase
+/// often runs opposite the remote stride; yielding keeps unsynced roll/muscle/cloth helper
+/// bones 100% in phase with multi-layer outfits while retaining full skeletal overlay for
+/// walking, aiming, gunplay, crouching, cover, ladders, climbing, melee, and scenarios.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoseSprintYield {
+    yielding: bool,
+}
+
+impl PoseSprintYield {
+    pub fn reset(&mut self) {
+        self.yielding = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn should_yield(
+        &mut self,
+        move_speed_ms: f32,
+        holding_gun: bool,
+        aiming: bool,
+        crouched: bool,
+        climbing_or_ladder: bool,
+        melee_or_scenario: bool,
+        vertical_glide: bool,
+    ) -> bool {
+        if holding_gun || aiming || crouched || climbing_or_ladder || melee_or_scenario || vertical_glide || !move_speed_ms.is_finite() {
+            self.yielding = false;
+            return false;
+        }
+        if self.yielding {
+            if move_speed_ms <= POSE_SPRINT_RESUME_SPEED_MS {
+                self.yielding = false;
+            }
+        } else if move_speed_ms >= POSE_SPRINT_YIELD_SPEED_MS {
+            self.yielding = true;
+        }
+        self.yielding
+    }
+}
+
 /// Whether a stand-in should receive live skeletal pose overlay this tick:
 /// strictly on-foot (never seated in a vehicle, dead, downed, or actively ragdolling),
 /// leaving all 4 vehicle classes 100% untouched.
@@ -764,9 +791,11 @@ mod tests {
         for must_have in [1, 2, 10, 11, 12, 13, 14, 15, 100, 101, 102, 103, 200, 201, 202, 203, 300, 301, 302, 400, 401, 402] {
             assert!(chosen.contains(&must_have), "missing core bone {must_have} in {chosen:?}");
         }
-        // Facial root (16) and all 80 facial/eye bones (70000..70080) MUST be excluded!
+        // Facial root (16), all 80 facial/eye bones (70000..70080), AND all 35 shallow
+        // helper/roll stubs (9000..9070) MUST be excluded so multi-layer clothing stays clean!
         assert!(!chosen.contains(&16), "FACIAL_C_FacialRoot should be excluded");
         assert!(chosen.iter().all(|&id| id < 70000), "facial/eye bones leaked into pose: {chosen:?}");
+        assert!(chosen.iter().all(|&id| !(9000..10000).contains(&id)), "shallow helper/roll stubs leaked into pose: {chosen:?}");
     }
 
     #[test]
@@ -821,15 +850,37 @@ mod tests {
     #[test]
     fn pose_policy_excludes_vehicles_and_fades_smoothly() {
         assert!(should_apply_pose(true, 40, false, false, false, false));
+        assert!(should_apply_pose(true, 600, false, false, false, false));
         assert!(!should_apply_pose(true, 40, true, false, false, false));
         assert!(!should_apply_pose(true, 40, false, true, false, false));
-        assert!(!should_apply_pose(true, 500, false, false, false, false));
+        assert!(!should_apply_pose(true, 1000, false, false, false, false));
         let mut blend = PoseBlendState::default();
         let w1 = blend.step(true, 100.0);
         let w2 = blend.step(true, 200.0);
         assert!(w1 > 0.0 && w2 > w1);
         let w3 = blend.step(false, 250.0);
         assert!(w3 < w2);
+    }
+
+    #[test]
+    fn pose_sprint_yield_uses_hysteresis_and_preserves_combat_and_actions() {
+        let mut gate = PoseSprintYield::default();
+        // Walking / slow jog keeps full skeletal pose overlay.
+        assert!(!gate.should_yield(1.6, false, false, false, false, false, false));
+        assert!(!gate.should_yield(2.5, false, false, false, false, false, false));
+        // Fast unarmed run/sprint yields cleanly to native full-rig locomotion.
+        assert!(gate.should_yield(3.4, false, false, false, false, false, false));
+        // Hysteresis holds native sprint inside 2.2..2.8 m/s without flickering.
+        assert!(gate.should_yield(2.4, false, false, false, false, false, false));
+        // Slowing down below 2.2 m/s resumes skeletal pose overlay.
+        assert!(!gate.should_yield(2.0, false, false, false, false, false, false));
+        // Pulling/holding a gun, aiming, crouching, climbing, or melee NEVER yields even at sprint speed.
+        assert!(!gate.should_yield(4.5, true, false, false, false, false, false));
+        assert!(!gate.should_yield(4.5, false, true, false, false, false, false));
+        assert!(!gate.should_yield(4.5, false, false, true, false, false, false));
+        assert!(!gate.should_yield(4.5, false, false, false, true, false, false));
+        assert!(!gate.should_yield(4.5, false, false, false, false, true, false));
+        assert!(!gate.should_yield(4.5, false, false, false, false, false, true));
     }
 
     #[test]

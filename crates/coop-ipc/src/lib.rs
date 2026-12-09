@@ -137,6 +137,9 @@ impl AttachState {
 pub mod sandbox {
     /// Spawn a shared vehicle (`u64_a = 64-bit model key`) ahead of the local player and register it.
     pub const CMD_SPAWN_VEHICLE: u8 = 1;
+    /// Special `u64_a` sentinel for [`CMD_SPAWN_VEHICLE`]: dynamically discover and cycle through
+    /// verified build `1.0.2.1` helicopter models from the title's live model registry.
+    pub const MODEL_ANY_HELI: u64 = 1;
     /// Restore local player max health, repair current vehicle, and clear local + party wanted level.
     pub const CMD_HEAL_CLEAR_WANTED: u8 = 2;
     /// Teleport local player (or their driven vehicle) cleanly to the active map waypoint.

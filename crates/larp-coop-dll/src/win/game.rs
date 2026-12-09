@@ -510,6 +510,8 @@ struct Avatar {
     pose_slot_idx: usize,
     /// Smooth fade-in / fade-out weight for universal skeletal pose overlay.
     pose_blend: crate::pose::PoseBlendState,
+    /// Hysteresis gate yielding skeletal overlay to native full-rig sprint at high speeds.
+    pose_sprint: crate::pose::PoseSprintYield,
     climb_said: bool,
     swim_said: bool,
 }
@@ -600,6 +602,7 @@ impl Avatar {
             clipset: ClipsetSync::default(),
             pose_slot_idx: usize::from(slot.player_id).saturating_sub(1) % coop_ipc::MAX_REMOTES,
             pose_blend: crate::pose::PoseBlendState::default(),
+            pose_sprint: crate::pose::PoseSprintYield::default(),
             climb_said: false,
             swim_said: false,
         }
@@ -654,6 +657,7 @@ impl Avatar {
         self.anim.reset();
         self.clipset.reset();
         self.pose_blend.reset();
+        self.pose_sprint.reset();
         super::pose_hook::clear_slot(self.pose_slot_idx);
         self.was_dead = false;
         self.dressing.reset();
@@ -1204,6 +1208,7 @@ impl Avatar {
                     };
                     if want_in || in_any_vehicle || getting_in || self.boarding.is_active() {
                         self.pose_blend.reset();
+                        self.pose_sprint.reset();
                         super::pose_hook::clear_slot(self.pose_slot_idx);
                     }
                     match self.boarding.step(obs, now) {
@@ -1428,6 +1433,7 @@ impl Avatar {
                 }
                 if self.impact_hold.holding(now, slot.flags & pflag::RAGDOLL != 0) || asks(Native::IsPedGettingUp, id) {
                     self.pose_blend.reset();
+                    self.pose_sprint.reset();
                     super::pose_hook::clear_slot(self.pose_slot_idx);
                     return;
                 }
@@ -1511,14 +1517,24 @@ impl Avatar {
             let aim_armed_ready = is_gun(self.held) || ((slot.flags & pflag::AIM != 0 || posture_hold) && is_gun(slot.weapon_hash));
             let impact_held = self.impact_hold.holding(now, slot.flags & pflag::RAGDOLL != 0);
             let downed = walk::remote_is_downed(slot.flags, slot.revive);
-            let pose_want = crate::pose::should_apply_pose(
-                ctx.remote_pose.is_some_and(|p| p.active != 0),
-                ctx.remote_pose.map_or(u32::MAX, |p| p.age_ms),
-                guard.in_vehicle,
-                want_in,
-                downed || guard.dead || self.was_dead,
-                guard.ragdoll || guard.getting_up || impact_held,
+            let sprint_yield = self.pose_sprint.should_yield(
+                slot.move_speed,
+                is_gun(self.held) || is_gun(slot.weapon_hash),
+                slot.flags & pflag::AIM != 0 || posture_hold,
+                slot.flags & pflag::CROUCH != 0,
+                slot.flags & pflag::CLIMBING != 0 || slot.move_sub & (coop_proto::mflag::LADDER | coop_proto::mflag::VAULTING) != 0,
+                slot.flags & (pflag::MELEE | pflag::SCENARIO) != 0,
+                (slot.pos[2] - here[2]).abs() > 0.40 && slot.vel[2].abs() > 0.25,
             );
+            let pose_want = !sprint_yield
+                && crate::pose::should_apply_pose(
+                    ctx.remote_pose.is_some_and(|p| p.active != 0),
+                    ctx.remote_pose.map_or(u32::MAX, |p| p.age_ms),
+                    guard.in_vehicle,
+                    want_in,
+                    downed || guard.dead || self.was_dead,
+                    guard.ragdoll || guard.getting_up || impact_held,
+                );
             let pose_w = self.pose_blend.step(pose_want, now);
             if let Some(ref rp) = ctx.remote_pose
                 && pose_w > 1e-4
@@ -4879,16 +4895,36 @@ unsafe fn tick_inner() {
                     if !g.veh_pool_ok {
                         log!("sandbox: vehicle spawn skipped (vehicle pool near capacity)");
                     } else if let (Some(pos), Some(h)) = (local_pos, unsafe { heading(me) }) {
-                        let dist = if unsafe { rt::vehicle_kind_of_model(arg) } == Some(coop_proto::VehicleKind::Air) {
-                            sandbox::SPAWN_AHEAD_AIR_M
+                        let resolved_model = if arg == ipc_sandbox::MODEL_ANY_HELI {
+                            match unsafe { rt::next_discovered_heli_model() } {
+                                Some((model, num, total)) => {
+                                    log!("sandbox: selected verified helicopter #{num}/{total} ({model:#x})");
+                                    g.coop_menu.set_toast(&format!("SPAWN HELI #{num}/{total}"), now);
+                                    Some(model)
+                                }
+                                None => {
+                                    log!("sandbox: no verified helicopter models found in title registry");
+                                    g.coop_menu.set_toast("NO HELI MODEL FOUND", now);
+                                    None
+                                }
+                            }
                         } else {
-                            sandbox::SPAWN_AHEAD_M
+                            Some(arg)
                         };
-                        let at = sandbox::ahead_spawn_point(pos, h, dist);
-                        if let Some(err) = g.sandbox_spawn.start(&mut LiveSandboxSpawn, arg, at, h, now) {
-                            log!("sandbox: vehicle spawn {arg:#x} failed ({err})");
-                        } else {
-                            log!("sandbox: loading vehicle model {arg:#x} ahead at {at:.1?}...");
+                        if let Some(model) = resolved_model {
+                            let dist = if arg == ipc_sandbox::MODEL_ANY_HELI
+                                || unsafe { rt::vehicle_kind_of_model(model) } == Some(coop_proto::VehicleKind::Air)
+                            {
+                                sandbox::SPAWN_AHEAD_AIR_M
+                            } else {
+                                sandbox::SPAWN_AHEAD_M
+                            };
+                            let at = sandbox::ahead_spawn_point(pos, h, dist);
+                            if let Some(err) = g.sandbox_spawn.start(&mut LiveSandboxSpawn, model, at, h, now) {
+                                log!("sandbox: vehicle spawn {model:#x} failed ({err})");
+                            } else {
+                                log!("sandbox: loading vehicle model {model:#x} ahead at {at:.1?}...");
+                            }
                         }
                     }
                 }

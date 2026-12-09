@@ -1332,6 +1332,126 @@ pub unsafe fn vehicle_kind_of_model(model: u64) -> Option<coop_proto::VehicleKin
     found.and_then(VehicleKind::from_vehicle_type)
 }
 
+static DISCOVERED_HELIS: Mutex<Option<(Vec<u64>, usize)>> = Mutex::new(None);
+
+/// Scans build `1.0.2.1`'s live `CModelInfo` registry (`0x76d_5cd0` / `0x76d_5c98`, verified
+/// from `Site::ModelId` `0x0bf_810`, `0x4e9_29d0`, and `IsThisModelAHeli` `0x213_bd70`) once,
+/// verifies every candidate with `IsThisModelAHeli` + `IsModelValid`, and cycles through the
+/// verified helicopter model keys on each call: returns `(model_key, 1_based_idx, total)`.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn next_discovered_heli_model() -> Option<(u64, usize, usize)> {
+    {
+        let mut guard = DISCOVERED_HELIS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref models, ref mut cursor)) = *guard
+            && !models.is_empty()
+        {
+            let idx = *cursor % models.len();
+            let model = models[idx];
+            *cursor = (idx + 1) % models.len();
+            return Some((model, idx + 1, models.len()));
+        }
+    }
+
+    if !site(Site::ModelId) || !site(Site::LockEnter) || !site(Site::LockLeave) {
+        return None;
+    }
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if base == 0 || layout::MODEL_INFO_HT_BUCKETS + 8 > size {
+        return None;
+    }
+    let mut candidates = unsafe {
+        locked(|| {
+            let num_buckets = read::<u32>(base + layout::MODEL_INFO_HT_BUCKETS)? as usize;
+            let ptr_array = read::<usize>(base + layout::MODEL_INFO_PTRS)?;
+            let stride = read::<u32>(base + layout::MODEL_INFO_STRIDE)? as usize;
+            let bitmap = read::<usize>(base + layout::MODEL_INFO_BITMAP)?;
+            if num_buckets == 0 || num_buckets > 65_536 || ptr_array < 0x1_0000 || bitmap < 0x1_0000 || !(8..=256).contains(&stride) {
+                return None;
+            }
+            let ht_base = base + layout::MODEL_INFO_HT_BASE;
+            let mut found = Vec::new();
+            for b in 0..num_buckets {
+                let bucket = ht_base + layout::MODEL_INFO_HT_BUCKET_START + b * layout::MODEL_INFO_HT_BUCKET_STRIDE;
+                if bucket + layout::MODEL_INFO_HT_BUCKET_STRIDE > base + size {
+                    break;
+                }
+                let Some(count) = read::<u32>(bucket + layout::MODEL_INFO_HT_COUNT_OFF).map(|c| c as usize) else {
+                    continue;
+                };
+                if count == 0 || count > 4096 {
+                    continue;
+                }
+                let (Some(keys_ptr), Some(indices_ptr)) =
+                    (read::<usize>(bucket + layout::MODEL_INFO_HT_KEYS_OFF), read::<usize>(bucket + layout::MODEL_INFO_HT_INDICES_OFF))
+                else {
+                    continue;
+                };
+                if keys_ptr < 0x1_0000 || indices_ptr < 0x1_0000 {
+                    continue;
+                }
+                for j in 0..count {
+                    let Some(raw_idx) = read::<u32>(indices_ptr + j * 4) else {
+                        continue;
+                    };
+                    let idx = raw_idx & layout::MODEL_INFO_INDEX_MASK;
+                    if idx == layout::MODEL_INFO_INDEX_MASK {
+                        continue;
+                    }
+                    let Some(bm_byte) = read::<u8>(bitmap + (idx >> 3) as usize) else {
+                        continue;
+                    };
+                    if (bm_byte >> (idx & 7)) & 1 == 0 {
+                        continue;
+                    }
+                    let Some(mi) = read::<usize>(ptr_array + (idx as usize) * stride) else {
+                        continue;
+                    };
+                    if mi < 0x1_0000 {
+                        continue;
+                    }
+                    let Some(kind) = read::<u8>(mi + layout::MODEL_KIND_OFFSET) else {
+                        continue;
+                    };
+                    if kind & layout::MODEL_KIND_MASK != layout::MODEL_KIND_VEHICLE {
+                        continue;
+                    }
+                    if read::<u32>(mi + layout::VEHICLE_TYPE_OFFSET) != Some(layout::VEHICLE_TYPE_HELI) {
+                        continue;
+                    }
+                    if let Some(hash) = read::<u64>(keys_ptr + j * 8).filter(|&h| h > 0xffff) {
+                        found.push(hash);
+                    }
+                }
+            }
+            Some(found)
+        })
+    }?;
+    candidates.sort_unstable();
+    candidates.dedup();
+
+    // Double-verify every discovered key through the title's own `IsThisModelAHeli` + `IsModelValid`.
+    let mut verified = Vec::with_capacity(candidates.len());
+    for hash in candidates {
+        // SAFETY: script thread; both natives take the 64-bit model key alone.
+        let is_heli = unsafe { call(Native::IsThisModelAHeli, Args::new().cell(hash)) }.is_some_and(|r| r[0] as u8 != 0);
+        let is_valid = unsafe { call(Native::IsModelValid, Args::new().cell(hash)) }.is_some_and(|r| r[0] as u8 != 0);
+        if is_heli && is_valid {
+            verified.push(hash);
+        }
+    }
+    if verified.is_empty() {
+        return None;
+    }
+    let first = verified[0];
+    let total = verified.len();
+    let next_cursor = usize::from(total > 1);
+    let mut guard = DISCOVERED_HELIS.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((verified, next_cursor));
+    Some((first, 1, total))
+}
+
 /// Asks the title for a vehicle of `model` at `pos` facing `heading`
 /// (radians); whether it took the request (status 5). The vehicle appears
 /// in the pool a moment later.

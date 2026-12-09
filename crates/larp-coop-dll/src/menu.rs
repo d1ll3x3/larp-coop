@@ -21,7 +21,7 @@ pub const KEY_REPEAT_EVERY_MS: f64 = 115.0;
 pub const MENU_TOAST_MS: f64 = 2_500.0;
 
 /// Verified build `1.0.2.1` shared vehicle presets (matches `coop-launcher`).
-pub const MENU_VEHICLES: [(&str, u64); 8] = [
+pub const MENU_VEHICLES: [(&str, u64); 9] = [
     ("COUPE", 0x3d45_e1e6_9ec0_9232),
     ("SEDAN", 0x65a4_6d35_b8a9_cfad),
     ("BIKE", 0x5021_84dc_cead_ec47),
@@ -30,6 +30,7 @@ pub const MENU_VEHICLES: [(&str, u64); 8] = [
     ("BIPLANE", 0xa445_99a2_25b9_44ee),
     ("SEAPLANE", 0xafbe_2516_20da_f34d),
     ("PROP PLANE", 0x67a1_cbfe_0add_fd54),
+    ("HELICOPTER", coop_ipc::sandbox::MODEL_ANY_HELI),
 ];
 
 /// Authoritative weather presets (Joaat hash).
