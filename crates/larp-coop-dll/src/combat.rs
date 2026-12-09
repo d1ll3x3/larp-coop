@@ -127,6 +127,9 @@ pub fn shown_explosion_scale(dist_m: Option<f32>) -> f32 {
 pub const MELEE_COOLDOWN_MS: f64 = 650.0;
 /// Base hold duration for a full punch + follow-through after triggering `TASK_MELEE` (ms).
 pub const MELEE_HOLD_MS: f64 = 1_250.0;
+/// Minimum visible swing time (ms) before early release if the remote player already stopped
+/// swinging and resumed walking/running (prevents post-punch movement lag).
+pub const MELEE_MIN_HOLD_MS: f64 = 520.0;
 /// Maximum hold cap while `IS_PED_PERFORMING_MELEE_ACTION` remains active (ms).
 pub const MELEE_MAX_HOLD_MS: f64 = 1_800.0;
 /// Window after a `pflag::MELEE` rising edge during which an unconfirmed `TASK_MELEE` may retry once (ms).
@@ -309,6 +312,23 @@ pub fn in_melee_cone(here: Vec3, heading: f32, target: Vec3, min_m: f32) -> bool
     cos >= MELEE_CONE_HALF_ANGLE_DEG.to_radians().cos()
 }
 
+/// Ranking score for candidate world props inside the melee cone (lower is better).
+/// Uses horizontal distance plus a forward-alignment penalty so a hanging punching bag
+/// straight ahead (whose origin sits ~1.5–2.0 m high) beats off-axis floor props.
+pub fn melee_prop_score(here: Vec3, heading: f32, target: Vec3) -> f32 {
+    if !target.iter().chain(here.iter()).all(|c| c.is_finite()) || !heading.is_finite() {
+        return f32::INFINITY;
+    }
+    let (dx, dy) = (target[0] - here[0], target[1] - here[1]);
+    let d = dx.hypot(dy);
+    if d <= 1e-3 {
+        return 0.0;
+    }
+    let f = facing(heading);
+    let cos = ((dx * f[0] + dy * f[1]) / d).clamp(-1.0, 1.0);
+    d + 1.25 * (1.0 - cos)
+}
+
 /// Where a world object in front of the stand-in is looked for (`GET_CLOSEST_OBJECT_OF_TYPE`).
 pub fn melee_prop_probe(here: Vec3, heading: f32) -> Vec3 {
     let f = facing(heading);
@@ -441,12 +461,15 @@ impl MeleeSwingWatch {
         self.active
     }
 
-    /// Full state-machine step with rising-edge + combo `action_hash` re-triggering,
-    /// ~60 ms retry queue (up to 550 ms until confirmed, escalating to untargeted default
-    /// human punches after [`MELEE_FALLBACK_AFTER_ATTEMPTS`] unconfirmed retries so punching
-    /// bags and prop swings never stay silent), 1250..1800 ms hold, and post-swing clear.
+    /// Whether the current swing has been confirmed playing by the engine (`IsPedPerformingMeleeAction`
+    /// or `IsPedInMeleeCombat` or live action hash).
+    pub fn is_confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    /// Full state-machine step with motion-aware early release when the remote player resumes walking.
     #[allow(clippy::too_many_arguments)]
-    pub fn step_swing_with_action(
+    pub fn step_swing_with_motion(
         &mut self,
         melee_flag: bool,
         action_hash: u32,
@@ -454,6 +477,7 @@ impl MeleeSwingWatch {
         performing_melee: bool,
         in_melee_combat: bool,
         in_combat: bool,
+        remote_moving: bool,
         now: f64,
     ) -> MeleeSwingStep {
         let rose = melee_flag && !self.was_melee;
@@ -497,7 +521,11 @@ impl MeleeSwingWatch {
             self.confirmed = true;
         }
 
-        let still_holding = now < self.hold_until_ms || (performing_melee && now < self.max_hold_until_ms);
+        let early_release = remote_moving
+            && !melee_flag
+            && !performing_melee
+            && now - self.last_swing_ms >= MELEE_MIN_HOLD_MS;
+        let still_holding = !early_release && (now < self.hold_until_ms || (performing_melee && now < self.max_hold_until_ms));
         if still_holding {
             let mut issue_task = false;
             let mut use_fallback_untargeted = false;
@@ -535,6 +563,21 @@ impl MeleeSwingWatch {
             use_fallback_untargeted: false,
             combo_index: self.combo_index,
         }
+    }
+
+    /// Backwards-compatible wrapper with `remote_moving = false`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_swing_with_action(
+        &mut self,
+        melee_flag: bool,
+        action_hash: u32,
+        in_range: bool,
+        performing_melee: bool,
+        in_melee_combat: bool,
+        in_combat: bool,
+        now: f64,
+    ) -> MeleeSwingStep {
+        self.step_swing_with_motion(melee_flag, action_hash, in_range, performing_melee, in_melee_combat, in_combat, false, now)
     }
 
     /// Backwards-compatible wrapper with `action_hash = 0`.
@@ -657,8 +700,8 @@ pub const GUNFIRE_POSTURE_HOLD_MS: f64 = 1_600.0;
 /// every `AIM_RETASK_MS` (350 ms) so arms stay continuously raised without ever dropping.
 pub const AIM_STATIONARY_DURATION_MS: i32 = 1_500;
 /// Grace window (ms) after starting an animated weapon draw or holster (`bForceInHand = false`)
-/// so the draw/holster animation completes smoothly before checking for a forced retry.
-pub const DRAW_ANIM_GRACE_MS: f64 = 600.0;
+/// so the full native draw/holster animation completes smoothly before checking for a forced retry.
+pub const DRAW_ANIM_GRACE_MS: f64 = 1_150.0;
 /// Shoot rate (`0..=1000`) configured on armed stand-ins via `SET_PED_SHOOT_RATE`.
 pub const STAND_IN_SHOOT_RATE: i32 = 100;
 /// The firing pattern passed with an aim order (it never fires by itself).
@@ -986,6 +1029,11 @@ pub struct AimOrder {
     pub still: bool,
 }
 
+/// Anchor offset (m) placed ahead of a stationary aiming stand-in (`blend = 0.0`) so
+/// `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD`'s `0.2 m` stop radius is never already satisfied
+/// on tick 1 (keeps arms continuously raised while planted in place).
+pub const AIM_STILL_ANCHOR_M: f32 = 0.55;
+
 /// The order for a stand-in at `here` mirroring a player at `pos` moving at
 /// `vel` who aims at `aim_at`; `None` when it should not aim (too far behind,
 /// or the point is on the stand-in itself).
@@ -997,7 +1045,18 @@ pub fn aim_order(pos: Vec3, vel: Vec3, aim_at: Vec3, here: Vec3) -> Option<AimOr
     let speed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
     let still = speed < AIM_STILL_SPEED && gap < AIM_STILL_GAP_M;
     if still {
-        return Some(AimOrder { go_to: here, aim_at, blend: 0.0, still });
+        // Place `go_to` slightly ahead along the aim direction while keeping `blend = 0.0`:
+        // the ped stays planted in place (zero walk speed) and `CTaskGoToPointAiming` never
+        // self-terminates on frame 1 from already being within its 0.2 m arrival radius.
+        let dx = aim_at[0] - here[0];
+        let dy = aim_at[1] - here[1];
+        let d_xy = dx.hypot(dy);
+        let go_to = if d_xy > 1e-3 {
+            [here[0] + (dx / d_xy) * AIM_STILL_ANCHOR_M, here[1] + (dy / d_xy) * AIM_STILL_ANCHOR_M, here[2]]
+        } else {
+            [here[0], here[1] + AIM_STILL_ANCHOR_M, here[2]]
+        };
+        return Some(AimOrder { go_to, aim_at, blend: 0.0, still });
     }
     // As the walk does: to a little ahead of them, walking or jogging (nobody sprints aiming).
     let go_to = [pos[0] + vel[0] * 0.5, pos[1] + vel[1] * 0.5, pos[2]];
@@ -1533,7 +1592,11 @@ mod tests {
     #[test]
     fn aiming_stands_or_walks_with_them() {
         let still = aim_order([0.0; 3], [0.0; 3], [0.0, 30.0, 1.0], [0.2, 0.0, 0.0]).expect("aims");
-        assert!(still.still && still.blend == 0.0 && still.go_to == [0.2, 0.0, 0.0]);
+        assert!(still.still && still.blend == 0.0);
+        assert!(
+            (far([0.2, 0.0, 0.0], still.go_to) - AIM_STILL_ANCHOR_M).abs() < 1e-4,
+            "stationary anchor clears 0.2 m stop radius while blend stays 0.0"
+        );
         let walking = aim_order([0.0; 3], [1.5, 0.0, 0.0], [0.0, 30.0, 1.0], [0.0; 3]).expect("aims");
         assert!(!walking.still && walking.blend == 1.0 && (walking.go_to[0] - 0.75).abs() < 1e-6);
         let running = aim_order([0.0; 3], [4.0, 0.0, 0.0], [0.0, 30.0, 1.0], [1.0, 0.0, 0.0]).expect("aims");
@@ -1764,6 +1827,10 @@ mod tests {
         assert_eq!(air.action_hash(), 0x820c_f16f);
         assert_eq!(&air.bytes[..0x24], &MeleeSettings::new([11, 22], [0, 0]).bytes[..0x24], "the entities are untouched");
         assert!(air.bytes[0x28..].iter().all(|b| *b == 0), "nothing past the hash");
+        // A hanging punching bag straight ahead (high Z) scores better than an off-axis floor prop.
+        let bag = [0.0, 1.1, 1.8];
+        let floor_plate = [0.7, 0.7, 0.0];
+        assert!(melee_prop_score([0.0, 0.0, 0.0], 0.0, bag) < melee_prop_score([0.0, 0.0, 0.0], 0.0, floor_plate));
         // Action choice: preferred, then last seen, then the defaults; never an unvalidated one.
         let defaults = [0x820c_f16f, 0xc286_b52a];
         assert_eq!(pick_melee_action(0x1111, 0x2222, &defaults, |_| true), 0x1111);
@@ -2116,6 +2183,13 @@ mod tests {
         // Combo punch 2 arrives while `melee_flag` stays continuously `true` with a new action hash!
         let c2 = w.step_swing_with_action(true, 0xaaaa_0002, true, true, false, false, 1_350.0);
         assert!(c2.clear_first && c2.issue_task && c2.combo_index > s1.combo_index);
+
+        // Early release once the remote player stops punching and walks away after MELEE_MIN_HOLD_MS.
+        let mut w_move = MeleeSwingWatch::default();
+        assert!(w_move.step_swing_with_motion(true, 0x1111, true, false, false, false, false, 1_000.0).hold_walk);
+        assert!(w_move.step_swing_with_motion(false, 0, true, false, false, false, true, 1_300.0).hold_walk, "inside min hold");
+        let rel = w_move.step_swing_with_motion(false, 0, true, false, false, false, true, 1_000.0 + MELEE_MIN_HOLD_MS);
+        assert!(!rel.hold_walk, "releases promptly so locomotion catches up without 1.25 s freeze");
     }
 
     #[test]

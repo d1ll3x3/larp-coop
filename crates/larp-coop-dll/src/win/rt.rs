@@ -1037,6 +1037,51 @@ pub fn observe_unarmed_melee_action(hash: u32) {
     }
 }
 
+/// Fault-tolerant, read-only memory view for [`crate::task_tree`] walks.
+struct LiveTaskMem {
+    base: usize,
+    size: usize,
+}
+
+impl crate::task_tree::TaskMem for LiveTaskMem {
+    fn ptr(&self, at: usize) -> Option<usize> {
+        read::<usize>(at).filter(|p| *p >= 0x1_0000)
+    }
+    fn u32(&self, at: usize) -> Option<u32> {
+        read::<u32>(at)
+    }
+    fn image_rva(&self, addr: usize) -> Option<u32> {
+        (self.base != 0 && addr >= self.base && addr - self.base < self.size).then(|| (addr - self.base) as u32)
+    }
+}
+
+/// Strictly read-only snapshot of `ped`'s native task trees (`None` when unavailable).
+/// Never calls into the title beyond the same holder lookup the melee-action read uses.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn task_tree_snapshot(ped: Entity) -> Option<crate::task_tree::TaskTreeSnapshot> {
+    if !layout::TASK_TREE_SITES.iter().all(|s| site(*s)) {
+        return None;
+    }
+    let mem = LiveTaskMem { base: BASE.load(Ordering::Relaxed), size: SIZE.load(Ordering::Relaxed) };
+    if mem.base == 0 || mem.size == 0 {
+        return None;
+    }
+    // SAFETY: under `SCRIPT_LOCK` like the title's own task queries; every read is fault-tolerant.
+    unsafe {
+        locked(|| {
+            let ped_ptr = ped_of(ped)?;
+            let number = read::<u32>(ped_ptr + ENTITY_NUMBER)?;
+            let holder = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedFromNumber)(number);
+            if holder < 0x1_0000 {
+                return None;
+            }
+            Some(crate::task_tree::walk_all(&mem, holder))
+        })
+    }
+}
+
 /// Latest non-zero movement clipset hash observed while the local player was crouched:
 /// gives real crouch-walking even when replaying older recordings without `mflag::CLIPSET`.
 static LAST_OBSERVED_CROUCH_CLIPSET: AtomicU32 = AtomicU32::new(0);
@@ -1240,40 +1285,6 @@ pub unsafe fn set_time_scale_combine_mode(no_slow_mo: bool) -> bool {
 pub fn model_key(entity: usize) -> Option<u64> {
     let model: usize = read(entity + ENTITY_MODEL)?;
     read::<u64>(model + MODEL_KEY).filter(|k| *k != 0)
-}
-
-/// Whether the build supports reading a ped's `crSkeleton*` for universal pose sync.
-pub fn can_skeleton() -> bool {
-    layout::SKELETON_SITES.iter().all(|s| site(*s)) && site(Site::LockEnter) && site(Site::LockLeave)
-}
-
-/// Resolves a live ped's `crSkeleton*` pointer under `SCRIPT_LOCK`, matching
-/// `GetGlobalMtx` (`0x144f60d2b`: virtual `vtable[+0xa8](ped)`, falling back to `Site::GetEntitySkeleton`).
-///
-/// # Safety
-/// Script thread; `entity` is a valid ped handle.
-pub unsafe fn ped_skeleton(entity: Entity) -> Option<usize> {
-    if !can_skeleton() || entity == [0, 0] {
-        return None;
-    }
-    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
-    // SAFETY: `ResolvePed` and `vtable[+0xa8]` / `GetEntitySkeleton` (`+0x4e2_58a0`) run under `SCRIPT_LOCK`.
-    unsafe {
-        locked(|| {
-            let ped = ped_of(entity)?;
-            let vfn = read::<usize>(ped)
-                .filter(|&vt| vt >= base && vt < base + size)
-                .and_then(|vt| read::<usize>(vt + 0xa8))
-                .filter(|&f| f >= base && f < base + size);
-            let skel = if let Some(f) = vfn {
-                let func: unsafe extern "system" fn(usize) -> usize = std::mem::transmute(f);
-                func(ped)
-            } else {
-                at::<unsafe extern "system" fn(usize) -> usize>(Site::GetEntitySkeleton)(ped)
-            };
-            (skel >= 0x1_0000).then_some(skel)
-        })
-    }
 }
 
 // ---- vehicles ----
@@ -1759,6 +1770,49 @@ pub unsafe fn each_ped(mut each: impl FnMut(usize)) {
         let record = pool.storage + i * stride;
         if read::<u8>(record + ENTITY_KIND) == Some(layout::KIND_PED) {
             each(record);
+        }
+    }
+}
+
+/// Dynamic world objects (`OBJECT_POOL`, kind `KIND_OBJECT`) within `max_xy_m` horizontally
+/// and `max_dz_m` vertically of `center`. Decodes packed entity positions directly in memory
+/// so distant objects never allocate script handles.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn each_object_near(center: [f32; 3], max_xy_m: f32, max_dz_m: f32, mut each: impl FnMut(usize, [f32; 3])) {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if layout::OBJECT_POOL + 8 > size || !center.iter().all(|c| c.is_finite()) {
+        return;
+    }
+    let Some(pool_ptr) = read::<usize>(base + layout::OBJECT_POOL) else { return };
+    let Some(pool) = read::<Pool>(pool_ptr) else { return };
+    let cap = pool.capacity as usize;
+    let stride = pool.stride as usize;
+    if !pool.sane_for_objects() || stride < layout::ENTITY_POS + 16 || cap == 0 || cap > 32_768 {
+        return;
+    }
+    let mut slots_bytes = vec![0u8; 4 * cap];
+    if !super::mem::read_into(pool.slots, &mut slots_bytes) {
+        return;
+    }
+    let max_xy2 = max_xy_m * max_xy_m;
+    for i in 0..cap {
+        let off = 4 * i;
+        let state = u32::from_le_bytes([slots_bytes[off], slots_bytes[off + 1], slots_bytes[off + 2], slots_bytes[off + 3]]);
+        if !pool.in_use(state) {
+            continue;
+        }
+        let record = pool.storage + i * stride;
+        if read::<u8>(record + ENTITY_KIND) != Some(layout::KIND_OBJECT) {
+            continue;
+        }
+        let Some(raw_pos) = read::<[u8; 16]>(record + layout::ENTITY_POS) else { continue };
+        let Some(pos) = layout::decode_entity_pos(raw_pos) else { continue };
+        let dx = pos[0] - center[0];
+        let dy = pos[1] - center[1];
+        if dx * dx + dy * dy <= max_xy2 && (pos[2] - center[2]).abs() <= max_dz_m {
+            each(record, pos);
         }
     }
 }

@@ -61,6 +61,11 @@ const RECORDING_MAGIC_V1: &[u8; 8] = b"LCRBOT01";
 const RECORDING_MAGIC_V2: &[u8; 8] = b"LCRBOT02";
 /// Universal skeletal pose recordings (`LCRBOT02` + per-frame `RecordedPose`).
 const RECORDING_MAGIC_V3: &[u8; 8] = b"LCRBOT03";
+/// Retired per-frame animation clip recordings (`LCRBOT02` + 12 trailing bytes); still read,
+/// the trailing bytes are skipped. Never written.
+const RECORDING_MAGIC_V4_RETIRED: &[u8; 8] = b"LCRBOT04";
+/// Task-signature recordings (`LCRBOT03` frame + per-frame native task signature).
+const RECORDING_MAGIC_V5: &[u8; 8] = b"LCRBOT05";
 /// Verified live unarmed melee action hash (build `1.0.2.1`): sent while the Bot
 /// swings without a recorded one, so stand-ins play a real punch at props or air.
 pub const DEFAULT_MELEE_ACTION_HASH: u32 = 0x1368_4847;
@@ -1242,6 +1247,8 @@ pub struct RecordedFrame {
     pub vehicle_yaw_rate_mrad: i16,
     /// Full skeletal pose snapshot for on-foot universal animation replay (`LCRBOT03`).
     pub pose: RecordedPose,
+    /// Native task type ids the real player's ped ran (`LCRBOT05`; empty in older recordings).
+    pub tasks: coop_proto::TaskSig,
 }
 
 impl Default for RecordedFrame {
@@ -1271,6 +1278,7 @@ impl Default for RecordedFrame {
             vehicle_steer_i8: 0,
             vehicle_yaw_rate_mrad: 0,
             pose: RecordedPose::default(),
+            tasks: coop_proto::TaskSig::default(),
         }
     }
 }
@@ -1340,6 +1348,7 @@ pub fn record_frame(
         deck_offset: if on_deck { ps.deck_offset } else { [0.0; 3] },
         deck_vehicle_net_id: if on_deck { ps.vehicle_net_id } else { 0 },
         in_vehicle,
+        tasks: ps.tasks,
         ..RecordedFrame::default()
     };
     if in_vehicle {
@@ -1498,11 +1507,45 @@ impl RecordedFrame {
             vehicle_steer_i8,
             vehicle_yaw_rate_mrad,
             pose: RecordedPose::default(),
+            tasks: coop_proto::TaskSig::default(),
         })
     }
 
     const WIRE_BYTES_V3: usize = Self::WIRE_BYTES + RecordedPose::WIRE_BYTES;
     const WIRE_BYTES_V3_LEGACY: usize = Self::WIRE_BYTES + RecordedPose::WIRE_BYTES_LEGACY;
+    const WIRE_BYTES_V4_RETIRED: usize = Self::WIRE_BYTES + 12;
+    /// Bytes of a task signature in an `LCRBOT05` frame (count + ids).
+    const TASK_BYTES: usize = 1 + coop_proto::MAX_TASK_SIG * 2;
+    const WIRE_BYTES_V5: usize = Self::WIRE_BYTES_V3 + Self::TASK_BYTES;
+
+    pub fn encode_v5(&self, out: &mut Vec<u8>) {
+        self.encode_v3(out);
+        let ids = self.tasks.as_slice();
+        out.push(ids.len() as u8);
+        for k in 0..coop_proto::MAX_TASK_SIG {
+            out.extend_from_slice(&ids.get(k).copied().unwrap_or(0).to_le_bytes());
+        }
+    }
+
+    pub fn decode_v5(b: &[u8]) -> Option<RecordedFrame> {
+        if b.len() < Self::WIRE_BYTES_V5 {
+            return None;
+        }
+        let mut frame = Self::decode_v3(&b[..Self::WIRE_BYTES_V3])?;
+        let t = &b[Self::WIRE_BYTES_V3..Self::WIRE_BYTES_V5];
+        let n = usize::from(t[0]).min(coop_proto::MAX_TASK_SIG);
+        frame.tasks = coop_proto::TaskSig::from_ids((0..n).map(|k| u16::from_le_bytes([t[1 + 2 * k], t[2 + 2 * k]])));
+        Some(frame)
+    }
+
+    /// One retired `LCRBOT04` frame: the full `LCRBOT02` frame followed by 12 bytes that
+    /// are no longer used and are skipped.
+    pub fn decode_v4_retired(b: &[u8]) -> Option<RecordedFrame> {
+        if b.len() < Self::WIRE_BYTES_V4_RETIRED {
+            return None;
+        }
+        Self::decode(&b[..Self::WIRE_BYTES])
+    }
 
     pub fn encode_v3(&self, out: &mut Vec<u8>) {
         self.encode(out);
@@ -1727,6 +1770,15 @@ impl ReplayTimeline {
 }
 
 pub fn save_recording(path: &Path, frames: &[RecordedFrame]) -> Result<(), String> {
+    if frames.iter().any(|f| !f.tasks.is_empty()) {
+        let mut bytes = Vec::with_capacity(12 + frames.len() * RecordedFrame::WIRE_BYTES_V5);
+        bytes.extend_from_slice(RECORDING_MAGIC_V5);
+        bytes.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+        for f in frames {
+            f.encode_v5(&mut bytes);
+        }
+        return fs::write(path, bytes).map_err(|e| format!("failed to save recording: {e}"));
+    }
     let has_pose = frames.iter().any(|f| f.pose.active != 0);
     if has_pose {
         let mut bytes = Vec::with_capacity(12 + frames.len() * RecordedFrame::WIRE_BYTES_V3);
@@ -1746,7 +1798,8 @@ pub fn save_recording(path: &Path, frames: &[RecordedFrame]) -> Result<(), Strin
     fs::write(path, bytes).map_err(|e| format!("failed to save recording: {e}"))
 }
 
-/// Reads a recording: `LCRBOT03` (with universal skeletal pose), `LCRBOT02` (full fidelity), or legacy `LCRBOT01`.
+/// Reads a recording: `LCRBOT05` (with native task signatures), retired `LCRBOT04` (trailing per-frame bytes skipped), `LCRBOT03` (with
+/// universal skeletal pose), `LCRBOT02` (full fidelity), or legacy `LCRBOT01`.
 pub fn load_recording(path: &Path) -> Result<Vec<RecordedFrame>, String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read recording: {e}"))?;
     if bytes.len() < 12 {
@@ -1756,6 +1809,8 @@ pub fn load_recording(path: &Path) -> Result<Vec<RecordedFrame>, String> {
     let payload = bytes.len() - 12;
     type Decode = fn(&[u8]) -> Option<RecordedFrame>;
     let (frame_bytes, decode): (usize, Decode) = match &bytes[0..8] {
+        m if m == RECORDING_MAGIC_V5 => (RecordedFrame::WIRE_BYTES_V5, RecordedFrame::decode_v5),
+        m if m == RECORDING_MAGIC_V4_RETIRED => (RecordedFrame::WIRE_BYTES_V4_RETIRED, RecordedFrame::decode_v4_retired),
         m if m == RECORDING_MAGIC_V3 => {
             let stride = if count > 0 && payload == count.saturating_mul(RecordedFrame::WIRE_BYTES_V3_LEGACY) {
                 RecordedFrame::WIRE_BYTES_V3_LEGACY
@@ -4234,6 +4289,7 @@ fn run_bot_loop(
                         replay_now.map_or(0, |f| f.move_sub & coop_proto::mflag::KNOWN),
                         replay_now.map(|f| f.scenario_hash),
                     ),
+                    tasks: replay_now.map_or(coop_proto::TaskSig::default(), |f| f.tasks),
                 };
                 if let Some(f) = replay_now
                     && flags & pflag::ON_DECK != 0
@@ -5479,6 +5535,25 @@ mod tests {
     }
 
     #[test]
+    fn task_signature_recordings_save_and_load_as_v5() {
+        let dir = std::env::temp_dir().join(format!("coop-bot-rec-v5-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("tasks.bin");
+        let sig = coop_proto::TaskSig::from_ids([0x010, 0x089, 0x08b]);
+        let ps = PlayerState { flags: pflag::MELEE, tasks: sig, ..PlayerState::default() };
+        let vehicles = BTreeMap::new();
+        let swing = record_frame(&ps, 33, 0, &vehicles, (0, VehicleKind::Ground));
+        assert_eq!(swing.tasks, sig, "the recorder keeps the live task signature");
+        let frames = vec![swing, RecordedFrame { dt_ms: 33, pos: [1.0, 2.0, 3.0], ..RecordedFrame::default() }];
+        save_recording(&path, &frames).unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(&raw[0..8], b"LCRBOT05");
+        assert_eq!(raw.len(), 12 + frames.len() * RecordedFrame::WIRE_BYTES_V5);
+        assert_eq!(load_recording(&path).unwrap(), frames);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_legacy_recording_still_loads_and_replays() {
         let dir = std::env::temp_dir().join(format!("coop-bot-rec-v1-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
@@ -5550,6 +5625,40 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].pose.count, 43);
         assert_eq!(loaded[0].pose.bones[42], frame.pose.bones[42]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retired_v4_recordings_still_load_and_skip_trailing_bytes() {
+        let frame = RecordedFrame {
+            dt_ms: 33,
+            pos: [10.0, -20.0, 3.5],
+            heading: 1.25,
+            flags: pflag::MELEE,
+            scenario_hash: DEFAULT_MELEE_ACTION_HASH,
+            ..RecordedFrame::default()
+        };
+        let mut base = Vec::new();
+        frame.encode(&mut base);
+        assert_eq!(base.len(), RecordedFrame::WIRE_BYTES);
+        let dir = std::env::temp_dir().join(format!("larp_v4_retired_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("retired-v4.bin");
+        let mut file = Vec::new();
+        file.extend_from_slice(RECORDING_MAGIC_V4_RETIRED);
+        file.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            file.extend_from_slice(&base);
+            file.extend_from_slice(&[0xab; 12]);
+        }
+        fs::write(&path, &file).unwrap();
+        let loaded = load_recording(&path).expect("load retired v4");
+        assert_eq!(loaded, vec![frame, frame]);
+        // Saving never produces the retired format again.
+        save_recording(&path, &loaded).unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert_ne!(&saved[0..8], RECORDING_MAGIC_V4_RETIRED);
+        assert_eq!(load_recording(&path).unwrap(), loaded);
         let _ = fs::remove_dir_all(&dir);
     }
 

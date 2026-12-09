@@ -1,4 +1,4 @@
-//! `coop-ipc` v22 — Shared-memory IPC between `larp_coop.dll` and `coop-client`.
+//! `coop-ipc` v23 — Shared-memory IPC between `larp_coop.dll` and `coop-client`.
 //!
 //! Layout (`IpcFile`, cache-line aligned, zero heap allocations):
 //! 1. [`Header`] (128 B): atomic heartbeats, PIDs, `feature_flags`, RTT,
@@ -29,9 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
 /// Shared-memory magic bytes (`v2.2`).
-pub const MAGIC: [u8; 8] = *b"LARPC22\0";
+pub const MAGIC: [u8; 8] = *b"LARPC23\0";
 /// Shared-memory layout version.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 /// Maximum remote players stored in `ClientState`.
 pub const MAX_REMOTES: usize = 4;
 /// Maximum shared vehicles mirrored to the DLL in `ClientState`.
@@ -46,6 +46,8 @@ pub const MAX_POP_VEHS: usize = 20;
 pub const MAX_OUTFIT_ITEMS: usize = 64;
 /// Maximum synced skeletal pose bones carried per [`PoseSlot`].
 pub const MAX_POSE_BONES: usize = 44;
+/// Most native task type ids carried in one [`TaskSigSlot`] (matches `coop_proto::MAX_TASK_SIG`).
+pub const MAX_TASK_SIG: usize = 12;
 /// Capacity of each SPSC event ring buffer (must be a power of 2).
 pub const QUEUE_CAP: usize = 64;
 const QUEUE_MASK: u32 = (QUEUE_CAP as u32) - 1;
@@ -92,11 +94,11 @@ pub mod feature {
     pub const POLICE_AI: u32 = 1 << 14;
     /// Phase 4: host-driven story mission hostile mirroring & safe locks.
     pub const MISSION_WINGMAN: u32 = 1 << 15;
-    /// Universal skeletal pose sync (`crFrame` pre-expressions + `crSkeleton` fallback).
+    /// Reserved legacy feature bit (raw skeletal pose injection retired in favor of native tasks).
     pub const POSE_SYNC: u32 = 1 << 16;
 
     pub const PHASE1_DEFAULT: u32 =
-        PLAYERS | OUTFITS | BLIPS | WAYPOINTS | CLOCK_WEATHER | ROLE_SWITCH | DEDUP_SECONDARY | POSE_SYNC;
+        PLAYERS | OUTFITS | BLIPS | WAYPOINTS | CLOCK_WEATHER | ROLE_SWITCH | DEDUP_SECONDARY;
     /// Phase 2 + 3 additions.
     pub const PHASE23: u32 = VEHICLES | COMBAT | REVIVE | SHARED_WANTED;
     /// Phase 4 open-world, police AI, and mission wingman additions (`2.0.0-alpha.3`).
@@ -759,6 +761,21 @@ pub struct OwnedVehicle {
     pub _pad1: u32,
 }
 
+/// The native task type ids a ped runs (diagnostic task mirror); `len == 0` = not observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct TaskSigSlot {
+    pub len: u8,
+    pub _pad0: u8,
+    pub ids: [u16; MAX_TASK_SIG],
+}
+
+impl TaskSigSlot {
+    pub fn as_slice(&self) -> &[u16] {
+        &self.ids[..usize::from(self.len).min(MAX_TASK_SIG)]
+    }
+}
+
 /// Local player & engine snapshot published by `larp_coop.dll`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
@@ -809,6 +826,8 @@ pub struct LocalSnapshot {
     /// Vehicles this game owns.
     pub owned: [OwnedVehicle; MAX_OWNED],
     pub last_error: [u8; 128],
+    /// Native task type ids the local ped runs (empty when the task probe is off).
+    pub tasks: TaskSigSlot,
 }
 
 impl Default for LocalSnapshot {
@@ -850,6 +869,7 @@ impl Default for LocalSnapshot {
             scenario_hash: 0,
             owned: [OwnedVehicle::default(); MAX_OWNED],
             last_error: [0; 128],
+            tasks: TaskSigSlot::default(),
         }
     }
 }
@@ -911,6 +931,8 @@ pub struct RemotePlayerSlot {
     /// Their scenario type hash while `pflag::SCENARIO` is set (0 = the nearest world scenario point),
     /// or their live melee action hash while `pflag::MELEE` is set (0 = unknown).
     pub scenario_hash: u32,
+    /// Native task type ids their ped runs (empty = not sent).
+    pub tasks: TaskSigSlot,
 }
 
 impl Default for RemotePlayerSlot {
@@ -945,6 +967,7 @@ impl Default for RemotePlayerSlot {
             reviver: 0,
             deck_offset: [0.0; 3],
             scenario_hash: 0,
+            tasks: TaskSigSlot::default(),
         }
     }
 }
@@ -1251,7 +1274,7 @@ pub struct RemotePoseTable {
     pub slots: [PoseSlot; MAX_REMOTES],
 }
 
-/// Complete shared-memory file layout (v22).
+/// Complete shared-memory file layout (v23).
 #[repr(C, align(64))]
 pub struct IpcFile {
     pub header: Header,
@@ -1277,13 +1300,13 @@ const _: () = {
     assert!(size_of::<OutfitSnapshot>() == 528);
     assert!(size_of::<WaypointSnapshot>() == 16);
     assert!(size_of::<OwnedVehicle>() == 56);
-    assert!(size_of::<LocalSnapshot>() == 1016);
+    assert!(size_of::<LocalSnapshot>() == 1048);
     assert!(size_of::<LocalSnapshot>().is_multiple_of(8));
     assert!(size_of::<AuthoritativeWorld>() == 32);
-    assert!(size_of::<RemotePlayerSlot>() == 680);
+    assert!(size_of::<RemotePlayerSlot>() == 712);
     assert!(size_of::<PartyState>() == 16);
     assert!(size_of::<VehicleSlot>() == 64);
-    assert!(size_of::<ClientState>() == 3280);
+    assert!(size_of::<ClientState>() == 3408);
     assert!(size_of::<ClientState>().is_multiple_of(8));
     assert!(size_of::<PopPedSlot>() == 56);
     assert!(size_of::<PopVehSlot>() == 64);
@@ -1305,19 +1328,20 @@ const _: () = {
     assert!(offset_of!(IpcFile, header) == 0);
     assert!(offset_of!(Header, bot_cam_orbit) == 92);
     assert!(offset_of!(IpcFile, local) == 128);
-    assert!(offset_of!(IpcFile, client) == 1216);
-    assert!(offset_of!(IpcFile, pop_local) == 4608);
-    assert!(offset_of!(IpcFile, pop_remote) == 8000);
-    assert!(offset_of!(IpcFile, game_to_client) == 11520);
-    assert!(offset_of!(IpcFile, client_to_game) == 16768);
-    assert!(offset_of!(IpcFile, pose_local) == 22016);
-    assert!(offset_of!(IpcFile, pose_remote) == 22464);
-    assert!(FILE_SIZE == 24_064);
-    // `scenario_hash` reuses the 4-byte pad right after `deck_offset`: the v22 layout is unchanged.
+    assert!(offset_of!(IpcFile, client) == 1280);
+    assert!(offset_of!(IpcFile, pop_local) == 4800);
+    assert!(offset_of!(IpcFile, pop_remote) == 8192);
+    assert!(offset_of!(IpcFile, game_to_client) == 11712);
+    assert!(offset_of!(IpcFile, client_to_game) == 16960);
+    assert!(offset_of!(IpcFile, pose_local) == 22208);
+    assert!(offset_of!(IpcFile, pose_remote) == 22656);
+    assert!(FILE_SIZE == 24_256);
+    // `scenario_hash` reuses the 4-byte pad right after `deck_offset`; v23 appends `tasks` to both records.
     assert!(offset_of!(LocalSnapshot, scenario_hash) == offset_of!(LocalSnapshot, deck_offset) + 12);
     assert!(offset_of!(LocalSnapshot, owned) == offset_of!(LocalSnapshot, scenario_hash) + 4);
     assert!(offset_of!(RemotePlayerSlot, scenario_hash) == offset_of!(RemotePlayerSlot, deck_offset) + 12);
-    assert!(offset_of!(RemotePlayerSlot, scenario_hash) + 4 == size_of::<RemotePlayerSlot>());
+    assert!(offset_of!(RemotePlayerSlot, tasks) == offset_of!(RemotePlayerSlot, scenario_hash) + 4);
+    assert!(size_of::<TaskSigSlot>() == 26);
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1978,9 +2002,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v22_layout_and_feature_flags_are_exact() {
-        assert_eq!(VERSION, 22);
-        assert_eq!(FILE_SIZE, 24_064);
+    fn v23_layout_and_feature_flags_are_exact() {
+        assert_eq!(VERSION, 23);
+        assert_eq!(FILE_SIZE, 24_256);
         assert_eq!(feature::DEFAULT & feature::CLIMB_ASSIST, 0, "climb assist stays OFF");
         for f in [
             feature::VEHICLES,
@@ -2024,8 +2048,8 @@ mod tests {
         assert_ne!(feature::PHASE1_DEFAULT & feature::PLAYERS, 0);
         assert_ne!(feature::PHASE1_DEFAULT & feature::OUTFITS, 0);
         assert_ne!(feature::PHASE1_DEFAULT & feature::CLOCK_WEATHER, 0);
-        assert_ne!(feature::PHASE1_DEFAULT & feature::POSE_SYNC, 0);
-        assert_ne!(feature::DEFAULT & feature::POSE_SYNC, 0);
+        assert_eq!(feature::PHASE1_DEFAULT & feature::POSE_SYNC, 0);
+        assert_eq!(feature::DEFAULT & feature::POSE_SYNC, 0);
     }
 
     #[test]
@@ -2112,3 +2136,4 @@ mod tests {
         assert!(!g.step(true, 102, false, 1730.0, 1000.0), "disconnect immediately restores controls");
     }
 }
+

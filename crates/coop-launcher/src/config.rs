@@ -123,7 +123,7 @@ pub struct FeatureToggles {
     pub police_ai: bool,
     /// Phase 4: mirrored mission hostiles & damage forwarding.
     pub mission_wingman: bool,
-    /// Universal skeletal pose sync (`crFrame` pre-expressions + `crSkeleton` fallback).
+    /// Reserved legacy toggle kept for INI backward compatibility (raw pose hook retired).
     pub pose_sync: bool,
 }
 
@@ -144,7 +144,7 @@ impl Default for FeatureToggles {
             open_world: true,
             police_ai: true,
             mission_wingman: true,
-            pose_sync: true,
+            pose_sync: false,
         }
     }
 }
@@ -226,6 +226,8 @@ pub struct LauncherConfig {
     pub ipc_path: String,
     pub auto_sync_save: bool,
     pub auto_restore_save: bool,
+    /// Skips only the startup intro movie (`LARP_SKIP_INTRO=1`), leaving all in-game/mission movies intact.
+    pub skip_intro: bool,
     pub toggles: FeatureToggles,
 }
 
@@ -246,6 +248,7 @@ impl Default for LauncherConfig {
             ipc_path: String::new(),
             auto_sync_save: true,
             auto_restore_save: true,
+            skip_intro: true,
             toggles: FeatureToggles::default(),
         }
     }
@@ -291,6 +294,7 @@ impl LauncherConfig {
              ipc_path={}\n\
              auto_sync_save={}\n\
              auto_restore_save={}\n\
+             skip_intro={}\n\
              players={}\n\
              outfits={}\n\
              blips={}\n\
@@ -320,6 +324,7 @@ impl LauncherConfig {
             clean(&self.ipc_path),
             b(self.auto_sync_save),
             b(self.auto_restore_save),
+            b(self.skip_intro),
             b(self.toggles.players),
             b(self.toggles.outfits),
             b(self.toggles.blips),
@@ -398,6 +403,11 @@ impl LauncherConfig {
                 "auto_restore_save" => {
                     if let Some(v) = parse_bool(val) {
                         cfg.auto_restore_save = v;
+                    }
+                }
+                "skip_intro" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.skip_intro = v;
                     }
                 }
                 "players" => {
@@ -676,6 +686,7 @@ pub fn game_env_vars(cfg: &LauncherConfig, ipc_path: &Path, log_path: Option<&Pa
     let ipc_str = ipc_path.to_string_lossy().into_owned();
     let mut vars = vec![
         ("LARP_NO_MODS".into(), "0".into()),
+        ("LARP_SKIP_INTRO".into(), if cfg.skip_intro { "1" } else { "0" }.into()),
         ("LARP_COOP_IPC".into(), ipc_str.clone()),
         ("COOP_IPC_PATH".into(), ipc_str),
     ];
@@ -720,6 +731,7 @@ mod tests {
             ipc_path: "/tmp/custom-v2.ipc".into(),
             auto_sync_save: false,
             auto_restore_save: false,
+            skip_intro: false,
             toggles: FeatureToggles {
                 players: true,
                 outfits: false,
@@ -808,5 +820,19 @@ mod tests {
         let s = generate_secret();
         assert_eq!(s.len(), 12);
         assert!(s.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn skip_intro_emits_only_safe_intro_env_and_never_skip_bink() {
+        let mut cfg = LauncherConfig::default();
+        assert!(cfg.skip_intro);
+        let on_vars = game_env_vars(&cfg, Path::new("/tmp/v2.ipc"), None);
+        assert!(on_vars.contains(&("LARP_SKIP_INTRO".into(), "1".into())));
+        assert!(!on_vars.iter().any(|(k, _)| k == "LARP_SKIP_BINK"));
+
+        cfg.skip_intro = false;
+        let off_vars = game_env_vars(&cfg, Path::new("/tmp/v2.ipc"), None);
+        assert!(off_vars.contains(&("LARP_SKIP_INTRO".into(), "0".into())));
+        assert!(!off_vars.iter().any(|(k, _)| k == "LARP_SKIP_BINK"));
     }
 }

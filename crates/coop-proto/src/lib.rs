@@ -32,8 +32,8 @@ pub use pose::{MAX_POSE_BONES, PackedBone, PedPoseState, PoseBuffer, PoseEntityK
 pub use reliable::{ACK_FLUSH_MS, MAX_RETRIES, OutboundReliable, RELIABLE_HEADER_BYTES, RETRANSMIT_MS, ReliableChannel};
 pub use seal::{HEADER as SEAL_HEADER, Key, OpenError, ReplayGuard, TAG as SEAL_TAG, new_run};
 
-/// Wire protocol version (`v2.2` — Phase 4 Open-World OneSync & Activities).
-pub const VERSION: u8 = 22;
+/// Wire protocol version (`v2.3` — native task signatures on [`PlayerState`]).
+pub const VERSION: u8 = 23;
 /// Maximum sealed UDP datagram size (bytes) to avoid IP fragmentation.
 pub const MAX_DATAGRAM: usize = 1100;
 /// Maximum concurrent players supported by a `coop-server` instance.
@@ -121,6 +121,49 @@ pub mod mflag {
     /// when neither `pflag::SCENARIO` nor `pflag::MELEE` owns that field.
     pub const CLIPSET: u8 = 1 << 5;
     pub const KNOWN: u8 = 0x3f;
+}
+
+/// Most native task type ids carried in one [`TaskSig`].
+pub const MAX_TASK_SIG: usize = 12;
+/// Largest valid native task type id (11 bits; `0x7ff` is the engine's invalid marker).
+pub const MAX_TASK_TYPE: u16 = 0x7fe;
+
+/// The distinct native task type ids a player's ped runs right now (all task trees,
+/// walk order, capped at [`MAX_TASK_SIG`]). Empty = not observed. Omitted on the wire
+/// when empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TaskSig {
+    pub len: u8,
+    pub ids: [u16; MAX_TASK_SIG],
+}
+
+impl TaskSig {
+    /// Distinct valid ids from `ids` in order, capped at [`MAX_TASK_SIG`].
+    pub fn from_ids(ids: impl IntoIterator<Item = u16>) -> TaskSig {
+        let mut sig = TaskSig::default();
+        for id in ids {
+            if usize::from(sig.len) >= MAX_TASK_SIG {
+                break;
+            }
+            if id <= MAX_TASK_TYPE && !sig.contains(id) {
+                sig.ids[usize::from(sig.len)] = id;
+                sig.len += 1;
+            }
+        }
+        sig
+    }
+
+    pub fn as_slice(&self) -> &[u16] {
+        &self.ids[..usize::from(self.len).min(MAX_TASK_SIG)]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn contains(&self, id: u16) -> bool {
+        self.as_slice().contains(&id)
+    }
 }
 
 /// Whether `flags` and `move_sub` carry a valid `scenario_hash` payload on the wire
@@ -642,6 +685,8 @@ pub struct PlayerState {
     /// Optional on-foot movement sub-state bitmask ([`mflag`]: ladder, underwater, diving, cover,
     /// vaulting). Omitted on the wire when `0`.
     pub move_sub: u8,
+    /// Native task type ids the player's ped runs (diagnostic task mirror). Omitted when empty.
+    pub tasks: TaskSig,
 }
 
 impl PlayerState {
@@ -1188,10 +1233,18 @@ pub fn encode_unreliable(msg: &UnreliableMsg) -> Vec<u8> {
                 w.u32(s.scenario_hash);
             }
             let move_sub = s.move_sub & mflag::KNOWN;
-            if move_sub != 0 {
+            let tasks = s.tasks.as_slice();
+            if move_sub != 0 || !tasks.is_empty() {
+                // A zero `move_sub` byte is only written when a task signature follows it.
                 w.u8(move_sub);
                 if move_sub & mflag::CLIPSET != 0 && flags & pflag::HASH_CARRIERS == 0 {
                     w.u32(s.scenario_hash);
+                }
+                if !tasks.is_empty() {
+                    w.u8(tasks.len() as u8);
+                    for id in tasks {
+                        w.u16(*id);
+                    }
                 }
             }
         }
@@ -1782,7 +1835,8 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
             let mut scenario_hash = if flags & pflag::HASH_CARRIERS != 0 { r.u32()? } else { 0 };
             let move_sub = if r.remaining() > 0 {
                 let b = r.u8()?;
-                if b == 0 || b & !mflag::KNOWN != 0 {
+                // Zero is only valid as the lead byte of a task signature.
+                if (b == 0 && r.remaining() == 0) || b & !mflag::KNOWN != 0 {
                     return Err(DecodeError::InvalidValue);
                 }
                 if b & mflag::CLIPSET != 0 && flags & pflag::HASH_CARRIERS == 0 {
@@ -1792,6 +1846,21 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
             } else {
                 0
             };
+            let mut tasks = TaskSig::default();
+            if r.remaining() > 0 {
+                let n = usize::from(r.u8()?);
+                if n == 0 || n > MAX_TASK_SIG {
+                    return Err(DecodeError::InvalidValue);
+                }
+                for _ in 0..n {
+                    let id = r.u16()?;
+                    if id > MAX_TASK_TYPE || tasks.contains(id) {
+                        return Err(DecodeError::InvalidValue);
+                    }
+                    tasks.ids[usize::from(tasks.len)] = id;
+                    tasks.len += 1;
+                }
+            }
             UnreliableMsg::PlayerState(PlayerState {
                 player_id,
                 seq,
@@ -1813,6 +1882,7 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 deck_offset,
                 scenario_hash,
                 move_sub,
+                tasks,
             })
         }
         kind::WORLD_TICK => {
@@ -2089,6 +2159,7 @@ mod tests {
                 deck_offset: [0.0; 3],
                 scenario_hash: 0,
                 move_sub: 0,
+                tasks: TaskSig::from_ids([0x010, 0x013, 0x089]),
             }),
             UnreliableMsg::PlayerState(PlayerState {
                 player_id: 1,
@@ -2291,7 +2362,7 @@ mod tests {
     #[test]
     fn phase4_messages_roundtrip_and_worst_case_batches_stay_under_1050_bytes() {
         let key = Key::from_secret("phase4-mtu");
-        assert_eq!(VERSION, 22);
+        assert_eq!(VERSION, 23);
 
         // Worst-case full keyframe PopPedBatch (18 peds all carrying 64-bit model_hash).
         let peds: Vec<PopPedState> = (1..=MAX_POP_PED_BATCH as u16)
@@ -2391,6 +2462,37 @@ mod tests {
         assert_eq!(PopProfile::Light.caps(), (6, 12));
         assert_eq!(PopProfile::Medium.caps(), (12, 24));
         assert_eq!(PopProfile::Heavy.caps(), (20, 36));
+    }
+
+    #[test]
+    fn task_signature_roundtrips_and_costs_nothing_when_empty() {
+        let key = Key::from_secret("v2-test-secret");
+        let base = PlayerState { player_id: 1, seq: 3, time_ms: 500, health: 100, max_health: 100, ..PlayerState::default() };
+        let plain = encode_unreliable(&UnreliableMsg::PlayerState(base));
+        let sig = TaskSig::from_ids([0x010, 0x089, 0x010, 0x7ff, 0x08b]);
+        assert_eq!(sig.as_slice(), &[0x010, 0x089, 0x08b], "distinct, valid, in order");
+        // No move_sub: a zero lead byte + count + ids.
+        let tasks_only = PlayerState { tasks: sig, ..base };
+        assert_eq!(encode_unreliable(&UnreliableMsg::PlayerState(tasks_only)).len(), plain.len() + 2 + 6);
+        // With move_sub and a clipset hash, the signature follows them.
+        let both = PlayerState { move_sub: mflag::LADDER | mflag::CLIPSET, scenario_hash: 0xabcd_0001, tasks: sig, ..base };
+        let capped = PlayerState { tasks: TaskSig::from_ids(0..40), ..base };
+        assert_eq!(capped.tasks.as_slice().len(), MAX_TASK_SIG);
+        for (i, st) in [tasks_only, both, capped, base].into_iter().enumerate() {
+            let pkt = seal_unreliable(&key, 1, 77, i as u32 + 1, &UnreliableMsg::PlayerState(st));
+            assert_eq!(open_packet(&key, &pkt).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(st)));
+        }
+        // A bare zero move_sub byte with nothing after it is still refused.
+        let mut bad = plain.clone();
+        bad.push(0);
+        assert!(decode_packet(kind::PLAYER_STATE, &bad).is_err());
+        // A zero-length or invalid-id signature is refused.
+        let mut empty_sig = plain.clone();
+        empty_sig.extend_from_slice(&[0, 0]);
+        assert!(decode_packet(kind::PLAYER_STATE, &empty_sig).is_err());
+        let mut bad_id = plain;
+        bad_id.extend_from_slice(&[0, 1, 0xff, 0x07]);
+        assert!(decode_packet(kind::PLAYER_STATE, &bad_id).is_err());
     }
 
     #[test]
@@ -2555,8 +2657,8 @@ mod tests {
         bad_bits.push(0x80);
         assert_eq!(decode_packet(kind::PLAYER_STATE, &bad_bits), Err(DecodeError::InvalidValue));
         let mut bad_trailing = plain;
-        bad_trailing.push(mflag::IN_COVER);
-        bad_trailing.push(0x01);
+        // A byte after `move_sub` now starts a task signature; garbage after a full one is trailing.
+        bad_trailing.extend_from_slice(&[mflag::IN_COVER, 1, 0x89, 0x00, 0x01]);
         assert_eq!(decode_packet(kind::PLAYER_STATE, &bad_trailing), Err(DecodeError::Trailing));
     }
 

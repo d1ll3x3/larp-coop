@@ -68,6 +68,8 @@ use crate::sandbox::{self, SandboxSpawnWorld, SpawnOutcome, TeleportOutcome, Veh
 use crate::scenario::{self, LocalScenario, ScenarioPlayback, ScenarioStep};
 use crate::shield::{self, PED_SPAWN_MIN_MS, RateGate};
 use crate::sky::{Sky, SkyFollow, SkyPlan};
+use crate::task_mirror::{self, TaskMirrorDiff};
+use crate::task_tree::TaskTreeLogger;
 use crate::tune::TuneFile;
 use crate::walk::{self, Foot, ModelFrom, StuckWatch, Tune, Vec3, Walk};
 
@@ -95,6 +97,9 @@ static SHARED_VEHICLES: AtomicU32 = AtomicU32::new(0);
 const WEAPON_EVERY_MS: f64 = 250.0;
 const WEAPON_EQUIP_EVERY_MS: f64 = 50.0;
 static CLIMB_SYNC_OFF: AtomicU8 = AtomicU8::new(0);
+static TASK_PROBE_OFF: AtomicU8 = AtomicU8::new(0);
+/// How often the read-only local task-tree probe samples (ms).
+const TASK_PROBE_EVERY_MS: f64 = 50.0;
 /// At most this many explosions from other games are shown per tick.
 const EXPLOSIONS_PER_TICK: usize = combat::SHOWN_PER_TICK;
 pub static TUNE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -129,6 +134,31 @@ pub fn set_climb_sync_off(off: bool) {
 fn climb_sync_on() -> bool {
     CLIMB_SYNC_OFF.load(Ordering::Relaxed) == 0
 }
+
+pub fn set_task_probe_off(off: bool) {
+    TASK_PROBE_OFF.store(u8::from(off), Ordering::Relaxed);
+}
+
+fn task_probe_on() -> bool {
+    TASK_PROBE_OFF.load(Ordering::Relaxed) == 0
+}
+
+/// Hands-off switches `[activity hold, melee, swim, reload mirror]` (bit set = on).
+static HANDS_OFF: AtomicU8 = AtomicU8::new(0b1111);
+
+pub fn set_hands_off(on: [bool; 4]) {
+    HANDS_OFF.store(on.iter().enumerate().fold(0, |m, (i, b)| m | (u8::from(*b) << i)), Ordering::Relaxed);
+}
+
+/// A hands-off family is active only while the task probe feeds it live task trees.
+fn hands_off(family: u8) -> bool {
+    task_probe_on() && HANDS_OFF.load(Ordering::Relaxed) & (1 << family) != 0
+}
+
+const HANDS_OFF_ACTIVITY: u8 = 0;
+const HANDS_OFF_MELEE: u8 = 1;
+const HANDS_OFF_SWIM: u8 = 2;
+const MIRROR_RELOAD: u8 = 3;
 
 fn spawn_forced() -> Option<bool> {
     match SPAWN_FORCED.load(Ordering::Relaxed) {
@@ -506,14 +536,24 @@ struct Avatar {
     anim: PedAnimArbiter,
     /// Active movement clipset synchronizer (`SET/RESET_PED_MOVEMENT_CLIPSET`).
     clipset: ClipsetSync,
-    /// Dedicated slot index (`0..MAX_REMOTES`) inside `pose_hook::POSE_SLOTS`.
-    pose_slot_idx: usize,
-    /// Smooth fade-in / fade-out weight for universal skeletal pose overlay.
-    pose_blend: crate::pose::PoseBlendState,
-    /// Hysteresis gate yielding skeletal overlay to native full-rig sprint at high speeds.
-    pose_sprint: crate::pose::PoseSprintYield,
+    /// Whether combat action mode (`SET_PED_USING_ACTION_MODE`) is currently asserted.
+    action_mode: bool,
     climb_said: bool,
+    ladder_said: bool,
+    ladder_latched_said: bool,
+    ladder_track_said: bool,
     swim_said: bool,
+    /// Diagnostic task mirror: the stand-in's own task trees vs. its player's task signature.
+    task_diff: TaskMirrorDiff,
+    task_logger: TaskTreeLogger,
+    task_probe_ms: f64,
+    /// The stand-in's own latest task signature (hands-off decisions).
+    standin_sig: coop_proto::TaskSig,
+    /// An activity hold is running (logged once per hold).
+    activity_held: bool,
+    /// Hands-off log lines already written `[activity, melee, swim, reload]`.
+    hands_off_said: [u32; 4],
+    reload: task_mirror::ReloadMirror,
 }
 
 /// What a stand-in needs to know of the local game this tick.
@@ -540,8 +580,6 @@ struct AvatarCtx<'a> {
     allow_mutations: bool,
     /// The local player swung or was in melee combat lately.
     me_melee_engaged: bool,
-    /// Latest interpolated skeletal pose for this remote player (if on foot and fresh).
-    remote_pose: Option<coop_ipc::PoseSlot>,
 }
 
 impl Avatar {
@@ -600,11 +638,19 @@ impl Avatar {
             scenario: ScenarioPlayback::default(),
             anim: PedAnimArbiter::default(),
             clipset: ClipsetSync::default(),
-            pose_slot_idx: usize::from(slot.player_id).saturating_sub(1) % coop_ipc::MAX_REMOTES,
-            pose_blend: crate::pose::PoseBlendState::default(),
-            pose_sprint: crate::pose::PoseSprintYield::default(),
+            action_mode: false,
             climb_said: false,
+            ladder_said: false,
+            ladder_latched_said: false,
+            ladder_track_said: false,
             swim_said: false,
+            task_diff: TaskMirrorDiff::default(),
+            task_logger: TaskTreeLogger::default(),
+            task_probe_ms: f64::MIN,
+            standin_sig: coop_proto::TaskSig::default(),
+            hands_off_said: [0; 4],
+            reload: task_mirror::ReloadMirror::default(),
+            activity_held: false,
         }
     }
 
@@ -642,6 +688,17 @@ impl Avatar {
     }
 
     unsafe fn remove(&mut self) {
+        if self.task_diff.has_news() {
+            for line in self.task_diff.report(&self.name, clock_ms()) {
+                log!("{line}");
+            }
+        }
+        self.task_diff.reset();
+        self.task_logger.reset();
+        self.task_probe_ms = f64::MIN;
+        self.standin_sig = coop_proto::TaskSig::default();
+        self.activity_held = false;
+        self.reload.reset();
         unsafe {
             self.release_driver_door_lock(&[]);
             if let Stage::Here { ped, id } = self.stage
@@ -656,9 +713,7 @@ impl Avatar {
         self.stance.reset();
         self.anim.reset();
         self.clipset.reset();
-        self.pose_blend.reset();
-        self.pose_sprint.reset();
-        super::pose_hook::clear_slot(self.pose_slot_idx);
+        self.action_mode = false;
         self.was_dead = false;
         self.dressing.reset();
         self.appearance_next_ms = f64::MIN;
@@ -920,9 +975,72 @@ impl Avatar {
                         log!("{}: stand-in ok vis={vis:?} paused={} dist={dist:.1?} m", self.name, slot.flags & pflag::PAUSED != 0);
                     }
 
+                    self.mirror_probe(id, slot, now);
                     self.keep_obedient(id, slot, now);
                     self.act(id, slot, now, tune, ctx);
                 }
+            }
+        }
+    }
+
+    /// Logs a hands-off decision (first few per family, then every 50th).
+    fn said_hands_off(&mut self, family: u8, what: &str) {
+        let n = &mut self.hands_off_said[usize::from(family)];
+        *n += 1;
+        if *n <= 3 || n.is_multiple_of(50) {
+            log!("{}: hands off ({what}; {} times)", self.name, *n);
+        }
+    }
+
+    /// Starts a reload on the stand-in when its player's reload task starts (its clip is
+    /// infinite otherwise, so it would never reload), and puts the infinite clip back after.
+    unsafe fn mirror_reload(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64) {
+        // SAFETY: script thread; SET_PED_INFINITE_AMMO_CLIP (3 cells), SET_AMMO_IN_CLIP (4 cells), MAKE_PED_RELOAD (2 cells -> bool),
+        // TASK_RELOAD_WEAPON (2 cells read) and IS_PED_RELOADING (2 cells -> bool), as their handlers read them.
+        unsafe {
+            match self.reload.step(slot.tasks.as_slice(), is_gun(self.held), now) {
+                task_mirror::ReloadStep::None => {}
+                task_mirror::ReloadStep::Start => {
+                    call(Native::SetPedInfiniteAmmoClip, Args::new().entity(id).flag(false));
+                    // The engine only reloads a clip that is not full, and an infinite clip always is:
+                    // empty it first (live: MAKE_PED_RELOAD answered false on a full clip).
+                    call(Native::SetAmmoInClip, Args::new().entity(id).cell(u64::from(self.held)).int(0));
+                    let made = call(Native::MakePedReload, Args::new().entity(id)).is_some_and(|r| r[0] as u8 != 0);
+                    if !made {
+                        call(Native::TaskReloadWeapon, Args::new().entity(id).flag(true));
+                    }
+                    let now_reloading = asks(Native::IsPedReloading, id);
+                    let what = format!("mirrors its player's reload (MAKE_PED_RELOAD={made}, reloading={now_reloading})");
+                    self.said_hands_off(MIRROR_RELOAD, &what);
+                }
+                task_mirror::ReloadStep::Restore => {
+                    call(Native::SetPedInfiniteAmmoClip, Args::new().entity(id).flag(true));
+                }
+            }
+        }
+    }
+
+    /// Read-only task mirror probe: reads the stand-in's own task trees, logs their
+    /// changes, and compares them with its player's task signature (periodic coverage
+    /// report). Never writes to the game.
+    unsafe fn mirror_probe(&mut self, id: Entity, slot: &RemotePlayerSlot, now: f64) {
+        if !task_probe_on() || now - self.task_probe_ms < TASK_PROBE_EVERY_MS {
+            return;
+        }
+        self.task_probe_ms = now;
+        // SAFETY: script thread; the adapter only reads the stand-in's task trees.
+        let snap = unsafe { rt::task_tree_snapshot(id) };
+        let mine = snap.as_ref().map(task_mirror::signature).unwrap_or_default();
+        self.standin_sig = mine;
+        if let Some(snap) = &snap
+            && let Some(line) = self.task_logger.observe(now, slot.flags, slot.move_speed, snap)
+        {
+            log!("{}: stand-in {line}", self.name);
+        }
+        self.task_diff.step(now, slot.tasks.as_slice(), mine.as_slice());
+        if self.task_diff.report_due(now) {
+            for line in self.task_diff.report(&self.name, now) {
+                log!("{line}");
             }
         }
     }
@@ -1206,11 +1324,6 @@ impl Avatar {
                         is_boat: ctx.vehicles.kind_of_net(slot.vehicle_net_id) == Some(coop_proto::VehicleKind::Boat),
                         swimming: asks(Native::IsPedSwimming, id),
                     };
-                    if want_in || in_any_vehicle || getting_in || self.boarding.is_active() {
-                        self.pose_blend.reset();
-                        self.pose_sprint.reset();
-                        super::pose_hook::clear_slot(self.pose_slot_idx);
-                    }
                     match self.boarding.step(obs, now) {
                         walk::BoardingStep::OnFoot => {}
                         walk::BoardingStep::WaitVehicleMissing => {
@@ -1357,6 +1470,9 @@ impl Avatar {
                     self.arm(id, slot, now, ctx);
                 }
                 self.fire(id, slot, now, ctx);
+                if ctx.allow_mutations && hands_off(MIRROR_RELOAD) {
+                    self.mirror_reload(id, slot, now);
+                }
             }
 
             // Standing-on-deck relative sync, BEFORE any ragdoll/hit early return: keep remote
@@ -1432,30 +1548,11 @@ impl Avatar {
                     return;
                 }
                 if self.impact_hold.holding(now, slot.flags & pflag::RAGDOLL != 0) || asks(Native::IsPedGettingUp, id) {
-                    self.pose_blend.reset();
-                    self.pose_sprint.reset();
-                    super::pose_hook::clear_slot(self.pose_slot_idx);
                     return;
                 }
                 let mut deck_slot = *slot;
                 deck_slot.pos = deck_pos;
                 self.sync_clipset(id, &deck_slot, !self.was_dead);
-                let deck_pose_want = crate::pose::should_apply_pose(
-                    ctx.remote_pose.is_some_and(|p| p.active != 0),
-                    ctx.remote_pose.map_or(u32::MAX, |p| p.age_ms),
-                    false,
-                    false,
-                    self.was_dead || walk::remote_is_downed(slot.flags, slot.revive),
-                    asks(Native::IsPedRagdoll, id),
-                );
-                let deck_pose_w = self.pose_blend.step(deck_pose_want, now);
-                if let Some(ref rp) = ctx.remote_pose
-                    && deck_pose_w > 1e-4
-                {
-                    super::pose_hook::publish_remote_pose(self.pose_slot_idx, id, rp, deck_pose_w, deck_slot.move_speed, now);
-                } else {
-                    super::pose_hook::clear_slot(self.pose_slot_idx);
-                }
                 if let Some(here) = coords(id) {
                     let guard = walk::MoveGuard {
                         dead: asks(Native::IsEntityDead, id),
@@ -1465,6 +1562,7 @@ impl Avatar {
                         jumping: asks(Native::IsPedJumping, id),
                         falling: asks(Native::IsPedFalling, id),
                         climbing: false,
+                        climbing_ladder: false,
                         vaulting: false,
                         swimming: false,
                     };
@@ -1478,9 +1576,22 @@ impl Avatar {
                 call(Native::SetPedCanRagdoll, Args::new().entity(id).flag(ctx.combat_on));
             }
 
-            // Synchronize active movement clipset (`CPedMotionData` -> `SET/RESET_PED_MOVEMENT_CLIPSET`).
+            // Synchronize active movement clipset (`CPedMotionData` -> `SET/RESET_PED_MOVEMENT_CLIPSET`)
+            // and combat action stance (`SET_PED_USING_ACTION_MODE`) cleanly on transitions.
             let want_in = slot.flags & pflag::IN_VEHICLE != 0 || self.riding.is_some() || self.boarding.is_active();
             self.sync_clipset(id, slot, !want_in && !self.was_dead);
+            let want_action_mode = ctx.combat_on
+                && !want_in
+                && !self.was_dead
+                && !walk::remote_is_downed(slot.flags, slot.revive)
+                && (is_gun(self.held)
+                    || is_gun(slot.weapon_hash)
+                    || slot.flags & (pflag::AIM | pflag::MELEE) != 0
+                    || self.gunfire.holding_posture(now));
+            if want_action_mode != self.action_mode {
+                call(Native::SetPedUsingActionMode, Args::new().entity(id).flag(want_action_mode).int(-1));
+                self.action_mode = want_action_mode;
+            }
 
             // Unified Layer-1 single-owner on-foot state machine: exactly one mode owns
             // primary ped tasks this tick so aim, ladder, climb, swim, melee, scenario,
@@ -1501,6 +1612,7 @@ impl Avatar {
                 return;
             }
 
+            let climbing_ladder = asks(Native::IsPedClimbingLadder, id);
             let guard = walk::MoveGuard {
                 dead: asks(Native::IsEntityDead, id),
                 in_vehicle: call(Native::IsPedInAnyVehicle, Args::new().entity(id).flag(false).flag(false).flag(false))
@@ -1509,7 +1621,8 @@ impl Avatar {
                 getting_up: asks(Native::IsPedGettingUp, id),
                 jumping: asks(Native::IsPedJumping, id),
                 falling: asks(Native::IsPedFalling, id),
-                climbing: asks(Native::IsPedClimbing, id) || asks(Native::IsPedClimbingLadder, id),
+                climbing: asks(Native::IsPedClimbing, id),
+                climbing_ladder,
                 vaulting: asks(Native::IsPedVaulting, id),
                 swimming: asks(Native::IsPedSwimming, id) || asks(Native::IsPedSwimmingUnderWater, id),
             };
@@ -1517,95 +1630,9 @@ impl Avatar {
             let aim_armed_ready = is_gun(self.held) || ((slot.flags & pflag::AIM != 0 || posture_hold) && is_gun(slot.weapon_hash));
             let impact_held = self.impact_hold.holding(now, slot.flags & pflag::RAGDOLL != 0);
             let downed = walk::remote_is_downed(slot.flags, slot.revive);
-            let sprint_yield = self.pose_sprint.should_yield(
-                slot.move_speed,
-                is_gun(self.held) || is_gun(slot.weapon_hash),
-                slot.flags & pflag::AIM != 0 || posture_hold,
-                slot.flags & pflag::CROUCH != 0,
-                slot.flags & pflag::CLIMBING != 0 || slot.move_sub & (coop_proto::mflag::LADDER | coop_proto::mflag::VAULTING) != 0,
-                slot.flags & (pflag::MELEE | pflag::SCENARIO) != 0,
-                (slot.pos[2] - here[2]).abs() > 0.40 && slot.vel[2].abs() > 0.25,
-            );
-            let pose_fresh = !sprint_yield
-                && crate::pose::should_apply_pose(
-                    ctx.remote_pose.is_some_and(|p| p.active != 0),
-                    ctx.remote_pose.map_or(u32::MAX, |p| p.age_ms),
-                    guard.in_vehicle,
-                    want_in,
-                    downed || guard.dead || self.was_dead,
-                    guard.ragdoll || guard.getting_up || impact_held,
-                );
-            let pose_w = self.pose_blend.step(pose_fresh, now);
-            if let Some(ref rp) = ctx.remote_pose
-                && pose_w > 1e-4
-            {
-                super::pose_hook::publish_remote_pose(self.pose_slot_idx, id, rp, pose_w, slot.move_speed, now);
-            } else {
-                super::pose_hook::clear_slot(self.pose_slot_idx);
-            }
-
-            // When universal skeletal pose sync is active (`pose_w >= 0.5`, or ramping in with
-            // a fresh pose sample), the pre-expressions `crFrame` hook already renders the exact
-            // live animation for ladders, climbing, cover, crouching, melee/punching bag,
-            // scenarios, and aiming. Suppress conflicting legacy AI tasks (`TaskClimb`,
-            // `TaskClimbLadder`, `TaskMelee`, `TaskStartScenario`, `TaskDuck`) and close-range
-            // `StuckWatch` teleports so nothing hijacks the stand-in's capsule or jolts cloth.
-            let pose_drives_all = pose_w >= 0.5 && !want_in && !downed && !guard.dead && !guard.ragdoll && !guard.getting_up;
-            let pose_suppress_legacy = pose_drives_all || pose_fresh;
-            if pose_drives_all && gap < 5.0 {
-                self.stuck.pause_for_action(now);
-            }
-            let vertical_glide = pose_drives_all
-                && crate::pose::should_pose_glide_vertical(
-                    pose_w,
-                    slot.move_sub & coop_proto::mflag::LADDER != 0,
-                    here[2],
-                    slot.pos[2],
-                    slot.vel,
-                );
-            let pose_glide_now = pose_drives_all
-                && (vertical_glide
-                    || (slot.flags & (pflag::CLIMBING | pflag::MELEE | pflag::SCENARIO) != 0)
-                    || (slot.move_speed < 0.45 && gap <= 2.5));
-            if pose_glide_now {
-                self.stuck.pause_for_action(now);
-                self.stance.reset();
-                self.anim.reset();
-                if self.walk.is_some() {
-                    self.walk = None;
-                }
-                if !vertical_glide && !self.standing {
-                    call(Native::TaskStandStill, Args::new().entity(id).int(-1));
-                    self.standing = true;
-                } else if vertical_glide {
-                    self.standing = false;
-                }
-                let (glide_vel, glide_warp) = crate::pose::pose_glide_drive(here, slot.pos, slot.vel, vertical_glide);
-                if let Some(next_pos) = glide_warp {
-                    put(id, next_pos);
-                }
-                if let Some(cur_h) = heading(id)
-                    && let Some(next_h) = crate::pose::smooth_pose_heading(cur_h, slot.heading, 0.033)
-                {
-                    call(Native::SetEntityHeading, Args::new().entity(id).float(next_h));
-                }
-                if let Some(vel) = glide_vel {
-                    call(Native::SetEntityVelocity, Args::new().entity(id).vector(vel));
-                }
-                return;
-            }
-
             let decision = self.anim.step(&OnFootInput {
-                flags: if pose_suppress_legacy {
-                    slot.flags & !(pflag::CLIMBING | pflag::MELEE | pflag::SCENARIO | pflag::AIM | pflag::CROUCH)
-                } else {
-                    slot.flags
-                },
-                move_sub: if pose_suppress_legacy {
-                    slot.move_sub & !(coop_proto::mflag::LADDER | coop_proto::mflag::VAULTING)
-                } else {
-                    slot.move_sub
-                },
+                flags: slot.flags,
+                move_sub: slot.move_sub,
                 downed,
                 ragdoll_or_getting_up: guard.ragdoll || guard.getting_up,
                 impact_held,
@@ -1657,8 +1684,17 @@ impl Avatar {
             match decision.mode {
                 OnFootMode::Downed | OnFootMode::Ragdoll => return,
                 OnFootMode::Ladder | OnFootMode::Parkour => {
-                    self.run_climb_mode(id, slot, here, gap, guard, near_vehicle, now);
-                    return;
+                    if self.run_climb_mode(id, slot, here, gap, guard, near_vehicle, now) {
+                        return;
+                    }
+                    // Stand-in is still farther than `CLIMB_ALIGN_MAX_M` from the ladder/wall:
+                    // keep swimming or walking briskly toward the obstacle instead of freezing.
+                    if guard.swimming || slot.flags & pflag::SWIMMING != 0 {
+                        if let Some(facing) = heading(id) {
+                            self.run_swim_mode(id, slot, here, facing, gap, now, tune);
+                        }
+                        return;
+                    }
                 }
                 OnFootMode::Swim => {
                     if let Some(facing) = heading(id) {
@@ -1680,25 +1716,10 @@ impl Avatar {
                         return;
                     }
                 }
-                OnFootMode::Jump | OnFootMode::Locomotion | OnFootMode::CustomClip => {}
+                OnFootMode::Jump | OnFootMode::Locomotion => {}
             }
 
             self.move_on_foot(id, slot, here, gap, guard, now, tune, ctx.reviving_target, near_vehicle);
-            // When live skeletal pose overlay is active and the remote player is stationary,
-            // creeping, aiming/strafing, crouching, or fighting, smoothly converge entity heading
-            // (1.5 deg deadband) so the capsule aligns with the forward aiming/action skeleton
-            // without 30 Hz yaw fights.
-            let align_heading = slot.move_speed < 0.45 || slot.flags & (pflag::AIM | pflag::CROUCH | pflag::MELEE) != 0;
-            if pose_w >= 0.5
-                && align_heading
-                && gap <= 2.5
-                && !want_in
-                && decision.mode == OnFootMode::Locomotion
-                && let Some(cur_h) = heading(id)
-                && let Some(next_h) = crate::pose::smooth_pose_heading(cur_h, slot.heading, 0.033)
-            {
-                call(Native::SetEntityHeading, Args::new().entity(id).float(next_h));
-            }
         }
     }
 
@@ -1870,9 +1891,10 @@ impl Avatar {
             }
             match step {
                 WeaponStep::Equip(w) => {
-                    // Force straight into hand when aiming or shots are queued (or on retry) so
-                    // combat never stalls empty-handed; use `false` for relaxed non-aiming draws.
-                    let force = combat::equip_force_in_hand(urgent || slot.flags & pflag::AIM != 0, self.weapons.equip_attempt());
+                    // Only force straight into hand when shots are already queued (or on a retry);
+                    // normal draws (including raising to aim) use `bForceInHand = false` so the
+                    // real native holster-to-hand draw animation plays out cleanly.
+                    let force = combat::equip_force_in_hand(urgent, self.weapons.equip_attempt());
                     call(
                         Native::SetCurrentPedWeapon,
                         Args::new().entity(id).cell(u64::from(w)).flag(force).int(0).flag(false).flag(false).int(0),
@@ -1923,12 +1945,25 @@ impl Avatar {
             });
             let own_weapon = call(Native::GetCurrentPedWeaponEntityIndex, Args::new().entity(id).int(0)).and_then(entity_of);
             combat::pick_melee_target(here, heading, None, &peds, || {
-                let obj = call(Native::GetClosestObjectOfType, combat::closest_object_args(combat::melee_prop_probe(here, heading)))
-                    .and_then(entity_of)?;
-                if Some(obj) == own_weapon || !exists(obj) {
-                    return None;
+                // `GET_CLOSEST_OBJECT_OF_TYPE(..., model_hash = 0)` compares every object's model
+                // index against `-1` in build 1.0.2.1 and always returns NULL; walk `OBJECT_POOL`
+                // directly with pure-Rust position pre-filtering so punching bags and props resolve
+                // without allocating handles for distant world objects.
+                let mut candidates: Vec<(usize, Vec3, f32)> = Vec::new();
+                rt::each_object_near(here, combat::MELEE_CONE_RANGE_M + 0.5, combat::MELEE_CONE_DZ_M, |rec, pos| {
+                    if combat::in_melee_cone(here, heading, pos, combat::MELEE_PROP_MIN_M) {
+                        candidates.push((rec, pos, combat::melee_prop_score(here, heading, pos)));
+                    }
+                });
+                candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+                for (rec, pos, _) in candidates {
+                    let Some(obj) = rt::script_id(rec) else { continue };
+                    if Some(obj) == own_weapon || !exists(obj) {
+                        continue;
+                    }
+                    return Some((obj, coords(obj).unwrap_or(pos)));
                 }
-                coords(obj).map(|p| (obj, p))
+                None
             })
         }
     }
@@ -1958,16 +1993,31 @@ impl Avatar {
             let in_melee_combat = asks(Native::IsPedInMeleeCombat, id);
             let in_combat = call(Native::IsPedInCombat, Args::new().entity(id).entity([0, 0]))
                 .is_some_and(|r| r[0] as u8 != 0);
-            let step = self.melee_swing.step_swing_with_action(
+            let was_confirmed = self.melee_swing.is_confirmed();
+            let remote_moving = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed) >= 0.90;
+            let step = self.melee_swing.step_swing_with_motion(
                 melee_flag,
                 slot.scenario_hash,
                 in_range,
                 performing,
                 in_melee_combat,
                 in_combat,
+                remote_moving,
                 now,
             );
+            if !was_confirmed && self.melee_swing.is_confirmed() && self.swings <= 5 {
+                log!("{}: swing #{} confirmed playing natively (live_action={live_action}, performing={performing})", self.name, self.swings);
+            }
+            // Hands off: once the stand-in runs native melee combat, never clear it before the
+            // next swing and never stack retries on top of an order the engine already took
+            // (live: clear + retry every swing kept it from ever reaching the swing action).
+            let native_melee = hands_off(HANDS_OFF_MELEE) && self.standin_sig.contains(task_mirror::TASK_MELEE_COMBAT);
+            let retry_over_native = step.issue_task && !step.clear_first && native_melee;
+            if retry_over_native {
+                self.said_hands_off(HANDS_OFF_MELEE, "no swing retry over native melee combat");
+            }
             if step.issue_task
+                && !retry_over_native
                 && let Some(here) = here
             {
                 // Face the way its player faces: the swing (and its target) is what is in front of them.
@@ -1988,7 +2038,11 @@ impl Avatar {
                     }
                 }
                 if step.clear_first {
-                    call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                    if native_melee {
+                        self.said_hands_off(HANDS_OFF_MELEE, "no task clear before a swing in native melee combat");
+                    } else {
+                        call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                    }
                 }
                 let raw_target = self.melee_target.filter(|t| *t == [0, 0] || exists(*t)).unwrap_or([0, 0]);
                 // A person close by: the title's own homing melee (facing, reach) connects best.
@@ -1997,7 +2051,15 @@ impl Avatar {
                 // on a stand-in — if unconfirmed after initial attempts, fall back cleanly to an
                 // untargeted verified human punch (`DEFAULT_HUMAN_MELEE_ACTIONS`) cycling per combo.
                 let person = raw_target != [0, 0] && matches!(self.last_pick, Some(MeleePick::Player | MeleePick::Ped(_)));
-                let (target, action) = if step.use_fallback_untargeted && !person {
+                let prop = raw_target != [0, 0] && matches!(self.last_pick, Some(MeleePick::Prop(_)));
+                let (target, action) = if step.use_fallback_untargeted && prop {
+                    // Prop/punching bag found, but explicit recorded action did not confirm: keep
+                    // the real prop entity and retry with a verified human strike hash (`action = 0`
+                    // only homes on peds and does not fire on props).
+                    call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                    let idx = usize::from(step.combo_index) % crate::layout::DEFAULT_HUMAN_MELEE_ACTIONS.len();
+                    (raw_target, crate::layout::DEFAULT_HUMAN_MELEE_ACTIONS[idx])
+                } else if step.use_fallback_untargeted && !person {
                     call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
                     let idx = usize::from(step.combo_index) % crate::layout::DEFAULT_HUMAN_MELEE_ACTIONS.len();
                     ([0, 0], crate::layout::DEFAULT_HUMAN_MELEE_ACTIONS[idx])
@@ -2013,8 +2075,13 @@ impl Avatar {
                     call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
                     (raw_target, rt::resolve_melee_action_hash(slot.scenario_hash))
                 };
-                if self.swings <= 5 && step.clear_first {
-                    log!("{}: swing action {action:#010x} (sent {:#010x})", self.name, slot.scenario_hash);
+                if self.swings <= 5 && (step.clear_first || step.use_fallback_untargeted) {
+                    log!(
+                        "{}: swing action {action:#010x} (sent {:#010x}{})",
+                        self.name,
+                        slot.scenario_hash,
+                        if step.use_fallback_untargeted { ", fallback untargeted retry" } else { "" }
+                    );
                 }
                 let mut settings = MeleeSettings::with_action(id, target, action);
                 call(Native::TaskMelee, Args::new().cell(settings.bytes.as_mut_ptr() as u64));
@@ -2096,6 +2163,12 @@ impl Avatar {
                 group != combat::HEAVY_WEAPON_GROUP && combat::real_shot_allowed(raw_from, to, ctx.local_pos, &others)
             };
             let fired_real = real && call(Native::SetPedShootsAtCoord, Args::new().entity(id).vector(to)).is_some();
+            if fired_real {
+                // `SetPedShootsAtCoord` supersedes the active aiming task for one shot; clear
+                // cached `self.aim` so `aiming()` re-asserts `TaskGoToCoordWhileAimingAtCoord`
+                // on this same tick and the stand-in's arms stay continuously raised.
+                self.aim = None;
+            }
             if !fired_real
                 && call(Native::ShootSingleBulletBetweenCoordsIgnoreEntity, combat::shot_ignore_args(from, to, weapon, id, id)).is_none()
             {
@@ -2196,6 +2269,23 @@ impl Avatar {
         if !using && self.scenario.active().is_none() {
             return false;
         }
+        // Hands off: its player's scenario flag drops when a title activity hands over from
+        // its scenario to an anim scene; while both peds still run an action, keep the
+        // stand-in's own native activity instead of clearing it.
+        if !using && hands_off(HANDS_OFF_ACTIVITY) {
+            // SAFETY: script thread; GET_ENTITY_COORDS reads the stand-in.
+            let gap = unsafe { coords(id) }.map_or(f32::INFINITY, |h| walk::far(h, slot.pos));
+            let speed = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed);
+            if task_mirror::hold_native_activity(slot.tasks.as_slice(), self.standin_sig.as_slice(), speed, gap) {
+                self.stuck.pause_for_action(now);
+                if !self.activity_held {
+                    self.activity_held = true;
+                    self.said_hands_off(HANDS_OFF_ACTIVITY, "keeps its native activity after its player's scenario handed over");
+                }
+                return true;
+            }
+        }
+        self.activity_held = false;
         // SAFETY (whole body): IS_PED_USING_ANY_SCENARIO (3 cells), PED_HAS_USE_SCENARIO_TASK (2),
         // SET_ENTITY_HEADING (3), TASK_START_SCENARIO_IN_PLACE_HASH (8), TASK_USE_NEAREST_SCENARIO_TO_COORD (10),
         // SET_PED_SHOULD_PLAY_NORMAL_SCENARIO_EXIT (2) and CLEAR_PED_TASKS (3), as their handlers read them.
@@ -2316,7 +2406,14 @@ impl Avatar {
                 if climb.ladder_cmd.is_none() || climb.align_to.is_some() {
                     call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
                 }
-                if self.standing || asks(Native::IsPedDucking, id) {
+                let clear_before = if climb.ladder_cmd.is_some() {
+                    // Clear active swim/walk/stand/crouch tasks before mounting a ladder so
+                    // `TASK_GO_STRAIGHT_TO_COORD` never blocks `CTaskClimbLadder` from latching.
+                    self.standing || self.walk.is_some() || guard.swimming || asks(Native::IsPedDucking, id)
+                } else {
+                    self.standing || asks(Native::IsPedDucking, id)
+                };
+                if clear_before {
                     call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
                 }
                 if let Some(lcmd) = climb.ladder_cmd {
@@ -2340,18 +2437,28 @@ impl Avatar {
                 }
                 self.walk = None;
                 self.standing = false;
-                if !self.climb_said || climb.assist {
+                if let Some(lcmd) = climb.ladder_cmd {
+                    if !self.ladder_said || lcmd.instant {
+                        self.ladder_said = true;
+                        log!(
+                            "{}: copies its player's ladder climb (TASK_CLIMB_LADDER, gap {gap:.1} m, swim={}, instant={}, blend={:.1}, dz={:.2})",
+                            self.name,
+                            guard.swimming,
+                            lcmd.instant,
+                            lcmd.blend,
+                            slot.pos[2] - here[2],
+                        );
+                    }
+                } else if !self.climb_said || climb.assist {
                     self.climb_said = true;
-                    let kind = if climb.ladder_cmd.is_some() {
-                        "copies its player's ladder climb"
-                    } else if climb.assist {
-                        "curb assist climb"
-                    } else {
-                        "copies its player's climb"
-                    };
+                    let kind = if climb.assist { "curb assist climb" } else { "copies its player's climb" };
                     log!("{}: {kind} (TASK_CLIMB, gap {gap:.1} m)", self.name);
                 }
             } else if let Some(lcmd) = climb.ladder_cmd {
+                if !self.ladder_latched_said {
+                    self.ladder_latched_said = true;
+                    log!("{}: ladder climb confirmed natively (blend={:.1}, fast={})", self.name, lcmd.blend, lcmd.fast);
+                }
                 // Already latched on the ladder: update blend/fast/direction in-place (`0x1440e0890`).
                 call(
                     Native::TaskClimbLadder,
@@ -2366,6 +2473,10 @@ impl Avatar {
                 );
             }
             if let Some(at) = climb.ladder_track {
+                if !self.ladder_track_said {
+                    self.ladder_track_said = true;
+                    log!("{}: ladder fallback 3D track engaged (gap {gap:.1} m, climbing={})", self.name, guard.climbing);
+                }
                 put(id, at);
                 call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
                 self.walk = None;
@@ -2393,7 +2504,22 @@ impl Avatar {
     ) {
         unsafe {
             let remote_swimming = slot.flags & pflag::SWIMMING != 0;
-            let swim = walk::swim_plan(slot, here, facing, tune);
+            let mut swim = walk::swim_plan(slot, here, facing, tune);
+            // Hands off: once the engine swims the stand-in itself, stop pushing its position
+            // and velocity unless it fell well behind (live: per-tick pushes kept the engine
+            // from ever starting its own swim, so no stroke or dive animation could play).
+            // Only while its player swims too: a stand-in left in the water after its player
+            // climbed out must still be pulled out (live: it stayed stuck swimming for 33 s).
+            if hands_off(HANDS_OFF_SWIM)
+                && remote_swimming
+                && (asks(Native::IsPedSwimming, id) || asks(Native::IsPedSwimmingUnderWater, id))
+                && walk::swim_engine_owns(here, slot.pos)
+                && (swim.z_blend_pos.is_some() || swim.vel_assist.is_some())
+            {
+                swim.z_blend_pos = None;
+                swim.vel_assist = None;
+                self.said_hands_off(HANDS_OFF_SWIM, "the engine swims it: no position or velocity push");
+            }
             if swim.pause_stuck {
                 self.stuck.pause_for_action(now);
             }
@@ -2507,9 +2633,8 @@ impl Avatar {
                 self.forget_orders();
             }
 
-            // Aim facing hint (Phase 1 safe: desired heading toward aim_at when skeletal pose sync is off)
-            if self.pose_blend.weight() < 0.5
-                && slot.flags & pflag::AIM != 0
+            // Aim facing hint while moving toward aim range or waiting on weapon draw.
+            if slot.flags & pflag::AIM != 0
                 && slot.aim_at != [0.0; 3]
                 && slot.aim_at.iter().all(|c| c.is_finite())
             {
@@ -3060,10 +3185,10 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
         }
         // Fences, high walls, ledges and ladders: copied by the stand-ins (TASK_CLIMB / TASK_CLIMB_LADDER).
         let ped_climbing = !in_any_veh && asks(Native::IsPedClimbing, me);
-        let climbing_ladder = !in_any_veh
-            && (asks(Native::IsPedClimbingLadder, me)
-                || (ped_climbing && vel[2].abs() > 0.35 && vel[0].hypot(vel[1]) < 0.45));
         let vaulting = !in_any_veh && asks(Native::IsPedVaulting, me);
+        // Use the native ladder predicate only (never a vertical-velocity heuristic, which
+        // misclassifies wall/porch vaults as ladders and sends `TASK_CLIMB_LADDER` on fences).
+        let climbing_ladder = !in_any_veh && !vaulting && asks(Native::IsPedClimbingLadder, me);
         let climbing = climbing_ladder || vaulting || ped_climbing;
         if climbing {
             flags |= pflag::CLIMBING;
@@ -3138,6 +3263,21 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
             }
         }
 
+        // Read-only task-tree probe: logs which native tasks the local player's ped runs
+        // (evidence for native task replication). Never writes to the game.
+        if task_probe_on() && now - g.task_probe_last_ms >= TASK_PROBE_EVERY_MS {
+            g.task_probe_last_ms = now;
+            let snap = rt::task_tree_snapshot(me);
+            g.task_sig = snap.as_ref().map(task_mirror::signature).unwrap_or_default();
+            if let Some(snap) = &snap
+                && let Some(line) = g.task_logger.observe(now, flags, move_speed, snap)
+            {
+                log!("{line}");
+            }
+        } else if !task_probe_on() {
+            g.task_sig = coop_proto::TaskSig::default();
+        }
+
         Some(LocalSnapshot {
             valid: 1,
             time_ms: (now as u32).max(1),
@@ -3154,9 +3294,19 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
             model_key,
             scenario_hash,
             move_sub,
+            tasks: task_slot(&g.task_sig),
             ..LocalSnapshot::default()
         })
     }
+}
+
+/// Copies a task signature into its shared-memory slot.
+fn task_slot(sig: &coop_proto::TaskSig) -> coop_ipc::TaskSigSlot {
+    const _: () = assert!(coop_proto::MAX_TASK_SIG == coop_ipc::MAX_TASK_SIG);
+    let ids = sig.as_slice();
+    let mut slot = coop_ipc::TaskSigSlot { len: ids.len() as u8, ..coop_ipc::TaskSigSlot::default() };
+    slot.ids[..ids.len()].copy_from_slice(ids);
+    slot
 }
 
 unsafe fn secondary_info(me: Entity) -> Option<(Entity, u64, u32)> {
@@ -3328,6 +3478,11 @@ struct Game {
     melee_hashes_logged: u8,
     last_logged_clipset: u32,
     clipsets_logged: u8,
+    /// Read-only local task-tree probe (change-detecting log formatter) and its last sample time.
+    task_logger: TaskTreeLogger,
+    task_probe_last_ms: f64,
+    /// The local ped's latest task signature (sent to the other players).
+    task_sig: coop_proto::TaskSig,
     local_aim: Option<Vec3>,
     local_jump_latched: bool,
     input_mute: InputMuteGuard,
@@ -3366,7 +3521,6 @@ struct Game {
     /// write collisions (never drops avatars, vehicles, or clock on a single busy read).
     last_client_state: Option<coop_ipc::ClientState>,
     last_pop_remote: Option<coop_ipc::RemotePopSnapshot>,
-    last_remote_poses: Option<coop_ipc::RemotePoseTable>,
     /// In-game `F7` Co-op / Trainer overlay menu state.
     coop_menu: crate::menu::CoopMenu,
 }
@@ -3414,6 +3568,9 @@ impl Default for Game {
             melee_hashes_logged: 0,
             last_logged_clipset: 0,
             clipsets_logged: 0,
+            task_logger: TaskTreeLogger::default(),
+            task_probe_last_ms: 0.0,
+            task_sig: coop_proto::TaskSig::default(),
             local_aim: None,
             local_jump_latched: false,
             input_mute: InputMuteGuard::default(),
@@ -3438,7 +3595,6 @@ impl Default for Game {
             tp_seat_pending: None,
             last_client_state: None,
             last_pop_remote: None,
-            last_remote_poses: None,
             coop_menu: crate::menu::CoopMenu::default(),
         }
     }
@@ -3881,13 +4037,15 @@ unsafe fn tick_inner() {
     let player_switching = unsafe { asks0(Native::IsPlayerSwitchInProgress) };
     let gameplay_cam_raw = unsafe { asks0(Native::IsGameplayCamRendering) };
     let pause_or_frontend = rt::is_pause_or_frontend_active();
+    let mission_flag = unsafe { asks0(Native::GetMissionFlag) };
+    let free_roam_scenario = !mission_flag && g.local_scenario.current().is_some();
     let signals = Signals {
-        mission_flag: unsafe { asks0(Native::GetMissionFlag) },
-        // Neither our Bot spectate script camera nor opening the `Esc` pause/map/settings
-        // menu is a story cutscene (real cutscenes still trigger via faded/loading/cinematic
-        // or non-gameplay camera when no pause/frontend menu is open).
-        gameplay_cam: gameplay_cam_raw || g.bot_cam.is_rendering() || pause_or_frontend,
-        cinematic_cam: unsafe { asks0(Native::IsCinematicCamRendering) },
+        mission_flag,
+        // Neither our Bot spectate script camera, nor opening the `Esc` pause/map/settings
+        // menu, nor free-roam world scenarios (workouts, benches, leaning) is a story cutscene
+        // (real cutscenes still trigger via faded/loading/mission-cutscene cameras).
+        gameplay_cam: gameplay_cam_raw || g.bot_cam.is_rendering() || pause_or_frontend || free_roam_scenario,
+        cinematic_cam: mission_flag && unsafe { asks0(Native::IsCinematicCamRendering) },
         faded_out: unsafe { asks0(Native::IsScreenFadedOut) },
         fading_out: unsafe { asks0(Native::IsScreenFadingOut) },
         loading: unsafe { asks0(Native::GetIsLoadingScreenActive) },
@@ -3956,15 +4114,10 @@ unsafe fn tick_inner() {
                 if let Some(fresh_pop) = ipc.read_pop_remote() {
                     g.last_pop_remote = Some(fresh_pop);
                 }
-                if let Some(fresh_poses) = ipc.read_remote_poses() {
-                    g.last_remote_poses = Some(fresh_poses);
-                }
                 (g.last_client_state, g.last_pop_remote)
             } else {
                 g.last_client_state = None;
                 g.last_pop_remote = None;
-                g.last_remote_poses = None;
-                super::pose_hook::clear_all_slots();
                 (None, None)
             };
             (alive, connected, hdr.assigned_role, hdr.feature_flags, cs, rp)
@@ -3972,8 +4125,6 @@ unsafe fn tick_inner() {
         None => {
             g.last_client_state = None;
             g.last_pop_remote = None;
-            g.last_remote_poses = None;
-            super::pose_hook::clear_all_slots();
             (false, false, 0, 0, None, None)
         }
     };
@@ -4232,7 +4383,6 @@ unsafe fn tick_inner() {
     // 8. Remote stand-ins (up to 3 active remote players, on-foot + outfits + seats + combat).
     let allow_spawn = world_settled && server_connected && crate::spawn_enabled(spawn_forced(), client_alive, feature_flags);
     let outfits_on = feature_flags & feature::OUTFITS != 0;
-    let pose_sync_on = feature_flags & feature::POSE_SYNC != 0;
     let mut active_slots: Vec<RemotePlayerSlot> = Vec::with_capacity(MAX_REMOTES);
     if let Some(cs) = &client_state {
         for slot in &cs.remotes {
@@ -4245,6 +4395,13 @@ unsafe fn tick_inner() {
     let combat_on = world_settled && server_connected && feature_flags & feature::COMBAT != 0;
     let vehicles_on = world_settled && server_connected && feature_flags & feature::VEHICLES != 0;
     let in_cutscene = story.in_cutscene || player_switching;
+    // Only freeze shared vehicle ticks & Phase 4 mirroring during real screen blocks,
+    // character switches, or story-mission cutscenes — never on free-roam camera angles.
+    let hard_cutscene = signals.loading
+        || signals.faded_out
+        || signals.fading_out
+        || player_switching
+        || (story.in_mission && story.in_cutscene);
 
     // 8a. Phase 2 shared vehicles (owner publishes; everyone else steers a proxy).
     let vehicle_slots: Vec<VehicleSlot> = client_state.as_ref().map(|cs| cs.vehicles.iter().filter(|v| v.active != 0).copied().collect()).unwrap_or_default();
@@ -4252,7 +4409,7 @@ unsafe fn tick_inner() {
     if !in_veh && let Some(p) = local_pos {
         on_foot.push(p);
     }
-    let published = if in_cutscene && vehicles_on {
+    let published = if hard_cutscene && vehicles_on {
         // A cutscene or character switch: proxies wait where they are.
         vehicles::Published::default()
     } else {
@@ -4351,12 +4508,6 @@ unsafe fn tick_inner() {
                 } else {
                     None
                 };
-                let remote_pose = if pose_sync_on {
-                    g.last_remote_poses
-                        .and_then(|tbl| tbl.slots.into_iter().find(|p| p.active != 0 && p.player_id == slot.player_id))
-                } else {
-                    None
-                };
                 let ctx = AvatarCtx {
                     me,
                     local_pos,
@@ -4374,7 +4525,6 @@ unsafe fn tick_inner() {
                     reviving_target,
                     allow_mutations,
                     me_melee_engaged,
-                    remote_pose,
                 };
                 unsafe {
                     av.update(slot, wanted, fallback_outfit, outfits_on, local_pos, &mut g.spawn_gate, g.ped_pool_ok, now, &g.tune, &ctx);
@@ -4759,7 +4909,7 @@ unsafe fn tick_inner() {
         police_ai_on,
         mission_wingman_on,
         in_mission: story.in_mission,
-        in_cutscene,
+        in_cutscene: hard_cutscene,
         health: g.health_gate,
         protected_peds: &protected_peds,
         protected_vehs: &protected_vehs,
@@ -5169,14 +5319,6 @@ unsafe fn tick_inner() {
                 dst.engine_ok = eok;
             }) {
                 SAMPLED_MS.store(now as u64, Ordering::Relaxed);
-            }
-            if let Some(ipc) = IPC.get() {
-                let pose_slot = if pose_sync_on && snap.flags & (pflag::IN_VEHICLE | pflag::DEAD) == 0 && !g.fight.is_downed() {
-                    unsafe { super::pose_hook::sample_local_pose(me, snap.time_ms) }.unwrap_or_default()
-                } else {
-                    coop_ipc::PoseSlot::default()
-                };
-                ipc.write_local_pose(&pose_slot);
             }
         }
     }

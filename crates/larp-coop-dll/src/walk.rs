@@ -27,12 +27,14 @@ pub const STUCK_LOG_MS: f64 = 5000.0;
 /// Maximum distance (m) at which melee playback may hold on-foot catch-up (farther walks/warps first).
 pub const MELEE_CATCHUP_MAX_GAP_M: f32 = 3.0;
 /// Elastic on-foot horizontal velocity assist window (m) for tight tracking without cutting leg anims.
-pub const FOOT_ASSIST_MIN_GAP_M: f32 = 0.28;
-pub const FOOT_ASSIST_MAX_GAP_M: f32 = 5.0;
-pub const FOOT_ASSIST_MAX_DZ_M: f32 = 0.85;
-pub const FOOT_ASSIST_KP: f32 = 2.6;
-pub const FOOT_ASSIST_BLEND: f32 = 0.48;
-pub const FOOT_ASSIST_MAX_SPEED_MS: f32 = 8.5;
+pub const FOOT_ASSIST_MIN_GAP_M: f32 = 0.22;
+pub const FOOT_ASSIST_MAX_GAP_M: f32 = 8.0;
+pub const FOOT_ASSIST_MAX_DZ_M: f32 = 2.1;
+pub const FOOT_ASSIST_KP: f32 = 3.2;
+pub const FOOT_ASSIST_BLEND: f32 = 0.55;
+pub const FOOT_ASSIST_MAX_SPEED_MS: f32 = 9.5;
+/// Gap (m) above which horizontal velocity assist still gently closes residual stopping lag.
+pub const FOOT_ASSIST_STOP_GAP_M: f32 = 0.45;
 /// After a melee swing, an aim, a burst or a boarding ends, stuck recovery
 /// waits this long (ms) so the stand-in walks back from its footwork instead
 /// of being warped mid-punch (the `stuck recovery warp (2x, gap 2.7 m)` bug).
@@ -83,14 +85,18 @@ pub const EXIT_MAX_GAP_M: f32 = 16.0;
 pub const LEAVE_FLAGS_NORMAL: i32 = 0;
 /// `TASK_LEAVE_VEHICLE` flag for high-speed jump/bail out (`> 9.0 m/s`).
 pub const LEAVE_FLAGS_BAILOUT: i32 = 4_160;
-/// Maximum horizontal distance (m) from a ground/air vehicle origin to count as standing on deck/roof.
-pub const DECK_HORIZ_MAX_M: f32 = 5.5;
+/// Maximum horizontal distance (m) from a ground/air vehicle origin to count as standing on
+/// its roof or truck bed (tightened so nearby porches, curbs, and stairs never trigger `ON_DECK`).
+pub const DECK_HORIZ_MAX_M: f32 = 2.4;
 /// Maximum horizontal distance (m) from a boat origin to count as standing on deck.
 pub const DECK_BOAT_HORIZ_MAX_M: f32 = 8.5;
-/// Minimum vertical offset above vehicle origin (m) to count as standing on deck/roof.
+/// Minimum vertical offset above a boat origin (m) to count as standing on deck.
 pub const DECK_DZ_MIN_M: f32 = 0.15;
-/// Maximum vertical offset above vehicle origin (m) to count as standing on deck/roof.
+/// Maximum vertical offset above a boat origin (m) to count as standing on deck.
 pub const DECK_DZ_MAX_M: f32 = 3.2;
+/// Vertical offset window above a ground vehicle origin (m) for roof / truck-bed standing.
+pub const DECK_GROUND_DZ_MIN_M: f32 = 0.45;
+pub const DECK_GROUND_DZ_MAX_M: f32 = 2.2;
 /// Vehicle horizontal speed (m/s) above which a deck-standing stand-in locks directly to the deck transform.
 pub const DECK_LOCK_SPEED_MS: f32 = 0.35;
 /// Smooth per-tick blend share when deck-locking a stand-in on a slowly drifting vehicle (`> DECK_SNAP_M` snaps).
@@ -244,7 +250,12 @@ pub fn walk_for(slot: &RemotePlayerSlot, here: Vec3, facing: f32, tune: &Tune) -
             [-slot.heading.sin(), slot.heading.cos()]
         };
         let lead = (speed * tune.lead_s).clamp(tune.lead_min_m, LEAD_MAX_M);
-        let to = [slot.pos[0] + way[0] * lead, slot.pos[1] + way[1] * lead, slot.pos[2]];
+        let lead_z = if slot.vel[2].is_finite() {
+            (slot.vel[2] * (lead / speed.max(0.5))).clamp(-1.5, 1.5)
+        } else {
+            0.0
+        };
+        let to = [slot.pos[0] + way[0] * lead, slot.pos[1] + way[1] * lead, slot.pos[2] + lead_z];
         let pace = move_blend(slot, here, tune).unwrap_or(1.0);
         return Some(Walk { to, pace: (pace * 4.0).round() / 4.0, heading: ANY_HEADING });
     }
@@ -362,14 +373,14 @@ pub fn on_foot_vel_assist(here: Vec3, current_vel: Vec3, slot: &RemotePlayerSlot
     if !here.iter().chain(current_vel.iter()).chain(slot.pos.iter()).chain(slot.vel.iter()).all(|c| c.is_finite()) {
         return None;
     }
-    let remote_speed = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed);
-    if remote_speed < 0.45 && slot.flags & pflag::SPRINT == 0 {
-        return None;
-    }
     let dx = slot.pos[0] - here[0];
     let dy = slot.pos[1] - here[1];
     let dz = (slot.pos[2] - here[2]).abs();
     let gap_xy = dx.hypot(dy);
+    let remote_speed = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed);
+    if remote_speed < 0.45 && slot.flags & pflag::SPRINT == 0 && gap_xy < FOOT_ASSIST_STOP_GAP_M {
+        return None;
+    }
     if !(FOOT_ASSIST_MIN_GAP_M..=FOOT_ASSIST_MAX_GAP_M).contains(&gap_xy) || dz > FOOT_ASSIST_MAX_DZ_M {
         return None;
     }
@@ -538,6 +549,7 @@ pub struct MoveGuard {
     pub jumping: bool,
     pub falling: bool,
     pub climbing: bool,
+    pub climbing_ladder: bool,
     pub vaulting: bool,
     pub swimming: bool,
 }
@@ -551,6 +563,7 @@ impl MoveGuard {
             || self.jumping
             || self.falling
             || self.climbing
+            || self.climbing_ladder
             || self.vaulting
             || self.swimming)
     }
@@ -569,6 +582,7 @@ impl MoveGuard {
             || self.jumping
             || self.falling
             || self.climbing
+            || self.climbing_ladder
             || self.vaulting)
     }
 
@@ -580,6 +594,7 @@ impl MoveGuard {
             || self.ragdoll
             || self.getting_up
             || self.climbing
+            || self.climbing_ladder
             || self.vaulting)
     }
 }
@@ -677,7 +692,7 @@ impl StanceController {
         let busy = o.guard.climbing || o.guard.vaulting;
         let settle_busy = busy || o.guard.falling;
         let climbing_out_of_water = o.guard.swimming && o.target[2] - o.here[2] > 0.35;
-        let can_start = if climbing_out_of_water { o.guard.allows_climb() } else { o.guard.allows_jump() };
+        let can_start = if ladder || climbing_out_of_water { o.guard.allows_climb() } else { o.guard.allows_jump() };
         let gap_xy = far_xy(o.here, o.target);
         let near = gap_xy.is_finite() && gap_xy < CLIMB_ALIGN_MAX_M;
         let mut act = ClimbAction::default();
@@ -696,12 +711,28 @@ impl StanceController {
         }
 
         if ladder {
-            let since = *self.ladder_since_ms.get_or_insert(now);
             self.settle_due_ms = None;
             self.settle_stall_since_ms = None;
             self.stall_since_ms = None;
+            let on_ladder = o.guard.climbing_ladder;
+            // While still farther than `CLIMB_ALIGN_MAX_M` and not yet on the ladder, keep
+            // swimming/walking briskly toward it without starting mount retry/fallback timers!
+            if !on_ladder && !near {
+                self.ladder_since_ms = None;
+                return act;
+            }
+            let since = *self.ladder_since_ms.get_or_insert(now);
             let mut cmd = ladder_command(o.here, o.target, o.vel, o.flags);
-            if busy {
+            if !on_ladder && cmd.blend == 0.0 && o.target.iter().all(|c| c.is_finite()) {
+                // Never issue an initial `TASK_CLIMB_LADDER` mount with `blend = 0.0`: on top-mount
+                // descending ladders that immediately triggers a top dismount, and in water it stalls.
+                let vz = if o.vel[2].is_finite() { o.vel[2] } else { 0.0 };
+                let dz = if o.here[2].is_finite() { o.target[2] - o.here[2] } else { 0.0 };
+                let dir: f32 = if o.guard.swimming || (vz >= -0.05 && dz >= -0.10) { 1.0 } else { -1.0 };
+                cmd.blend = 1.5;
+                cmd.target = [o.target[0], o.target[1], o.target[2] + dir * LADDER_GOAL_LEAD_M];
+            }
+            if on_ladder {
                 // Already natively latched onto the ladder: update `TASK_CLIMB_LADDER` params
                 // in-place (0x1440e0890) so UP / DOWN / PAUSE / FAST track smoothly without
                 // cancelling the ladder task, and NEVER call `put()` unless 3D gap diverges > 2.5 m.
@@ -715,19 +746,25 @@ impl StanceController {
                 }
             } else {
                 let elapsed = now - since;
-                let instant_retry = !rose && elapsed >= LADDER_RETRY_INSTANT_MS;
-                if near && can_start && now - self.last_climb_ms >= CLIMB_COOLDOWN_MS {
+                let first_mount = now - self.last_climb_ms >= CLIMB_COOLDOWN_MS && elapsed < LADDER_RETRY_INSTANT_MS;
+                let instant_retry = !first_mount && elapsed >= LADDER_RETRY_INSTANT_MS;
+                if can_start && now - self.last_climb_ms >= CLIMB_COOLDOWN_MS && elapsed < LADDER_TRACK_DELAY_MS {
                     cmd.instant = instant_retry;
                     act.climb = true;
                     act.ladder_cmd = Some(cmd);
                     // Only align before mounting when far (> 1.2 m) or on the instant retry;
                     // within 1.2 m let `FindNearestLadder(10 m)` mount naturally without `put()` aborting it.
-                    act.align_to = if rose {
+                    // In water, never lift Z above water surface on mount (that puts a swimming ped mid-air).
+                    act.align_to = if first_mount && o.guard.swimming {
+                        (gap_xy > LADDER_MOUNT_ALIGN_MIN_M && o.target.iter().all(|c| c.is_finite()))
+                            .then_some([o.target[0], o.target[1], o.here[2]])
+                    } else if first_mount {
                         (gap_xy > LADDER_MOUNT_ALIGN_MIN_M)
                             .then(|| climb_takeoff_align(o.here, self.pre_climb_pos, o.target))
                             .flatten()
                     } else if (instant_retry || gap_xy > LADDER_MOUNT_ALIGN_MIN_M) && o.target.iter().all(|c| c.is_finite()) {
-                        Some(o.target)
+                        let z = if o.guard.swimming && !instant_retry { o.here[2] } else { o.target[2] };
+                        Some([o.target[0], o.target[1], z])
                     } else {
                         None
                     };
@@ -735,11 +772,17 @@ impl StanceController {
                     self.last_ladder_cmd_ms = now;
                     self.climb_hold_until_ms = now + CLIMB_HOLD_MS;
                 }
-                if elapsed >= LADDER_TRACK_DELAY_MS && o.target.iter().all(|c| c.is_finite()) {
+                // Never fire `ladder_track` (`put()`) on the same tick as `act.climb` or right after
+                // a mount attempt, otherwise `SetEntityCoordsNoOffset` aborts `TASK_CLIMB_LADDER`.
+                if !act.climb
+                    && elapsed >= LADDER_TRACK_DELAY_MS
+                    && now - self.last_climb_ms >= 900.0
+                    && o.target.iter().all(|c| c.is_finite())
+                {
                     act.ladder_track = Some(ladder_blend_pos(o.here, o.target));
                 }
             }
-            act.hold_walk = act.climb || act.ladder_cmd.is_some() || act.ladder_track.is_some() || busy || near || now < self.climb_hold_until_ms;
+            act.hold_walk = act.climb || act.ladder_cmd.is_some() || act.ladder_track.is_some() || on_ladder || near || now < self.climb_hold_until_ms;
             return act;
         }
         self.ladder_since_ms = None;
@@ -798,8 +841,10 @@ impl StanceController {
             }
         }
 
-        // Curb / low-wall assist: only without the flag, while walking and stalled in front of a step.
-        if !climbing && !busy && !act.settle && o.walking && curb_candidate(o.here, o.target) && o.actual_speed < CURB_STALL_SPEED_MS {
+        // Curb / low-wall assist: only without the flag, while walking and stalled in front of a step,
+        // and never while the remote player is briskly running on stairs/porches.
+        let remote_brisk = o.vel[0].hypot(o.vel[1]) > 2.2;
+        if !climbing && !busy && !act.settle && !remote_brisk && o.walking && curb_candidate(o.here, o.target) && o.actual_speed < CURB_STALL_SPEED_MS {
             let since = *self.stall_since_ms.get_or_insert(now);
             if now - since >= CURB_STALL_MS
                 && now - self.last_assist_ms >= CURB_COOLDOWN_MS
@@ -997,13 +1042,13 @@ pub fn ladder_command(here: Vec3, target: Vec3, vel: Vec3, flags: u16) -> Ladder
 /// horizontally (m) — ignoring `< 0.65 m` micro-offsets beside parked vehicles ...
 pub const CURB_GAP_MIN_M: f32 = 0.65;
 pub const CURB_GAP_MAX_M: f32 = 2.0;
-/// ... whose player stands this much higher (m) ...
-pub const CURB_DZ_MIN_M: f32 = 0.40;
+/// ... whose player stands this much higher (m; ignores normal 0.40 m porch/stair steps) ...
+pub const CURB_DZ_MIN_M: f32 = 0.75;
 pub const CURB_DZ_MAX_M: f32 = 2.65;
 /// ... and that moves slower than this (m/s) ...
 pub const CURB_STALL_SPEED_MS: f32 = 0.35;
 /// ... for this long (ms) tries one climb, at most once per cooldown (ms), before stuck recovery warps it.
-pub const CURB_STALL_MS: f64 = 550.0;
+pub const CURB_STALL_MS: f64 = 950.0;
 pub const CURB_COOLDOWN_MS: f64 = 4_500.0;
 
 /// What a stand-in's climb step looks at this tick.
@@ -1136,6 +1181,16 @@ pub struct SwimAction {
 /// Pure 3D swimming & underwater diving planner.
 /// Never issues `TASK_STAND_STILL(-1)` in water (treading water cleanly when idle) and
 /// provides smooth 3D Z-tracking when `mflag::UNDERWATER` or `mflag::DIVING` is active.
+/// Within this 3D gap (m) a stand-in the engine already swims is left to the engine:
+/// position and velocity pushes only return as a catch-up beyond it.
+pub const SWIM_ENGINE_GAP_M: f32 = 3.0;
+
+/// Whether a natively swimming stand-in at `here` is close enough to its player's `to`
+/// for the engine alone to keep it in step.
+pub fn swim_engine_owns(here: Vec3, to: Vec3) -> bool {
+    far(here, to) <= SWIM_ENGINE_GAP_M
+}
+
 pub fn swim_plan(slot: &RemotePlayerSlot, here: Vec3, facing: f32, tune: &Tune) -> SwimAction {
     let mut act = SwimAction::default();
     if !here.iter().all(|c| c.is_finite()) || !slot.pos.iter().all(|c| c.is_finite()) {
@@ -1199,6 +1254,13 @@ pub fn swim_plan(slot: &RemotePlayerSlot, here: Vec3, facing: f32, tune: &Tune) 
             let vz = (slot.vel[2] + dz * 2.4 + vz_bias).clamp(-SWIM_MAX_VEL_MS, SWIM_MAX_VEL_MS);
             act.vel_assist = Some([vx, vy, vz]);
         }
+    } else if !paused && gap_xy > 0.75 && gap_xy < 14.0 {
+        // Gentle surface horizontal velocity catch-up so a swimming stand-in keeps pace and
+        // arrives right beside dock ladders instead of lagging 4+ m behind in water.
+        let vx = (slot.vel[0] + (slot.pos[0] - here[0]) * 1.4).clamp(-SWIM_MAX_VEL_MS, SWIM_MAX_VEL_MS);
+        let vy = (slot.vel[1] + (slot.pos[1] - here[1]) * 1.4).clamp(-SWIM_MAX_VEL_MS, SWIM_MAX_VEL_MS);
+        let vz = slot.vel[2].clamp(-1.5, 1.5);
+        act.vel_assist = Some([vx, vy, vz]);
     }
 
     act
@@ -1463,11 +1525,15 @@ pub fn detect_standing_on_deck(
             continue;
         }
         let dz = ped_pos[2] - v.pos[2];
-        if !(DECK_DZ_MIN_M..=DECK_DZ_MAX_M).contains(&dz) {
+        let (dz_min, dz_max, limit) = if v.is_boat {
+            (DECK_DZ_MIN_M, DECK_DZ_MAX_M, DECK_BOAT_HORIZ_MAX_M)
+        } else {
+            (DECK_GROUND_DZ_MIN_M, DECK_GROUND_DZ_MAX_M, DECK_HORIZ_MAX_M)
+        };
+        if !(dz_min..=dz_max).contains(&dz) {
             continue;
         }
         let horiz = (ped_pos[0] - v.pos[0]).hypot(ped_pos[1] - v.pos[1]);
-        let limit = if v.is_boat { DECK_BOAT_HORIZ_MAX_M } else { DECK_HORIZ_MAX_M };
         if horiz >= limit {
             continue;
         }
@@ -1851,6 +1917,13 @@ impl VehicleBoarding {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_natively_swimming_stand_in_is_left_alone_until_it_falls_behind() {
+        assert!(swim_engine_owns([0.0, 0.0, 0.0], [2.0, 1.0, -1.0]));
+        assert!(swim_engine_owns([0.0, 0.0, 0.0], [0.0, 0.0, -SWIM_ENGINE_GAP_M]));
+        assert!(!swim_engine_owns([0.0, 0.0, 0.0], [3.0, 0.0, -1.0]), "catch-up returns beyond the gap");
+    }
+
     fn slot(pos: Vec3, vel: Vec3, heading: f32, flags: u16) -> RemotePlayerSlot {
         let speed = vel[0].hypot(vel[1]);
         RemotePlayerSlot { active: 1, pos, vel, heading, move_speed: speed, flags, ..RemotePlayerSlot::default() }
@@ -2157,11 +2230,15 @@ mod tests {
         assert_eq!(detect_standing_on_deck(ped_p0, true, false, true, &cands), None);
         // Standing beside boat at water level (dz < 0.15) does not trigger ON_DECK.
         assert_eq!(detect_standing_on_deck([100.4, 202.5, 1.05], true, false, false, &cands), None);
-        // Standing on deck 7.0 m from boat center triggers for Boat (< 8.5 m) but NOT for a Car (< 5.5 m).
+        // Standing on deck 7.0 m from boat center triggers for Boat (< 8.5 m) but NOT for a Car (< 2.4 m).
         let long_boat = [DeckCandidate { net_id: 7, is_boat: true, pos: boat_p0, heading: boat_h0 }];
         let car_only = [DeckCandidate { net_id: 8, is_boat: false, pos: boat_p0, heading: boat_h0 }];
         assert!(detect_standing_on_deck([100.0, 207.0, 1.9], true, false, false, &long_boat).is_some());
         assert_eq!(detect_standing_on_deck([100.0, 207.0, 1.9], true, false, false, &car_only), None);
+        // Walking on a porch 3.5 m beside a parked pickup truck never falsely triggers ON_DECK,
+        // while standing directly in the bed / on the roof (1.2 m away, +0.9 m up) still does.
+        assert_eq!(detect_standing_on_deck([100.0, 203.5, 1.9], true, false, false, &car_only), None);
+        assert!(detect_standing_on_deck([100.0, 201.2, 1.9], true, false, false, &car_only).is_some());
 
         // Exact local offset extraction.
         let (nid, local_off) = detect_standing_on_deck(ped_p0, true, false, false, &long_boat).unwrap();
@@ -2528,6 +2605,59 @@ mod tests {
         assert!(track.hold_walk && !track.settle);
         let p = track.ladder_track.expect("smooth ladder track active");
         assert!(p[2] > 0.5 && p[2] < 2.0);
+
+        // Climbing a dock ladder directly out of water (`guard.swimming == true`, even at `vz == 0.0`):
+        // starts `TASK_CLIMB_LADDER` immediately with upward blend (`> 0`) and never lifts Z out of water.
+        let mut sc_water = StanceController::default();
+        let swim_guard = MoveGuard { swimming: true, ..MoveGuard::default() };
+        let w_rise = sc_water.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING | pflag::SWIMMING,
+                move_sub: mflag::LADDER,
+                guard: swim_guard,
+                here: [-2375.3, -5542.7, -0.09],
+                target: [-2374.8, -5543.7, -0.05],
+                vel: [0.0, 0.0, 0.0],
+                ..ClimbObs::default()
+            },
+            2_000.0,
+        );
+        let w_cmd = w_rise.ladder_cmd.expect("water ladder mount issues command");
+        assert!(w_rise.climb && w_rise.hold_walk && w_rise.align_to.is_none());
+        assert!(w_cmd.blend >= 1.5 && w_cmd.target[2] > 1.0);
+
+        // Farther than 1.2 m in water aligns horizontally while keeping water surface Z.
+        let mut sc_water_far = StanceController::default();
+        let wf_rise = sc_water_far.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING | pflag::SWIMMING,
+                move_sub: mflag::LADDER,
+                guard: swim_guard,
+                here: [-2376.5, -5542.0, -0.10],
+                target: [-2374.8, -5543.7, 0.55],
+                vel: [0.0, 0.0, 0.4],
+                ..ClimbObs::default()
+            },
+            2_000.0,
+        );
+        assert_eq!(wf_rise.align_to, Some([-2374.8, -5543.7, -0.10]));
+
+        // Mounting a downward ladder from the top with small initial negative velocity never sends blend 0.0.
+        let mut sc_down = StanceController::default();
+        let d_rise = sc_down.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING,
+                move_sub: mflag::LADDER,
+                guard: safe,
+                here: [0.0, 0.0, 5.0],
+                target: [0.0, 0.2, 4.92],
+                vel: [0.0, 0.0, -0.08],
+                ..ClimbObs::default()
+            },
+            3_000.0,
+        );
+        let d_cmd = d_rise.ladder_cmd.expect("downward ladder mount issues command");
+        assert!(d_rise.climb && d_cmd.blend >= 1.5 && d_cmd.target[2] < 4.92);
     }
 
     #[test]
@@ -2553,10 +2683,15 @@ mod tests {
             flags: pflag::SWIMMING | pflag::SPRINT,
             ..RemotePlayerSlot::default()
         };
-        let a = swim_plan(&sprint, [10.0, 19.0, 0.0], 0.0, &tune);
-        let w = a.walk.expect("surface swim walk");
+        // Surface sprint swimming: 3D lead waypoint + sprint pace 3.0; no velocity nudge when
+        // already close (< 0.75 m), and gentle horizontal catch-up when lagging (> 0.75 m).
+        let a_close = swim_plan(&sprint, [10.0, 19.6, 0.0], 0.0, &tune);
+        let w = a_close.walk.expect("surface swim walk");
         assert!(w.to[1] > 21.0 && w.pace >= 2.75);
-        assert!(a.vel_assist.is_none());
+        assert!(a_close.vel_assist.is_none());
+        let a_lag = swim_plan(&sprint, [10.0, 18.5, 0.0], 0.0, &tune);
+        let v_lag = a_lag.vel_assist.expect("surface swim catch-up assist");
+        assert!(v_lag[1] > 3.0);
 
         // Underwater diving: pauses stuck watch and applies downward Z velocity assist.
         let dive = RemotePlayerSlot {
@@ -2647,9 +2782,20 @@ mod tests {
         let v = on_foot_vel_assist([10.0, 10.5, 1.0], [0.0, 2.0, -0.4], &s).expect("assist active");
         assert!(v[1] > 3.5 && v[1] <= FOOT_ASSIST_MAX_SPEED_MS, "vel={v:?}");
         assert!((v[2] - (-0.4)).abs() < 1e-6, "live vz preserved");
-        // Within deadband (< 0.45 m) or different floor (|dz| > 0.85 m): no assist.
+        // Stairs (|dz| = 1.4 m <= 2.1 m) keep velocity assist active; true different floor (|dz| = 2.5 m) disables it.
+        assert!(on_foot_vel_assist([10.0, 10.5, 2.4], [0.0, 2.0, 0.5], &s).is_some());
+        // Within deadband (< 0.22 m) or different floor (|dz| > 2.1 m): no assist.
         assert_eq!(on_foot_vel_assist([10.0, 11.8, 1.0], [0.0, 3.0, 0.0], &s), None);
         assert_eq!(on_foot_vel_assist([10.0, 10.5, 3.5], [0.0, 2.0, 0.0], &s), None);
+        // 3D slope-aware lead climbs upward along vel[2] on stairs instead of targeting flat Z into steps.
+        let stairs_slot = RemotePlayerSlot {
+            pos: [0.0, 0.0, 1.0],
+            vel: [0.0, 2.0, 1.2],
+            move_speed: 2.0,
+            ..RemotePlayerSlot::default()
+        };
+        let stairs_walk = walk_for(&stairs_slot, [0.0, -0.5, 0.7], 0.0, &Tune::DEFAULT).expect("walks");
+        assert!(stairs_walk.to[2] > 1.4, "3D stair lead aims upward: {:?}", stairs_walk.to);
 
         // Floor separation (|dz| >= 1.35 m) triggers stuck warp in 750 ms instead of 1500 ms.
         let mut sw = StuckWatch::default();
@@ -2705,10 +2851,10 @@ mod tests {
         let pause = ladder_command([0.0, 0.0, 3.0], [0.0, 0.0, 3.1], [0.0, 0.0, 0.0], pflag::CLIMBING);
         assert_eq!(pause.blend, 0.0);
 
-        // Once natively latched (`guard.climbing == true`), updates `ladder_cmd` in-place every
+        // Once natively latched (`guard.climbing_ladder == true`), updates `ladder_cmd` in-place every
         // LADDER_UPDATE_MS without calling `put()` (`ladder_track == None`) inside 2.5 m!
         let mut sc = StanceController::default();
-        let latched = MoveGuard { climbing: true, ..MoveGuard::default() };
+        let latched = MoveGuard { climbing: true, climbing_ladder: true, ..MoveGuard::default() };
         let step1 = sc.step_climb(
             ClimbObs {
                 flags: pflag::CLIMBING | pflag::SPRINT,
@@ -2725,5 +2871,20 @@ mod tests {
         let cmd = step1.ladder_cmd.expect("in-place ladder update");
         assert_eq!((cmd.blend, cmd.fast), (3.0, true));
         assert!(cmd.target[2] < 2.2);
+
+        // Farther than CLIMB_ALIGN_MAX_M from a ladder: never holds walk or starts fallback timers.
+        let mut sc_far = StanceController::default();
+        let far_step = sc_far.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING | pflag::SWIMMING,
+                move_sub: mflag::LADDER,
+                guard: MoveGuard { swimming: true, ..MoveGuard::default() },
+                here: [0.0, 0.0, -0.1],
+                target: [0.0, 6.0, 0.2],
+                ..ClimbObs::default()
+            },
+            1_000.0,
+        );
+        assert!(!far_step.climb && !far_step.hold_walk && far_step.ladder_track.is_none());
     }
 }

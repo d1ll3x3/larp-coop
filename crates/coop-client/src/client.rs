@@ -1,4 +1,4 @@
-//! `coop-client` core loop: bridges `coop-ipc` v22 <-> `coop-server` dual-channel UDP.
+//! `coop-client` core loop: bridges `coop-ipc` v23 <-> `coop-server` dual-channel UDP.
 //!
 //! Phase 2: keeps the shared vehicle book (canonical `net_id`, owner, a
 //! [`VehicleTrack`] jitter buffer per vehicle owned by someone else), streams
@@ -1218,6 +1218,7 @@ impl Client {
                     deck_offset: loc.deck_offset,
                     scenario_hash: if coop_proto::carries_hash(loc.flags, loc.move_sub) { loc.scenario_hash } else { 0 },
                     move_sub: loc.move_sub & coop_proto::mflag::KNOWN,
+                    tasks: coop_proto::TaskSig::from_ids(loc.tasks.as_slice().iter().copied()),
                 };
                 // Stream owned vehicles BEFORE PlayerState so receivers and recorders see the
                 // matching same-tick VehicleState first; skip unchanged ticks except keepalive.
@@ -1480,6 +1481,7 @@ impl Client {
                 slot.deck_offset = st.deck_offset;
                 slot.scenario_hash = if coop_proto::carries_hash(st.flags, st.move_sub) { st.scenario_hash } else { 0 };
                 slot.move_sub = st.move_sub & coop_proto::mflag::KNOWN;
+                slot.tasks = task_slot(&st.tasks);
                 slot.shots = st.shots;
                 let d = peer.track.delay_ms();
                 max_delay = max_delay.max(d);
@@ -1624,6 +1626,15 @@ impl Client {
         hdr.vehicle_count.store(0, Ordering::Relaxed);
         hdr.party_wanted.store(0, Ordering::Relaxed);
     }
+}
+
+/// Copies a wire task signature into its shared-memory slot.
+fn task_slot(sig: &coop_proto::TaskSig) -> coop_ipc::TaskSigSlot {
+    const _: () = assert!(coop_proto::MAX_TASK_SIG == coop_ipc::MAX_TASK_SIG);
+    let ids = sig.as_slice();
+    let mut slot = coop_ipc::TaskSigSlot { len: ids.len() as u8, ..coop_ipc::TaskSigSlot::default() };
+    slot.ids[..ids.len()].copy_from_slice(ids);
+    slot
 }
 
 #[cfg(test)]
@@ -1825,3 +1836,4 @@ mod tests {
         assert!((at_end.pos[0] - near_end.pos[0]).abs() < 0.01, "C1 tangent landing at horizon ceiling");
     }
 }
+

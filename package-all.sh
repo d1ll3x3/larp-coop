@@ -164,8 +164,8 @@ for _ in $(seq 1 40); do
 done
 kill -TERM "$C1_PID" "$C2_PID" "$SRV_PID" 2>/dev/null || true
 wait "$C1_PID" "$C2_PID" "$SRV_PID" 2>/dev/null || true
-if [ -n "$found" ] && echo "$found" | grep -q '"version":22'; then
-  ok "extracted package smoke: coop-server + 2 coop-clients connected, IPC v22 inspect verified"
+if [ -n "$found" ] && echo "$found" | grep -q '"version":23'; then
+  ok "extracted package smoke: coop-server + 2 coop-clients connected, IPC v23 inspect verified"
 else
   bad "extracted package smoke failed (see $X/*.out)"
 fi

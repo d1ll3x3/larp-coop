@@ -4,8 +4,7 @@
 //! player stand-ins and future synced world NPCs. Exactly one [`OnFootMode`]
 //! owns primary ped tasks on any tick, preventing competing controllers
 //! (locomotion, jump, crouch, aim, melee, swim, parkour, ladder, scenario) from
-//! cancelling each other. [`OnFootMode::CustomClip`] is reserved cleanly for
-//! Layer-2 universal clip playback.
+//! cancelling each other.
 
 use coop_proto::{mflag, pflag};
 
@@ -31,8 +30,6 @@ pub enum OnFootMode {
     Parkour,
     /// Vertical ladder mount and climb up/down/fast (`TASK_CLIMB_LADDER`).
     Ladder,
-    /// Reserved for Layer-2 generic scripted clip playback.
-    CustomClip,
     /// Hit reaction, ragdoll, or getting up (hands off so physics/recovery finish).
     Ragdoll,
     /// Downed or dead (hands off).
@@ -52,7 +49,6 @@ impl OnFootMode {
                 | OnFootMode::Melee
                 | OnFootMode::Aim
                 | OnFootMode::Scenario
-                | OnFootMode::CustomClip
         )
     }
 }

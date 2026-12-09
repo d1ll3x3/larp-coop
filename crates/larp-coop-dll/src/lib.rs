@@ -36,6 +36,8 @@ pub mod sandbox;
 pub mod scenario;
 pub mod shield;
 pub mod sky;
+pub mod task_tree;
+pub mod task_mirror;
 pub mod title;
 pub mod thread_gate;
 pub mod tune;
@@ -72,6 +74,21 @@ pub mod env {
     /// `0` turns off copied climbs and the curb / low-wall climb assist (`TASK_CLIMB`).
     pub const CLIMB_SYNC: &str = "LARP_COOP_CLIMB_SYNC";
     pub const CLIMB_SYNC_ALT: &str = "COOP_CLIMB_SYNC";
+    /// `0` turns off the read-only local task-tree probe (diagnostic log lines only).
+    pub const TASK_PROBE: &str = "LARP_COOP_TASK_PROBE";
+    pub const TASK_PROBE_ALT: &str = "COOP_TASK_PROBE";
+    /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
+    pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
+    pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";
+    /// `0` restores the old melee orders (clear + retries even over native melee combat).
+    pub const HANDS_OFF_MELEE: &str = "LARP_COOP_HANDS_OFF_MELEE";
+    pub const HANDS_OFF_MELEE_ALT: &str = "COOP_HANDS_OFF_MELEE";
+    /// `0` restores the old swim sync (position/velocity pushes even while the engine swims).
+    pub const HANDS_OFF_SWIM: &str = "LARP_COOP_HANDS_OFF_SWIM";
+    pub const HANDS_OFF_SWIM_ALT: &str = "COOP_HANDS_OFF_SWIM";
+    /// `0` turns off mirrored reloads (stand-in reloads when its player's reload task starts).
+    pub const MIRROR_RELOAD: &str = "LARP_COOP_MIRROR_RELOAD";
+    pub const MIRROR_RELOAD_ALT: &str = "COOP_MIRROR_RELOAD";
     pub const TUNE: &str = "LARP_COOP_TUNE";
     pub const TUNE_ALT: &str = "COOP_TUNE_PATH";
     pub const DEFAULT_ATTACH_DELAY_MS: u64 = 20_000;

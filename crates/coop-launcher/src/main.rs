@@ -35,13 +35,14 @@ use crate::net::HostAddresses;
 use crate::process::{ProcessManager, SpawnSpec};
 use crate::updater::{ReleaseInfo, UpdateState, Updater};
 
-// Dark modern color palette
-const BG_WINDOW: Color32 = Color32::from_rgb(16, 19, 26);
-const BG_CARD: Color32 = Color32::from_rgb(24, 29, 40);
-const BG_TERMINAL: Color32 = Color32::from_rgb(11, 14, 20);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(44, 52, 70);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 240, 248);
-const TEXT_MUTED: Color32 = Color32::from_rgb(148, 160, 184);
+// Dark modern obsidian color palette
+const BG_WINDOW: Color32 = Color32::from_rgb(13, 16, 23);
+const BG_CARD: Color32 = Color32::from_rgb(20, 25, 36);
+const BG_SURFACE: Color32 = Color32::from_rgb(27, 34, 49);
+const BG_TERMINAL: Color32 = Color32::from_rgb(10, 13, 19);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(40, 49, 68);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 244, 252);
+const TEXT_MUTED: Color32 = Color32::from_rgb(142, 156, 182);
 const ACCENT_BLUE: Color32 = Color32::from_rgb(56, 189, 248);
 const ACCENT_GREEN: Color32 = Color32::from_rgb(34, 197, 94);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
@@ -49,12 +50,18 @@ const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
 const STATUS_GRAY: Color32 = Color32::from_rgb(113, 124, 146);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainTab {
+    Play,
+    World,
+    TestBot,
+    SettingsLogs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogView {
     Session,
     Game,
     Crash,
-    TestBot,
-    Trainer,
 }
 
 /// Verified build 1.0.2.1 64-bit vehicle model keys with neutral Zero-Leak labels.
@@ -104,8 +111,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("larp-coop v2 Launcher")
-            .with_inner_size([860.0, 780.0])
-            .with_min_inner_size([460.0, 240.0]),
+            .with_inner_size([880.0, 720.0])
+            .with_min_inner_size([520.0, 300.0]),
         ..Default::default()
     };
     eframe::run_native("larp-coop v2 Launcher", options, Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))))
@@ -379,6 +386,7 @@ struct LauncherApp {
     last_file_log_poll: Instant,
     game_log_cache: String,
     crash_log_cache: String,
+    active_tab: MainTab,
     log_view: LogView,
     toast: Option<(String, Color32, Instant)>,
     dirty_config: bool,
@@ -450,6 +458,7 @@ impl LauncherApp {
             last_file_log_poll: Instant::now() - Duration::from_secs(5),
             game_log_cache: String::new(),
             crash_log_cache: String::new(),
+            active_tab: MainTab::Play,
             log_view: LogView::Session,
             toast: None,
             dirty_config: false,
@@ -988,6 +997,12 @@ impl LauncherApp {
         self.updater.start_update(rel, self.launcher_dir.clone(), larp_dir);
     }
 
+    fn needs_setup_attention(&self) -> bool {
+        self.cfg.mode != Mode::DedicatedServer
+            && (matches!(self.dll_status, DllStatus::NotInstalled { .. } | DllStatus::UpdateAvailable { .. } | DllStatus::NoLarpFolder)
+                || !self.conflicting_mods.is_empty())
+    }
+
     fn render_header(&mut self, ui: &mut egui::Ui) {
         let st = self.ipc.status().clone();
         let upd = self.updater.state();
@@ -1000,10 +1015,11 @@ impl LauncherApp {
         };
 
         card_frame().show(ui, |ui| {
+            // Row 1: Brand, version, updater & live connection/game badges
             ui.horizontal(|ui| {
                 ui.label(RichText::new("larp-coop").font(FontId::proportional(20.0)).strong().color(TEXT_PRIMARY));
-                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).small().color(TEXT_MUTED));
-                ui.add_space(6.0);
+                pill(ui, &format!("v{}", env!("CARGO_PKG_VERSION")), STATUS_GRAY);
+                ui.add_space(4.0);
 
                 if ui.add_enabled(!upd.is_busy(), egui::Button::new(RichText::new("Check Updates").small())).clicked() {
                     self.updater.check_updates();
@@ -1018,11 +1034,11 @@ impl LauncherApp {
                         ui.label(RichText::new(format!("Up to date (v{version})")).small().color(ACCENT_GREEN));
                     }
                     UpdateState::Available(rel) => {
-                        ui.label(RichText::new(format!("Update available: v{}", rel.version)).small().strong().color(ACCENT_AMBER));
+                        ui.label(RichText::new(format!("v{} ready", rel.version)).small().strong().color(ACCENT_AMBER));
                         let btn = egui::Button::new(RichText::new("Update Now").small().strong().color(Color32::BLACK))
                             .fill(ACCENT_GREEN)
                             .stroke(Stroke::new(1.0, ACCENT_GREEN))
-                            .corner_radius(CornerRadius::same(5));
+                            .corner_radius(CornerRadius::same(6));
                         if ui.add(btn).clicked() {
                             self.begin_self_update(rel.clone(), st.game_live);
                         }
@@ -1034,8 +1050,8 @@ impl LauncherApp {
                         ui.label(RichText::new(format!("Restarting to v{version}...")).small().color(ACCENT_GREEN));
                     }
                     UpdateState::Error(msg) => {
-                        let short = if msg.len() > 48 { format!("{}...", &msg[..45]) } else { msg.clone() };
-                        ui.label(RichText::new(format!("Error: {short}")).small().color(ACCENT_RED)).on_hover_text(msg);
+                        let short = if msg.len() > 42 { format!("{}...", &msg[..39]) } else { msg.clone() };
+                        ui.label(RichText::new(format!("Update error: {short}")).small().color(ACCENT_RED)).on_hover_text(msg);
                     }
                 }
 
@@ -1047,145 +1063,151 @@ impl LauncherApp {
                         .inner_margin(Margin::symmetric(10, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let (rect, _) = ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
-                                ui.painter().circle_filled(rect.center(), 4.5, dot_color);
-                                ui.label(RichText::new(st.overall.label()).strong().color(dot_color));
+                                let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(rect.center(), 4.0, dot_color);
+                                ui.label(RichText::new(st.overall.label()).small().strong().color(dot_color));
                             });
                         });
+
+                    let (game_text, game_col) = if st.game_live {
+                        match st.attach_state {
+                            AttachState::Attached => (format!("Game: Attached ({} stand-in)", st.stand_ins), ACCENT_GREEN),
+                            AttachState::WaitingScripts => ("Game: Waiting for scripts".into(), ACCENT_AMBER),
+                            AttachState::Searching => ("Game: Searching...".into(), ACCENT_AMBER),
+                            AttachState::UnsupportedBuild => ("Game: Unsupported build".into(), ACCENT_RED),
+                            AttachState::Conflict => ("Game: Mod hook conflict".into(), ACCENT_RED),
+                            AttachState::Error => (format!("Game: {}", st.last_error), ACCENT_RED),
+                            AttachState::Stopped => ("Game: Stopped".into(), ACCENT_RED),
+                            AttachState::None => ("Game: Starting...".into(), ACCENT_AMBER),
+                        }
+                    } else {
+                        ("Game: Idle".into(), STATUS_GRAY)
+                    };
+                    pill(ui, &game_text, game_col);
                 });
             });
 
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-
-            // Live v2 telemetry bar
-            let max_pool = st
-                .ped_pool_pct
-                .into_iter()
-                .chain(st.veh_pool_pct)
-                .chain(st.alloc_frag_pct)
-                .max()
-                .unwrap_or(0);
-            let bar_col = if max_pool >= 80 {
-                ACCENT_RED
-            } else if st.server_connected {
-                TEXT_PRIMARY
-            } else {
-                TEXT_MUTED
-            };
-            ui.label(RichText::new(ipc_watch::telemetry_bar_line(&st)).small().strong().color(bar_col));
-            if st.client_live && st.server_connected {
-                let party_col = if st.local_revive != 0 {
-                    ACCENT_RED
-                } else if st.party_wanted > 0 {
-                    ACCENT_AMBER
-                } else {
-                    TEXT_MUTED
-                };
-                ui.label(RichText::new(ipc_watch::party_line(&st)).small().color(party_col));
-                let pop_col = if max_pool >= 75 {
-                    ACCENT_AMBER
-                } else if st.zone_role == 2 {
-                    ACCENT_BLUE
-                } else {
-                    TEXT_MUTED
-                };
-                ui.label(RichText::new(ipc_watch::pop_telemetry_line(&st)).small().color(pop_col));
-                if let Some(act_line) = ipc_watch::activity_line(&st) {
-                    let act_col = match st.activity_state {
-                        1 | 2 => ACCENT_AMBER,
-                        3 => ACCENT_BLUE,
-                        4 => ACCENT_GREEN,
-                        5 => ACCENT_RED,
-                        _ => TEXT_MUTED,
-                    };
-                    ui.label(RichText::new(format!("Activity: {act_line}")).small().strong().color(act_col));
-                }
-            }
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let (game_text, game_col) = if st.game_live {
-                    let state_name = match st.attach_state {
-                        AttachState::Attached => format!("Attached ({}/{} cmds, {} stand-in(s))", st.natives_found, st.natives_total, st.stand_ins),
-                        AttachState::WaitingScripts => "Waiting for scripts...".into(),
-                        AttachState::Searching => "Searching for build 1.0.2.1...".into(),
-                        AttachState::UnsupportedBuild => "Unsupported build".into(),
-                        AttachState::Conflict => "Mod hook conflict".into(),
-                        AttachState::Error => format!("Error: {}", st.last_error),
-                        AttachState::Stopped => "Stopped after error".into(),
-                        AttachState::None => "Starting...".into(),
-                    };
-                    let col = match st.attach_state {
-                        AttachState::Attached => ACCENT_GREEN,
-                        AttachState::Searching | AttachState::WaitingScripts | AttachState::None => ACCENT_AMBER,
-                        _ => ACCENT_RED,
-                    };
-                    (format!("Game: {state_name}"), col)
-                } else {
-                    ("Game: Waiting for larp.exe".into(), TEXT_MUTED)
-                };
-                ui.label(RichText::new(game_text).small().color(game_col));
-
-                if st.game_live && st.veh_guard_armed {
-                    pill(ui, "Crash Guard: Armed", ACCENT_GREEN);
-                }
-                if st.game_live && st.in_mission {
-                    pill(ui, "Mission", ACCENT_BLUE);
-                }
-                if st.game_live && st.in_cutscene {
-                    pill(ui, "Cutscene", ACCENT_AMBER);
-                }
-                if st.game_live && st.local_paused {
-                    pill(ui, "Paused", ACCENT_AMBER);
-                }
-            });
-
-            if st.client_live && st.server_connected {
-                ui.add_space(4.0);
+            // Row 2: Compact live player/activity/error strip (shown only when active)
+            let has_live_strip = (st.client_live && st.server_connected) || st.game_live || self.procs.last_error().is_some();
+            if has_live_strip {
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("Player #{} ({}) · delay {} ms", st.local_player_id, st.local_role, st.interp_delay_ms))
-                            .small()
-                            .color(TEXT_MUTED),
-                    );
-                    if st.remotes.is_empty() {
-                        ui.label(RichText::new("· Waiting for other players...").small().color(TEXT_MUTED));
-                    } else {
-                        for p in &st.remotes {
-                            let info = ipc_watch::remote_label(p);
-                            let col = if p.paused {
-                                ACCENT_AMBER
-                            } else if p.dead {
-                                ACCENT_RED
-                            } else {
-                                ACCENT_BLUE
-                            };
-                            pill(ui, &info, col);
+                    if st.client_live && st.server_connected {
+                        ui.label(
+                            RichText::new(format!("#{} ({}) · {} ms", st.local_player_id, st.local_role, st.interp_delay_ms))
+                                .small()
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        if st.remotes.is_empty() {
+                            ui.label(RichText::new("· Waiting for teammates...").small().color(TEXT_MUTED));
+                        } else {
+                            for p in &st.remotes {
+                                let info = ipc_watch::remote_label(p);
+                                let col = if p.paused {
+                                    ACCENT_AMBER
+                                } else if p.dead {
+                                    ACCENT_RED
+                                } else {
+                                    ACCENT_BLUE
+                                };
+                                pill(ui, &info, col);
+                            }
                         }
                     }
+                    if st.game_live && st.veh_guard_armed {
+                        pill(ui, "Crash Guard", ACCENT_GREEN);
+                    }
+                    if st.game_live && st.in_mission {
+                        pill(ui, "Mission", ACCENT_BLUE);
+                    }
+                    if st.game_live && st.in_cutscene {
+                        pill(ui, "Cutscene", ACCENT_AMBER);
+                    }
+                    if st.game_live && st.local_paused {
+                        pill(ui, "Paused", ACCENT_AMBER);
+                    }
+                    if st.client_live
+                        && st.server_connected
+                        && let Some(act_line) = ipc_watch::activity_line(&st)
+                    {
+                        let act_col = match st.activity_state {
+                            1 | 2 => ACCENT_AMBER,
+                            3 => ACCENT_BLUE,
+                            4 => ACCENT_GREEN,
+                            5 => ACCENT_RED,
+                            _ => TEXT_MUTED,
+                        };
+                        pill(ui, &format!("Activity: {act_line}"), act_col);
+                    }
+                    if let Some(err) = self.procs.last_error() {
+                        ui.label(RichText::new(format!("Process error: {err}")).small().color(ACCENT_RED));
+                    }
                 });
-            } else if let Some(err) = self.procs.last_error() {
-                ui.add_space(4.0);
-                ui.label(RichText::new(format!("Process error: {err}")).small().color(ACCENT_RED));
             }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Row 3: Clean 4-tab navigation bar + global toast feedback
+            let bot_running = self.bot.is_running();
+            let setup_warn = self.needs_setup_attention();
+            ui.horizontal(|ui| {
+                for (tab, label, dot) in [
+                    (MainTab::Play, "Play", None),
+                    (MainTab::World, "World & Activities", None),
+                    (MainTab::TestBot, "Test Bot", bot_running.then_some(ACCENT_GREEN)),
+                    (MainTab::SettingsLogs, "Settings & Logs", setup_warn.then_some(ACCENT_AMBER)),
+                ] {
+                    let selected = self.active_tab == tab;
+                    let text = RichText::new(label)
+                        .strong()
+                        .color(if selected { Color32::BLACK } else { TEXT_PRIMARY });
+                    let btn = egui::Button::new(text)
+                        .fill(if selected { ACCENT_BLUE } else { BG_SURFACE })
+                        .stroke(Stroke::new(1.0, if selected { ACCENT_BLUE } else { BORDER_SUBTLE }))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(Vec2::new(0.0, 28.0));
+                    let resp = ui.add(btn);
+                    if let Some(dcol) = dot {
+                        let c = egui::pos2(resp.rect.right() - 7.0, resp.rect.top() + 7.0);
+                        ui.painter().circle_filled(c, 3.5, dcol);
+                    }
+                    if resp.clicked() {
+                        self.active_tab = tab;
+                        if tab == MainTab::SettingsLogs && matches!(self.log_view, LogView::Game | LogView::Crash) {
+                            self.refresh_file_logs();
+                        }
+                    }
+                }
+
+                if let Some((msg, col, at)) = &self.toast {
+                    if at.elapsed() < Duration::from_secs(5) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(msg).small().strong().color(*col));
+                        });
+                    } else {
+                        self.toast = None;
+                    }
+                }
+            });
         });
     }
 
     fn render_mode_and_session(&mut self, ui: &mut egui::Ui, running: bool) {
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Mode").strong().color(TEXT_PRIMARY));
-                ui.add_space(8.0);
+                ui.label(RichText::new("Session Setup").size(14.5).strong().color(TEXT_PRIMARY));
+                ui.add_space(10.0);
                 ui.add_enabled_ui(!running, |ui| {
                     for mode in [Mode::HostPlay, Mode::Connect, Mode::DedicatedServer] {
                         let selected = self.cfg.mode == mode;
                         let btn = egui::Button::new(RichText::new(mode.label()).strong().color(if selected { Color32::BLACK } else { TEXT_PRIMARY }))
-                            .fill(if selected { ACCENT_BLUE } else { BG_WINDOW })
+                            .fill(if selected { ACCENT_BLUE } else { BG_SURFACE })
                             .stroke(Stroke::new(1.0, if selected { ACCENT_BLUE } else { BORDER_SUBTLE }))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(140.0, 28.0));
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(146.0, 30.0));
                         if ui.add(btn).clicked() {
                             self.cfg.set_mode(mode);
                             self.mark_dirty();
@@ -1197,10 +1219,12 @@ impl LauncherApp {
                     }
                 });
                 if running {
-                    ui.label(RichText::new("(Stop to switch mode)").small().color(TEXT_MUTED));
+                    ui.label(RichText::new("(Stop session to switch mode)").small().color(TEXT_MUTED));
                 }
             });
 
+            ui.add_space(8.0);
+            ui.separator();
             ui.add_space(8.0);
 
             egui::Grid::new("session_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -1365,6 +1389,24 @@ impl LauncherApp {
                                 && p != 0
                             {
                                 self.cfg.port = p;
+                                self.mark_dirty();
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(RichText::new("Campaign Saves").color(TEXT_MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(&mut self.cfg.auto_sync_save, "Auto-sync Host Save on Launch")
+                                .on_hover_text("Backs up your solo save once and syncs the Host's campaign progress before starting the game.")
+                                .changed()
+                            {
+                                self.mark_dirty();
+                            }
+                            if ui
+                                .checkbox(&mut self.cfg.auto_restore_save, "Auto-restore Solo Save on Exit")
+                                .on_hover_text("Automatically restores your original solo save as soon as the game or launcher closes.")
+                                .changed()
+                            {
                                 self.mark_dirty();
                             }
                         });
@@ -1578,7 +1620,7 @@ impl LauncherApp {
                             changed |= ui.checkbox(&mut t.role_switch, "Auto Role Switch (CHANGE_PLAYER_PED)").changed();
                             ui.end_row();
                             changed |= ui.checkbox(&mut t.dedup_secondary, "Park Duplicate Secondary Protagonist").changed();
-                            changed |= ui.checkbox(&mut t.pose_sync, "Universal Pose Sync").changed();
+                            ui.label("");
                             ui.end_row();
                             changed |= ui.checkbox(&mut t.vehicles, "Vehicles (shared, network ownership)").changed();
                             changed |= ui.checkbox(&mut t.combat, "Combat & Impacts").changed();
@@ -1590,19 +1632,7 @@ impl LauncherApp {
                             changed |= ui.checkbox(&mut t.police_ai, "Police AI (Synced Cruisers & Officers)").changed();
                             ui.end_row();
                             changed |= ui.checkbox(&mut t.mission_wingman, "Mission Wingman (Hostile Sync)").changed();
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Population Profile").small().color(TEXT_MUTED));
-                                egui::ComboBox::from_id_salt("adv_pop_profile_combo")
-                                    .selected_text(self.cfg.pop_profile.name())
-                                    .width(96.0)
-                                    .show_ui(ui, |ui| {
-                                        for p in POP_PROFILES {
-                                            if ui.selectable_value(&mut self.cfg.pop_profile, p, pop_profile_label(p)).changed() {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                            });
+                            ui.label("");
                             ui.end_row();
                         });
                         ui.add_space(6.0);
@@ -1634,54 +1664,152 @@ impl LauncherApp {
     }
 
     fn render_actions(&mut self, ui: &mut egui::Ui, running: bool) {
-        ui.horizontal(|ui| {
-            let start_label = match self.cfg.mode {
-                Mode::HostPlay => "Start Server + Client",
-                Mode::Connect => "Connect to Server",
-                Mode::DedicatedServer => "Start Dedicated Server",
-            };
-            if running {
-                let stop_btn = egui::Button::new(RichText::new("Stop Session").strong().color(Color32::WHITE))
-                    .fill(ACCENT_RED)
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(165.0, 36.0));
-                if ui.add(stop_btn).clicked() {
-                    self.stop_session();
-                }
-            } else {
-                let start_btn = egui::Button::new(RichText::new(start_label).strong().color(Color32::BLACK))
-                    .fill(ACCENT_GREEN)
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(165.0, 36.0));
-                if ui.add(start_btn).clicked() {
-                    self.start_session();
-                }
-            }
-
-            if self.cfg.mode != Mode::DedicatedServer {
-                let entry = mod_files::find_game_entrypoint(Path::new(self.cfg.larp_folder.trim()));
-                let launch_btn = egui::Button::new(RichText::new("Launch larp").strong().color(TEXT_PRIMARY))
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0, ACCENT_BLUE))
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(130.0, 36.0));
-                let resp = ui.add_enabled(entry.is_some(), launch_btn);
-                let resp = match &entry {
-                    Some(p) => resp.on_hover_text(format!("Launches {} with v2 IPC & crash guard", p.display())),
-                    None => resp.on_disabled_hover_text("Select a valid larp folder containing play.sh or larp.exe"),
+        card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let start_label = match self.cfg.mode {
+                    Mode::HostPlay => "Start Server + Client",
+                    Mode::Connect => "Connect to Server",
+                    Mode::DedicatedServer => "Start Dedicated Server",
                 };
-                if resp.clicked() {
-                    self.launch_larp();
-                }
-            }
-
-            if let Some((msg, col, at)) = &self.toast {
-                if at.elapsed() < Duration::from_secs(5) {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(msg).color(*col));
+                if running {
+                    let stop_btn = egui::Button::new(RichText::new("Stop Session").size(14.0).strong().color(Color32::WHITE))
+                        .fill(ACCENT_RED)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(185.0, 40.0));
+                    if ui.add(stop_btn).clicked() {
+                        self.stop_session();
+                    }
                 } else {
-                    self.toast = None;
+                    let start_btn = egui::Button::new(RichText::new(start_label).size(14.0).strong().color(Color32::BLACK))
+                        .fill(ACCENT_GREEN)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(185.0, 40.0));
+                    if ui.add(start_btn).clicked() {
+                        self.start_session();
+                    }
                 }
+
+                if self.cfg.mode != Mode::DedicatedServer {
+                    ui.add_space(6.0);
+                    let entry = mod_files::find_game_entrypoint(Path::new(self.cfg.larp_folder.trim()));
+                    let launch_btn = egui::Button::new(RichText::new("Launch Game").size(14.0).strong().color(TEXT_PRIMARY))
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.2, ACCENT_BLUE))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(145.0, 40.0));
+                    let resp = ui.add_enabled(entry.is_some(), launch_btn);
+                    let resp = match &entry {
+                        Some(p) => resp.on_hover_text(format!("Launches {} with v2 IPC & crash guard", p.display())),
+                        None => resp.on_disabled_hover_text("Select a valid larp folder in Settings & Logs first"),
+                    };
+                    if resp.clicked() {
+                        self.launch_larp();
+                    }
+
+                    ui.add_space(10.0);
+                    if ui
+                        .checkbox(&mut self.cfg.skip_intro, RichText::new("Skip Intro Video").strong())
+                        .on_hover_text(
+                            "Passes LARP_SKIP_INTRO=1 to skip only the startup intro movie (4K, 450 frames). Never disables in-game or mission videos.",
+                        )
+                        .changed()
+                    {
+                        self.mark_dirty();
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_play_readiness(&mut self, ui: &mut egui::Ui) {
+        let st = self.ipc.status().clone();
+        card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if self.cfg.mode != Mode::DedicatedServer {
+                    match &self.dll_status {
+                        DllStatus::InstalledUpToDate { hash, .. } => {
+                            pill(ui, &format!("Mod DLL Ready ({})", &hash[..8]), ACCENT_GREEN);
+                        }
+                        DllStatus::UpdateAvailable { .. } => {
+                            pill(ui, "Mod DLL Update Needed", ACCENT_AMBER);
+                            if ui.small_button("Update DLL Now").clicked() {
+                                self.install_mod();
+                            }
+                        }
+                        DllStatus::NotInstalled { .. } => {
+                            pill(ui, "Mod DLL Not Installed", ACCENT_RED);
+                            if ui.small_button("Install DLL Now").clicked() {
+                                self.install_mod();
+                            }
+                        }
+                        DllStatus::BundledMissing => {
+                            pill(ui, "Bundled DLL Missing", ACCENT_AMBER);
+                        }
+                        DllStatus::NoLarpFolder => {
+                            pill(ui, "Select Game Folder", ACCENT_AMBER);
+                            if ui.small_button("Open Settings").clicked() {
+                                self.active_tab = MainTab::SettingsLogs;
+                            }
+                        }
+                    }
+
+                    if !self.conflicting_mods.is_empty() {
+                        pill(ui, &format!("{} Conflicting Mod(s)", self.conflicting_mods.len()), ACCENT_AMBER);
+                        if ui.small_button("Disable Conflicts").clicked() {
+                            self.disable_other_mods();
+                        }
+                    }
+
+                    if self.cfg.mode == Mode::Connect {
+                        let save_lbl = match (self.cfg.auto_sync_save, self.cfg.auto_restore_save) {
+                            (true, true) => "Saves: Auto-sync & Auto-restore ON",
+                            (true, false) => "Saves: Auto-sync ON (manual restore)",
+                            (false, true) => "Saves: Solo protected (manual sync)",
+                            (false, false) => "Saves: Manual",
+                        };
+                        pill(ui, save_lbl, if self.cfg.auto_restore_save { ACCENT_BLUE } else { STATUS_GRAY });
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Settings & Logs →").clicked() {
+                        self.active_tab = MainTab::SettingsLogs;
+                    }
+                });
+            });
+
+            if st.client_live && st.server_connected {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(5.0);
+                let max_pool = st
+                    .ped_pool_pct
+                    .into_iter()
+                    .chain(st.veh_pool_pct)
+                    .chain(st.alloc_frag_pct)
+                    .max()
+                    .unwrap_or(0);
+                let bar_col = if max_pool >= 80 { ACCENT_RED } else { TEXT_PRIMARY };
+                ui.label(RichText::new(ipc_watch::telemetry_bar_line(&st)).small().strong().color(bar_col));
+                ui.horizontal_wrapped(|ui| {
+                    let party_col = if st.local_revive != 0 {
+                        ACCENT_RED
+                    } else if st.party_wanted > 0 {
+                        ACCENT_AMBER
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.label(RichText::new(ipc_watch::party_line(&st)).small().color(party_col));
+                    ui.label(RichText::new("·").small().color(BORDER_SUBTLE));
+                    let pop_col = if max_pool >= 75 {
+                        ACCENT_AMBER
+                    } else if st.zone_role == 2 {
+                        ACCENT_BLUE
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.label(RichText::new(ipc_watch::pop_telemetry_line(&st)).small().color(pop_col));
+                });
             }
         });
     }
@@ -1730,12 +1858,12 @@ impl LauncherApp {
     fn render_logs(&mut self, ui: &mut egui::Ui) {
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.label(RichText::new("Logs & Diagnostics").strong().color(TEXT_PRIMARY));
+                ui.add_space(8.0);
                 for (tab, label) in [
                     (LogView::Session, "Server / Client"),
                     (LogView::Game, "Game Log"),
                     (LogView::Crash, "Crash Log"),
-                    (LogView::TestBot, "Test Bot"),
-                    (LogView::Trainer, "World & Trainer"),
                 ] {
                     let selected = self.log_view == tab;
                     if ui.selectable_label(selected, RichText::new(label).strong()).clicked() {
@@ -1755,7 +1883,7 @@ impl LauncherApp {
                     }
                     let exp_btn = egui::Button::new(RichText::new("Export Logs").color(TEXT_PRIMARY))
                         .stroke(Stroke::new(1.0, ACCENT_BLUE))
-                        .corner_radius(CornerRadius::same(5));
+                        .corner_radius(CornerRadius::same(6));
                     if ui
                         .add(exp_btn)
                         .on_hover_text("Bundles server.log, client.log, larp-coop.log, larp-coop-crash.log, and IPC status into a .zip")
@@ -1763,12 +1891,11 @@ impl LauncherApp {
                     {
                         self.export_logs(ui.ctx());
                     }
-                    if !matches!(self.log_view, LogView::TestBot | LogView::Trainer) && ui.button("Copy Log").clicked() {
+                    if ui.button("Copy Log").clicked() {
                         let text = match self.log_view {
                             LogView::Session => self.procs.logs_text(),
                             LogView::Game => self.game_log_cache.clone(),
                             LogView::Crash => self.crash_log_cache.clone(),
-                            LogView::TestBot | LogView::Trainer => String::new(),
                         };
                         ui.ctx().copy_text(text);
                         self.set_toast("Copied log to clipboard.", ACCENT_BLUE);
@@ -1784,44 +1911,34 @@ impl LauncherApp {
                                 self.refresh_file_logs();
                             }
                         }
-                        LogView::TestBot | LogView::Trainer => {}
                     }
                 });
             });
 
             ui.add_space(6.0);
-            if self.log_view == LogView::TestBot {
-                self.render_test_bot(ui);
-                return;
-            }
-            if self.log_view == LogView::Trainer {
-                self.render_world_trainer(ui);
-                return;
-            }
             let content = match self.log_view {
                 LogView::Session => {
                     let t = self.procs.logs_text();
                     if t.is_empty() {
-                        format!("Idle. IPC v22 file: {}\nChoose a mode and click Start.\n", self.ipc.path().display())
+                        format!("Idle. IPC v23 file: {}\nChoose a mode in the Play tab and click Start.\n", self.ipc.path().display())
                     } else {
                         t
                     }
                 }
                 LogView::Game => self.game_log_cache.clone(),
                 LogView::Crash => self.crash_log_cache.clone(),
-                LogView::TestBot | LogView::Trainer => String::new(),
             };
 
             egui::Frame::new()
                 .fill(BG_TERMINAL)
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(6))
+                .corner_radius(CornerRadius::same(7))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     let avail = if ui.available_height().is_finite() {
-                        ui.available_height().max(145.0)
+                        ui.available_height().max(220.0)
                     } else {
-                        220.0
+                        240.0
                     };
                     egui::ScrollArea::vertical()
                         .id_salt(("log_scroll", self.log_view as u8))
@@ -1842,7 +1959,7 @@ impl LauncherApp {
     }
 
     fn poll_bot_keyboard(&self, ctx: &egui::Context) {
-        if !self.bot.is_running() || self.log_view != LogView::TestBot {
+        if !self.bot.is_running() || self.active_tab != MainTab::TestBot {
             self.bot.set_keyboard(BotKeyboardInput::default());
             return;
         }
@@ -2439,11 +2556,11 @@ impl LauncherApp {
             let compact_lbl = if self.compact_bot_view { "Expand Full View" } else { "Pop-out Compact View" };
             if ui
                 .selectable_label(self.compact_bot_view, RichText::new(compact_lbl).small().strong())
-                .on_hover_text("Hide top setup cards to turn the launcher into a compact remote-control strip beside larp.exe")
+                .on_hover_text("Hide top navigation to turn the launcher into a compact remote-control strip beside larp.exe")
                 .clicked()
             {
                 self.compact_bot_view = !self.compact_bot_view;
-                let target_size = if self.compact_bot_view { Vec2::new(620.0, 310.0) } else { Vec2::new(860.0, 780.0) };
+                let target_size = if self.compact_bot_view { Vec2::new(620.0, 320.0) } else { Vec2::new(880.0, 720.0) };
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
             }
 
@@ -2862,34 +2979,51 @@ impl eframe::App for LauncherApp {
             return;
         }
 
-        let repaint_ms = if self.bot.is_running() && self.log_view == LogView::TestBot { 33 } else { 250 };
+        let repaint_ms = if self.bot.is_running() && self.active_tab == MainTab::TestBot { 33 } else { 250 };
         ui.ctx().request_repaint_after(Duration::from_millis(repaint_ms));
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(if self.compact_bot_view { 8 } else { 14 })))
             .show(ui, |ui| {
-                if self.compact_bot_view && self.log_view == LogView::TestBot {
-                    self.render_logs(ui);
+                if self.compact_bot_view && self.active_tab == MainTab::TestBot {
+                    card_frame().show(ui, |ui| {
+                        self.render_test_bot(ui);
+                    });
                 } else {
+                    self.render_header(ui);
+                    ui.add_space(10.0);
                     egui::ScrollArea::vertical()
-                        .id_salt("launcher_main_scroll")
+                        .id_salt(("launcher_tab_scroll", self.active_tab as u8))
                         .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.render_header(ui);
-                            ui.add_space(8.0);
-                            self.render_mode_and_session(ui, running);
-                            ui.add_space(8.0);
-                            self.render_mod_card(ui);
-                            if self.cfg.mode != Mode::DedicatedServer {
-                                ui.add_space(8.0);
+                        .show(ui, |ui| match self.active_tab {
+                            MainTab::Play => {
+                                self.render_actions(ui, running);
+                                ui.add_space(10.0);
+                                self.render_mode_and_session(ui, running);
+                                ui.add_space(10.0);
+                                self.render_play_readiness(ui);
                             }
-                            self.render_advanced(ui, running);
-                            ui.add_space(10.0);
-                            self.render_actions(ui, running);
-                            ui.add_space(10.0);
-                            self.render_activities_card(ui);
-                            ui.add_space(10.0);
-                            self.render_logs(ui);
+                            MainTab::World => {
+                                self.render_activities_card(ui);
+                                ui.add_space(10.0);
+                                card_frame().show(ui, |ui| {
+                                    self.render_world_trainer(ui);
+                                });
+                            }
+                            MainTab::TestBot => {
+                                card_frame().show(ui, |ui| {
+                                    self.render_test_bot(ui);
+                                });
+                            }
+                            MainTab::SettingsLogs => {
+                                self.render_mod_card(ui);
+                                if self.cfg.mode != Mode::DedicatedServer {
+                                    ui.add_space(10.0);
+                                }
+                                self.render_advanced(ui, running);
+                                ui.add_space(10.0);
+                                self.render_logs(ui);
+                            }
                         });
                 }
             });
@@ -2909,21 +3043,29 @@ impl eframe::App for LauncherApp {
 }
 
 fn apply_dark_theme(ctx: &egui::Context) {
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    });
+
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_WINDOW;
     visuals.window_fill = BG_CARD;
     visuals.extreme_bg_color = BG_TERMINAL;
-    visuals.faint_bg_color = Color32::from_rgb(20, 25, 35);
+    visuals.faint_bg_color = Color32::from_rgb(17, 22, 31);
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 38, 52);
+    visuals.widgets.inactive.bg_fill = BG_SURFACE;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 49, 68);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 48, 69);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BLUE);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(49, 61, 85);
-    visuals.selection.bg_fill = ACCENT_BLUE.linear_multiply(0.35);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(48, 61, 88);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.selection.bg_fill = ACCENT_BLUE.linear_multiply(0.32);
     visuals.selection.stroke = Stroke::new(1.0, ACCENT_BLUE);
     ctx.set_visuals(visuals);
 }
@@ -2932,16 +3074,16 @@ fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 10))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 12))
 }
 
 fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
         .fill(color.linear_multiply(0.15))
         .stroke(Stroke::new(1.0, color.linear_multiply(0.75)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(8, 2))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).small().strong().color(color));
         });
@@ -2973,7 +3115,7 @@ const BOT_DRIVE_CONTROLS: [(&str, &str, &str); 6] = [
 fn render_bot_controls_cheat_sheet(ui: &mut egui::Ui, driving: bool) {
     egui::CollapsingHeader::new(RichText::new("Bot Controls (gamepad & keyboard)").small().strong().color(TEXT_MUTED))
         .id_salt("bot_controls_cheat_sheet")
-        .default_open(true)
+        .default_open(false)
         .show(ui, |ui| {
             ui.label(
                 RichText::new("Take the Bot: hold Back/Select + press RB (gamepad) or click 'Gamepad Target'. Keyboard works while this tab has focus.")

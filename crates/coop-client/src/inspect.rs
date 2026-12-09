@@ -1,4 +1,4 @@
-//! `coop-client inspect` — reads `coop-ipc` v22 shared memory as JSON or text.
+//! `coop-client inspect` — reads `coop-ipc` v23 shared memory as JSON or text.
 
 use std::path::Path;
 use std::time::Duration;

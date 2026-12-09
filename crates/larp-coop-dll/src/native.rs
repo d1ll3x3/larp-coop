@@ -148,7 +148,6 @@ natives! {
     FreezeEntityPosition = 0x294e_68ab_8261_0485 @ 0x3c0_8a00;
     GetVehiclePedIsUsing = 0xe5d1_5782_9f6b_52fe @ 0x4bf_5050;
     IsPedOnFoot = 0x4c80_a64d_fe01_1982 @ 0x4bd_1280;
-    IsPedWalking = 0xd464_f8e5_21b3_e7b4 @ 0x44c_09c0;
     IsPedRunning = 0xe890_d75d_3ad7_9003 @ 0x44c_1430;
     IsPedSprinting = 0xd3f0_3e97_a81b_a832 @ 0x44c_14b0;
     IsPedJumping = 0xff5f_4068_3125_43a6 @ 0x4bd_0ea0;
@@ -201,7 +200,6 @@ natives! {
     SetCurrWeatherState = 0x5e21_92a2_05c1_c357 @ 0x3e9_2010;
     GetScreenCoordFromWorldCoord = 0x3374_f139_34af_2850 @ 0x3c0_c570;
     IsVehicleSeatFree = 0x355b_131b_1fad_3e4e @ 0x4a8_a720;
-    IsPositionOccupied = 0xbc7c_efea_7da3_5c12 @ 0x3e8_c290;
     // Weapons, aiming and gunfire (build 1.0.2.1; cells as the handlers read them).
     // (ped) -> weapon hash.
     GetPedCurrentHeldWeapon = 0xa8fe_d254_7bda_3a0f @ 0x4a8_5c40;
@@ -286,8 +284,6 @@ natives! {
     // () -> bool.
     IsScreenFadingOut = 0x1847_72ff_fd0c_6410 @ 0x3cd_49b0;
     // () -> bool.
-    IsScreenFadedIn = 0x0430_b50d_c806_5bd9 @ 0x3cd_48c0;
-    // () -> bool.
     IsGameplayCamRendering = 0xb7cb_1bed_799f_158e @ 0x3cd_4260;
     // () -> bool.
     IsCinematicCamRendering = 0xce55_2407_4083_87f8 @ 0x3cd_3d20;
@@ -355,6 +351,10 @@ natives! {
     IsPedInMeleeCombat = 0xe152_aea6_b1df_64d3 @ 0x4bd_0af0;
     // (ped, action type, flags) -> bool: four cells.
     IsPedPerformingMeleeAction = 0x0667_f028_2335_e6e2 @ 0x4bd_1300;
+    // (ped) -> bool: two cells (combat action stance active).
+    IsPedUsingActionMode = 0x2f7a_08ba_ff18_cb97 @ 0x4bd_1c70;
+    // (ped, enable, duration_ms): four cells (`-1` holds combat action stance until cleared).
+    SetPedUsingActionMode = 0x1f04_ac98_28a5_330a @ 0x4bd_a960;
     // (ped) -> entity.
     GetMeleeTargetForPed = 0xed68_02c6_e75c_1611 @ 0x4bc_b5b0;
     // (vector, type, damage scale, audible, invisible, camera shake): seven cells.
@@ -382,8 +382,6 @@ natives! {
     GetRainLevel = 0x3ecf_ddb4_6ce4_a0b3 @ 0x3e8_7050;
     // (level; -1 gives it back to the weather): one cell.
     SetRain = 0xd97c_f029_e6c2_03fa @ 0x3e9_13f0;
-    // () -> level.
-    GetSnowLevel = 0xbe41_e8f6_e1a2_8d8f @ 0x3e8_7bd0;
     // Phase 2/3 (build 1.0.2.1; each id found once in the image as its
     // handler's own id write, cells as the handlers read them).
     // (ped, amount, bone, source entity, bool, weapon): eight cells; takes the
@@ -586,6 +584,16 @@ natives! {
     SetPedMovementClipset = 0xee6a_12b8_ebb9_4842 @ 0x4bd_a2a0;
     // (ped: Entity [2]): two cells; clears the active movement clipset override on CPedMotionData (+0x218 -> 0).
     ResetPedMovementClipset = 0x67ce_305f_ca5a_9dd2 @ 0x4bc_8360;
+    // Reload mirror (build 1.0.2.1; handlers disassembled: each reads only the 16-byte ped id).
+    // (ped: Entity [2], weapon hash [1], ammo [1]) -> bool: four cells as the handler reads them.
+    SetAmmoInClip = 0x29a3_4b68_232d_56cb @ 0x4a8_e1c0;
+    // (ped: Entity [2]) -> bool: two cells; resolves the ped and asks its weapon to reload (`0x144aa6150`),
+    // which only succeeds when the clip is not full (`0x1450aa7c0`).
+    MakePedReload = 0x0081_04ec_861e_1aee @ 0x4a8_bda0;
+    // (ped: Entity [2]): two cells (the documented bool is never read); gives the reload task (`0x1444df610`).
+    TaskReloadWeapon = 0xa946_32d2_9d2d_6e90 @ 0x44c_7f90;
+    // (ped: Entity [2]) -> bool: two cells.
+    IsPedReloading = 0x739b_a6ae_db4e_ff39 @ 0x4bd_1550;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -730,7 +738,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 253);
+        assert_eq!(NATIVES.len(), 255);  // three unused commands dropped for the reload mirror
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

@@ -1,4 +1,4 @@
-//! Non-blocking reader for the `coop-ipc` v22 shared file, turning atomic
+//! Non-blocking reader for the `coop-ipc` v23 shared file, turning atomic
 //! header values and seqlock snapshots into clean UI telemetry.
 
 use std::path::{Path, PathBuf};

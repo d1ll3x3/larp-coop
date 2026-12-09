@@ -15,7 +15,7 @@ use crate::{PlayerState, VehicleState, pflag};
 /// Samples kept per remote player.
 pub const SAMPLES: usize = 32;
 /// Initial adaptive playback delay (ms), settling down quickly on clean links.
-pub const DEFAULT_DELAY_MS: f64 = 55.0;
+pub const DEFAULT_DELAY_MS: f64 = 35.0;
 /// Longest dead-reckoning past the newest state (ms).
 pub const COAST_MS: f64 = 250.0;
 /// Jump distance threshold above which we snap instead of sliding (m).
@@ -23,10 +23,10 @@ pub const SNAP_M: f32 = 25.0;
 /// Silence threshold after which a track is considered stale (ms).
 pub const STALE_MS: f64 = 4500.0;
 
-pub const ADAPTIVE_MIN_MS: f64 = 45.0;
+pub const ADAPTIVE_MIN_MS: f64 = 20.0;
 pub const ADAPTIVE_MAX_MS: f64 = 180.0;
 pub const SEND_INTERVAL_MS: f64 = 33.3;
-pub const LOSS_MARGIN_MS: f64 = 12.0;
+pub const LOSS_MARGIN_MS: f64 = 6.0;
 pub const TAIL_FACTOR: f64 = 1.1;
 pub const LATENESS_SAMPLES: usize = 40;
 pub const FASTEST_WINDOW_MS: f64 = 2500.0;
@@ -47,7 +47,29 @@ pub enum DelayMode {
 
 pub fn adaptive_target(p90_lateness_ms: f64) -> f64 {
     let p90 = p90_lateness_ms.max(0.0);
-    (p90 * (1.0 + TAIL_FACTOR) + SEND_INTERVAL_MS + LOSS_MARGIN_MS).clamp(ADAPTIVE_MIN_MS, ADAPTIVE_MAX_MS)
+    (p90 * (1.0 + TAIL_FACTOR) + SEND_INTERVAL_MS * 0.65 + LOSS_MARGIN_MS).clamp(ADAPTIVE_MIN_MS, ADAPTIVE_MAX_MS)
+}
+
+/// Step threshold (ms) above which clock skew resets immediately (stall / reconnect).
+pub const SKEW_STEP_RESET_MS: f64 = 250.0;
+/// Maximum downward skew adjustment per packet (ms) so a single bunched UDP packet
+/// on high-RTT links never snaps playback prematurely into coasting overshoot.
+pub const SKEW_MAX_DOWN_MS: f64 = 3.5;
+/// Maximum upward skew drift per packet (ms) tracking slow route/clock drift.
+pub const SKEW_MAX_UP_MS: f64 = 0.35;
+
+/// Smooths local-vs-remote clock skew across jittery WAN links: snaps on major
+/// step changes (`> 250 ms`), pulls down gently (`<= 3.5 ms/pkt`) on fast packets
+/// to resist UDP bunching spikes, and drifts up slowly (`<= 0.35 ms/pkt`) on route shifts.
+pub fn smooth_skew(prev: f64, sample: f64) -> f64 {
+    let diff = sample - prev;
+    if diff.abs() > SKEW_STEP_RESET_MS {
+        sample
+    } else if diff < 0.0 {
+        prev + (diff * 0.35).max(-SKEW_MAX_DOWN_MS)
+    } else {
+        prev + diff.min(SKEW_MAX_UP_MS)
+    }
 }
 
 /// Applies a gentle bounded horizontal velocity lead (`<= MAX_LEAD_MS`) on
@@ -238,7 +260,7 @@ impl Track {
                 self.samples.clear();
                 self.skew = skew;
             }
-            Some(_) => self.skew = skew.min(self.skew + 0.2),
+            Some(_) => self.skew = smooth_skew(self.skew, skew),
             None => self.skew = skew,
         }
         if self.samples.len() == SAMPLES {
@@ -262,11 +284,23 @@ impl Track {
             let ms = (when - f64::from(newest.time_ms)).min(COAST_MS);
             let mut s = newest;
             if !s.has(pflag::PAUSED) {
-                s.pos = step(s.pos, s.vel, (ms / 1000.0) as f32);
-                if self.mode == DelayMode::Adaptive {
+                // Keep coasting continuous with bounded lead without stacking full lead + full coast.
+                let lead_ms = if self.mode == DelayMode::Adaptive
+                    && !s.has(pflag::DEAD)
+                    && !s.has(pflag::ON_DECK)
+                    && s.vel[0].hypot(s.vel[1]) >= LEAD_STOP_SPEED_MS
+                {
                     let prev = self.samples.get(self.samples.len().saturating_sub(2)).unwrap_or(&newest);
-                    apply_bounded_lead(prev, &newest, &mut s, self.delay_ms);
-                }
+                    if prev.vel[0] * newest.vel[0] + prev.vel[1] * newest.vel[1] >= 0.0 {
+                        (self.delay_ms * 0.55).clamp(0.0, MAX_LEAD_MS)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let total_ms = (ms + lead_ms).min(COAST_MS);
+                s.pos = step(s.pos, s.vel, (total_ms / 1000.0) as f32);
             }
             return Some((s, Shown::Coasting(ms as u32)));
         }
@@ -588,7 +622,7 @@ impl VehicleTrack {
                 self.samples.clear();
                 self.skew = skew;
             }
-            Some(_) => self.skew = skew.min(self.skew + 0.2),
+            Some(_) => self.skew = smooth_skew(self.skew, skew),
             None => self.skew = skew,
         }
         if self.samples.len() == VEHICLE_SAMPLES {
@@ -608,11 +642,25 @@ impl VehicleTrack {
         if when >= f64::from(newest.time_ms) {
             let ms = (when - f64::from(newest.time_ms)).min(MAX_EXTRAPOLATE_MS);
             let mut s = newest;
-            if self.mode == DelayMode::Adaptive {
+            let lead_ms = if self.mode == DelayMode::Adaptive {
                 let prev = self.samples.get(self.samples.len().saturating_sub(2)).unwrap_or(&newest);
-                apply_vehicle_bounded_lead(prev, &newest, &mut s, self.delay_ms);
-            }
-            extrapolate_vehicle_arc(&mut s, (ms / 1000.0) as f32);
+                let speed = s.vel[0].hypot(s.vel[1]);
+                let prev_speed = prev.vel[0].hypot(prev.vel[1]);
+                if speed.is_finite()
+                    && prev_speed.is_finite()
+                    && speed >= VEHICLE_LEAD_MIN_SPEED_MS
+                    && prev.vel[0] * newest.vel[0] + prev.vel[1] * newest.vel[1] > 0.0
+                    && speed >= prev_speed * 0.55
+                {
+                    (self.delay_ms * 0.50).clamp(0.0, VEHICLE_MAX_LEAD_MS)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let total_ms = (ms + lead_ms).min(MAX_EXTRAPOLATE_MS);
+            extrapolate_vehicle_arc(&mut s, (total_ms / 1000.0) as f32);
             return Some((s, Shown::Coasting(ms as u32)));
         }
         let after = self.samples.iter().position(|s| f64::from(s.time_ms) > when).unwrap_or(self.samples.len() - 1);
@@ -931,5 +979,26 @@ mod tests {
         assert!(matches!(how_after, Shown::Coasting(_)));
         let step_y = after.pos[1] - before.pos[1];
         assert!(step_y > 0.0 && step_y < 0.12, "smooth forward step across Between->Coasting: {step_y}");
+    }
+
+    #[test]
+    fn smooth_skew_resists_udp_bunching_and_caps_total_coast() {
+        // Single bunched fast packet (-30 ms) never snaps skew down instantaneously.
+        let s = smooth_skew(100.0, 70.0);
+        assert!((100.0 - SKEW_MAX_DOWN_MS - 1e-6..100.0).contains(&s), "bounded pull-down: {s}");
+        // Slow baseline drift (+20 ms) advances gently per packet.
+        let up = smooth_skew(100.0, 120.0);
+        assert!((up - (100.0 + SKEW_MAX_UP_MS)).abs() < 1e-6, "gentle upward drift: {up}");
+        // Major stall / reconnect step (> 250 ms) resets immediately.
+        assert_eq!(smooth_skew(100.0, 500.0), 500.0);
+
+        // Adaptive coasting never stacks full lead on top of full COAST_MS.
+        let mut tr = Track::adaptive();
+        tr.push(state(1000, 0.0, 10.0), 1050.0);
+        tr.push(state(1033, 0.33, 10.0), 1083.0);
+        let (far_coast, how) = tr.sample(2000.0).unwrap();
+        assert!(matches!(how, Shown::Coasting(_)));
+        let max_x = 0.33 + 10.0 * (COAST_MS as f32 / 1000.0) + 1e-3;
+        assert!(far_coast.pos[0] <= max_x, "capped coast+lead: {} <= {max_x}", far_coast.pos[0]);
     }
 }

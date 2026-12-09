@@ -7,7 +7,6 @@ pub mod fight;
 pub mod game;
 pub mod hud;
 pub mod mem;
-pub mod pose_hook;
 pub mod ride;
 pub mod rt;
 pub mod vehicles;
@@ -303,6 +302,28 @@ fn worker_main() {
         "climb sync: {}",
         if climb_off { "disabled (LARP_COOP_CLIMB_SYNC=0)" } else { "enabled (copied climbs + curb assist, 1.5 s TASK_CLIMB cooldown)" }
     );
+    let task_probe_off = env::var_any(env::TASK_PROBE, env::TASK_PROBE_ALT).is_some_and(|v| v.trim() == "0");
+    game::set_task_probe_off(task_probe_off);
+    log!(
+        "task-tree probe: {}",
+        if task_probe_off { "disabled (LARP_COOP_TASK_PROBE=0)" } else { "enabled (read-only: local player + stand-ins, task signatures sent, task mirror coverage reports)" }
+    );
+    let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
+    let hands_off = [
+        !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),
+        !off(env::HANDS_OFF_MELEE, env::HANDS_OFF_MELEE_ALT),
+        !off(env::HANDS_OFF_SWIM, env::HANDS_OFF_SWIM_ALT),
+        !off(env::MIRROR_RELOAD, env::MIRROR_RELOAD_ALT),
+    ];
+    game::set_hands_off(hands_off);
+    let on_off = |b: bool| if b { "on" } else { "off" };
+    log!(
+        "hands-off over native tasks (needs the task probe): activity hold {}, melee {}, swim {}; reload mirror {}",
+        on_off(hands_off[0] && !task_probe_off),
+        on_off(hands_off[1] && !task_probe_off),
+        on_off(hands_off[2] && !task_probe_off),
+        on_off(hands_off[3] && !task_probe_off)
+    );
 
     let tune_path = env::var_os_any(env::TUNE, env::TUNE_ALT)
         .map(PathBuf::from)
@@ -390,7 +411,7 @@ fn worker_main() {
     match unsafe { ride::attach(base, size, info.as_ref()) } {
         Ok(found) => {
             log!(
-                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}, user_pause {}, pose_sync {}, expr_pose {}",
+                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}, user_pause {}",
                 found.commands,
                 found.of,
                 found.people,
@@ -400,8 +421,6 @@ fn worker_main() {
                 if found.waypoint { "ok" } else { "no" },
                 if found.role_switch { "ok" } else { "no" },
                 if found.user_pause { "ok" } else { "no" },
-                if found.pose_sync { "ok" } else { "no" },
-                if found.expr_pose { "ok" } else { "no" },
             );
             ATTACH.store(AttachState::Attached as u8, Ordering::Release);
             publish(|s| {
@@ -425,18 +444,11 @@ fn worker_main() {
         if last_said.elapsed() >= Duration::from_secs(60) {
             last_said = Instant::now();
             let ticks = ride::ticks();
-            let (hook_calls, pose_overlays, expr_calls, expr_applied, frame_fb, skel_fb) = pose_hook::hook_stats();
             log!(
-                "alive: {} ticks on the script thread in the last minute, {} stand-ins, {} shared vehicles here, {} pose overlays ({} hook calls, {} pre-expr/{} expr calls, {} frame-fb, {} skel-fb)",
+                "alive: {} ticks on the script thread in the last minute, {} stand-ins, {} shared vehicles here",
                 ticks - last_ticks,
                 game::stand_ins(),
                 game::shared_vehicles(),
-                pose_overlays,
-                hook_calls,
-                expr_applied,
-                expr_calls,
-                frame_fb,
-                skel_fb
             );
             last_ticks = ticks;
         }

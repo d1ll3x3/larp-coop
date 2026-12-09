@@ -168,6 +168,28 @@ pub const ACTION_TABLE_COUNT: usize = 0xa8;
 pub const PED_INTEL: usize = 0x650;
 pub const MELEE_TASK_RESULT: usize = 0x128;
 pub const ACTION_RESULT_HASH: usize = 0x10;
+/// Ped task trees, read strictly read-only by the task-tree probe (build `1.0.2.1`).
+///
+/// The holder returned by [`Site::PedFromNumber`] keeps four task-tree pointers at
+/// `+0x650` / `+0x658` / `+0x660` / `+0x668` (every one searched by the title's task
+/// finder `0x144f3ea40`; the combined finder `0x145203960` takes `+0x650` and `+0x660`).
+/// A tree keeps its active priority slot (`i32`, `-1` = idle) at `+0x10` and one root
+/// task per slot at `+0x20 + slot * 8` (the finder walks slots `0..=5`). A task keeps
+/// its type id in the low 11 bits of `+0xd0` (`0x7ff` = invalid) and `[task + 0x68]`
+/// child tasks inline at `+0x20 + k * 8` (so at most 9).
+pub const TASK_TREE_OFFSETS: [usize; 4] = [0x650, 0x658, 0x660, 0x668];
+pub const TASK_TREE_ACTIVE: usize = 0x10;
+pub const TASK_TREE_SLOTS: usize = 0x20;
+pub const TASK_TREE_MAX_SLOT: usize = 5;
+pub const TASK_TYPE_WORD: usize = 0xd0;
+pub const TASK_TYPE_MASK: u32 = 0x7ff;
+pub const TASK_TYPE_INVALID: u32 = 0x7ff;
+pub const TASK_CHILDREN: usize = 0x20;
+pub const TASK_CHILD_COUNT: usize = 0x68;
+pub const TASK_MAX_CHILDREN: usize = (TASK_CHILD_COUNT - TASK_CHILDREN) / 8;
+/// The sites the task-tree probe needs.
+pub const TASK_TREE_SITES: &[Site] = &[Site::ResolvePed, Site::PedFromNumber];
+const _: () = assert!(TASK_TREE_OFFSETS[0] == PED_INTEL && TASK_MAX_CHILDREN == 9);
 /// Verified unarmed human melee action-result hashes captured in live build `1.0.2.1` gameplay.
 pub const DEFAULT_HUMAN_MELEE_ACTIONS: [u32; 4] = [0x1368_4847, 0xf1cd_ead7, 0xd36b_5cd6, 0x825d_cd4c];
 /// The sites reading and validating melee action hashes.
@@ -341,16 +363,20 @@ pub struct WeaponAcqCallbacks(pub [u64; 13]);
 
 /// `(entity_ptr, *mut Entity, 2)`: the 16-byte script id of an entity.
 pub const ENTITY_ID: (usize, &[u8]) = (0x2a_6520, &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38]);
-/// The script lock, and the pools of the world's vehicles and people.
+/// The script lock, and the pools of the world's vehicles, people, and objects.
 pub const SCRIPT_LOCK: usize = 0xaad_44e0;
 pub const VEHICLE_POOL: usize = 0xabb_e8c8;
 pub const PED_POOL: usize = 0xabb_6918;
+/// Verified build `1.0.2.1` world object pool (`0x5ad_8f2c`, `0x1d3_2e49`, stride `0x110`).
+pub const OBJECT_POOL: usize = 0xabb_e2e8;
+pub const OBJECT_STRIDE: u32 = 0x110;
 /// The bounds a person record's size must fall in (read from the pool header).
 pub const PED_STRIDE_MIN: u32 = 0x100;
 pub const PED_STRIDE_MAX: u32 = 0x2000;
-/// In an entity: its model's record, its kind, its number among entities.
+/// In an entity: its model's record, its kind, its packed world position, and its entity number.
 pub const ENTITY_MODEL: usize = 0x20;
 pub const ENTITY_KIND: usize = 0x30;
+pub const ENTITY_POS: usize = 0x70;
 pub const ENTITY_NUMBER: usize = 0x9c;
 /// In a model record: its number and key.
 pub const MODEL_NUMBER: usize = 0x5c;
@@ -382,6 +408,7 @@ pub const MODEL_INFO_INDEX_MASK: u32 = 0x003f_ffff;
 /// Entity kinds at [`ENTITY_KIND`].
 pub const KIND_VEHICLE: u8 = 2;
 pub const KIND_PED: u8 = 3;
+pub const KIND_OBJECT: u8 = 4;
 /// MetaPed component offsets for layered clothing items (build 1.0.2.1).
 pub const METAPED_LAYERS: usize = 0x154;
 pub const METAPED_ITEMS_COUNT: usize = 0x160;
@@ -564,6 +591,15 @@ impl Pool {
             && self.mask == 0x1_ffff
     }
 
+    /// Whether this looks like the title's object pool (`OBJECT_POOL`, stride `0x110`).
+    pub fn sane_for_objects(&self) -> bool {
+        self.storage != 0
+            && self.slots != 0
+            && self.stride == OBJECT_STRIDE
+            && (1..=32_768).contains(&self.capacity)
+            && self.mask == 0x1_ffff
+    }
+
     /// The generation the title keeps in a slot's upper bits (its handles are
     /// `(state & 0xfffe0000) | index`).
     pub fn generation(state: u32) -> u16 {
@@ -574,6 +610,19 @@ impl Pool {
     pub fn in_use(&self, state: u32) -> bool {
         state & self.mask == self.mask
     }
+}
+
+/// Decodes a 16-byte packed entity position at `[entity + ENTITY_POS]` (`0x4dc_3790`):
+/// `[local_x: f32, local_y: f32, world_z: f32, cell_x: i16, cell_y: i16]` where each
+/// spatial grid cell spans `32.0 m` (`0x615_9c90`).
+pub fn decode_entity_pos(raw: [u8; 16]) -> Option<[f32; 3]> {
+    let lx = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let ly = f32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let lz = f32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let cx = i16::from_le_bytes([raw[12], raw[13]]);
+    let cy = i16::from_le_bytes([raw[14], raw[15]]);
+    let out = [lx + f32::from(cx) * 32.0, ly + f32::from(cy) * 32.0, lz];
+    out.iter().all(|c| c.is_finite()).then_some(out)
 }
 
 /// The title's vehicle request for `model` at `at` facing `heading`
@@ -805,5 +854,26 @@ mod tests {
         assert_eq!(SITES[Site::PedDestroyComp as usize].1, 0x4e5_9150);
         assert_eq!(SITES[Site::GetPedMotionData as usize].1, 0x4dd_79f0);
         assert_eq!((PED_MOTION_OVERRIDE_CLIPSET, PED_MOTION_STACK_CLIPSETS, PED_MOTION_STACK_LEN), (0x218, 0x58, 8));
+    }
+
+    #[test]
+    fn object_pool_and_packed_entity_position_decode_match_build_1021() {
+        let pool = Pool { storage: 0x1000, stride: OBJECT_STRIDE, capacity: 4096, used: 120, _reserved: 0, _pages: 0, _free: 0, slots: 0x2000, mask: 0x1_ffff };
+        assert!(pool.sane_for_objects());
+        assert!(!Pool { stride: 0x100, ..pool }.sane_for_objects());
+        assert!(!Pool { capacity: 0, ..pool }.sane_for_objects());
+        assert_eq!((OBJECT_POOL, OBJECT_STRIDE, ENTITY_POS, KIND_OBJECT), (0xabb_e2e8, 0x110, 0x70, 4));
+
+        // Verify negative and positive 32 m cell offsets + local coordinates.
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&1.5f32.to_le_bytes());
+        raw[4..8].copy_from_slice(&(-4.25f32).to_le_bytes());
+        raw[8..12].copy_from_slice(&7.0f32.to_le_bytes());
+        raw[12..14].copy_from_slice(&(-74i16).to_le_bytes());
+        raw[14..16].copy_from_slice(&(-172i16).to_le_bytes());
+        let p = decode_entity_pos(raw).unwrap();
+        assert!((p[0] - (-2366.5)).abs() < 1e-4);
+        assert!((p[1] - (-5508.25)).abs() < 1e-4);
+        assert!((p[2] - 7.0).abs() < 1e-4);
     }
 }

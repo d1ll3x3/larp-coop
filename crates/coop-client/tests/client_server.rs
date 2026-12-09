@@ -205,14 +205,14 @@ fn two_clients_and_one_dedicated_server_full_lifecycle() {
         ipc2.read_client().is_some_and(|c| c.remotes.iter().any(|r| r.active != 0 && r.player_id == 1 && r.flags & pflag::PAUSED != 0))
     });
 
-    // Verify `coop-client inspect --once --json` works cleanly on IPC v22.
+    // Verify `coop-client inspect --once --json` works cleanly on IPC v23.
     let inspect_out = Command::new(env!("CARGO_BIN_EXE_coop-client"))
         .args(["inspect", "--ipc", ipc2_path.to_str().unwrap(), "--once", "--json"])
         .output()
         .expect("inspect runs");
     assert!(inspect_out.status.success());
     let json_text = String::from_utf8_lossy(&inspect_out.stdout);
-    assert!(json_text.contains("\"version\":22") && json_text.contains("\"name\":\"Alpha\"") && json_text.contains("\"paused\":true"), "{json_text}");
+    assert!(json_text.contains("\"version\":23") && json_text.contains("\"name\":\"Alpha\"") && json_text.contains("\"paused\":true"), "{json_text}");
 
     // Gracefully disconnect client 1 -> client 2 receives PlayerLeft immediately -> newcomer reuses freed Primary role!
     #[cfg(unix)]
