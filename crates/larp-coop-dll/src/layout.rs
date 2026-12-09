@@ -82,7 +82,42 @@ sites! {
     VehDestroyComp = 0x4db_6340, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3a];
     // `(entity_num: u32) -> usize` (0: none): resolves Ped destroy component `+0x12` (type `0x60000`).
     PedDestroyComp = 0x4e5_9150, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a];
+    // `(entity_num: u32) -> usize` (0: none): resolves an entity's live physics collider (`phCollider*`).
+    GetEntityCollider = 0x50b_b780, [0xb8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8d, 0x15, 0x24, 0x3c, 0xb0, 0x05];
+    // `(ph_inst: usize, out_inertia: *mut [f32; 4])`: reads positive body-frame principal inertia `[Ix, Iy, Iz]`.
+    GetEntityLocalInertia = 0x57_7660, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x83, 0xe1, 0xf0, 0x48, 0x89, 0xd6];
+    // `(entity_num: u32) -> usize` (0: none): resolves `CPedMotionData` component `+0x2e` (type `0x60000`).
+    GetPedMotionData = 0x4dd_79f0, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a];
+    // `(entity_ptr: usize) -> usize` (0: none): resolves an entity's live `crSkeleton*` (build 1.0.2.1 `0x144e258a0`).
+    GetEntitySkeleton = 0x4e2_58a0, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0xe8, 0x43, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc0];
 }
+
+/// Verified `crSkeleton` & `crSkeletonData` offsets (build 1.0.2.1: `0x4da_4db0`, `0x4da_5740`, `0x4da_5a50`, `0x502_6220`, `0x04_7dc0`).
+pub const SKEL_BUF: usize = 0x00;
+pub const SKEL_NUM_PARTS: usize = 0x14;
+pub const SKEL_PARTS: usize = 0x18;
+pub const SKEL_EXTRA_PARENTS: usize = 0x198;
+pub const SKEL_PART0_BONES: usize = 0x1d0;
+pub const SKEL_TOTAL_BONES: usize = 0x1d4;
+pub const SKEL_ACTIVE_SLOTS: usize = 0x1d8;
+pub const SKEL_QTRANSFORM_STRIDE: usize = 0x30;
+pub const SKEL_DATA_HASH_CAP: usize = 0x18;
+pub const SKEL_DATA_HASH_COUNT: usize = 0x1c;
+pub const SKEL_DATA_HASH_TABLE: usize = 0x20;
+pub const SKEL_DATA_BONES: usize = 0x28;
+pub const SKEL_DATA_BONE_STRIDE: usize = 0x50;
+pub const SKEL_DATA_PARENTS: usize = 0x40;
+pub const SKEL_DATA_NUM_BONES: usize = 0x6c;
+/// Sites needed to inspect a ped's `crSkeleton*`.
+pub const SKELETON_SITES: &[Site] = &[Site::ResolvePed, Site::GetEntitySkeleton];
+
+/// Verified `CPedMotionData` offsets (build 1.0.2.1: `0x3c9_70b0`, `0x3c9_71c0`, `0x3c9_72f0`):
+/// script override clipset hash (`+0x218`) and 8-slot active movement clipset stack (`+0x58`).
+pub const PED_MOTION_OVERRIDE_CLIPSET: usize = 0x218;
+pub const PED_MOTION_STACK_CLIPSETS: usize = 0x58;
+pub const PED_MOTION_STACK_LEN: usize = 8;
+/// Sites needed to inspect a ped's active movement clipset read-only.
+pub const PED_MOTION_DATA: &[Site] = &[Site::ResolvePed, Site::GetPedMotionData];
 
 /// Entity-number type mask and tags for safe deferred-destroy queue routing.
 pub const ENTITY_KIND_MASK: u32 = 0x003e_0000;
@@ -133,9 +168,19 @@ pub const MELEE_ACTIONS: &[Site] = &[Site::ResolvePed, Site::PedFromNumber, Site
 /// so `Esc` / map / settings menus open while the 3D world runs live underneath.
 pub const USER_PAUSE_AT: usize = 0x222_69b0;
 pub const USER_PAUSE_HEAD: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30];
+/// Verified `crSkeleton::PoseFromFrameAndUpdate` entry (build 1.0.2.1 `0x144da5740`):
+/// 8-byte zero-RIP-relative prologue (`push r15; push r14; push r13; push r12`) on a 64-byte boundary.
+pub const SKELETON_POSE_AT: usize = 0x4da_5740;
+pub const SKELETON_POSE_HEAD: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+/// Verified `crSkeleton::Update(crSkeleton*)` entry (build 1.0.2.1 `0x144da4db0`):
+/// pure lock-free multi-part FK across `0..total_bones` (`part 0..num_parts`, `extra_parents` + LOD ancestors).
+pub const SKELETON_UPDATE_AT: usize = 0x4da_4db0;
+pub const SKELETON_UPDATE_HEAD: &[u8] = &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x81, 0xd4, 0x01, 0x00, 0x00];
 const _: () = {
     assert!(USER_PAUSE_HEAD.len() >= 5 && USER_PAUSE_HEAD.len() <= 8);
     assert!(USER_PAUSE_AT % 64 <= 64 - 8);
+    assert!(SKELETON_POSE_HEAD.len() >= 5 && SKELETON_POSE_HEAD.len() <= 8);
+    assert!(SKELETON_POSE_AT.is_multiple_of(64));
 };
 
 /// Pause / frontend UI globals in `.data` (build `1.0.2.1`): used read-only to avoid
@@ -569,10 +614,14 @@ mod tests {
 
     #[test]
     fn every_site_is_listed_once_and_in_order() {
-        assert_eq!(SITES.len(), 43);
+        assert_eq!(SITES.len(), 47);
         assert_eq!(USER_PAUSE_HEAD.len(), 7);
+        assert_eq!(SKELETON_POSE_HEAD.len(), 8);
+        assert_eq!((SKEL_EXTRA_PARENTS, SKELETON_UPDATE_AT, SKELETON_UPDATE_HEAD.len()), (0x198, 0x4da_4db0, 12));
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].1, 0x222_6a90);
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].2, &[0x89, 0x0d, 0x1a, 0x0e, 0x95, 0x08, 0xc3]);
+        assert_eq!(SITES[Site::GetEntityCollider as usize].1, 0x50b_b780);
+        assert_eq!(SITES[Site::GetEntityLocalInertia as usize].1, 0x57_7660);
         for (i, (site, at, head)) in SITES.iter().enumerate() {
             assert_eq!(*site as usize, i);
             assert!(head.len() >= 5, "{site:?}");
@@ -721,5 +770,7 @@ mod tests {
         assert_eq!(SITES[Site::DestroyPed as usize].1, 0x124_ce40);
         assert_eq!(SITES[Site::VehDestroyComp as usize].1, 0x4db_6340);
         assert_eq!(SITES[Site::PedDestroyComp as usize].1, 0x4e5_9150);
+        assert_eq!(SITES[Site::GetPedMotionData as usize].1, 0x4dd_79f0);
+        assert_eq!((PED_MOTION_OVERRIDE_CLIPSET, PED_MOTION_STACK_CLIPSETS, PED_MOTION_STACK_LEN), (0x218, 0x58, 8));
     }
 }

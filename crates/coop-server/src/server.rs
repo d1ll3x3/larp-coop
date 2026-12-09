@@ -461,6 +461,16 @@ impl Server {
             UnreliableMsg::PopVehBatch { entities, .. } => {
                 self.handle_pop_veh_batch(peer_id, &entities, now_ms);
             }
+            UnreliableMsg::PedPose(mut pose) => {
+                if pose.entity_kind == coop_proto::PoseEntityKind::Player {
+                    pose.net_id = u32::from(peer_id);
+                }
+                let targets: Vec<SocketAddr> = self.peers.values().filter(|p| p.id != peer_id).map(|p| p.addr).collect();
+                let relay = UnreliableMsg::PedPose(pose);
+                for dst in targets {
+                    self.send_unreliable_to(dst, &relay);
+                }
+            }
             UnreliableMsg::WorldTick(_) => {}
         }
     }

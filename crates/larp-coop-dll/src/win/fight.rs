@@ -33,6 +33,10 @@ pub struct PartyCtx {
     pub partners: usize,
     pub server: ReviveKind,
     pub in_vehicle: bool,
+    /// Whether this client holds the Secondary role (respawns beside Primary after a team wipe).
+    pub is_secondary: bool,
+    /// Primary's live `(pos, heading, is_alive)` from the remote slot table, if present.
+    pub primary_spot: Option<(Vec3, f32, bool)>,
     pub now: f64,
 }
 
@@ -45,6 +49,8 @@ pub struct Fight {
     /// The ped made invincible here (Downed or the post-revive shield).
     shielded_ped: Option<Entity>,
     party_ped: Option<Entity>,
+    /// Deadline (ms) for Secondary to teleport beside Primary's live respawn spot after a team wipe.
+    wipe_rejoin_until_ms: f64,
     wanted: WantedSync,
     shots: ShotCounter,
     explosion_shots: u8,
@@ -96,7 +102,7 @@ impl Fight {
     ///
     /// # Safety
     /// On the script thread.
-    pub unsafe fn apply_impact(&mut self, me: Entity, ev: &IpcEvent, source: Option<Entity>, now: f64) {
+    pub unsafe fn apply_impact(&mut self, me: Entity, ev: &IpcEvent, source: Option<Entity>, revive_active: bool, now: f64) {
         crash::push(now as u32, phase::COMBAT_APPLY, u64::from(ev.u32_a), u64::from(ev.role));
         // SAFETY (whole body): as this function's.
         unsafe {
@@ -108,7 +114,40 @@ impl Fight {
                 return;
             }
             let source = source.filter(|s| exists(*s));
-            call(Native::ApplyDamageToPed, combat::apply_damage_args(me, damage, ev.bone(), source, ev.u32_b));
+            if revive_active {
+                let raw = call(Native::GetEntityHealth, Args::new().entity(me)).map_or(0, |r| r[0] as i32);
+                let max = call(Native::GetPedMaxHealth, Args::new().entity(me))
+                    .map(|r| r[0] as i32)
+                    .filter(|m| *m > 0)
+                    .or_else(|| call(Native::GetEntityMaxHealth, Args::new().entity(me)).map(|r| r[0] as i32))
+                    .unwrap_or(200);
+                // Safe non-lethal floor: confirmed cushion floor when active, else 1-hit sliver
+                // (`10 HP` = 5% of the `0..200` HUD bar, visually nearly empty instead of half-full).
+                let safe_floor = self.reserve.floor(me).unwrap_or_else(|| party::uncushioned_downed_floor(max));
+                let headroom = raw.saturating_sub(safe_floor);
+                if i32::from(damage) >= headroom {
+                    // Intercept lethal / headshot impact before ApplyDamageToPed so the title
+                    // never triggers its hospital respawn or spawns duplicate protagonists.
+                    call(Native::SetEntityInvincible, Args::new().entity(me).flag(true));
+                    self.shielded_ped = Some(me);
+                    call(Native::SetEntityHealth, Args::new().entity(me).int(safe_floor).entity([0, 0]).flag(false).int(0));
+                    call(Native::ClearPedTasks, Args::new().entity(me).flag(false));
+                    call(Native::TaskDuck, Args::new().entity(me).int(DOWN_DUCK_MS));
+                    let step = self.downed.enter_caught_death(now);
+                    if let Some(why) = step.why {
+                        log!("revive: {why} (intercepted {} dmg at raw {raw})", damage);
+                    }
+                    self.taken += 1;
+                    self.damage_taken += ev.u32_a;
+                    return;
+                }
+                // Strip lethal headshot bone multiplier while revive is live so a single
+                // high-bone bullet cannot bypass the non-lethal floor.
+                let bone = if i32::from(damage) * 2 >= headroom { -1 } else { ev.bone() };
+                call(Native::ApplyDamageToPed, combat::apply_damage_args(me, damage, bone, source, ev.u32_b));
+            } else {
+                call(Native::ApplyDamageToPed, combat::apply_damage_args(me, damage, ev.bone(), source, ev.u32_b));
+            }
         }
         self.taken += 1;
         self.damage_taken += ev.u32_a;
@@ -316,14 +355,17 @@ impl Fight {
                 }
             }
 
-            // 2. Downed: entered at a confirmed cushion floor (or directly on an in-place
-            // lethal-hit catch below); left only by the server's word.
+            // 2. Downed: entered at a confirmed cushion floor, at the uncushioned 1-hit bar
+            // floor (`10 HP`) once cushion rejection is confirmed, or directly on an in-place
+            // lethal-hit catch; left only by the server's word (teammate revive or team wipe).
             let (raw, max) = read(me);
             let confirmed_floor = self.reserve.floor(me);
+            let uncushioned_floor = (max > 0 && self.reserve.is_rejected()).then(|| party::uncushioned_downed_floor(max));
+            let effective_floor = confirmed_floor.or(uncushioned_floor);
             let step = self.downed.step(&DownedInput {
                 enabled: c.enabled,
                 partners: c.partners,
-                floor: confirmed_floor,
+                floor: effective_floor,
                 raw,
                 dead,
                 server: c.server,
@@ -341,15 +383,26 @@ impl Fight {
                 call(Native::SetEntityInvincible, Args::new().entity(me).flag(true));
                 self.shielded_ped = Some(me);
             }
-            if step.hold
-                && let Some(floor) = confirmed_floor
-                && raw != floor
-            {
-                set_health(me, floor);
+            if step.hold {
+                let hold_floor = effective_floor.unwrap_or_else(|| party::uncushioned_downed_floor(max.max(100)));
+                if raw != hold_floor {
+                    set_health(me, hold_floor);
+                }
             }
             if step.duck && !c.in_vehicle {
                 call(Native::TaskDuck, Args::new().entity(me).int(DOWN_DUCK_MS));
             }
+            let teleport_beside_primary = |ped: Entity, p_pos: Vec3, p_head: f32| {
+                let mut dest = party::respawn_beside_primary(p_pos, p_head);
+                call(Native::RequestCollisionAtCoord, Args::new().vector(dest));
+                if let Some(gz) = super::vehicles::probe_ground_z([dest[0], dest[1], dest[2] + 2.0])
+                    && (gz - dest[2]).abs() < 6.0
+                {
+                    dest[2] = gz + party::RESURRECT_Z_OFFSET_M;
+                }
+                place(ped, dest, p_head.rem_euclid(std::f32::consts::TAU));
+                dest
+            };
             if let Some(up) = step.get_up {
                 call(Native::ClearPedTasks, Args::new().entity(me).flag(false));
                 call(Native::AnimpostfxStopAll, Args::new());
@@ -358,8 +411,17 @@ impl Fight {
                     _ => (false, max.max(100)),
                 };
                 set_health(me, party::raw_for_visible_pct(base, up.health_pct, cushioned));
-                if up.revived {
+                if up.revived || up.team_wipe {
                     self.revive.arm_shield(c.now);
+                }
+                if up.team_wipe && c.is_secondary {
+                    self.wipe_rejoin_until_ms = c.now + party::TEAM_WIPE_REJOIN_WINDOW_MS;
+                    if let Some((p_pos, p_head, p_alive)) = c.primary_spot
+                        && p_alive
+                    {
+                        let dest = teleport_beside_primary(me, p_pos, p_head);
+                        log!("revive: team wipe — Secondary respawned beside Primary at {dest:.1?}");
+                    }
                 }
             }
             self.hold_downed_controls();
@@ -417,7 +479,7 @@ impl Fight {
                         self.reserve.adopt(target, base);
                     } else {
                         call(Native::SetPedMaxHealth, Args::new().entity(target).int(base));
-                        set_health(target, (base / 4).max(25));
+                        set_health(target, party::uncushioned_downed_floor(base));
                     }
                     let caught = self.downed.enter_caught_death(c.now);
                     if let Some(why) = caught.why {
@@ -435,6 +497,9 @@ impl Fight {
                         set_health(target, m);
                     }
                     self.shielded_ped = self.shielded_ped.filter(|p| *p != target);
+                    if c.server == ReviveKind::Dead && c.is_secondary {
+                        self.wipe_rejoin_until_ms = c.now + party::TEAM_WIPE_REJOIN_WINDOW_MS;
+                    }
                 }
                 let alive = !asks(Native::IsEntityDead, target);
                 log!(
@@ -444,8 +509,24 @@ impl Fight {
                     if back.downed { ", Downed" } else { ", shield 2.5 s" }
                 );
             }
+            if c.enabled
+                && c.is_secondary
+                && c.now < self.wipe_rejoin_until_ms
+                && !self.downed.is_down()
+                && !dead
+                && let Some((p_pos, p_head, p_alive)) = c.primary_spot
+                && p_alive
+            {
+                let cur_far = coords(target).is_some_and(|here| far(here, p_pos) > 5.0);
+                if cur_far {
+                    let dest = teleport_beside_primary(target, p_pos, p_head);
+                    log!("revive: team wipe follow-up — Secondary placed beside Primary at {dest:.1?}");
+                    self.wipe_rejoin_until_ms = 0.0;
+                }
+            }
             if !c.enabled {
                 self.revive.disable();
+                self.wipe_rejoin_until_ms = 0.0;
             }
 
             // 4. Invincible while Downed or shielded, and never a moment longer.
@@ -493,6 +574,7 @@ impl Fight {
             self.downed.reset();
             self.revive.disable();
             self.party_ped = None;
+            self.wipe_rejoin_until_ms = 0.0;
         }
     }
 

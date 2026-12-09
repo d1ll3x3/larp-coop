@@ -265,6 +265,8 @@ natives! {
     // Stance (the two tasks first: the names follow each other in the binary's text).
     // (ped, duration ms).
     TaskDuck = 0x6794_53dc_5eb4_a040 @ 0x44c_4c30;
+    // (ped, speed, instant, p3, p4, p5, ladder): nine cells (`0x1444c4690`, verified via disassembly).
+    TaskClimbLadder = 0xd7a5_c7eb_4936_7806 @ 0x44c_4690;
     // (ped): two cells, as the handler reads them.
     TaskClimb = 0xbcae_ed0e_7626_033d @ 0x44c_4720;
     // (ped) -> bool.
@@ -573,6 +575,17 @@ natives! {
     IsPedSwimmingUnderWater = 0xac66_d0cb_3fdb_7965 @ 0x4bd_1a30;
     // (ped: Entity, threat_pos: Vector3, timeout_ms: i32, allow_peeking: bool, p4: i32, p5: i32, p6: i32, cover_point: i32, p8: i32, can_peek_and_aim: bool): twelve cells; constructs CTaskCover (0x19d).
     TaskSeekCoverFromPos = 0x941e_0131_be8d_c6c1 @ 0x44c_7cf0;
+    // Non-warp rigid-body physics impulse / angular-impulse at center of mass (build 1.0.2.1; byte-verified at 0x3c0_57c0 -> 0x3c2_b200).
+    // (entity: Entity [2], force_type: i32 [1], vec: Vector3 [2], unused: i32 [1], is_dir_rel: bool [1], scale_by_mass_or_inertia: bool [1], apply_to_attachments: bool [1]): nine cells.
+    // force_type 1 = linear impulse (vtable +0xf8), 5 = angular impulse (vtable +0x100); never calls SetMatrix(bWarp=1) or resets vehicle contact state.
+    ApplyForceToEntityCenterOfMass = 0xaccb_24c8_ce25_8313 @ 0x3c0_57c0;
+    // Unified Layer-1 on-foot animation natives (build 1.0.2.1; byte-verified via disassembly).
+    // (ped: Entity [2], target: Vector3 [2], duration_ms: i32 [1], flags: u64 [1]): six cells; constructs CTaskGun (0x37) for continuous stationary aiming.
+    TaskAimGunAtCoord = 0x40b4_9b1b_a7bd_7db7 @ 0x44c_5010;
+    // (ped: Entity [2], clipset_hash: u32 [1]): three cells; applies a movement clipset override on CPedMotionData (+0x218).
+    SetPedMovementClipset = 0xee6a_12b8_ebb9_4842 @ 0x4bd_a2a0;
+    // (ped: Entity [2]): two cells; clears the active movement clipset override on CPedMotionData (+0x218 -> 0).
+    ResetPedMovementClipset = 0x67ce_305f_ca5a_9dd2 @ 0x4bc_8360;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -717,7 +730,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 248);
+        assert_eq!(NATIVES.len(), 253);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

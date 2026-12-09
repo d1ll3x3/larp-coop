@@ -21,14 +21,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use coop_ipc::{
     ActivityState, AuthoritativeWorld, ClientState, EventKind, Ipc, IpcEvent, Liveness, MAX_OUTFIT_ITEMS, MAX_POP_PEDS, MAX_POP_VEHS,
-    MAX_REMOTES, MAX_VEHICLE_SLOTS, OutfitItemSnapshot, OutfitSnapshot, PartyState, PopPedSlot, PopVehSlot, RemotePlayerSlot, RemotePopSnapshot,
-    VehicleSlot, WaypointSnapshot, ZoneControlState, put_str,
+    MAX_POSE_BONES, MAX_REMOTES, MAX_VEHICLE_SLOTS, OutfitItemSnapshot, OutfitSnapshot, PartyState, PopPedSlot, PopVehSlot, PoseBone, PoseSlot,
+    RemotePlayerSlot, RemotePopSnapshot, RemotePoseTable, VehicleSlot, WaypointSnapshot, ZoneControlState, put_str,
 };
 use coop_proto::interp::{DelayMode, Track, VEHICLE_DELAY_MS, VehicleTrack, distance, mix_angle, mix_signed_angle};
 use coop_proto::{
-    Impact, ImpactKind, Key, Packet, PlayerState, PopPedKind, PopPedState, PopVehKind, PopVehState, Protagonist, ReliableChannel, ReliableMsg,
-    ReplayGuard, ReviveKind, UnreliableMsg, VERSION, VehicleKind, VehicleState, appearance_chunks, encode_reliable_payload, new_run, open_packet,
-    pflag, pop_ped_batches, pop_pflag, pop_veh_batches, seal_reliable, seal_unreliable, vflag,
+    Impact, ImpactKind, Key, PackedBone, Packet, PedPoseState, PlayerState, PopPedKind, PopPedState, PopVehKind, PopVehState, PoseBuffer,
+    PoseEntityKind, Protagonist, ReliableChannel, ReliableMsg, ReplayGuard, ReviveKind, UnreliableMsg, VERSION, VehicleKind, VehicleState,
+    appearance_chunks, encode_reliable_payload, new_run, open_packet, pflag, pop_ped_batches, pop_pflag, pop_veh_batches, seal_reliable,
+    seal_unreliable, vflag,
 };
 
 const HELLO_EVERY_MS: u64 = 500;
@@ -52,9 +53,11 @@ const POP_VEL_PREV_WEIGHT: f32 = 0.35;
 /// (teleport / pool recycle) instead of interpolating across the map.
 const POP_SNAP_DIST_M: f32 = 25.0;
 const SERVER_TIMEOUT_MS: u64 = 8_000;
+const STATE_MIN_SEND_MS: u64 = 30;
 const STATE_SEND_MS: u64 = 33;
+const VEH_KEEPALIVE_SEND_MS: u64 = 200;
 const PAUSED_SEND_MS: u64 = 333;
-const IPC_WRITE_MS: u64 = 16;
+const IPC_WRITE_MS: u64 = 10;
 const GAME_LIVE_MS: u64 = 2_500;
 
 fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
@@ -353,6 +356,7 @@ struct RemotePeer {
     role: Protagonist,
     name: String,
     track: Track,
+    pose: PoseBuffer,
     waypoint: WaypointSnapshot,
     outfit: OutfitSnapshot,
     pending_items: Vec<OutfitItemSnapshot>,
@@ -373,6 +377,8 @@ struct SharedVehicle {
     /// Where the registry last put it (spawn, or our own last state).
     pos: [f32; 3],
     heading: f32,
+    last_sent_time_ms: u32,
+    last_sent_at_ms: u64,
     track: VehicleTrack,
 }
 
@@ -383,6 +389,7 @@ impl RemotePeer {
             role,
             name,
             track: Track::with_mode(mode),
+            pose: PoseBuffer::default(),
             waypoint: WaypointSnapshot::default(),
             outfit: OutfitSnapshot::default(),
             pending_items: Vec::new(),
@@ -450,6 +457,7 @@ pub struct Client {
     last_ping_ms: u64,
     last_heard_ms: u64,
     last_state_sent_ms: u64,
+    last_local_time_ms: u32,
     last_ipc_write_ms: u64,
     rtt_ms: f64,
     world: AuthoritativeWorld,
@@ -462,6 +470,7 @@ pub struct Client {
     logger: Logger,
     vehicles: BTreeMap<u32, SharedVehicle>,
     vstate_seq: u32,
+    pose_seq: u32,
     party: PartyState,
     last_wanted_sent: Option<(u8, u16)>,
     // Phase 4: OneSync zone state, mirrored world entities, activity HUD & health reporting.
@@ -529,6 +538,7 @@ impl Client {
             last_ping_ms: 0,
             last_heard_ms: 0,
             last_state_sent_ms: 0,
+            last_local_time_ms: 0,
             last_ipc_write_ms: 0,
             rtt_ms: 0.0,
             world: AuthoritativeWorld::default(),
@@ -541,6 +551,7 @@ impl Client {
             logger,
             vehicles: BTreeMap::new(),
             vstate_seq: 1,
+            pose_seq: 1,
             party: PartyState::default(),
             last_wanted_sent: None,
             zone: ZoneControlState { solo: 1, ..ZoneControlState::default() },
@@ -683,13 +694,13 @@ impl Client {
                 self.send_unreliable(&UnreliableMsg::RelAck { ack, ack_bits });
             }
 
-            // 4. Write interpolated remote state & header telemetry to IPC at 50 Hz.
+            // 4. Write interpolated remote state & header telemetry to IPC at 100 Hz.
             if now_ms.saturating_sub(self.last_ipc_write_ms) >= IPC_WRITE_MS {
                 self.last_ipc_write_ms = now_ms;
                 self.write_ipc(now_ms);
             }
 
-            std::thread::sleep(Duration::from_millis(3));
+            std::thread::sleep(Duration::from_millis(2));
         }
 
         self.shutdown();
@@ -850,6 +861,20 @@ impl Client {
                     }
                 }
             }
+            UnreliableMsg::PedPose(pose) => {
+                if !self.connected || pose.entity_kind != PoseEntityKind::Player {
+                    return;
+                }
+                let Ok(pid) = u8::try_from(pose.net_id) else {
+                    return;
+                };
+                if pid == 0 || pid == self.local_id {
+                    return;
+                }
+                if let Some(peer) = self.peers.get_mut(&pid) {
+                    peer.pose.push(now_ms, pose);
+                }
+            }
         }
     }
 
@@ -943,10 +968,14 @@ impl Client {
                     kind,
                     pos,
                     heading,
+                    last_sent_time_ms: 0,
+                    last_sent_at_ms: 0,
                     track: VehicleTrack::with_mode(vmode),
                 });
                 if entry.owner_id != owner_id {
                     entry.track.clear();
+                    entry.last_sent_time_ms = 0;
+                    entry.last_sent_at_ms = 0;
                 }
                 entry.owner_id = owner_id;
                 entry.model = model;
@@ -1156,9 +1185,16 @@ impl Client {
 
         if live && let Some(loc) = self.ipc.read_local() && loc.valid != 0 {
             let paused = loc.flags & pflag::PAUSED != 0;
-            let interval = if paused { PAUSED_SEND_MS } else { STATE_SEND_MS };
-            if now_ms.saturating_sub(self.last_state_sent_ms) >= interval {
+            let elapsed = now_ms.saturating_sub(self.last_state_sent_ms);
+            let fresh_sample = loc.time_ms != 0 && loc.time_ms != self.last_local_time_ms;
+            let should_send = if paused {
+                elapsed >= PAUSED_SEND_MS
+            } else {
+                (fresh_sample && elapsed >= STATE_MIN_SEND_MS) || elapsed >= STATE_SEND_MS
+            };
+            if should_send {
                 self.last_state_sent_ms = now_ms;
+                self.last_local_time_ms = loc.time_ms;
                 let seq = self.state_seq;
                 self.state_seq = self.state_seq.wrapping_add(1);
                 let st = PlayerState {
@@ -1180,23 +1216,31 @@ impl Client {
                     vehicle_net_id: loc.vehicle_net_id,
                     seat: loc.seat,
                     deck_offset: loc.deck_offset,
-                    scenario_hash: if loc.flags & pflag::HASH_CARRIERS != 0 { loc.scenario_hash } else { 0 },
+                    scenario_hash: if coop_proto::carries_hash(loc.flags, loc.move_sub) { loc.scenario_hash } else { 0 },
                     move_sub: loc.move_sub & coop_proto::mflag::KNOWN,
                 };
-                self.send_unreliable(&UnreliableMsg::PlayerState(st));
-                // Stream every vehicle this game owns (the registry relays only the owner's).
+                // Stream owned vehicles BEFORE PlayerState so receivers and recorders see the
+                // matching same-tick VehicleState first; skip unchanged ticks except keepalive.
                 for owned in loc.owned.iter().filter(|o| o.active != 0 && o.net_id != 0) {
-                    let ours = self.vehicles.get(&owned.net_id).is_some_and(|v| v.owner_id == self.local_id);
-                    if !ours || owned.pos.iter().chain(&owned.vel).chain(&owned.rot).any(|c| !c.is_finite()) {
+                    let Some(v) = self.vehicles.get_mut(&owned.net_id) else { continue };
+                    if v.owner_id != self.local_id || owned.pos.iter().chain(&owned.vel).chain(&owned.rot).any(|c| !c.is_finite()) {
                         continue;
                     }
+                    let sample_time = owned.time_ms.max(1);
+                    if sample_time == v.last_sent_time_ms && now_ms.saturating_sub(v.last_sent_at_ms) < VEH_KEEPALIVE_SEND_MS {
+                        continue;
+                    }
+                    v.last_sent_time_ms = sample_time;
+                    v.last_sent_at_ms = now_ms;
+                    v.pos = owned.pos;
+                    v.heading = owned.rot[2];
                     let vseq = self.vstate_seq;
                     self.vstate_seq = self.vstate_seq.wrapping_add(1);
                     let vs = VehicleState {
                         net_id: owned.net_id,
                         owner_id: self.local_id,
                         seq: vseq,
-                        time_ms: owned.time_ms.max(1),
+                        time_ms: sample_time,
                         pos: owned.pos,
                         vel: owned.vel.map(|c| c.clamp(-499.0, 499.0)),
                         rot: owned.rot.map(|c| c.clamp(-99.0, 99.0)),
@@ -1204,11 +1248,31 @@ impl Client {
                         steer_i8: owned.steer_i8,
                         yaw_rate_mrad: owned.yaw_rate_mrad,
                     };
-                    if let Some(v) = self.vehicles.get_mut(&owned.net_id) {
-                        v.pos = owned.pos;
-                        v.heading = owned.rot[2];
-                    }
                     self.send_unreliable(&UnreliableMsg::VehicleState(vs));
+                }
+                self.send_unreliable(&UnreliableMsg::PlayerState(st));
+                // Stream universal skeletal pose alongside on-foot PlayerState (never while seated in a vehicle).
+                if loc.flags & pflag::IN_VEHICLE == 0
+                    && let Some(lp) = self.ipc.read_local_pose()
+                    && lp.active != 0
+                    && lp.count > 0
+                {
+                    let pseq = self.pose_seq;
+                    self.pose_seq = self.pose_seq.wrapping_add(1);
+                    let cnt = usize::from(lp.count).min(MAX_POSE_BONES);
+                    let bones = lp.bones[..cnt].iter().map(|b| PackedBone { bone_id: b.bone_id, quat: b.quat }).collect();
+                    let pose = PedPoseState {
+                        entity_kind: PoseEntityKind::Player,
+                        net_id: u32::from(self.local_id),
+                        seq: pseq,
+                        time_ms: lp.time_ms.max(1),
+                        root_bone_id: lp.root_bone_id,
+                        root_delta_mm: lp.root_delta_mm,
+                        pelvis_bone_id: lp.pelvis_bone_id,
+                        pelvis_delta_mm: lp.pelvis_delta_mm,
+                        bones,
+                    };
+                    self.send_unreliable(&UnreliableMsg::PedPose(pose));
                 }
             }
             // Party wanted level: report once the DLL applied an epoch, on every change.
@@ -1376,6 +1440,7 @@ impl Client {
             party: self.party,
             vehicles: self.vehicle_slots(now_ms),
         };
+        let mut remote_poses = RemotePoseTable::default();
         let mut count = 0usize;
         let mut max_delay = 0.0f64;
 
@@ -1395,6 +1460,7 @@ impl Client {
                 ..RemotePlayerSlot::default()
             };
             put_str(&mut slot.name, &peer.name);
+            let mut pose_delay_ms = 60u64;
             if let Some(st) = peer.track.at(now_ms as f64) {
                 slot.age_ms = (now_ms as f64 - peer.track.heard_ms()).max(0.0).min(f64::from(u32::MAX)) as u32;
                 slot.time_ms = st.time_ms;
@@ -1412,18 +1478,42 @@ impl Client {
                 slot.vehicle_net_id = st.vehicle_net_id;
                 slot.seat = st.seat;
                 slot.deck_offset = st.deck_offset;
-                slot.scenario_hash = if st.flags & pflag::HASH_CARRIERS != 0 { st.scenario_hash } else { 0 };
+                slot.scenario_hash = if coop_proto::carries_hash(st.flags, st.move_sub) { st.scenario_hash } else { 0 };
                 slot.move_sub = st.move_sub & coop_proto::mflag::KNOWN;
                 slot.shots = st.shots;
-                max_delay = max_delay.max(peer.track.delay_ms());
+                let d = peer.track.delay_ms();
+                max_delay = max_delay.max(d);
+                pose_delay_ms = d.round().clamp(20.0, 250.0) as u64;
             } else {
                 slot.age_ms = u32::MAX;
+            }
+            if let Some((pose, age_ms)) = peer.pose.sample(now_ms, pose_delay_ms)
+                && !pose.bones.is_empty()
+            {
+                let mut pslot = PoseSlot {
+                    active: 1,
+                    player_id: peer.id,
+                    count: pose.bones.len().min(MAX_POSE_BONES) as u8,
+                    _pad0: 0,
+                    time_ms: pose.time_ms,
+                    age_ms,
+                    root_bone_id: pose.root_bone_id,
+                    pelvis_bone_id: pose.pelvis_bone_id,
+                    root_delta_mm: pose.root_delta_mm,
+                    pelvis_delta_mm: pose.pelvis_delta_mm,
+                    bones: [PoseBone::default(); MAX_POSE_BONES],
+                };
+                for (dst, src) in pslot.bones.iter_mut().zip(pose.bones.iter().take(MAX_POSE_BONES)) {
+                    *dst = PoseBone { bone_id: src.bone_id, quat: src.quat };
+                }
+                remote_poses.slots[count] = pslot;
             }
             client_state.remotes[count] = slot;
             count += 1;
         }
 
         self.ipc.write_client(&client_state);
+        self.ipc.write_remote_poses(&remote_poses);
 
         // Prune stale Phase 4 mirrored population entries and write 50 Hz interpolated RemotePopSnapshot.
         self.pop_peds.retain(|_, tr| now_ms.saturating_sub(tr.heard_ms()) <= POP_STALE_MS);

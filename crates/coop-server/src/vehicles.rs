@@ -196,6 +196,11 @@ impl VehicleRegistry {
         if let Some((net_id, seat)) = seat
             && let Some(e) = self.map.get_mut(&net_id)
         {
+            // Never let a conflicting PlayerState evict the active owner from the driver seat
+            // (prevents ownership ping-pong when two peers momentarily claim seat -1).
+            if seat == DRIVER_SEAT && e.driver() == Some(e.owner_id) && e.owner_id != player {
+                return;
+            }
             // A seat holds one player: the newest word wins.
             e.occupants.retain(|(_, s)| *s != seat);
             e.occupants.push((player, seat));
@@ -392,5 +397,17 @@ mod tests {
         assert!(r.apply_state(1, &VehicleState { net_id: id, owner_id: 1, ..VehicleState::default() }, STALE_EMPTY_MS));
         assert!(r.migrate(&[at(1, 1.0)], STALE_EMPTY_MS + 10).is_empty(), "fresh state keeps it");
         assert_eq!(r.migrate(&[at(1, 1.0)], 2 * STALE_EMPTY_MS + 10), vec![RegistryEvent::Despawned { net_id: id }]);
+    }
+
+    #[test]
+    fn active_owner_driver_seat_cannot_be_ping_ponged_by_conflicting_occupancy() {
+        let mut r = VehicleRegistry::new();
+        let Registered::New(id) = r.register(1, 9, 0xb1e, VehicleKind::Bike, [0.0; 3], 0.0, 0) else { panic!() };
+        r.set_occupancy(1, Some((id, DRIVER_SEAT)));
+        // Peer 2 sends a conflicting PlayerState claiming seat -1 while owner 1 is actively driving.
+        r.set_occupancy(2, Some((id, DRIVER_SEAT)));
+        assert_eq!(r.get(id).unwrap().driver(), Some(1));
+        assert!(r.migrate(&[at(1, 0.0), at(2, 0.0)], 100).is_empty(), "zero ownership ping-pong");
+        assert_eq!(r.get(id).unwrap().owner_id, 1);
     }
 }

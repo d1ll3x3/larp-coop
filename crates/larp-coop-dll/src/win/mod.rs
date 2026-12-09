@@ -7,6 +7,7 @@ pub mod fight;
 pub mod game;
 pub mod hud;
 pub mod mem;
+pub mod pose_hook;
 pub mod ride;
 pub mod rt;
 pub mod vehicles;
@@ -389,7 +390,7 @@ fn worker_main() {
     match unsafe { ride::attach(base, size, info.as_ref()) } {
         Ok(found) => {
             log!(
-                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}, user_pause {}",
+                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}, user_pause {}, pose_sync {}",
                 found.commands,
                 found.of,
                 found.people,
@@ -399,6 +400,7 @@ fn worker_main() {
                 if found.waypoint { "ok" } else { "no" },
                 if found.role_switch { "ok" } else { "no" },
                 if found.user_pause { "ok" } else { "no" },
+                if found.pose_sync { "ok" } else { "no" },
             );
             ATTACH.store(AttachState::Attached as u8, Ordering::Release);
             publish(|s| {
@@ -422,11 +424,14 @@ fn worker_main() {
         if last_said.elapsed() >= Duration::from_secs(60) {
             last_said = Instant::now();
             let ticks = ride::ticks();
+            let (hook_calls, pose_overlays) = pose_hook::hook_stats();
             log!(
-                "alive: {} ticks on the script thread in the last minute, {} stand-ins, {} shared vehicles here",
+                "alive: {} ticks on the script thread in the last minute, {} stand-ins, {} shared vehicles here, {} pose overlays ({} hook calls)",
                 ticks - last_ticks,
                 game::stand_ins(),
-                game::shared_vehicles()
+                game::shared_vehicles(),
+                pose_overlays,
+                hook_calls
             );
             last_ticks = ticks;
         }

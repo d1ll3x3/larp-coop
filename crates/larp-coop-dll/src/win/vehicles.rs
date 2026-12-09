@@ -15,7 +15,8 @@ use crate::crash::{self, phase};
 use crate::native::{Args, Entity, Native, entity_of, vector_of};
 use crate::shield::RateGate;
 use crate::vehicle::{
-    self, Boarding, Car, CarWorld, CollisionGate, CollisionMode, ControlAsk, Nearby, Registrar, Role, RotationPlan, SeatFix, WarpWatch,
+    self, Boarding, Car, CarWorld, CollisionGate, CollisionMode, ControlAsk, Nearby, OrientationDrive, Registrar, Role, RotationPlan, SeatFix,
+    WarpWatch,
 };
 use crate::walk::{Vec3, far};
 
@@ -46,12 +47,17 @@ struct Proxy {
     warp: WarpWatch,
     steer_bias: f32,
     last_step_ms: Option<f64>,
+    prev_rot: Option<Vec3>,
+    rot_vel: Vec3,
     handbrake: Option<bool>,
     siren: Option<bool>,
     engine_on: bool,
     warps: u32,
     /// The title's boat anchor released on this proxy's current entity.
     unanchored: bool,
+    /// When `VehicleOwnerChanged` demoted this vehicle from `owned` -> `proxy` (ms);
+    /// blocks stale same-tick `VehicleSlot.owner_id == local_id` from bouncing it right back.
+    handed_away_ms: f64,
 }
 
 impl Proxy {
@@ -66,11 +72,14 @@ impl Proxy {
             warp: WarpWatch::default(),
             steer_bias: f32::NAN,
             last_step_ms: None,
+            prev_rot: None,
+            rot_vel: [0.0; 3],
             handbrake: None,
             siren: None,
             engine_on: false,
             warps: 0,
             unanchored: false,
+            handed_away_ms: f64::MIN,
         }
     }
 }
@@ -89,11 +98,23 @@ struct Owned {
     coop_persisted: bool,
     /// The title's boat anchor released (boats only).
     unanchored: bool,
+    /// When this client became owner (ms), guarding against stale IPC slot echoes.
+    owned_since_ms: f64,
 }
 
 impl Owned {
-    fn new(net_id: u32, id: Entity, kind: VehicleKind, coop_persisted: bool) -> Owned {
-        Owned { net_id, id, kind, record: 0, prev_yaw: None, yaw_rate: 0.0, coop_persisted, unanchored: false }
+    fn new(net_id: u32, id: Entity, kind: VehicleKind, coop_persisted: bool, now: f64) -> Owned {
+        Owned {
+            net_id,
+            id,
+            kind,
+            record: 0,
+            prev_yaw: None,
+            yaw_rate: 0.0,
+            coop_persisted,
+            unanchored: false,
+            owned_since_ms: now,
+        }
     }
 }
 
@@ -243,7 +264,7 @@ unsafe fn let_go(id: Entity) {
         freeze(id, false);
         call(Native::SetVehicleHandbrake, Args::new().entity(id).flag(false));
         if let Some(rec) = rt::vehicle_record_of(id) {
-            rt::set_vehicle_controls(rec, 0.0, 0.0, 0.0);
+            rt::set_vehicle_controls(rec, 0.0, 0.0, 0.0, 0.0);
         }
         call(Native::SetVehicleSteerBias, Args::new().entity(id).float(0.0));
         call(Native::SetVehicleBrakeLights, Args::new().entity(id).flag(false));
@@ -298,6 +319,27 @@ unsafe fn set_rotation(vid: Entity, r: Vec3) {
 unsafe fn set_velocity(vid: Entity, v: Vec3) {
     // SAFETY: as the caller's.
     unsafe { call(Native::SetEntityVelocity, Args::new().entity(vid).vector(v)) };
+}
+
+/// Applies a non-warp linear (`force_type = 1`) or angular (`force_type = 5`) impulse
+/// directly to `vid`'s physics collider via `APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS` (9 cells).
+/// Returns `true` when the native resolved and executed cleanly.
+unsafe fn apply_force_com(vid: Entity, force_type: i32, v: Vec3, local_frame: bool, scale_by_inertia: bool) -> bool {
+    // SAFETY: script thread; 9-cell handler verified at 0x3c0_57c0 -> 0x3c2_b200 in build 1.0.2.1.
+    unsafe {
+        call(
+            Native::ApplyForceToEntityCenterOfMass,
+            Args::new()
+                .entity(vid)
+                .int(force_type)
+                .vector(v)
+                .int(0)
+                .flag(local_frame)
+                .flag(scale_by_inertia)
+                .flag(false),
+        )
+        .is_some()
+    }
 }
 
 impl Vehicles {
@@ -468,7 +510,7 @@ impl Vehicles {
                 let kind = unsafe { self.kind_of(model, ev.role, now) };
                 if owner == local_id {
                     log!("vehicle #{net_id}: registered (model {model:#x}, {}); this game owns it", kind.name());
-                    self.owned.push(Owned::new(net_id, vid, kind, false));
+                    self.owned.push(Owned::new(net_id, vid, kind, false, now));
                 } else {
                     // Already shared by someone else (never a duplicate): the same
                     // vehicle here, a proxy until control is handed over.
@@ -497,12 +539,13 @@ impl Vehicles {
                             }
                         }
                         log!("vehicle #{net_id}: control handed to this game (no recreation)");
-                        self.owned.push(Owned::new(net_id, id, p.kind, true));
+                        self.owned.push(Owned::new(net_id, id, p.kind, true, now));
                     }
                 } else if let Some(i) = self.owned.iter().position(|o| o.net_id == net_id) {
                     let o = self.owned.remove(i);
                     log!("vehicle #{net_id}: player #{new_owner} owns it now; shown as a proxy here");
                     let mut p = Proxy::new(net_id, 0, o.kind);
+                    p.handed_away_ms = now;
                     // SAFETY: as this function's.
                     p.model = unsafe { model_of(o.id) };
                     p.car = Car::Here { model: p.model, entity: 0, id: o.id, adopted: true };
@@ -724,8 +767,35 @@ impl Vehicles {
             log!("vehicle #{net_id}: gone from this world; despawned");
             push_game_event(IpcEvent::vehicle_despawn(net_id));
         }
-        // (Ownership moves and despawns arrive as events; the slots hold at
-        // most a few vehicles, so an owned one missing there is still ours.)
+        // Symmetric safety net: if the authoritative VehicleSlot table says another player
+        // owns this vehicle after our handoff grace window elapsed, demote to proxy so this
+        // client never simulates a frozen duplicate while the real owner drives away.
+        let mut idx = 0;
+        while idx < self.owned.len() {
+            let o = self.owned[idx];
+            let remote_owner = c
+                .slots
+                .iter()
+                .find(|s| s.active != 0 && s.net_id == o.net_id && s.owner_id != 0 && s.owner_id != c.local_id)
+                .map(|s| s.owner_id);
+            if let Some(new_owner) = remote_owner
+                && c.now - o.owned_since_ms >= vehicle::OWNERSHIP_HANDOFF_GRACE_MS
+            {
+                let o = self.owned.remove(idx);
+                log!("vehicle #{}: registry confirms player #{new_owner} owns it; demoted to proxy", o.net_id);
+                let mut p = Proxy::new(o.net_id, 0, o.kind);
+                // SAFETY: as `tick`.
+                p.model = unsafe { model_of(o.id) };
+                p.car = Car::Here { model: p.model, entity: 0, id: o.id, adopted: true };
+                // SAFETY: as `tick`.
+                if unsafe { exists(o.id) && collision_loaded(o.id) } {
+                    p.gate = CollisionGate::adopted_settled(o.id);
+                }
+                self.proxies.push(p);
+                continue;
+            }
+            idx += 1;
+        }
     }
 
     /// Every shared vehicle not simulated here: realized near, steered, let go far.
@@ -781,7 +851,7 @@ impl Vehicles {
                     let kind = unsafe { self.kind_of(slot.model, slot.kind, c.now) };
                     if mine {
                         log!("vehicle #{}: bound to the local vehicle (owned here)", slot.net_id);
-                        self.owned.push(Owned::new(slot.net_id, id, kind, false));
+                        self.owned.push(Owned::new(slot.net_id, id, kind, false, c.now));
                     } else {
                         log!("vehicle #{}: bound to the local vehicle (a proxy until control is handed over)", slot.net_id);
                         let mut p = Proxy::new(slot.net_id, slot.model, kind);
@@ -812,15 +882,28 @@ impl Vehicles {
             unsafe { self.step_proxy(idx, slot, c) };
         }
         // A proxy the registry says is ours now (migration) and is here: owned.
+        // Skip stale same-tick slot echoes right after `VehicleOwnerChanged` handed it away.
         let mut i = 0;
         while i < self.proxies.len() {
-            let ours = c.slots.iter().any(|s| s.net_id == self.proxies[i].net_id && vehicle::role(s.owner_id, c.local_id) == Role::Owner);
+            let slot_opt = c.slots.iter().find(|s| s.active != 0 && s.net_id == self.proxies[i].net_id);
+            let ours = slot_opt.is_some_and(|s| vehicle::role(s.owner_id, c.local_id) == Role::Owner);
+            if self.proxies[i].handed_away_ms != f64::MIN {
+                if !ours {
+                    // The IPC slot table caught up with the remote owner: clear the guard.
+                    self.proxies[i].handed_away_ms = f64::MIN;
+                } else if c.now - self.proxies[i].handed_away_ms < vehicle::OWNERSHIP_HANDOFF_GRACE_MS {
+                    i += 1;
+                    continue;
+                } else {
+                    self.proxies[i].handed_away_ms = f64::MIN;
+                }
+            }
             if let (true, Some(id)) = (ours, self.proxies[i].car.here()) {
                 let p = self.proxies.remove(i);
                 // SAFETY: as `tick`.
                 unsafe { let_go(id) };
                 log!("vehicle #{}: owned by this game now; simulated here", p.net_id);
-                self.owned.push(Owned::new(p.net_id, id, p.kind, true));
+                self.owned.push(Owned::new(p.net_id, id, p.kind, true, c.now));
                 continue;
             }
             i += 1;
@@ -860,6 +943,8 @@ impl Vehicles {
                         p.warp.reset();
                         p.steer_bias = f32::NAN;
                         p.last_step_ms = None;
+                        p.prev_rot = None;
+                        p.rot_vel = [0.0; 3];
                         p.handbrake = None;
                         p.siren = None;
                         p.engine_on = false;
@@ -895,6 +980,8 @@ impl Vehicles {
                         p.warp.reset();
                         p.steer_bias = f32::NAN;
                         p.last_step_ms = None;
+                        p.prev_rot = None;
+                        p.rot_vel = [0.0; 3];
                         p.handbrake = None;
                         p.siren = None;
                         p.engine_on = false;
@@ -922,6 +1009,8 @@ impl Vehicles {
                     p.warp.reset();
                     p.steer_bias = f32::NAN;
                     p.last_step_ms = None;
+                    p.prev_rot = None;
+                    p.rot_vel = [0.0; 3];
                     p.unanchored = false;
                     if !collision_loaded(id) {
                         log!("vehicle #{}: proxy here ({:#x}, {}), held until its ground loads", p.net_id, slot.model, p.kind.name());
@@ -947,6 +1036,8 @@ impl Vehicles {
                 p.warp.reset();
                 p.steer_bias = f32::NAN;
                 p.last_step_ms = None;
+                p.prev_rot = None;
+                p.rot_vel = [0.0; 3];
                 p.unanchored = false;
                 return;
             }
@@ -1005,7 +1096,7 @@ impl Vehicles {
             if local_driver {
                 p.warp.reset();
                 if p.record != 0 {
-                    rt::set_vehicle_controls(p.record, 0.0, 0.0, 0.0);
+                    rt::set_vehicle_controls(p.record, 0.0, 0.0, 0.0, 0.0);
                 }
                 if p.steer_bias.is_finite() && p.steer_bias != 0.0 {
                     p.steer_bias = 0.0;
@@ -1070,12 +1161,34 @@ impl Vehicles {
                 }
                 set_rotation(vid, [slot.rot[0], slot.rot[1], target_heading]);
                 set_velocity(vid, slot.vel);
+                p.prev_rot = None;
+                p.rot_vel = [0.0; 3];
                 return;
             }
 
-            // 5. Compute smoothed front-wheel steering, native ECS drivetrain controls
-            // (`steering`, `throttle`, `brake`), and grounded suspension-friendly velocity.
+            // 5. Compute smoothed front-wheel steering, live angular velocity, native ECS
+            // drivetrain controls (`steering`, `throttle`, `brake`, `handbrake`), and
+            // non-warp physics convergence (angular + linear impulses).
             let cur_rot = rotation(vid);
+            if cur_rot.iter().all(|r| r.is_finite()) {
+                if let Some(pr) = p.prev_rot
+                    && dt_s >= 0.004
+                {
+                    let inst = [
+                        (vehicle::turn(pr[0], cur_rot[0]) / dt_s).clamp(-8.0, 8.0),
+                        (vehicle::turn(pr[1], cur_rot[1]) / dt_s).clamp(-8.0, 8.0),
+                        (vehicle::turn(pr[2], cur_rot[2]) / dt_s).clamp(-8.0, 8.0),
+                    ];
+                    let alpha = (1.0 - (-20.0 * dt_s).exp()).clamp(0.08, 1.0);
+                    for (dst, src) in p.rot_vel.iter_mut().zip(inst) {
+                        *dst += (src - *dst) * alpha;
+                    }
+                }
+                p.prev_rot = Some(cur_rot);
+            } else {
+                p.prev_rot = None;
+                p.rot_vel = [0.0; 3];
+            }
             let cur_heading = if cur_rot[2].is_finite() {
                 cur_rot[2].rem_euclid(std::f32::consts::TAU)
             } else {
@@ -1114,43 +1227,98 @@ impl Vehicles {
             let current = physics_velocity_of(vid).unwrap_or([f32::NAN; 3]);
             let s = vehicle::steer_with_dt(p.kind, slot.pos, slot.vel, here, current, on_ground, dt_s);
             let drive = vehicle::proxy_drive_controls(p.kind, slot.flags, slot.vel, current, s.velocity, cur_heading, on_ground, s.handbrake);
-            let wrote_controls = p.record != 0 && rt::set_vehicle_controls(p.record, p.steer_bias, drive.throttle, drive.brake);
+            let handbrake_f = if s.handbrake { 1.0 } else { 0.0 };
+            let wrote_controls = p.record != 0 && rt::set_vehicle_controls(p.record, p.steer_bias, drive.throttle, drive.brake, handbrake_f);
             if !wrote_controls {
                 call(Native::SetVehicleSteerBias, Args::new().entity(vid).float(p.steer_bias));
             }
             set_handbrake(p, vid, s.handbrake);
             let airborne = p.kind.on_wheels() && !on_ground;
-            // Rotation first: `SET_ENTITY_ROTATION` rewrites the matrix and the physics
-            // location, so wheel wake + velocity set after it are the last word to the collider.
-            match vehicle::rotation_plan_with_dynamics(
-                p.kind,
-                airborne,
-                cur_rot,
-                [slot.rot[0], slot.rot[1], target_heading],
-                slot.vel,
-                yaw_rate,
-                dt_s,
-            ) {
-                RotationPlan::Nothing => {}
-                RotationPlan::Heading(h) => {
-                    call(Native::SetEntityHeading, Args::new().entity(vid).float(h));
+            // Orientation via non-warp inertia-scaled angular impulse (`forceType = 5`) so
+            // grounded cars & bikes never hit `SetEntityRotation(bWarp = 1)` (which resets
+            // vehicle wheel-contact state in 1.0.2.1); falls back to `SetEntityRotation`
+            // only for airborne jumps, rollovers, extreme spinouts, or unavailable native.
+            let want_rot = [slot.rot[0], slot.rot[1], target_heading];
+            let mut applied_orientation = true;
+            match vehicle::angular_drive_plan(p.kind, airborne, cur_rot, p.rot_vel, want_rot, slot.vel, yaw_rate, dt_s) {
+                OrientationDrive::Free => {}
+                OrientationDrive::AngularImpulse { delta_rad_s, local_frame } => {
+                    applied_orientation = apply_force_com(vid, vehicle::FORCE_TYPE_ANGULAR_IMPULSE, delta_rad_s, local_frame, true);
                 }
-                RotationPlan::Full(r) => set_rotation(vid, r),
+                OrientationDrive::LocalInertiaImpulse { delta_rad_s } => {
+                    if let Some(inertia) = rt::entity_local_inertia(p.record) {
+                        let impulse = [
+                            delta_rad_s[0] * inertia[0],
+                            delta_rad_s[1] * inertia[1],
+                            delta_rad_s[2] * inertia[2],
+                        ];
+                        applied_orientation = apply_force_com(vid, vehicle::FORCE_TYPE_ANGULAR_IMPULSE, impulse, true, false);
+                    } else if p.kind == VehicleKind::Boat {
+                        // Boat collider briefly asleep: avoid `SetEntityRotation(bWarp = 1)`
+                        // so players standing on deck never clip through the hull.
+                        applied_orientation = true;
+                    } else {
+                        applied_orientation = false;
+                    }
+                }
+                OrientationDrive::SnapRotation(r) => {
+                    set_rotation(vid, r);
+                    p.prev_rot = Some(r);
+                    p.rot_vel = [0.0; 3];
+                }
             }
+            if !applied_orientation {
+                match vehicle::rotation_plan_with_dynamics(p.kind, airborne, cur_rot, want_rot, slot.vel, yaw_rate, dt_s) {
+                    RotationPlan::Nothing => {}
+                    RotationPlan::Heading(h) => {
+                        let preserved = vehicle::preserve_slope_rotation(cur_rot, want_rot, h, dt_s);
+                        set_rotation(vid, preserved);
+                    }
+                    RotationPlan::Full(r) => set_rotation(vid, r),
+                }
+            }
+            // Linear convergence: wake drivetrain from dead stop once; while rolling on wheels
+            // or floating on water, apply a non-interrupting linear impulse (`dvz = 0` inside
+            // the suspension/buoyancy window) so wheel springs, hull buoyancy & deck footing run untouched.
             if let Some(fwd_speed) = drive.wheel_wake_speed {
                 call(Native::SetVehicleForwardSpeed, Args::new().entity(vid).float(fwd_speed).flag(false));
+            } else if let Some(dv) = vehicle::linear_impulse_delta(
+                p.kind,
+                on_ground,
+                s.handbrake,
+                current,
+                s.velocity,
+                here[2],
+                slot.pos[2],
+                slot.vel[2],
+            ) {
+                if !apply_force_com(vid, vehicle::FORCE_TYPE_LINEAR_IMPULSE, dv, false, true) {
+                    set_velocity(vid, s.velocity);
+                }
+            } else {
+                set_velocity(vid, s.velocity);
             }
-            set_velocity(vid, s.velocity);
         }
     }
 
     /// The local snapshot's vehicle part: owned vehicles (the one ridden
-    /// first, then the nearest) and the local seat.
+    /// first, then the nearest) and the local seat (including frame-0 boarding
+    /// into a shared vehicle so teammates see the full door-opening animation).
     unsafe fn published(&mut self, c: &Ctx) -> Published {
         let mut out = Published::default();
         if let Some(l) = self.local {
             out.vehicle_net_id = l.net_id;
             out.seat = l.seat;
+        } else if let Some(vid) = self.entering {
+            let net_id = self.net_id_of(vid);
+            if net_id != 0 {
+                // SAFETY: script thread; verified 2-cell GET_SEAT_PED_IS_TRYING_TO_ENTER.
+                let trying = unsafe { call(Native::GetSeatPedIsTryingToEnter, Args::new().entity(c.me)) }.map_or(-3, |r| r[0] as i32);
+                if (-1..=MAX_SEATS).contains(&trying) {
+                    out.vehicle_net_id = net_id;
+                    out.seat = trying as i8;
+                }
+            }
         }
         if !c.enabled {
             return out;

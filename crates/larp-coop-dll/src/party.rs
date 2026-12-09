@@ -30,6 +30,13 @@ use crate::walk::Vec3;
 pub const HEALTH_RESERVE: i32 = 2_000;
 /// Raw health held every tick while co-op Downed (visible `0`; never the title's death).
 pub const DOWNED_HEALTH_FLOOR: i32 = HEALTH_RESERVE;
+/// Raw health held while Downed when the title caps raw ped health at 200 (5% of 200 HP =
+/// visually 1-hit remaining sliver on the HUD bar, strictly above 0 so the ped never dies).
+pub const UNCUSHIONED_DOWNED_HP: i32 = 10;
+/// Distance (m) beside Primary where Secondary respawns after a synchronized Team Wipe.
+pub const TEAM_WIPE_REJOIN_BESIDE_M: f32 = 2.2;
+/// How long (ms) Secondary watches for Primary's live respawn spot after a Team Wipe.
+pub const TEAM_WIPE_REJOIN_WINDOW_MS: f64 = 8_000.0;
 /// The largest most-health accepted as a real reading (anything above is a bad read).
 pub const MAX_SANE_HEALTH: i32 = 5_000;
 /// Visible health after a teammate's revive: this percentage of the visible most.
@@ -96,6 +103,12 @@ impl HealthReserve {
     /// Whether the cushion was just confirmed on the latest [`HealthReserve::step`].
     pub fn is_confirmed(&self) -> bool {
         self.confirmed && !self.rejected && self.on.is_some()
+    }
+
+    /// Whether the title rejected or clamped raising max/raw health above 200, so
+    /// uncushioned 1-hit-bar Downed floor ([`uncushioned_downed_floor`]) is active.
+    pub fn is_rejected(&self) -> bool {
+        self.rejected && self.on.is_some()
     }
 
     /// The raw Downed floor on `me`, when the cushion is confirmed on it.
@@ -198,6 +211,23 @@ pub fn raw_for_visible_pct(base: i32, pct: i32, cushioned: bool) -> i32 {
     if cushioned { visible + HEALTH_RESERVE } else { visible }
 }
 
+/// Safe non-lethal 1-hit-remaining Downed floor when the title caps ped health at 200
+/// (`10 HP` = 5% of the `0..200` HUD bar, visually a tiny red sliver instead of half-full).
+pub fn uncushioned_downed_floor(max: i32) -> i32 {
+    if max >= 100 { UNCUSHIONED_DOWNED_HP } else { 2.min(max.max(1)) }
+}
+
+/// Respawn spot [`TEAM_WIPE_REJOIN_BESIDE_M`] metres to the right of Primary so Secondary
+/// always re-enters the world right beside Primary after a Team Wipe.
+pub fn respawn_beside_primary(primary_pos: Vec3, primary_heading: f32) -> Vec3 {
+    let (sh, ch) = if primary_heading.is_finite() { primary_heading.sin_cos() } else { (0.0, 1.0) };
+    [
+        primary_pos[0] + TEAM_WIPE_REJOIN_BESIDE_M * ch,
+        primary_pos[1] + TEAM_WIPE_REJOIN_BESIDE_M * sh,
+        primary_pos[2] + RESURRECT_Z_OFFSET_M,
+    ]
+}
+
 /// What the local game says this tick, for [`LocalDowned::step`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DownedInput {
@@ -223,6 +253,9 @@ pub struct GetUp {
     pub health_pct: i32,
     /// A teammate's revive (arms the post-revive shield).
     pub revived: bool,
+    /// Synchronized team wipe (`ReviveKind::Dead`): arms post-respawn shield and
+    /// brings Secondary beside Primary's spawn spot.
+    pub team_wipe: bool,
     pub why: &'static str,
 }
 
@@ -299,7 +332,7 @@ impl LocalDowned {
                 }
             }
             DownPhase::Down { since, ducked, acked, dead_seen } => {
-                let up = |health_pct: i32, revived: bool, why: &'static str| GetUp { health_pct, revived, why };
+                let up = |health_pct: i32, revived: bool, team_wipe: bool, why: &'static str| GetUp { health_pct, revived, team_wipe, why };
                 if i.dead {
                     // Killed through the hold (a script): the death fallback takes over.
                     self.phase = DownPhase::Up;
@@ -309,15 +342,15 @@ impl LocalDowned {
                 let acked = acked || matches!(i.server, ReviveKind::Downed | ReviveKind::Reviving);
                 let dead_seen = if i.server == ReviveKind::Dead && acked { Some(dead_seen.unwrap_or(i.now)) } else { None };
                 let get_up = if !i.enabled {
-                    Some(up(RECOVERED_HEALTH_PCT, false, "co-op revive went offline: back up in place"))
+                    Some(up(RECOVERED_HEALTH_PCT, false, false, "co-op revive went offline: back up in place"))
                 } else if i.partners == 0 {
-                    Some(up(RECOVERED_HEALTH_PCT, false, "every teammate left: back up in place"))
+                    Some(up(RECOVERED_HEALTH_PCT, false, false, "every teammate left: back up in place"))
                 } else if acked && i.server == ReviveKind::Alive {
-                    Some(up(REVIVED_HEALTH_PCT, true, "revived by a teammate: up in place"))
+                    Some(up(REVIVED_HEALTH_PCT, true, false, "revived by a teammate: up in place"))
                 } else if dead_seen.is_some_and(|t| i.now - t >= RESPAWN_DELAY_MS) {
-                    Some(up(RECOVERED_HEALTH_PCT, false, "bled out: back up in place (no hospital)"))
-                } else if i.now - since >= DOWNED_ORPHAN_MS {
-                    Some(up(RECOVERED_HEALTH_PCT, false, "no revive state from the server: back up in place"))
+                    Some(up(REVIVED_HEALTH_PCT, false, true, "team wipe: respawning together"))
+                } else if !acked && i.now - since >= DOWNED_ORPHAN_MS {
+                    Some(up(RECOVERED_HEALTH_PCT, false, false, "no revive state from the server: back up in place"))
                 } else {
                     None
                 };
@@ -827,16 +860,28 @@ mod tests {
         let mut d = LocalDowned::default();
         d.step(&downed_in(10, ReviveKind::Alive, 0.0));
         d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Downed, 100.0));
-        assert!(d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Dead, 45_100.0)).get_up.is_none());
-        let up = d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Dead, 45_100.0 + RESPAWN_DELAY_MS)).get_up.expect("bled out");
-        assert!(!up.revived && up.health_pct == RECOVERED_HEALTH_PCT);
+        // Once acked by the server, Downed waits indefinitely (even > 5 minutes) while a teammate is alive.
+        assert!(d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Downed, 300_000.0)).get_up.is_none());
+        assert!(d.is_down());
+        // Team wipe (`ReviveKind::Dead`) brings them back together after RESPAWN_DELAY_MS with full health.
+        assert!(d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Dead, 305_000.0)).get_up.is_none());
+        let up = d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Dead, 305_000.0 + RESPAWN_DELAY_MS)).get_up.expect("team wipe respawn");
+        assert!(!up.revived && up.team_wipe && up.health_pct == REVIVED_HEALTH_PCT);
+
+        // Uncushioned 1-hit bar floor is 10 HP (5% of 200-HP bar), never 105 HP (half-full).
+        assert_eq!(uncushioned_downed_floor(200), 10);
+        assert_eq!(uncushioned_downed_floor(100), 10);
+        assert_eq!(uncushioned_downed_floor(50), 2);
+        let beside = respawn_beside_primary([10.0, 20.0, 5.0], 0.0);
+        assert!((beside[0] - (10.0 + TEAM_WIPE_REJOIN_BESIDE_M)).abs() < 1e-4);
+        assert!((beside[1] - 20.0).abs() < 1e-4);
 
         // A stale Dead from before going down never stands them straight back up.
         let mut d = LocalDowned::default();
         d.step(&downed_in(10, ReviveKind::Dead, 0.0));
         assert!(d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Dead, 2_000.0)).get_up.is_none());
 
-        // The server never answers: up anyway.
+        // The server never answers: up anyway after DOWNED_ORPHAN_MS.
         let mut d = LocalDowned::default();
         d.step(&downed_in(10, ReviveKind::Alive, 0.0));
         assert!(d.step(&downed_in(DOWNED_HEALTH_FLOOR, ReviveKind::Alive, DOWNED_ORPHAN_MS)).get_up.is_some());

@@ -15,7 +15,7 @@ use crate::{PlayerState, VehicleState, pflag};
 /// Samples kept per remote player.
 pub const SAMPLES: usize = 32;
 /// Initial adaptive playback delay (ms), settling down quickly on clean links.
-pub const DEFAULT_DELAY_MS: f64 = 75.0;
+pub const DEFAULT_DELAY_MS: f64 = 55.0;
 /// Longest dead-reckoning past the newest state (ms).
 pub const COAST_MS: f64 = 250.0;
 /// Jump distance threshold above which we snap instead of sliding (m).
@@ -23,10 +23,10 @@ pub const SNAP_M: f32 = 25.0;
 /// Silence threshold after which a track is considered stale (ms).
 pub const STALE_MS: f64 = 4500.0;
 
-pub const ADAPTIVE_MIN_MS: f64 = 50.0;
+pub const ADAPTIVE_MIN_MS: f64 = 45.0;
 pub const ADAPTIVE_MAX_MS: f64 = 180.0;
 pub const SEND_INTERVAL_MS: f64 = 33.3;
-pub const LOSS_MARGIN_MS: f64 = 15.0;
+pub const LOSS_MARGIN_MS: f64 = 12.0;
 pub const TAIL_FACTOR: f64 = 1.1;
 pub const LATENESS_SAMPLES: usize = 40;
 pub const FASTEST_WINDOW_MS: f64 = 2500.0;
@@ -35,7 +35,7 @@ pub const SLEW_UP_MS_PER_S: f64 = 45.0;
 pub const SLEW_DOWN_MS_PER_S: f64 = 30.0;
 pub const ADAPT_AFTER: usize = 10;
 /// Maximum horizontal velocity lead applied on adaptive on-foot streams (ms).
-pub const MAX_LEAD_MS: f64 = 80.0;
+pub const MAX_LEAD_MS: f64 = 90.0;
 /// Speed below which velocity lead is disabled so stops stay crisp (m/s).
 pub const LEAD_STOP_SPEED_MS: f32 = 0.35;
 
@@ -263,6 +263,10 @@ impl Track {
             let mut s = newest;
             if !s.has(pflag::PAUSED) {
                 s.pos = step(s.pos, s.vel, (ms / 1000.0) as f32);
+                if self.mode == DelayMode::Adaptive {
+                    let prev = self.samples.get(self.samples.len().saturating_sub(2)).unwrap_or(&newest);
+                    apply_bounded_lead(prev, &newest, &mut s, self.delay_ms);
+                }
             }
             return Some((s, Shown::Coasting(ms as u32)));
         }
@@ -302,11 +306,15 @@ pub const VEHICLE_COAST_MS: f64 = 180.0;
 /// Alias for the maximum vehicle extrapolation window past the newest packet (ms).
 pub const MAX_EXTRAPOLATE_MS: f64 = VEHICLE_COAST_MS;
 /// Default adaptive playback delay for shared vehicles (ms).
-pub const VEHICLE_DELAY_MS: f64 = 60.0;
+pub const VEHICLE_DELAY_MS: f64 = 55.0;
 /// Low-latency floor for adaptive shared vehicle interpolation (ms).
-pub const VEHICLE_ADAPTIVE_MIN_MS: f64 = 55.0;
+pub const VEHICLE_ADAPTIVE_MIN_MS: f64 = 50.0;
 /// Upper ceiling for adaptive shared vehicle interpolation (ms).
 pub const VEHICLE_ADAPTIVE_MAX_MS: f64 = 180.0;
+/// Maximum bounded arc/velocity lead applied on adaptive vehicle streams (ms).
+pub const VEHICLE_MAX_LEAD_MS: f64 = 45.0;
+/// Minimum planar speed (m/s) before applying bounded lead on adaptive vehicle streams.
+pub const VEHICLE_LEAD_MIN_SPEED_MS: f32 = 1.5;
 /// Samples kept per shared vehicle.
 pub const VEHICLE_SAMPLES: usize = 24;
 /// Gentle exponential angular-rate damping (1/s) during short vehicle extrapolation.
@@ -433,7 +441,29 @@ pub fn extrapolate_vehicle_arc(s: &mut VehicleState, dt: f32) {
 
 pub fn vehicle_adaptive_target(p90_lateness_ms: f64) -> f64 {
     let p90 = p90_lateness_ms.max(0.0);
-    (p90 * (1.0 + TAIL_FACTOR) + SEND_INTERVAL_MS + 22.0).clamp(VEHICLE_ADAPTIVE_MIN_MS, VEHICLE_ADAPTIVE_MAX_MS)
+    (p90 * (1.0 + TAIL_FACTOR) + SEND_INTERVAL_MS + 12.0).clamp(VEHICLE_ADAPTIVE_MIN_MS, VEHICLE_ADAPTIVE_MAX_MS)
+}
+
+/// Applies a gentle bounded forward arc lead (`<= VEHICLE_MAX_LEAD_MS`) on
+/// adaptive shared vehicle streams to trim residual buffer lag without overshoot
+/// when braking, reversing, or parked.
+pub fn apply_vehicle_bounded_lead(a: &VehicleState, b: &VehicleState, s: &mut VehicleState, delay_ms: f64) {
+    let speed = s.vel[0].hypot(s.vel[1]);
+    let end_speed = b.vel[0].hypot(b.vel[1]);
+    if !speed.is_finite() || !end_speed.is_finite() || speed < VEHICLE_LEAD_MIN_SPEED_MS || end_speed < VEHICLE_LEAD_MIN_SPEED_MS {
+        return;
+    }
+    // Cancel lead on direction reversal or sharp impact deceleration.
+    if a.vel[0] * b.vel[0] + a.vel[1] * b.vel[1] <= 0.0 || end_speed < speed * 0.55 {
+        return;
+    }
+    let lead_s = ((delay_ms * 0.50).clamp(0.0, VEHICLE_MAX_LEAD_MS) / 1000.0) as f32;
+    let saved_z = s.pos[2];
+    let saved_vz = s.vel[2];
+    extrapolate_vehicle_arc(s, lead_s);
+    // Keep interpolated Z height untouched so ground suspension & hills never extrapolate upward/downward.
+    s.pos[2] = saved_z;
+    s.vel[2] = saved_vz;
 }
 
 /// Jitter buffer for one shared vehicle's [`VehicleState`] stream (owner ->
@@ -578,6 +608,10 @@ impl VehicleTrack {
         if when >= f64::from(newest.time_ms) {
             let ms = (when - f64::from(newest.time_ms)).min(MAX_EXTRAPOLATE_MS);
             let mut s = newest;
+            if self.mode == DelayMode::Adaptive {
+                let prev = self.samples.get(self.samples.len().saturating_sub(2)).unwrap_or(&newest);
+                apply_vehicle_bounded_lead(prev, &newest, &mut s, self.delay_ms);
+            }
             extrapolate_vehicle_arc(&mut s, (ms / 1000.0) as f32);
             return Some((s, Shown::Coasting(ms as u32)));
         }
@@ -599,6 +633,9 @@ impl VehicleTrack {
         s.rot = [mix_signed_angle(a.rot[0], b.rot[0], t), mix_signed_angle(a.rot[1], b.rot[1], t), mix_angle(a.rot[2], b.rot[2], t)];
         s.steer_i8 = mix(f32::from(a.steer_i8), f32::from(b.steer_i8), t).round().clamp(-127.0, 127.0) as i8;
         s.yaw_rate_mrad = mix(f32::from(a.yaw_rate_mrad), f32::from(b.yaw_rate_mrad), t).round().clamp(-32_000.0, 32_000.0) as i16;
+        if self.mode == DelayMode::Adaptive {
+            apply_vehicle_bounded_lead(&a, &b, &mut s, self.delay_ms);
+        }
         Some((s, Shown::Between))
     }
 }
@@ -851,5 +888,48 @@ mod tests {
             assert!((p[2] - 5.0).abs() < 1e-5, "level Z never wiggles at t={t}: {p:?}");
             assert!(v[2] > 0.0, "Z velocity never sign-flips at t={t}: {v:?}");
         }
+    }
+
+    #[test]
+    fn adaptive_vehicle_bounded_lead_advances_xy_and_preserves_z() {
+        let a = VehicleState {
+            net_id: 1,
+            owner_id: 2,
+            time_ms: 1000,
+            pos: [0.0, 0.0, 7.5],
+            vel: [0.0, 20.0, 0.4],
+            ..VehicleState::default()
+        };
+        let b = VehicleState {
+            net_id: 1,
+            owner_id: 2,
+            time_ms: 1033,
+            pos: [0.0, 0.66, 7.52],
+            vel: [0.0, 20.0, 0.4],
+            ..VehicleState::default()
+        };
+        let mut s = a;
+        apply_vehicle_bounded_lead(&a, &b, &mut s, 60.0);
+        // 60 ms * 0.50 = 30 ms -> +0.60 m along +Y, Z untouched.
+        assert!((s.pos[1] - 0.60).abs() < 0.05, "expected ~0.60 m lead, got {:?}", s.pos);
+        assert!((s.pos[2] - 7.5).abs() < 1e-6, "Z height preserved: {:?}", s.pos);
+
+        // Parked / sharp braking disables vehicle lead.
+        let parked_ref = VehicleState { vel: [0.0, 0.5, 0.0], ..a };
+        let mut parked = parked_ref;
+        apply_vehicle_bounded_lead(&parked_ref, &parked_ref, &mut parked, 60.0);
+        assert!((parked.pos[1]).abs() < 1e-6);
+
+        // Strict C0 continuity across Between -> Coasting boundary (zero backwards jump).
+        let mut vt = VehicleTrack::adaptive();
+        vt.push(a, 1000.0);
+        vt.push(b, 1033.0);
+        let boundary_now = 1033.0 + vt.delay_ms();
+        let (before, how_before) = vt.sample(boundary_now - 1.0).unwrap();
+        let (after, how_after) = vt.sample(boundary_now + 1.0).unwrap();
+        assert_eq!(how_before, Shown::Between);
+        assert!(matches!(how_after, Shown::Coasting(_)));
+        let step_y = after.pos[1] - before.pos[1];
+        assert!(step_y > 0.0 && step_y < 0.12, "smooth forward step across Between->Coasting: {step_y}");
     }
 }

@@ -20,11 +20,14 @@
 //! Pure Rust, zero `unsafe`.
 
 pub mod interp;
+pub mod pose;
 pub mod reliable;
 pub mod save_sync;
 pub mod seal;
 
 use std::fmt;
+
+pub use pose::{MAX_POSE_BONES, PackedBone, PedPoseState, PoseBuffer, PoseEntityKind};
 
 pub use reliable::{ACK_FLUSH_MS, MAX_RETRIES, OutboundReliable, RELIABLE_HEADER_BYTES, RETRANSMIT_MS, ReliableChannel};
 pub use seal::{HEADER as SEAL_HEADER, Key, OpenError, ReplayGuard, TAG as SEAL_TAG, new_run};
@@ -114,7 +117,16 @@ pub mod mflag {
     pub const IN_COVER: u8 = 1 << 3;
     /// Vaulting over a low barrier/ledge (`IS_PED_VAULTING`).
     pub const VAULTING: u8 = 1 << 4;
-    pub const KNOWN: u8 = 0x1f;
+    /// Active movement clipset hash carried in [`super::PlayerState::scenario_hash`]
+    /// when neither `pflag::SCENARIO` nor `pflag::MELEE` owns that field.
+    pub const CLIPSET: u8 = 1 << 5;
+    pub const KNOWN: u8 = 0x3f;
+}
+
+/// Whether `flags` and `move_sub` carry a valid `scenario_hash` payload on the wire
+/// (scenario type hash, melee action hash, or active movement clipset hash).
+pub const fn carries_hash(flags: u16, move_sub: u8) -> bool {
+    (flags & pflag::HASH_CARRIERS != 0) || (move_sub & mflag::CLIPSET != 0)
 }
 
 /// Shared vehicle flag bitmask carried on every [`VehicleState`] and [`PopVehState`].
@@ -707,6 +719,8 @@ pub enum UnreliableMsg {
         seq: u16,
         entities: Vec<PopVehState>,
     },
+    /// Universal skeletal pose snapshot for a remote player or world pedestrian.
+    PedPose(PedPoseState),
 }
 
 /// Reliable ACK-tracked messages (guaranteed, deduplicated).
@@ -890,6 +904,7 @@ pub mod kind {
     pub const VEHICLE_STATE: u8 = 4;
     pub const POP_PED_BATCH: u8 = 5;
     pub const POP_VEH_BATCH: u8 = 6;
+    pub const PED_POSE: u8 = 7;
 
     pub const HELLO: u8 = 16;
     pub const WELCOME: u8 = 17;
@@ -936,6 +951,7 @@ impl UnreliableMsg {
             UnreliableMsg::VehicleState(_) => kind::VEHICLE_STATE,
             UnreliableMsg::PopPedBatch { .. } => kind::POP_PED_BATCH,
             UnreliableMsg::PopVehBatch { .. } => kind::POP_VEH_BATCH,
+            UnreliableMsg::PedPose(_) => kind::PED_POSE,
         }
     }
 }
@@ -1174,6 +1190,9 @@ pub fn encode_unreliable(msg: &UnreliableMsg) -> Vec<u8> {
             let move_sub = s.move_sub & mflag::KNOWN;
             if move_sub != 0 {
                 w.u8(move_sub);
+                if move_sub & mflag::CLIPSET != 0 && flags & pflag::HASH_CARRIERS == 0 {
+                    w.u32(s.scenario_hash);
+                }
             }
         }
         UnreliableMsg::WorldTick(t) => {
@@ -1245,6 +1264,26 @@ pub fn encode_unreliable(msg: &UnreliableMsg) -> Vec<u8> {
                 w.vec3(v.rot);
                 w.i8(v.steer_i8);
                 w.u16(v.flags & vflag::KNOWN);
+            }
+        }
+        UnreliableMsg::PedPose(p) => {
+            w.u8(p.entity_kind as u8);
+            w.u32(p.net_id);
+            w.u32(p.seq);
+            w.u32(p.time_ms);
+            w.u32(p.root_bone_id);
+            for d in p.root_delta_mm {
+                w.i16(d);
+            }
+            w.u32(p.pelvis_bone_id);
+            for d in p.pelvis_delta_mm {
+                w.i16(d);
+            }
+            let count = p.bones.len().min(MAX_POSE_BONES);
+            w.u8(count as u8);
+            for b in p.bones.iter().take(count) {
+                w.u32(b.bone_id);
+                w.u32(b.quat);
             }
         }
     }
@@ -1740,11 +1779,14 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
             } else {
                 [0.0; 3]
             };
-            let scenario_hash = if flags & pflag::HASH_CARRIERS != 0 { r.u32()? } else { 0 };
+            let mut scenario_hash = if flags & pflag::HASH_CARRIERS != 0 { r.u32()? } else { 0 };
             let move_sub = if r.remaining() > 0 {
                 let b = r.u8()?;
                 if b == 0 || b & !mflag::KNOWN != 0 {
                     return Err(DecodeError::InvalidValue);
+                }
+                if b & mflag::CLIPSET != 0 && flags & pflag::HASH_CARRIERS == 0 {
+                    scenario_hash = r.u32()?;
                 }
                 b
             } else {
@@ -1872,6 +1914,37 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 entities.push(PopVehState { net_id, kind, veh_kind, model_hash, pos, vel, rot, steer_i8, flags });
             }
             UnreliableMsg::PopVehBatch { cell_x, cell_y, seq, entities }
+        }
+        kind::PED_POSE => {
+            let entity_kind = PoseEntityKind::from_u8(r.u8()?).ok_or(DecodeError::InvalidValue)?;
+            let net_id = r.u32()?;
+            let seq = r.u32()?;
+            let time_ms = r.u32()?;
+            let root_bone_id = r.u32()?;
+            let root_delta_mm = [r.i16()?, r.i16()?, r.i16()?];
+            let pelvis_bone_id = r.u32()?;
+            let pelvis_delta_mm = [r.i16()?, r.i16()?, r.i16()?];
+            let count = usize::from(r.u8()?);
+            if count > MAX_POSE_BONES {
+                return Err(DecodeError::InvalidValue);
+            }
+            let mut bones = Vec::with_capacity(count);
+            for _ in 0..count {
+                let bone_id = r.u32()?;
+                let quat = r.u32()?;
+                bones.push(PackedBone { bone_id, quat });
+            }
+            UnreliableMsg::PedPose(PedPoseState {
+                entity_kind,
+                net_id,
+                seq,
+                time_ms,
+                root_bone_id,
+                root_delta_mm,
+                pelvis_bone_id,
+                pelvis_delta_mm,
+                bones,
+            })
         }
         other => return Err(DecodeError::UnknownKind(other)),
     };
@@ -2453,7 +2526,7 @@ mod tests {
             mflag::UNDERWATER | mflag::DIVING,
             mflag::IN_COVER,
             mflag::VAULTING,
-            mflag::KNOWN,
+            mflag::KNOWN & !mflag::CLIPSET,
         ] {
             let st = PlayerState { flags: pflag::CLIMBING | pflag::SWIMMING, move_sub: bits, ..base };
             let raw = encode_unreliable(&UnreliableMsg::PlayerState(st));
@@ -2461,6 +2534,19 @@ mod tests {
             let pkt = seal_unreliable(&key, 2, 42, u32::from(bits), &UnreliableMsg::PlayerState(st));
             assert_eq!(open_packet(&key, &pkt).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(st)));
         }
+        // Movement clipset hash rides after `move_sub` when `mflag::CLIPSET` is set without `HASH_CARRIERS`.
+        let crouch_clip = PlayerState {
+            flags: pflag::CROUCH,
+            move_sub: mflag::CLIPSET,
+            scenario_hash: 0x3b12_9f04,
+            ..base
+        };
+        let raw_clip = encode_unreliable(&UnreliableMsg::PlayerState(crouch_clip));
+        assert_eq!(raw_clip.len(), plain.len() + 5);
+        let pkt_clip = seal_unreliable(&key, 2, 42, 99, &UnreliableMsg::PlayerState(crouch_clip));
+        assert_eq!(open_packet(&key, &pkt_clip).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(crouch_clip)));
+        assert!(carries_hash(pflag::CROUCH, mflag::CLIPSET));
+        assert!(!carries_hash(pflag::CROUCH, 0));
         // Reject explicit 0 trailing byte or unknown sub-flag bits.
         let mut bad_zero = plain.clone();
         bad_zero.push(0);
@@ -2472,5 +2558,30 @@ mod tests {
         bad_trailing.push(mflag::IN_COVER);
         bad_trailing.push(0x01);
         assert_eq!(decode_packet(kind::PLAYER_STATE, &bad_trailing), Err(DecodeError::Trailing));
+    }
+
+    #[test]
+    fn ped_pose_roundtrips_max_bones_under_mtu() {
+        let key = Key::from_secret("pose-test");
+        let bones: Vec<PackedBone> = (0..MAX_POSE_BONES)
+            .map(|i| PackedBone {
+                bone_id: 1000 + i as u32,
+                quat: pose::pack_quat([0.1, -0.2, 0.3, 0.9]),
+            })
+            .collect();
+        let st = PedPoseState {
+            entity_kind: PoseEntityKind::Player,
+            net_id: 2,
+            seq: 99,
+            time_ms: 12_345,
+            root_bone_id: 0,
+            root_delta_mm: [0, 0, -12],
+            pelvis_bone_id: 11816,
+            pelvis_delta_mm: [5, -10, -360],
+            bones,
+        };
+        let pkt = seal_unreliable(&key, 2, 7, 99, &UnreliableMsg::PedPose(st.clone()));
+        assert!(pkt.len() <= MAX_DATAGRAM, "sealed pose packet {} > MTU", pkt.len());
+        assert_eq!(open_packet(&key, &pkt).unwrap().1, Packet::Unreliable(UnreliableMsg::PedPose(st)));
     }
 }

@@ -87,12 +87,12 @@ pub const ELASTIC_TRACK_M: f32 = 4.0;
 pub const ELASTIC_SPAN_M: f32 = 14.0;
 /// Horizontal error below this (m) applies zero position pull so micro-jitter never oscillates.
 pub const CAR_POS_DEADBAND_M: f32 = 0.25;
-/// Planar error window (m) where grounded moving wheeled proxies roll organically with gentle velocity blend.
-pub const WHEELED_ORGANIC_ERR_M: f32 = 0.30;
-/// Planar error threshold (m) where full horizontal spring and damping authority is reached (`0.30..1.50 m` ramp).
-pub const WHEELED_AUTHORITY_ERR_M: f32 = 1.50;
+/// Planar error window (m) where grounded moving wheeled proxies roll organically on native physics.
+pub const WHEELED_ORGANIC_ERR_M: f32 = 0.70;
+/// Planar error threshold (m) where full horizontal spring and damping authority is reached (`0.70..2.60 m` ramp).
+pub const WHEELED_AUTHORITY_ERR_M: f32 = 2.60;
 /// Gentle continuous-time horizontal velocity blend rate (1/s) inside [`WHEELED_ORGANIC_ERR_M`].
-pub const WHEELED_ORGANIC_VEL_RATE: f32 = 7.5;
+pub const WHEELED_ORGANIC_VEL_RATE: f32 = 4.5;
 /// Exponential smoothing share for horizontal velocity transitions at 60 Hz (`0..=1`).
 pub const VEL_DAMP_ALPHA: f32 = 0.38;
 /// Continuous-time rate (1/s) corresponding to [`VEL_DAMP_ALPHA`] at 60 Hz (`1 - exp(-k/60) ≈ 0.38`).
@@ -150,8 +150,8 @@ pub const BIKE_GROUNDED_VZ_MAX: f32 = 4.0;
 pub const BIKE_ROT_RATE: f32 = 20.0;
 /// Each of a motorcycle's three axes within this (1.5 degrees): its rotation is left alone.
 pub const BIKE_ROT_DEADBAND_RAD: f32 = 1.5 * std::f32::consts::PI / 180.0;
-/// Pitch or roll off by more than this (18 degrees): airborne or rollover snaps full 3D rotation.
-pub const TILT_SNAP_RAD: f32 = 18.0 * std::f32::consts::PI / 180.0;
+/// Pitch or roll off by more than this (22 degrees): airborne or rollover snaps full 3D rotation.
+pub const TILT_SNAP_RAD: f32 = 22.0 * std::f32::consts::PI / 180.0;
 /// The heading is eased this share of the way each 60 Hz tick, when off by more than [`YAW_DEADBAND_RAD`].
 pub const YAW_EASE: f32 = 0.22;
 /// Rolling grounded heading deadband (6.5 degrees) letting front wheels & tires turn the chassis
@@ -163,12 +163,10 @@ pub const DRIFT_YAW_DEADBAND_RAD: f32 = 1.2 * std::f32::consts::PI / 180.0;
 pub const YAW_BLEND_RATE_BASE: f32 = 3.8;
 pub const YAW_BLEND_RATE_FAST: f32 = 11.0;
 pub const YAW_BLEND_RATE_DRIFT: f32 = 13.5;
-/// Minimum signed forward speed (m/s) that wakes the wheel/drivetrain motion component.
-pub const WHEEL_WAKE_MIN_SPEED_MS: f32 = 0.45;
-/// Below this live forward speed (m/s), grounded wheels receive a drivetrain wake pulse.
-pub const WHEEL_WAKE_LAUNCH_SPEED_MS: f32 = 1.8;
-/// Forward speed lag (m/s) that re-triggers a wheel/drivetrain wake pulse while rolling.
-pub const WHEEL_WAKE_LAG_MS: f32 = 2.8;
+/// Minimum signed forward speed (m/s) that wakes the wheel/drivetrain motion component on launch.
+pub const WHEEL_WAKE_MIN_SPEED_MS: f32 = 1.2;
+/// Below this live forward speed (m/s), grounded wheels receive a one-shot launch wake pulse.
+pub const WHEEL_WAKE_LAUNCH_SPEED_MS: f32 = 0.45;
 /// Bike pitch/roll thresholds (radians) separating normal suspension-free riding from
 /// explicit stunts (wheelies, stoppies, deep cornering leans > 16 deg).
 pub const BIKE_STUNT_PITCH_RAD: f32 = 14.0 * std::f32::consts::PI / 180.0;
@@ -325,8 +323,8 @@ pub fn proxy_drive_controls(
     let reverse_flag = slot_flags & vflag::REVERSE != 0;
     let brake_lights = slot_flags & vflag::BRAKE_LIGHTS != 0;
 
-    // Braking slows and dips the nose; ignore brake lights while actively reversing.
-    let brake = if brake_lights && !reverse_flag && wire_throttle >= -0.05 { 0.85 } else { 0.0 };
+    // Braking slows and dips the nose; ignore brake lights while actively throttling or reversing.
+    let brake = if brake_lights && !reverse_flag && wire_throttle.abs() <= 0.10 { 0.85 } else { 0.0 };
 
     let throttle = if wire_throttle.abs() > 0.05 {
         wire_throttle
@@ -342,9 +340,7 @@ pub fn proxy_drive_controls(
         0.0
     };
 
-    let needs_wake = cur_fwd.abs() < WHEEL_WAKE_LAUNCH_SPEED_MS
-        || (cur_fwd * v_fwd) < -0.25
-        || (v_fwd - cur_fwd).abs() > WHEEL_WAKE_LAG_MS;
+    let needs_wake = cur_fwd.abs() < WHEEL_WAKE_LAUNCH_SPEED_MS || (cur_fwd * v_fwd) < -0.5;
     let wheel_wake_speed = if kind.on_wheels() && on_ground && v_fwd.abs() >= WHEEL_WAKE_MIN_SPEED_MS && needs_wake {
         Some(v_fwd.clamp(-35.0, 90.0))
     } else {
@@ -830,6 +826,284 @@ pub fn rotation_plan_with_dynamics(
         }
     }
 }
+
+/// Preserves a grounded vehicle's live local suspension `[pitch, roll]` when steering
+/// yaw via `SET_ENTITY_ROTATION`, so yaw adjustments never flatten cars on mountains
+/// (which `SET_ENTITY_HEADING` does) AND never shove delayed remote pitch/roll into
+/// local hill geometry (which causes wheels to clip through terrain).
+pub fn preserve_slope_rotation(current: Vec3, want: Vec3, heading: f32, _dt_s: f32) -> Vec3 {
+    if !current.iter().all(|c| c.is_finite()) {
+        return [want[0], want[1], heading];
+    }
+    [current[0], current[1], heading]
+}
+
+/// Converts ZXY Euler angular-rate components `(wx = pitch, wy = roll, wz = yaw)` at
+/// current `(pitch, roll)` into exact body-local angular velocity `[lx, ly, lz]` (`+X` right,
+/// `+Y` forward, `+Z` up) so multi-axis impulses (bike wheelies + turns, boat pitch + roll + yaw)
+/// have zero cross-axis coupling.
+pub fn euler_rate_to_local(pitch: f32, roll: f32, wx: f32, wy: f32, wz: f32) -> Vec3 {
+    let (sp, cp) = if pitch.is_finite() { pitch.sin_cos() } else { (0.0, 1.0) };
+    let (sr, cr) = if roll.is_finite() { roll.sin_cos() } else { (0.0, 1.0) };
+    [
+        wx * cr - wz * cp * sr,
+        wy + wz * sp,
+        wx * sr + wz * cp * cr,
+    ]
+}
+
+/// Non-warp orientation convergence plan for a shared vehicle proxy.
+///
+/// Unlike `SET_ENTITY_ROTATION` (which calls `SetMatrix(..., bWarp = 1)` and resets
+/// internal vehicle wheel-contact state / teleports boat decks out from under standing
+/// players in build `1.0.2.1`), [`OrientationDrive::AngularImpulse`] and
+/// [`OrientationDrive::LocalInertiaImpulse`] route through
+/// `APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS` (`forceType = 5`) so tires, suspension springs,
+/// wheelies, and boat hulls remain 100% physically continuous.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OrientationDrive {
+    /// Leave chassis orientation completely free to native tires, suspension, and gravity.
+    Free,
+    /// World-Z inertia-scaled angular velocity impulse (`rad/s`) via `forceType = 5`
+    /// (`scale_by_inertia = true`), used for grounded cars and flat-riding bikes.
+    AngularImpulse {
+        delta_rad_s: Vec3,
+        /// `false` = world frame (pure world-Z yaw on cars and level bikes).
+        local_frame: bool,
+    },
+    /// Exact 3D body-local angular velocity impulse (`rad/s`) scaled manually by positive
+    /// principal inertia `[Ix, Iy, Iz]` from `Site::GetEntityLocalInertia` (`local_frame = true`,
+    /// `scale_by_inertia = false`), bypassing the build `1.0.2.1` `R * I_diag` sign flip at
+    /// `0x3c2_b2e2` for native bike wheelies/leans and solid-deck boats.
+    LocalInertiaImpulse {
+        delta_rad_s: Vec3,
+    },
+    /// Matrix orientation update (`SET_ENTITY_ROTATION`), reserved for aircraft (`Air`),
+    /// airborne jumps, rollovers, capsizes, or extreme angular divergence.
+    SnapRotation(Vec3),
+}
+
+/// Center-of-mass force type constants verified in build `1.0.2.1` (`0x3c2_b200`).
+pub const FORCE_TYPE_LINEAR_IMPULSE: i32 = 1;
+pub const FORCE_TYPE_ANGULAR_IMPULSE: i32 = 5;
+
+const GROUND_YAW_SNAP_RAD: f32 = 65.0 * std::f32::consts::PI / 180.0;
+const GROUND_TILT_SNAP_RAD: f32 = 28.0 * std::f32::consts::PI / 180.0;
+const GROUND_ANG_DEADBAND_RAD: f32 = 2.0 * std::f32::consts::PI / 180.0;
+const GROUND_DRIFT_ANG_DEADBAND_RAD: f32 = 0.8 * std::f32::consts::PI / 180.0;
+const BIKE_YAW_SNAP_RAD: f32 = 70.0 * std::f32::consts::PI / 180.0;
+const BIKE_EXTREME_TILT_RAD: f32 = 75.0 * std::f32::consts::PI / 180.0;
+const BIKE_PITCH_ACTIVE_RAD: f32 = 8.0 * std::f32::consts::PI / 180.0;
+const BIKE_ROLL_ACTIVE_RAD: f32 = 10.0 * std::f32::consts::PI / 180.0;
+const BOAT_TILT_DEADBAND_RAD: f32 = 2.5 * std::f32::consts::PI / 180.0;
+const BOAT_CAPSIZE_SNAP_RAD: f32 = 60.0 * std::f32::consts::PI / 180.0;
+const BOAT_YAW_SNAP_RAD: f32 = 85.0 * std::f32::consts::PI / 180.0;
+
+/// Computes a smooth, non-warp PD angular impulse (or `Free` inside micro-deadband) for
+/// ground, bike, and boat proxies so grounded cars, bike wheelies/leans, and floating boats
+/// never hit `SetEntityRotation(bWarp = 1)` during normal motion, while aircraft ease 3D
+/// attitude smoothly.
+#[allow(clippy::too_many_arguments)]
+pub fn angular_drive_plan(
+    kind: VehicleKind,
+    airborne: bool,
+    current: Vec3,
+    cur_rot_vel: Vec3,
+    want: Vec3,
+    want_vel: Vec3,
+    owner_yaw_rate: f32,
+    dt_s: f32,
+) -> OrientationDrive {
+    if !current.iter().all(|c| c.is_finite()) {
+        return OrientationDrive::SnapRotation(want);
+    }
+    if !want.iter().all(|c| c.is_finite()) {
+        return OrientationDrive::Free;
+    }
+    let dt = if dt_s.is_finite() { dt_s.clamp(0.005, 0.10) } else { DEFAULT_DT_S };
+    let (dp, dr, dh) = (turn(current[0], want[0]), turn(current[1], want[1]), turn(current[2], want[2]));
+    let cur_w = [
+        if cur_rot_vel[0].is_finite() { cur_rot_vel[0].clamp(-8.0, 8.0) } else { 0.0 },
+        if cur_rot_vel[1].is_finite() { cur_rot_vel[1].clamp(-8.0, 8.0) } else { 0.0 },
+        if cur_rot_vel[2].is_finite() { cur_rot_vel[2].clamp(-8.0, 8.0) } else { 0.0 },
+    ];
+    let owner_wz = if owner_yaw_rate.is_finite() { owner_yaw_rate.clamp(-6.0, 6.0) } else { 0.0 };
+
+    match kind {
+        VehicleKind::Ground => {
+            if airborne || dp.abs() > GROUND_TILT_SNAP_RAD || dr.abs() > GROUND_TILT_SNAP_RAD || dh.abs() > GROUND_YAW_SNAP_RAD {
+                return OrientationDrive::SnapRotation(want);
+            }
+            let drift = drift_factor(want_vel, want[2], owner_wz);
+            let deadband = GROUND_ANG_DEADBAND_RAD + (GROUND_DRIFT_ANG_DEADBAND_RAD - GROUND_ANG_DEADBAND_RAD) * drift;
+            let yaw_rate_err = (owner_wz - cur_w[2]).abs();
+            if dh.abs() <= deadband && yaw_rate_err < 0.25 {
+                return OrientationDrive::Free;
+            }
+            let kp = 5.5 + 3.0 * drift + 2.0 * (dh.abs() / 0.5).clamp(0.0, 1.0);
+            let want_wz = (owner_wz + kp * dh).clamp(-4.8, 4.8);
+            let gain = (1.0 - (-18.0 * dt).exp()).clamp(0.15, 0.72);
+            let d_wz = ((want_wz - cur_w[2]) * gain).clamp(-2.8, 2.8);
+            if d_wz.abs() < 0.015 {
+                return OrientationDrive::Free;
+            }
+            OrientationDrive::AngularImpulse { delta_rad_s: [0.0, 0.0, d_wz], local_frame: false }
+        }
+        VehicleKind::Bike => {
+            // Only fall back to matrix snap when genuinely airborne or wildly overturned.
+            if airborne || dp.abs() > BIKE_EXTREME_TILT_RAD || dr.abs() > BIKE_EXTREME_TILT_RAD || dh.abs() > BIKE_YAW_SNAP_RAD {
+                return match bike_rotation(current, want, dt) {
+                    RotationPlan::Nothing => OrientationDrive::Free,
+                    RotationPlan::Full(r) => OrientationDrive::SnapRotation(r),
+                    RotationPlan::Heading(h) => OrientationDrive::SnapRotation([current[0], current[1], h]),
+                };
+            }
+            // Wheelies, stoppies, and deep cornering leans: drive all 3 axes smoothly via
+            // body-local inertia-multiplied angular impulse (`scale_by_inertia = false`) so
+            // rear-wheel traction and front-fork physics stay 100% native with zero warps.
+            let stunt_tilt = want[0].abs() > BIKE_STUNT_PITCH_RAD
+                || want[1].abs() > BIKE_STUNT_ROLL_RAD
+                || dp.abs() > BIKE_PITCH_ACTIVE_RAD
+                || dr.abs() > BIKE_ROLL_ACTIVE_RAD;
+            if stunt_tilt {
+                let want_wx = (7.5 * dp).clamp(-5.5, 5.5);
+                let want_wy = (7.0 * dr).clamp(-5.5, 5.5);
+                let want_wz = (owner_wz + 6.5 * dh).clamp(-5.2, 5.2);
+                let local_err = euler_rate_to_local(
+                    current[0],
+                    current[1],
+                    want_wx - cur_w[0],
+                    want_wy - cur_w[1],
+                    want_wz - cur_w[2],
+                );
+                let gain = (1.0 - (-20.0 * dt).exp()).clamp(0.18, 0.72);
+                let delta_rad_s = [
+                    (local_err[0] * gain).clamp(-3.2, 3.2),
+                    (local_err[1] * gain).clamp(-3.2, 3.2),
+                    (local_err[2] * gain).clamp(-3.2, 3.2),
+                ];
+                if delta_rad_s.iter().all(|v| v.abs() < 0.015) {
+                    return OrientationDrive::Free;
+                }
+                return OrientationDrive::LocalInertiaImpulse { delta_rad_s };
+            }
+            // Normal level riding: leave fork pitch & cornering lean to native bike physics;
+            // pure world-Z yaw impulse keeps heading locked.
+            let yaw_rate_err = (owner_wz - cur_w[2]).abs();
+            if dh.abs() <= GROUND_ANG_DEADBAND_RAD && yaw_rate_err < 0.25 {
+                return OrientationDrive::Free;
+            }
+            let gain_yaw = (1.0 - (-20.0 * dt).exp()).clamp(0.18, 0.75);
+            let want_wz = (owner_wz + 6.5 * dh).clamp(-5.2, 5.2);
+            let d_wz = ((want_wz - cur_w[2]) * gain_yaw).clamp(-3.0, 3.0);
+            if d_wz.abs() < 0.015 {
+                return OrientationDrive::Free;
+            }
+            OrientationDrive::AngularImpulse { delta_rad_s: [0.0, 0.0, d_wz], local_frame: false }
+        }
+        VehicleKind::Boat => {
+            // Boats must NEVER hit `SetEntityRotation(bWarp = 1)` during normal navigation,
+            // because warping the hull drops players standing on deck straight through into water.
+            // Use exact body-local inertia-multiplied angular impulse (`scale_by_inertia = false`).
+            if dp.abs() > BOAT_CAPSIZE_SNAP_RAD || dr.abs() > BOAT_CAPSIZE_SNAP_RAD || dh.abs() > BOAT_YAW_SNAP_RAD {
+                let ease = (1.0 - (-13.4 * dt).exp()).clamp(0.02, 1.0);
+                let h = (current[2] + dh * ease).rem_euclid(std::f32::consts::TAU);
+                return OrientationDrive::SnapRotation([current[0] + dp * ease, current[1] + dr * ease, h]);
+            }
+            let yaw_rate_err = (owner_wz - cur_w[2]).abs();
+            if dp.abs() <= BOAT_TILT_DEADBAND_RAD
+                && dr.abs() <= BOAT_TILT_DEADBAND_RAD
+                && dh.abs() <= GROUND_ANG_DEADBAND_RAD
+                && yaw_rate_err < 0.20
+            {
+                return OrientationDrive::Free;
+            }
+            let want_wx = (5.5 * dp).clamp(-3.5, 3.5);
+            let want_wy = (5.5 * dr).clamp(-3.5, 3.5);
+            let want_wz = (owner_wz + 5.0 * dh).clamp(-4.0, 4.0);
+            let local_err = euler_rate_to_local(
+                current[0],
+                current[1],
+                want_wx - cur_w[0],
+                want_wy - cur_w[1],
+                want_wz - cur_w[2],
+            );
+            let gain = (1.0 - (-16.0 * dt).exp()).clamp(0.14, 0.65);
+            let delta_rad_s = [
+                (local_err[0] * gain).clamp(-2.5, 2.5),
+                (local_err[1] * gain).clamp(-2.5, 2.5),
+                (local_err[2] * gain).clamp(-2.5, 2.5),
+            ];
+            if delta_rad_s.iter().all(|v| v.abs() < 0.015) {
+                return OrientationDrive::Free;
+            }
+            OrientationDrive::LocalInertiaImpulse { delta_rad_s }
+        }
+        VehicleKind::Air => {
+            // Aircraft have no deck/tire contacts and confirmed silky-smooth 3D attitude tracking.
+            let ease = (1.0 - (-21.4 * dt).exp()).clamp(0.02, 1.0);
+            let h = (current[2] + dh * ease).rem_euclid(std::f32::consts::TAU);
+            OrientationDrive::SnapRotation([current[0] + dp * ease, current[1] + dr * ease, h])
+        }
+    }
+}
+
+/// Computes a non-interrupting center-of-mass linear velocity impulse (`dv` in `m/s`,
+/// mass-scaled via `forceType = 1`) for moving grounded wheeled proxies (`Ground` & `Bike`)
+/// and floating boats (`Boat`).
+///
+/// Leaving `dv[2] == 0.0` inside the suspension/wave-buoyancy window lets the physics solver
+/// integrate vertical wheel springs and hull buoyancy 100% untouched (never clobbering
+/// contacts or dropping players standing on boat decks). Returns `None` when parked, airborne,
+/// aircraft, or non-finite `cur_vel` (caller uses `SET_ENTITY_VELOCITY`).
+#[allow(clippy::too_many_arguments)]
+pub fn linear_impulse_delta(
+    kind: VehicleKind,
+    on_ground: bool,
+    handbrake: bool,
+    cur_vel: Vec3,
+    steer_vel: Vec3,
+    here_z: f32,
+    want_z: f32,
+    want_vz: f32,
+) -> Option<Vec3> {
+    let supported = match kind {
+        VehicleKind::Ground | VehicleKind::Bike => !handbrake && on_ground,
+        VehicleKind::Boat => !handbrake,
+        VehicleKind::Air => false,
+    };
+    if !supported {
+        return None;
+    }
+    if !cur_vel.iter().chain(&steer_vel).all(|c| c.is_finite()) || !here_z.is_finite() || !want_z.is_finite() || !want_vz.is_finite() {
+        return None;
+    }
+    let mut dvx = steer_vel[0] - cur_vel[0];
+    let mut dvy = steer_vel[1] - cur_vel[1];
+    let dv_xy = dvx.hypot(dvy);
+    const MAX_DV_XY: f32 = 12.0;
+    if dv_xy > MAX_DV_XY {
+        let s = MAX_DV_XY / dv_xy;
+        dvx *= s;
+        dvy *= s;
+    }
+    let dz = (want_z - here_z).abs();
+    let (free_dz, free_vz) = if kind == VehicleKind::Boat {
+        (BOAT_WAVE_FREE_DZ_M, BOAT_WAVE_FREE_VZ_MS)
+    } else {
+        (SUSPENSION_FREE_DZ_M, SUSPENSION_FREE_VZ_MS)
+    };
+    let dvz = if dz < free_dz && want_vz.abs() < free_vz {
+        0.0
+    } else {
+        (steer_vel[2] - cur_vel[2]).clamp(-4.0, 4.0)
+    };
+    Some([dvx, dvy, dvz])
+}
+
+/// Grace window (ms) ignoring stale IPC `VehicleSlot.owner_id` echoes right after a
+/// reliable `VehicleOwnerChanged` handoff so ownership never bounces back on the same tick.
+pub const OWNERSHIP_HANDOFF_GRACE_MS: f64 = 600.0;
 
 /// Smooth coordinate glide from `here` towards `want` while frozen for collision streaming.
 pub fn glide_pos(here: Vec3, want: Vec3) -> Vec3 {
@@ -2450,12 +2724,12 @@ mod tests {
             dt,
         );
         let delta_close = s_close.velocity[1] - cur_vel[1];
-        // Gentle organic lerp (~0.235 m/s step on a 2 m/s diff, well below 0.38 * 2.0 = 0.76 m/s snap).
-        assert!(delta_close > 0.15 && delta_close < 0.35, "gentle organic XY blend at 0.15 m: {delta_close}");
+        // Gentle organic lerp (~0.145 m/s step on a 2 m/s diff, well below 0.38 * 2.0 = 0.76 m/s snap).
+        assert!(delta_close > 0.08 && delta_close < 0.30, "gentle organic XY blend at 0.15 m: {delta_close}");
 
         let s_mid = steer_with_dt(
             VehicleKind::Ground,
-            [0.0, 0.90, 0.0],
+            [0.0, 1.40, 0.0],
             want_vel,
             [0.0, 0.0, 0.0],
             cur_vel,
@@ -2464,7 +2738,7 @@ mod tests {
         );
         let s_full = steer_with_dt(
             VehicleKind::Ground,
-            [0.0, 1.60, 0.0],
+            [0.0, 3.30, 0.0],
             want_vel,
             [0.0, 0.0, 0.0],
             cur_vel,
@@ -2547,9 +2821,9 @@ mod tests {
 
     #[test]
     fn proxy_drive_controls_spin_wheels_and_preserve_braking_and_reverse() {
-        // Heading 0 = +Y north: launching from rest wakes wheels + injects throttle.
+        // Heading 0 = +Y north: launching from dead stop (< 0.45 m/s) wakes wheels + injects throttle.
         let fwd_flags = vflag::ENGINE_ON | vflag::ON_WHEELS | vflag::pack_throttle(0.85);
-        let launch = proxy_drive_controls(VehicleKind::Ground, fwd_flags, [0.0, 15.0, 0.0], [0.0, 0.5, 0.0], [0.0, 14.5, 0.0], 0.0, true, false);
+        let launch = proxy_drive_controls(VehicleKind::Ground, fwd_flags, [0.0, 15.0, 0.0], [0.0, 0.2, 0.0], [0.0, 14.5, 0.0], 0.0, true, false);
         assert!(launch.throttle > 0.65 && launch.brake == 0.0);
         assert_eq!(launch.wheel_wake_speed, Some(14.5));
 
@@ -2558,10 +2832,10 @@ mod tests {
         assert!(cruise.throttle > 0.65 && cruise.brake == 0.0);
         assert_eq!(cruise.wheel_wake_speed, None);
 
-        // Moving proxy without wire throttle bits still derives gentle throttle and wakes wheels on lag.
+        // Moving proxy without wire throttle bits still derives gentle throttle WITHOUT mid-drive wheel-wake slam.
         let inferred = proxy_drive_controls(VehicleKind::Ground, vflag::ENGINE_ON | vflag::ON_WHEELS, [0.0, 9.0, 0.0], [0.0, 5.0, 0.0], [0.0, 9.0, 0.0], 0.0, true, false);
         assert!((inferred.throttle - 0.5).abs() < 1e-5 && inferred.brake == 0.0);
-        assert_eq!(inferred.wheel_wake_speed, Some(9.0));
+        assert_eq!(inferred.wheel_wake_speed, None);
 
         // Reverse driving from forward/rest injects negative throttle, zero brake, and negative wheel wake speed.
         let rev_flags = vflag::ENGINE_ON | vflag::ON_WHEELS | vflag::BRAKE_LIGHTS | vflag::pack_throttle(-0.7);
@@ -2708,5 +2982,201 @@ mod tests {
         assert!(g.want_no_jack());
         assert_eq!(g.step(out_obs, 81_000.0), PassengerBoardAction::None);
         assert!(!g.want_no_jack());
+    }
+
+    #[test]
+    fn mountain_slope_rotation_preserves_live_suspension_and_wake_only_on_launch() {
+        let deg = std::f32::consts::PI / 180.0;
+        let live_hill = [14.0 * deg, -8.0 * deg, 1.0];
+        let delayed_remote = [4.0 * deg, -2.0 * deg, 1.2];
+        // Turning on a mountain preserves 100% of live local suspension pitch & roll so wheels never clip terrain.
+        let r = preserve_slope_rotation(live_hill, delayed_remote, 1.15, 0.033);
+        assert!((r[0] - live_hill[0]).abs() < 1e-6);
+        assert!((r[1] - live_hill[1]).abs() < 1e-6);
+        assert!((r[2] - 1.15).abs() < 1e-6);
+
+        // Rolling steadily never fires SetVehicleForwardSpeed (avoids fighting SetEntityVelocity).
+        let rolling = proxy_drive_controls(
+            VehicleKind::Ground,
+            vflag::pack_throttle(0.6),
+            [0.0, 18.0, 0.0],
+            [0.0, 14.0, 0.0],
+            [0.0, 18.0, 0.0],
+            0.0,
+            true,
+            false,
+        );
+        assert_eq!(rolling.wheel_wake_speed, None);
+
+        // Launching from dead stop wakes the drivetrain once.
+        let launch = proxy_drive_controls(
+            VehicleKind::Ground,
+            vflag::pack_throttle(0.8),
+            [0.0, 3.0, 0.0],
+            [0.0, 0.1, 0.0],
+            [0.0, 3.0, 0.0],
+            0.0,
+            true,
+            false,
+        );
+        assert!(launch.wheel_wake_speed.is_some());
+    }
+
+    #[test]
+    fn non_warp_angular_and_linear_impulse_preserve_grounded_suspension_and_steer_cleanly() {
+        let deg = std::f32::consts::PI / 180.0;
+        // Grounded car turning 12 degrees: uses pure world-Z angular impulse (pitch=0, roll=0), NEVER SnapRotation.
+        let plan = angular_drive_plan(
+            VehicleKind::Ground,
+            false,
+            [10.0 * deg, -5.0 * deg, 1.0],
+            [0.0, 0.0, 0.1],
+            [12.0 * deg, -4.0 * deg, 1.0 + 12.0 * deg],
+            [-12.0, 6.0, 0.0],
+            0.5,
+            0.033,
+        );
+        match plan {
+            OrientationDrive::AngularImpulse { delta_rad_s, local_frame } => {
+                assert!(!local_frame, "cars apply pure world-Z yaw impulse");
+                assert_eq!(delta_rad_s[0], 0.0, "pitch untouched");
+                assert_eq!(delta_rad_s[1], 0.0, "roll untouched");
+                assert!(delta_rad_s[2] > 0.1, "positive CCW yaw impulse: {}", delta_rad_s[2]);
+            }
+            other => panic!("expected AngularImpulse for grounded car turn, got {other:?}"),
+        }
+
+        // Grounded car driving straight inside 2 deg micro-deadband with matching yaw rate stays 100% Free.
+        let free = angular_drive_plan(
+            VehicleKind::Ground,
+            false,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0 * deg],
+            [0.0, 10.0, 0.0],
+            0.05,
+            0.033,
+        );
+        assert_eq!(free, OrientationDrive::Free);
+
+        // Grounded car flipped upside down falls back cleanly to SnapRotation.
+        let flip = angular_drive_plan(
+            VehicleKind::Ground,
+            false,
+            [0.0, 0.0, 1.0],
+            [0.0; 3],
+            [0.0, 80.0 * deg, 1.0],
+            [0.0; 3],
+            0.0,
+            0.033,
+        );
+        assert!(matches!(flip, OrientationDrive::SnapRotation(_)));
+
+        // Grounded bike turning normally uses pure world-Z yaw impulse (immune to R * I_diag X/Y sign flips).
+        let bike_turn = angular_drive_plan(
+            VehicleKind::Bike,
+            false,
+            [0.0, -5.0 * deg, 1.0],
+            [0.0; 3],
+            [0.0, -10.0 * deg, 1.0 + 10.0 * deg],
+            [-10.0, 5.0, 0.0],
+            0.6,
+            0.033,
+        );
+        match bike_turn {
+            OrientationDrive::AngularImpulse { delta_rad_s, local_frame } => {
+                assert!(!local_frame, "normal bike turns use pure world-Z yaw impulse");
+                assert_eq!(delta_rad_s[0], 0.0);
+                assert_eq!(delta_rad_s[1], 0.0);
+                assert!(delta_rad_s[2] > 0.1, "positive yaw impulse turns bike left");
+            }
+            other => panic!("expected AngularImpulse for normal bike turn, got {other:?}"),
+        }
+
+        // Deep bike wheelie / lean uses exact body-local inertia impulse (ZERO SetEntityRotation warp).
+        let bike_wheelie = angular_drive_plan(
+            VehicleKind::Bike,
+            false,
+            [5.0 * deg, 0.0, 1.0],
+            [0.0; 3],
+            [35.0 * deg, 0.0, 1.0],
+            [-10.0, 5.0, 0.0],
+            0.0,
+            0.033,
+        );
+        match bike_wheelie {
+            OrientationDrive::LocalInertiaImpulse { delta_rad_s } => {
+                assert!(delta_rad_s[0] > 0.2, "positive local pitch impulse lifts front wheel: {}", delta_rad_s[0]);
+            }
+            other => panic!("expected LocalInertiaImpulse for bike wheelie, got {other:?}"),
+        }
+
+        // Euler-to-local rate conversion cleanly decomposes world-Z yaw during a 30-degree wheelie.
+        let loc = euler_rate_to_local(30.0 * deg, 0.0, 0.0, 0.0, 2.0);
+        assert!(loc[0].abs() < 1e-5);
+        assert!((loc[1] - 1.0).abs() < 1e-4, "sin(30 deg) * 2 = 1.0, got {}", loc[1]);
+        assert!((loc[2] - 3.0f32.sqrt()).abs() < 1e-4, "cos(30 deg) * 2 = sqrt(3), got {}", loc[2]);
+
+        // Boats use non-warp LocalInertiaImpulse + linear_impulse_delta (dvz=0 inside wave window)
+        // so players standing on the deck never clip through the hull.
+        let boat = angular_drive_plan(
+            VehicleKind::Boat,
+            false,
+            [0.0, 0.0, 1.0],
+            [0.0; 3],
+            [8.0 * deg, -5.0 * deg, 1.1],
+            [0.0, 12.0, 0.0],
+            0.2,
+            0.033,
+        );
+        match boat {
+            OrientationDrive::LocalInertiaImpulse { delta_rad_s } => {
+                assert!(delta_rad_s[0] > 0.05 && delta_rad_s[1] < -0.05 && delta_rad_s[2] > 0.05);
+            }
+            other => panic!("expected LocalInertiaImpulse for floating boat, got {other:?}"),
+        }
+        let boat_dv = linear_impulse_delta(VehicleKind::Boat, true, false, [0.0, 10.0, 0.3], [0.0, 12.0, -0.2], 0.0, 0.3, 0.1)
+            .expect("floating boat uses non-warp linear impulse");
+        assert!((boat_dv[1] - 2.0).abs() < 1e-4);
+        assert_eq!(boat_dv[2], 0.0, "boat wave buoyancy Z left untouched");
+
+        // Aircraft keep smooth 3D SnapRotation and SetEntityVelocity (linear_impulse_delta == None).
+        let air = angular_drive_plan(
+            VehicleKind::Air,
+            false,
+            [0.0, 0.0, 1.0],
+            [0.0; 3],
+            [12.0 * deg, -25.0 * deg, 1.1],
+            [0.0, 60.0, 5.0],
+            0.2,
+            0.033,
+        );
+        assert!(matches!(air, OrientationDrive::SnapRotation(_)));
+        assert_eq!(
+            linear_impulse_delta(VehicleKind::Air, true, false, [0.0; 3], [0.0, 60.0, 5.0], 100.0, 100.0, 5.0),
+            None
+        );
+
+        // Grounded linear impulse leaves vertical dvz == 0.0 inside suspension window.
+        let dv = linear_impulse_delta(
+            VehicleKind::Ground,
+            true,
+            false,
+            [0.0, 10.0, -0.4],
+            [1.2, 11.5, 0.2],
+            10.0,
+            10.1,
+            0.1,
+        )
+        .expect("grounded moving car uses linear impulse");
+        assert!((dv[0] - 1.2).abs() < 1e-4);
+        assert!((dv[1] - 1.5).abs() < 1e-4);
+        assert_eq!(dv[2], 0.0, "vertical suspension velocity left 100% untouched");
+
+        // Parked handbrake returns None so SetEntityVelocity holds crisp zero speed.
+        assert_eq!(
+            linear_impulse_delta(VehicleKind::Ground, true, true, [0.0; 3], [0.0; 3], 10.0, 10.0, 0.0),
+            None
+        );
     }
 }

@@ -44,7 +44,8 @@ const SECONDARY_MODEL_KEY: u64 = 0x6b13_b6b4_3f95_9856;
 /// Default primary protagonist model key.
 const PRIMARY_MODEL_KEY: u64 = 0xfbf1_dae4_1545_b75d;
 /// Pistol weapon hash for visual gunfire testing.
-const WEAPON_PISTOL: u32 = 0x1b06_d571;
+/// Verified live build `1.0.2.1` pistol hash (`0x362c_337e`).
+const WEAPON_PISTOL: u32 = 0x362c_337e;
 /// Verified lower-case Joaat hash for `"world_human_smoking"` (`0xe6b7_7638`).
 pub const SCENARIO_SMOKING_HASH: u32 = 0xe6b7_7638;
 /// Initial stationary `pflag::CLIMBING` lead-in so the stand-in receives `TASK_CLIMB` right at the fence (ms).
@@ -58,6 +59,8 @@ pub const CLIMB_ADVANCE_SPEED_MS: f32 = 1.2;
 const RECORDING_MAGIC_V1: &[u8; 8] = b"LCRBOT01";
 /// Full-fidelity recordings (every player and vehicle state field).
 const RECORDING_MAGIC_V2: &[u8; 8] = b"LCRBOT02";
+/// Universal skeletal pose recordings (`LCRBOT02` + per-frame `RecordedPose`).
+const RECORDING_MAGIC_V3: &[u8; 8] = b"LCRBOT03";
 /// Verified live unarmed melee action hash (build `1.0.2.1`): sent while the Bot
 /// swings without a recorded one, so stand-ins play a real punch at props or air.
 pub const DEFAULT_MELEE_ACTION_HASH: u32 = 0x1368_4847;
@@ -780,6 +783,14 @@ impl DriverClaim {
     }
 }
 
+/// Horizontal `[dx, dy]` step from vehicle center to the exit door of `seat` (1.5 m):
+/// driver (`-1`) and left-side seats (`1, 3, ...`) exit on the LEFT (`-cos, -sin`),
+/// while front-right (`0`) and right-side seats (`2, 4, ...`) exit on the RIGHT (`+cos, +sin`).
+pub fn exit_door_offset(seat: i8, heading: f32) -> (f32, f32) {
+    let side = if seat == DRIVER_SEAT || (seat > 0 && seat % 2 == 1) { -1.5 } else { 1.5 };
+    (side * heading.cos(), side * heading.sin())
+}
+
 /// The Bot's seat after the server says `net_id` (the Bot's vehicle) is owned by someone
 /// else: only a player who actually sits at the wheel moves the Bot to the passenger seat.
 /// An echo of the old owner (you stepped out a moment ago) keeps the Bot at the free wheel.
@@ -1073,6 +1084,132 @@ impl Default for BotStatus {
 /// One recorded sample of the real player: everything their [`PlayerState`] carries (movement,
 /// weapon, shots, aim, scenario or melee action, deck) and, while they ride, the real engine
 /// [`VehicleState`] of their vehicle (suspension pitch/roll, steering, yaw rate).
+/// Compact fixed-size skeletal pose snapshot stored inside [`RecordedFrame`] (`LCRBOT03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedPose {
+    pub active: u8,
+    pub count: u8,
+    pub root_bone_id: u32,
+    pub root_delta_mm: [i16; 3],
+    pub pelvis_bone_id: u32,
+    pub pelvis_delta_mm: [i16; 3],
+    pub bones: [coop_proto::PackedBone; coop_proto::MAX_POSE_BONES],
+}
+
+impl Default for RecordedPose {
+    fn default() -> RecordedPose {
+        RecordedPose {
+            active: 0,
+            count: 0,
+            root_bone_id: u32::MAX,
+            root_delta_mm: [0; 3],
+            pelvis_bone_id: u32::MAX,
+            pelvis_delta_mm: [0; 3],
+            bones: [coop_proto::PackedBone::default(); coop_proto::MAX_POSE_BONES],
+        }
+    }
+}
+
+impl RecordedPose {
+    const HEADER_BYTES: usize = 28;
+    const WIRE_BYTES: usize = Self::HEADER_BYTES + coop_proto::MAX_POSE_BONES * 8;
+    /// Legacy alpha.34 `LCRBOT03` pose slice (truncated by 4 bytes on the final bone).
+    const WIRE_BYTES_LEGACY: usize = Self::WIRE_BYTES - 4;
+
+    pub fn from_proto(p: &coop_proto::PedPoseState) -> RecordedPose {
+        let count = p.bones.len().min(coop_proto::MAX_POSE_BONES);
+        let mut bones = [coop_proto::PackedBone::default(); coop_proto::MAX_POSE_BONES];
+        for (dst, src) in bones.iter_mut().zip(p.bones.iter().take(count)) {
+            *dst = *src;
+        }
+        RecordedPose {
+            active: u8::from(count > 0),
+            count: count as u8,
+            root_bone_id: p.root_bone_id,
+            root_delta_mm: p.root_delta_mm,
+            pelvis_bone_id: p.pelvis_bone_id,
+            pelvis_delta_mm: p.pelvis_delta_mm,
+            bones,
+        }
+    }
+
+    pub fn to_proto(self, player_id: u8, seq: u32, time_ms: u32) -> coop_proto::PedPoseState {
+        let cnt = usize::from(self.count).min(coop_proto::MAX_POSE_BONES);
+        coop_proto::PedPoseState {
+            entity_kind: coop_proto::PoseEntityKind::Player,
+            net_id: u32::from(player_id),
+            seq,
+            time_ms,
+            root_bone_id: self.root_bone_id,
+            root_delta_mm: self.root_delta_mm,
+            pelvis_bone_id: self.pelvis_bone_id,
+            pelvis_delta_mm: self.pelvis_delta_mm,
+            bones: self.bones[..cnt].to_vec(),
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.push(self.active);
+        out.push(self.count.min(coop_proto::MAX_POSE_BONES as u8));
+        out.extend_from_slice(&[0u8; 2]);
+        out.extend_from_slice(&self.root_bone_id.to_le_bytes());
+        for d in self.root_delta_mm {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&[0u8; 2]);
+        out.extend_from_slice(&self.pelvis_bone_id.to_le_bytes());
+        for d in self.pelvis_delta_mm {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&[0u8; 2]);
+        for b in &self.bones {
+            out.extend_from_slice(&b.bone_id.to_le_bytes());
+            out.extend_from_slice(&b.quat.to_le_bytes());
+        }
+        out.resize(start + Self::WIRE_BYTES, 0);
+    }
+
+    fn decode(b: &[u8]) -> Option<RecordedPose> {
+        if b.len() < Self::HEADER_BYTES {
+            return None;
+        }
+        let max_bones = ((b.len() - Self::HEADER_BYTES) / 8).min(coop_proto::MAX_POSE_BONES);
+        let active = b[0];
+        let count = b[1].min(max_bones as u8);
+        let root_bone_id = u32::from_le_bytes(b[4..8].try_into().ok()?);
+        let root_delta_mm = [
+            i16::from_le_bytes(b[8..10].try_into().ok()?),
+            i16::from_le_bytes(b[10..12].try_into().ok()?),
+            i16::from_le_bytes(b[12..14].try_into().ok()?),
+        ];
+        let pelvis_bone_id = u32::from_le_bytes(b[16..20].try_into().ok()?);
+        let pelvis_delta_mm = [
+            i16::from_le_bytes(b[20..22].try_into().ok()?),
+            i16::from_le_bytes(b[22..24].try_into().ok()?),
+            i16::from_le_bytes(b[24..26].try_into().ok()?),
+        ];
+        let mut bones = [coop_proto::PackedBone::default(); coop_proto::MAX_POSE_BONES];
+        let mut off = Self::HEADER_BYTES;
+        for slot in &mut bones[..max_bones] {
+            let bone_id = u32::from_le_bytes(b[off..off + 4].try_into().ok()?);
+            let quat = u32::from_le_bytes(b[off + 4..off + 8].try_into().ok()?);
+            *slot = coop_proto::PackedBone { bone_id, quat };
+            off += 8;
+        }
+        Some(RecordedPose { active, count, root_bone_id, root_delta_mm, pelvis_bone_id, pelvis_delta_mm, bones })
+    }
+
+    fn slerp(a: RecordedPose, b: RecordedPose, t: f32) -> RecordedPose {
+        if a.active == 0 || b.active == 0 {
+            return if t < 0.5 { a } else { b };
+        }
+        let pa = a.to_proto(0, 0, 0);
+        let pb = b.to_proto(0, 0, 0);
+        RecordedPose::from_proto(&coop_proto::pose::interpolate_pose(&pa, &pb, t))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecordedFrame {
     pub dt_ms: u32,
@@ -1103,6 +1240,8 @@ pub struct RecordedFrame {
     pub vehicle_flags: u16,
     pub vehicle_steer_i8: i8,
     pub vehicle_yaw_rate_mrad: i16,
+    /// Full skeletal pose snapshot for on-foot universal animation replay (`LCRBOT03`).
+    pub pose: RecordedPose,
 }
 
 impl Default for RecordedFrame {
@@ -1131,6 +1270,7 @@ impl Default for RecordedFrame {
             vehicle_flags: 0,
             vehicle_steer_i8: 0,
             vehicle_yaw_rate_mrad: 0,
+            pose: RecordedPose::default(),
         }
     }
 }
@@ -1161,6 +1301,18 @@ pub fn bot_scenario_hash(flags: u16, recorded: Option<u32>) -> u32 {
     }
 }
 
+/// Carried `scenario_hash` for Bot playback, preserving recorded movement clipsets (`mflag::CLIPSET`)
+/// alongside scenario and melee hashes.
+pub fn bot_carried_hash(flags: u16, move_sub: u8, recorded: Option<u32>) -> u32 {
+    if flags & pflag::HASH_CARRIERS != 0 {
+        bot_scenario_hash(flags, recorded)
+    } else if move_sub & coop_proto::mflag::CLIPSET != 0 {
+        recorded.unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// One recorded frame of the real player's state `ps`, with the engine state of the vehicle
 /// they ride (from `vehicles`; else `fallback` model and kind, riding where they are).
 pub fn record_frame(
@@ -1184,7 +1336,7 @@ pub fn record_frame(
         shots_delta,
         seat: ps.seat,
         aim_at: ps.aim_at,
-        scenario_hash: if ps.flags & pflag::HASH_CARRIERS != 0 { ps.scenario_hash } else { 0 },
+        scenario_hash: if coop_proto::carries_hash(ps.flags, ps.move_sub) { ps.scenario_hash } else { 0 },
         deck_offset: if on_deck { ps.deck_offset } else { [0.0; 3] },
         deck_vehicle_net_id: if on_deck { ps.vehicle_net_id } else { 0 },
         in_vehicle,
@@ -1345,7 +1497,25 @@ impl RecordedFrame {
             vehicle_flags,
             vehicle_steer_i8,
             vehicle_yaw_rate_mrad,
+            pose: RecordedPose::default(),
         })
+    }
+
+    const WIRE_BYTES_V3: usize = Self::WIRE_BYTES + RecordedPose::WIRE_BYTES;
+    const WIRE_BYTES_V3_LEGACY: usize = Self::WIRE_BYTES + RecordedPose::WIRE_BYTES_LEGACY;
+
+    pub fn encode_v3(&self, out: &mut Vec<u8>) {
+        self.encode(out);
+        self.pose.encode(out);
+    }
+
+    pub fn decode_v3(b: &[u8]) -> Option<RecordedFrame> {
+        if b.len() < Self::WIRE_BYTES + RecordedPose::HEADER_BYTES {
+            return None;
+        }
+        let mut frame = Self::decode(&b[..Self::WIRE_BYTES])?;
+        frame.pose = RecordedPose::decode(&b[Self::WIRE_BYTES..])?;
+        Some(frame)
     }
 
     /// One legacy `LCRBOT01` frame: what it lacks is left neutral (unarmed, no shots, no aim,
@@ -1401,7 +1571,172 @@ impl RecordedFrame {
     }
 }
 
+fn mix_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn mix_vec3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [mix_f32(a[0], b[0], t), mix_f32(a[1], b[1], t), mix_f32(a[2], b[2], t)]
+}
+
+fn mix_angle_rad(a: f32, b: f32, t: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let d = (b - a + 3.0 * std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI;
+    (a + d * t).rem_euclid(tau)
+}
+
+fn mix_signed_angle_rad(a: f32, b: f32, t: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    let tau = std::f32::consts::TAU;
+    let d = (b - a + 3.0 * pi).rem_euclid(tau) - pi;
+    let out = a + d * t;
+    ((out + pi).rem_euclid(tau)) - pi
+}
+
+/// True when `next` repeats the exact same moving vehicle coordinates (`< 2 mm`) as `prev`,
+/// which happens if a `PlayerState` was sampled before the matching `VehicleState` arrived.
+pub fn is_frozen_vehicle_duplicate(prev: &RecordedFrame, next: &RecordedFrame) -> bool {
+    if !prev.in_vehicle || !next.in_vehicle || prev.vehicle_model != next.vehicle_model {
+        return false;
+    }
+    let speed = next.vehicle_vel[0].hypot(next.vehicle_vel[1]);
+    speed > 1.5 && dist3(prev.vehicle_pos, next.vehicle_pos) < 0.002
+}
+
+/// Strips frozen `d = 0.00 m` moving-vehicle duplicate frames from a recording by rolling
+/// their `dt_ms` into the next advancing frame (preserving total duration and `shots_delta`).
+pub fn clean_replay_frames(frames: &[RecordedFrame]) -> Vec<RecordedFrame> {
+    let mut out: Vec<RecordedFrame> = Vec::with_capacity(frames.len());
+    let mut carry_dt_ms: u32 = 0;
+    let mut carry_shots: u8 = 0;
+    for &f in frames {
+        if let Some(prev) = out.last()
+            && is_frozen_vehicle_duplicate(prev, &f)
+        {
+            carry_dt_ms = carry_dt_ms.saturating_add(f.dt_ms.max(1)).min(500);
+            carry_shots = carry_shots.saturating_add(f.shots_delta);
+            continue;
+        }
+        let mut kept = f;
+        kept.dt_ms = kept.dt_ms.max(1).saturating_add(carry_dt_ms).min(500);
+        kept.shots_delta = kept.shots_delta.saturating_add(carry_shots);
+        carry_dt_ms = 0;
+        carry_shots = 0;
+        out.push(kept);
+    }
+    if carry_shots > 0
+        && let Some(last) = out.last_mut()
+    {
+        last.shots_delta = last.shots_delta.saturating_add(carry_shots);
+    }
+    out
+}
+
+/// Exact `1.00x` wall-clock timeline resampler for [`RecordedFrame`] playback: advances
+/// continuously at real elapsed `dt_ms` (never capped to 1 frame per 33 ms tick) and
+/// smoothly interpolates between neighboring frames so `pos` always matches `vel * dt`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReplayTimeline {
+    pub idx: usize,
+    pub offset_ms: f64,
+    started: bool,
+}
+
+impl ReplayTimeline {
+    pub fn reset(&mut self) {
+        self.idx = 0;
+        self.offset_ms = 0.0;
+        self.started = false;
+    }
+
+    /// Advances playback by `advance_ms` and returns `(resampled_frame, shots_delta, wrapped)`.
+    pub fn step(&mut self, frames: &[RecordedFrame], advance_ms: f64) -> Option<(RecordedFrame, u8, bool)> {
+        if frames.is_empty() {
+            return None;
+        }
+        if self.idx >= frames.len() {
+            self.idx = 0;
+            self.offset_ms = 0.0;
+        }
+        let mut shots: u8 = 0;
+        let mut wrapped = false;
+        if !self.started {
+            self.started = true;
+            shots = frames[self.idx].shots_delta;
+        } else {
+            self.offset_ms += advance_ms.clamp(0.0, 250.0);
+            let mut guard = 0usize;
+            while guard < frames.len() {
+                let next_idx = (self.idx + 1) % frames.len();
+                let step_ms = f64::from(frames[next_idx].dt_ms.clamp(8, 500));
+                if self.offset_ms < step_ms {
+                    break;
+                }
+                self.offset_ms -= step_ms;
+                self.idx = next_idx;
+                if self.idx == 0 {
+                    wrapped = true;
+                }
+                shots = shots.wrapping_add(frames[self.idx].shots_delta);
+                guard += 1;
+            }
+        }
+        let a = frames[self.idx];
+        let next_idx = (self.idx + 1) % frames.len();
+        let step_ms = f64::from(frames[next_idx].dt_ms.clamp(8, 500));
+        let t = (self.offset_ms / step_ms).clamp(0.0, 1.0) as f32;
+        if next_idx == 0 || frames.len() == 1 || t <= 1e-4 {
+            return Some((a, shots, wrapped));
+        }
+        let b = frames[next_idx];
+        let same_veh = a.in_vehicle == b.in_vehicle && a.vehicle_model == b.vehicle_model;
+        if !same_veh || dist3(a.pos, b.pos) > 20.0 {
+            return Some((a, shots, wrapped));
+        }
+        let mut out = if t < 0.5 { a } else { b };
+        out.pos = mix_vec3(a.pos, b.pos, t);
+        out.vel = mix_vec3(a.vel, b.vel, t);
+        out.heading = mix_angle_rad(a.heading, b.heading, t);
+        out.move_speed = mix_f32(a.move_speed, b.move_speed, t);
+        if a.flags & pflag::AIM != 0 && b.flags & pflag::AIM != 0 {
+            out.aim_at = mix_vec3(a.aim_at, b.aim_at, t);
+        }
+        if a.flags & pflag::ON_DECK != 0 && b.flags & pflag::ON_DECK != 0 && a.deck_vehicle_net_id == b.deck_vehicle_net_id {
+            out.deck_offset = mix_vec3(a.deck_offset, b.deck_offset, t);
+        }
+        if a.in_vehicle && b.in_vehicle && dist3(a.vehicle_pos, b.vehicle_pos) <= 20.0 {
+            out.vehicle_pos = mix_vec3(a.vehicle_pos, b.vehicle_pos, t);
+            out.vehicle_vel = mix_vec3(a.vehicle_vel, b.vehicle_vel, t);
+            out.vehicle_rot = [
+                mix_signed_angle_rad(a.vehicle_rot[0], b.vehicle_rot[0], t),
+                mix_signed_angle_rad(a.vehicle_rot[1], b.vehicle_rot[1], t),
+                mix_angle_rad(a.vehicle_rot[2], b.vehicle_rot[2], t),
+            ];
+            out.vehicle_steer_i8 = mix_f32(f32::from(a.vehicle_steer_i8), f32::from(b.vehicle_steer_i8), t)
+                .round()
+                .clamp(-127.0, 127.0) as i8;
+            out.vehicle_yaw_rate_mrad = mix_f32(f32::from(a.vehicle_yaw_rate_mrad), f32::from(b.vehicle_yaw_rate_mrad), t)
+                .round()
+                .clamp(-32_000.0, 32_000.0) as i16;
+        }
+        if !a.in_vehicle && !b.in_vehicle && (a.pose.active != 0 || b.pose.active != 0) {
+            out.pose = RecordedPose::slerp(a.pose, b.pose, t);
+        }
+        Some((out, shots, wrapped))
+    }
+}
+
 pub fn save_recording(path: &Path, frames: &[RecordedFrame]) -> Result<(), String> {
+    let has_pose = frames.iter().any(|f| f.pose.active != 0);
+    if has_pose {
+        let mut bytes = Vec::with_capacity(12 + frames.len() * RecordedFrame::WIRE_BYTES_V3);
+        bytes.extend_from_slice(RECORDING_MAGIC_V3);
+        bytes.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+        for f in frames {
+            f.encode_v3(&mut bytes);
+        }
+        return fs::write(path, bytes).map_err(|e| format!("failed to save recording: {e}"));
+    }
     let mut bytes = Vec::with_capacity(12 + frames.len() * RecordedFrame::WIRE_BYTES);
     bytes.extend_from_slice(RECORDING_MAGIC_V2);
     bytes.extend_from_slice(&(frames.len() as u32).to_le_bytes());
@@ -1411,19 +1746,28 @@ pub fn save_recording(path: &Path, frames: &[RecordedFrame]) -> Result<(), Strin
     fs::write(path, bytes).map_err(|e| format!("failed to save recording: {e}"))
 }
 
-/// Reads a recording: `LCRBOT02` (full fidelity) or a legacy `LCRBOT01` file.
+/// Reads a recording: `LCRBOT03` (with universal skeletal pose), `LCRBOT02` (full fidelity), or legacy `LCRBOT01`.
 pub fn load_recording(path: &Path) -> Result<Vec<RecordedFrame>, String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read recording: {e}"))?;
     if bytes.len() < 12 {
         return Err("invalid recording file".into());
     }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4])) as usize;
+    let payload = bytes.len() - 12;
     type Decode = fn(&[u8]) -> Option<RecordedFrame>;
     let (frame_bytes, decode): (usize, Decode) = match &bytes[0..8] {
+        m if m == RECORDING_MAGIC_V3 => {
+            let stride = if count > 0 && payload == count.saturating_mul(RecordedFrame::WIRE_BYTES_V3_LEGACY) {
+                RecordedFrame::WIRE_BYTES_V3_LEGACY
+            } else {
+                RecordedFrame::WIRE_BYTES_V3
+            };
+            (stride, RecordedFrame::decode_v3)
+        }
         m if m == RECORDING_MAGIC_V2 => (RecordedFrame::WIRE_BYTES, RecordedFrame::decode),
         m if m == RECORDING_MAGIC_V1 => (RecordedFrame::WIRE_BYTES_V1, RecordedFrame::decode_v1),
         _ => return Err("invalid recording file".into()),
     };
-    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4])) as usize;
     let mut out = Vec::with_capacity(count.min(100_000));
     let mut off = 12;
     for _ in 0..count {
@@ -2013,15 +2357,21 @@ fn run_bot_loop(
     // Real player tracking (first non-bot player observed)
     let mut real_player_id: u8 = 0;
     let mut real_player: Option<PlayerState> = None;
+    let mut last_real_pose = RecordedPose::default();
+    let mut pose_seq: u32 = 1;
     let mut real_teleported_once = false;
 
     // Recording / Replay
     let mut recording = false;
-    let mut recorded: Vec<RecordedFrame> = load_recording(&rec_path).unwrap_or_default();
+    let mut recorded: Vec<RecordedFrame> = load_recording(&rec_path).map(|f| clean_replay_frames(&f)).unwrap_or_default();
     let mut rec_last_at: Option<Instant> = None;
+    let mut rec_last_ps_time_ms: Option<u32> = None;
+    let mut rec_skipped_dt_ms: u32 = 0;
+    let mut rec_skipped_shots: u8 = 0;
+    let mut pending_rec: Option<(PlayerState, u8, Instant)> = None;
+    let mut veh_time_ms: BTreeMap<u32, u32> = BTreeMap::new();
     let mut replaying = false;
-    let mut replay_idx: usize = 0;
-    let mut replay_next_at = Instant::now();
+    let mut replay_timeline = ReplayTimeline::default();
     // The frame being replayed now (its weapon, aim, scenario/melee hash, deck, vehicle state).
     let mut replay_frame: Option<RecordedFrame> = None;
     let mut replay_veh_id: u32 = 0;
@@ -2078,17 +2428,82 @@ fn run_bot_loop(
                                             last_event = format!("Placed beside Player #{}", ps.player_id);
                                         }
                                         if recording {
-                                            let dt_ms = rec_last_at
-                                                .map(|t| now.duration_since(t).as_millis().clamp(16, 250) as u32)
-                                                .unwrap_or(TICK_MS as u32);
-                                            rec_last_at = Some(now);
                                             let shots_delta = rec_last_shots.map_or(0, |prev| ps.shots.wrapping_sub(prev));
                                             rec_last_shots = Some(ps.shots);
-                                            recorded.push(record_frame(&ps, dt_ms, shots_delta, &vehicles, (last_real_veh_model, last_real_veh_kind)));
+                                            if let Some((old_ps, old_shots, _)) = pending_rec.take() {
+                                                let dt_base = rec_last_ps_time_ms
+                                                    .and_then(|pt| {
+                                                        let d = old_ps.time_ms.wrapping_sub(pt);
+                                                        (10..=250).contains(&d).then_some(d)
+                                                    })
+                                                    .or_else(|| {
+                                                        rec_last_at.map(|t| now.duration_since(t).as_millis().clamp(16, 250) as u32)
+                                                    })
+                                                    .unwrap_or(TICK_MS as u32);
+                                                rec_last_ps_time_ms = Some(old_ps.time_ms);
+                                                rec_last_at = Some(now);
+                                                let dt_ms = dt_base.saturating_add(rec_skipped_dt_ms).min(500);
+                                                let mut f = record_frame(
+                                                    &old_ps,
+                                                    dt_ms,
+                                                    old_shots.saturating_add(rec_skipped_shots),
+                                                    &vehicles,
+                                                    (last_real_veh_model, last_real_veh_kind),
+                                                );
+                                                if !f.in_vehicle && last_real_pose.active != 0 {
+                                                    f.pose = last_real_pose;
+                                                }
+                                                if recorded.last().is_some_and(|prev| is_frozen_vehicle_duplicate(prev, &f)) {
+                                                    rec_skipped_dt_ms = dt_ms;
+                                                    rec_skipped_shots = f.shots_delta;
+                                                } else {
+                                                    rec_skipped_dt_ms = 0;
+                                                    rec_skipped_shots = 0;
+                                                    recorded.push(f);
+                                                }
+                                            }
+                                            let need_veh = ps.has(pflag::IN_VEHICLE)
+                                                && ps.vehicle_net_id != 0
+                                                && veh_time_ms.get(&ps.vehicle_net_id).copied().unwrap_or(0) < ps.time_ms;
+                                            if need_veh {
+                                                pending_rec = Some((ps, shots_delta, now));
+                                            } else {
+                                                let dt_base = rec_last_ps_time_ms
+                                                    .and_then(|pt| {
+                                                        let d = ps.time_ms.wrapping_sub(pt);
+                                                        (10..=250).contains(&d).then_some(d)
+                                                    })
+                                                    .or_else(|| {
+                                                        rec_last_at.map(|t| now.duration_since(t).as_millis().clamp(16, 250) as u32)
+                                                    })
+                                                    .unwrap_or(TICK_MS as u32);
+                                                rec_last_ps_time_ms = Some(ps.time_ms);
+                                                rec_last_at = Some(now);
+                                                let dt_ms = dt_base.saturating_add(rec_skipped_dt_ms).min(500);
+                                                let mut f = record_frame(
+                                                    &ps,
+                                                    dt_ms,
+                                                    shots_delta.saturating_add(rec_skipped_shots),
+                                                    &vehicles,
+                                                    (last_real_veh_model, last_real_veh_kind),
+                                                );
+                                                if !f.in_vehicle && last_real_pose.active != 0 {
+                                                    f.pose = last_real_pose;
+                                                }
+                                                if recorded.last().is_some_and(|prev| is_frozen_vehicle_duplicate(prev, &f)) {
+                                                    rec_skipped_dt_ms = dt_ms;
+                                                    rec_skipped_shots = f.shots_delta;
+                                                } else {
+                                                    rec_skipped_dt_ms = 0;
+                                                    rec_skipped_shots = 0;
+                                                    recorded.push(f);
+                                                }
+                                            }
                                         }
                                     }
                                 }
                                 UnreliableMsg::VehicleState(vs) => {
+                                    veh_time_ms.insert(vs.net_id, vs.time_ms);
                                     if let Some(v) = vehicles.get_mut(&vs.net_id) {
                                         v.owner_id = vs.owner_id;
                                         v.pos = vs.pos;
@@ -2110,9 +2525,50 @@ fn run_bot_loop(
                                             heading = (v.rot[2] + dr.heading_offset).rem_euclid(std::f32::consts::TAU);
                                         }
                                     }
+                                    if recording
+                                        && pending_rec.as_ref().is_some_and(|(p, _, _)| p.vehicle_net_id == vs.net_id)
+                                        && let Some((ps, shots_delta, _)) = pending_rec.take()
+                                    {
+                                        let dt_base = rec_last_ps_time_ms
+                                            .and_then(|pt| {
+                                                let d = ps.time_ms.wrapping_sub(pt);
+                                                (10..=250).contains(&d).then_some(d)
+                                            })
+                                            .or_else(|| {
+                                                rec_last_at.map(|t| now.duration_since(t).as_millis().clamp(16, 250) as u32)
+                                            })
+                                            .unwrap_or(TICK_MS as u32);
+                                        rec_last_ps_time_ms = Some(ps.time_ms);
+                                        rec_last_at = Some(now);
+                                        let dt_ms = dt_base.saturating_add(rec_skipped_dt_ms).min(500);
+                                        let f = record_frame(
+                                            &ps,
+                                            dt_ms,
+                                            shots_delta.saturating_add(rec_skipped_shots),
+                                            &vehicles,
+                                            (last_real_veh_model, last_real_veh_kind),
+                                        );
+                                        if recorded.last().is_some_and(|prev| is_frozen_vehicle_duplicate(prev, &f)) {
+                                            rec_skipped_dt_ms = dt_ms;
+                                            rec_skipped_shots = f.shots_delta;
+                                        } else {
+                                            rec_skipped_dt_ms = 0;
+                                            rec_skipped_shots = 0;
+                                            recorded.push(f);
+                                        }
+                                    }
                                 }
                                 UnreliableMsg::RelAck { ack, ack_bits } => {
                                     reliable.on_ack(ack, ack_bits);
+                                }
+                                UnreliableMsg::PedPose(p) => {
+                                    if p.entity_kind == coop_proto::PoseEntityKind::Player
+                                        && p.net_id != 0
+                                        && p.net_id != u32::from(player_id)
+                                        && (real_player_id == 0 || p.net_id == u32::from(real_player_id))
+                                    {
+                                        last_real_pose = RecordedPose::from_proto(&p);
+                                    }
                                 }
                                 UnreliableMsg::WorldTick(_)
                                 | UnreliableMsg::PopPedBatch { .. }
@@ -2154,6 +2610,10 @@ fn run_bot_loop(
                                             if owner_id != player_id {
                                                 last_real_veh_model = model;
                                                 last_real_veh_kind = kind;
+                                            }
+                                            if pending_reg_tag == Some(tag) && owner_id != player_id {
+                                                pending_reg_tag = None;
+                                                pending_replay_spawn = false;
                                             }
                                             if pending_reg_tag == Some(tag) && owner_id == player_id {
                                                 pending_reg_tag = None;
@@ -2287,6 +2747,36 @@ fn run_bot_loop(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
+            }
+        }
+        if recording
+            && pending_rec.as_ref().is_some_and(|(_, _, at)| now.duration_since(*at) >= Duration::from_millis(25))
+            && let Some((ps, shots_delta, _)) = pending_rec.take()
+        {
+            let dt_base = rec_last_ps_time_ms
+                .and_then(|pt| {
+                    let d = ps.time_ms.wrapping_sub(pt);
+                    (10..=250).contains(&d).then_some(d)
+                })
+                .or_else(|| rec_last_at.map(|t| now.duration_since(t).as_millis().clamp(16, 250) as u32))
+                .unwrap_or(TICK_MS as u32);
+            rec_last_ps_time_ms = Some(ps.time_ms);
+            rec_last_at = Some(now);
+            let dt_ms = dt_base.saturating_add(rec_skipped_dt_ms).min(500);
+            let f = record_frame(
+                &ps,
+                dt_ms,
+                shots_delta.saturating_add(rec_skipped_shots),
+                &vehicles,
+                (last_real_veh_model, last_real_veh_kind),
+            );
+            if recorded.last().is_some_and(|prev| is_frozen_vehicle_duplicate(prev, &f)) {
+                rec_skipped_dt_ms = dt_ms;
+                rec_skipped_shots = f.shots_delta;
+            } else {
+                rec_skipped_dt_ms = 0;
+                rec_skipped_shots = 0;
+                recorded.push(f);
             }
         }
 
@@ -2705,11 +3195,12 @@ fn run_bot_loop(
                             v.vel = [0.0; 3];
                             v.flags |= vflag::HANDBRAKE;
                         }
-                        bot_seat = DRIVER_SEAT;
-                        pos[0] += 2.2 * heading.cos();
-                        pos[1] += 2.2 * heading.sin();
+                        let (dx, dy) = exit_door_offset(bot_seat, heading);
+                        pos[0] += dx;
+                        pos[1] += dy;
                         vel = [0.0; 3];
                         bot_veh_id = 0;
+                        bot_seat = DRIVER_SEAT;
                         last_event = "Bot exited vehicle (vehicle stays in world)".into();
                     }
                 }
@@ -2798,8 +3289,9 @@ fn run_bot_loop(
                                 v.vel = [0.0; 3];
                                 v.flags |= vflag::HANDBRAKE;
                             }
-                            pos[0] += 2.2 * heading.cos();
-                            pos[1] += 2.2 * heading.sin();
+                            let (dx, dy) = exit_door_offset(bot_seat, heading);
+                            pos[0] += dx;
+                            pos[1] += dy;
                             vel = [0.0; 3];
                             bot_veh_id = 0;
                             bot_seat = DRIVER_SEAT;
@@ -3075,6 +3567,10 @@ fn run_bot_loop(
                 BotAction::StartRecording => {
                     recorded.clear();
                     rec_last_at = None;
+                    rec_last_ps_time_ms = None;
+                    rec_skipped_dt_ms = 0;
+                    rec_skipped_shots = 0;
+                    pending_rec = None;
                     rec_last_shots = None;
                     recording = true;
                     replaying = false;
@@ -3082,6 +3578,17 @@ fn run_bot_loop(
                 }
                 BotAction::StopRecording => {
                     recording = false;
+                    if let Some((ps, shots_delta, _)) = pending_rec.take() {
+                        let dt_ms = rec_skipped_dt_ms.max(TICK_MS as u32);
+                        recorded.push(record_frame(
+                            &ps,
+                            dt_ms,
+                            shots_delta.saturating_add(rec_skipped_shots),
+                            &vehicles,
+                            (last_real_veh_model, last_real_veh_kind),
+                        ));
+                    }
+                    recorded = clean_replay_frames(&recorded);
                     if !recorded.is_empty() {
                         match save_recording(&rec_path, &recorded) {
                             Ok(()) => last_event = format!("Saved {} recorded frames", recorded.len()),
@@ -3095,7 +3602,7 @@ fn run_bot_loop(
                     if recorded.is_empty()
                         && let Ok(loaded) = load_recording(&rec_path)
                     {
-                        recorded = loaded;
+                        recorded = clean_replay_frames(&loaded);
                     }
                     if !recorded.is_empty() {
                         if connected
@@ -3109,16 +3616,16 @@ fn run_bot_loop(
                             replay_veh_id = 0;
                         }
                         recording = false;
+                        pending_rec = None;
                         following = false;
                         deck_ride = None;
                         drive_mode = DriveMode::Manual;
                         auto_demo = false;
                         replaying = true;
                         pending_replay_spawn = false;
-                        replay_idx = 0;
-                        replay_next_at = now;
+                        replay_timeline.reset();
                         replay_frame = None;
-                        last_event = format!("Replaying {} frames in loop", recorded.len());
+                        last_event = format!("Replaying {} frames at 1.00x", recorded.len());
                     } else {
                         last_event = "No recording found — click Record first".into();
                     }
@@ -3239,8 +3746,9 @@ fn run_bot_loop(
                     drive_mode = DriveMode::Manual;
                     pending_drive_to_me = false;
                     car_kin = VehicleKinematics::default();
-                    pos[0] += 2.2 * heading.cos();
-                    pos[1] += 2.2 * heading.sin();
+                    let (dx, dy) = exit_door_offset(bot_seat, heading);
+                    pos[0] += dx;
+                    pos[1] += dy;
                     vel = [0.0; 3];
                     bot_veh_id = 0;
                     bot_seat = DRIVER_SEAT;
@@ -3442,16 +3950,25 @@ fn run_bot_loop(
                     vel = [0.0; 3];
                 }
             } else if replaying && !recorded.is_empty() {
-                if now >= replay_next_at {
-                    let f = recorded[replay_idx];
+                if let Some((f, shot_delta, _wrapped)) = replay_timeline.step(&recorded, f64::from(dt) * 1000.0) {
                     pos = f.pos;
                     vel = f.vel;
                     heading = f.heading;
                     move_speed = f.move_speed;
-                    shots = shots.wrapping_add(f.shots_delta);
+                    shots = shots.wrapping_add(shot_delta);
                     replay_frame = Some(f);
                     if f.in_vehicle && bot_veh_id == 0 && pending_reg_tag.is_none() && connected {
                         let m = if f.vehicle_model != 0 { f.vehicle_model } else { DEFAULT_BOT_VEHICLE_MODEL };
+                        // Offset spawn slightly if a teammate's vehicle of the same model sits
+                        // within server dedup range so replay gets its own vehicle cleanly.
+                        let mut spawn_pos = f.vehicle_pos;
+                        if spawn_pos == [0.0; 3] {
+                            spawn_pos = f.pos;
+                        }
+                        if vehicles.values().any(|v| v.owner_id != player_id && v.model == m && dist3(v.pos, spawn_pos) < 4.5) {
+                            spawn_pos[0] += 5.0 * f.heading.cos();
+                            spawn_pos[1] += 5.0 * f.heading.sin();
+                        }
                         match plan_replay_vehicle(replay_veh_id, m, f.vehicle_kind, player_id, &vehicles, real_player.as_ref()) {
                             ReplayVehiclePlan::Reuse(existing_id) => {
                                 bot_veh_id = existing_id;
@@ -3466,7 +3983,7 @@ fn run_bot_loop(
                                 pending_reg_tag = Some(tag);
                                 pending_replay_spawn = true;
                                 queue_rel(
-                                    &ReliableMsg::VehicleRegister { tag, model: m, kind: f.vehicle_kind, pos: f.pos, heading: f.heading },
+                                    &ReliableMsg::VehicleRegister { tag, model: m, kind: f.vehicle_kind, pos: spawn_pos, heading: f.heading },
                                     &mut reliable,
                                 );
                             }
@@ -3476,7 +3993,7 @@ fn run_bot_loop(
                                 pending_reg_tag = Some(tag);
                                 pending_replay_spawn = true;
                                 queue_rel(
-                                    &ReliableMsg::VehicleRegister { tag, model: m, kind: f.vehicle_kind, pos: f.pos, heading: f.heading },
+                                    &ReliableMsg::VehicleRegister { tag, model: m, kind: f.vehicle_kind, pos: spawn_pos, heading: f.heading },
                                     &mut reliable,
                                 );
                             }
@@ -3484,8 +4001,6 @@ fn run_bot_loop(
                     } else if !f.in_vehicle && bot_veh_id != 0 {
                         bot_veh_id = 0;
                     }
-                    replay_idx = (replay_idx + 1) % recorded.len();
-                    replay_next_at = now + Duration::from_millis(u64::from(f.dt_ms.max(16)));
                 }
                 if let Some(f) = replay_frame {
                     // Swings, climbs, scenarios, aim, crouch, jumps, sprint as recorded; a deck only
@@ -3708,13 +4223,17 @@ fn run_bot_loop(
                     aim_at: replay_now.map_or(aim_at, |f| f.aim_at),
                     vehicle_net_id: bot_veh_id,
                     seat: match replay_now {
-                        Some(f) if bot_veh_id != 0 && f.in_vehicle => f.seat,
+                        Some(f) if bot_veh_id != 0 && f.in_vehicle && bot_owns_vehicle => f.seat,
                         _ if bot_veh_id != 0 => bot_seat,
                         _ => DRIVER_SEAT,
                     },
                     deck_offset: [0.0; 3],
-                    scenario_hash: bot_scenario_hash(flags, replay_now.map(|f| f.scenario_hash)),
                     move_sub: replay_now.map_or(0, |f| f.move_sub & coop_proto::mflag::KNOWN),
+                    scenario_hash: bot_carried_hash(
+                        flags,
+                        replay_now.map_or(0, |f| f.move_sub & coop_proto::mflag::KNOWN),
+                        replay_now.map(|f| f.scenario_hash),
+                    ),
                 };
                 if let Some(f) = replay_now
                     && flags & pflag::ON_DECK != 0
@@ -3728,6 +4247,16 @@ fn run_bot_loop(
                 }
                 state_seq = state_seq.wrapping_add(1);
                 send_unrel(player_id, &UnreliableMsg::PlayerState(ps), &mut wire_seq, &mut outq, now);
+                if let Some(f) = replay_now
+                    && !f.in_vehicle
+                    && bot_veh_id == 0
+                    && f.pose.active != 0
+                    && f.pose.count > 0
+                {
+                    let pose = f.pose.to_proto(player_id, pose_seq, now_ms as u32);
+                    pose_seq = pose_seq.wrapping_add(1);
+                    send_unrel(player_id, &UnreliableMsg::PedPose(pose), &mut wire_seq, &mut outq, now);
+                }
 
                 if bot_owns_vehicle {
                     // Replaying a ride: the real engine state recorded (suspension pitch/roll, wheel
@@ -3852,7 +4381,7 @@ fn run_bot_loop(
                 recording,
                 recorded_frames: recorded.len(),
                 replaying,
-                replay_progress: (replay_idx, recorded.len()),
+                replay_progress: (replay_timeline.idx, recorded.len()),
                 gamepad_target: gamepad_router.target(),
                 gamepad_index,
                 gamepad_connected: gp_connected,
@@ -4986,6 +5515,41 @@ mod tests {
         bytes[0..8].copy_from_slice(b"LCRBOT09");
         fs::write(&path, &bytes).unwrap();
         assert!(load_recording(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_recording_roundtrips_all_44_bones_and_loads_legacy_504b_files() {
+        let mut frame = RecordedFrame { dt_ms: 33, ..RecordedFrame::default() };
+        frame.pose.active = 1;
+        frame.pose.count = coop_proto::MAX_POSE_BONES as u8;
+        frame.pose.root_bone_id = 0x1111_2222;
+        frame.pose.root_delta_mm = [-12, 34, -500];
+        frame.pose.pelvis_bone_id = 0x3333_4444;
+        frame.pose.pelvis_delta_mm = [1, -2, 3];
+        for (i, b) in frame.pose.bones.iter_mut().enumerate() {
+            b.bone_id = 0x1000 + i as u32;
+            b.quat = 0x2000 + i as u32;
+        }
+        let mut buf = Vec::new();
+        frame.encode_v3(&mut buf);
+        assert_eq!(buf.len(), RecordedFrame::WIRE_BYTES_V3);
+        let back = RecordedFrame::decode_v3(&buf).expect("decode full v3");
+        assert_eq!(back.pose, frame.pose);
+
+        // Legacy 504-byte alpha.34 recording (last 4 bytes truncated) loads cleanly without panicking.
+        let dir = std::env::temp_dir().join(format!("larp_v3_legacy_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("legacy-v3.bin");
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(RECORDING_MAGIC_V3);
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.extend_from_slice(&buf[..RecordedFrame::WIRE_BYTES_V3_LEGACY]);
+        fs::write(&path, &legacy).unwrap();
+        let loaded = load_recording(&path).expect("load legacy 504B v3");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].pose.count, 43);
+        assert_eq!(loaded[0].pose.bones[42], frame.pose.bones[42]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6179,5 +6743,76 @@ mod tests {
         );
         let riding_bike = PlayerState { flags: pflag::IN_VEHICLE, vehicle_net_id: 4, ..PlayerState::default() };
         assert_eq!(select_deck_target_vehicle(&bike_only, Some(&riding_bike), [0.0; 3]), None);
+    }
+
+    #[test]
+    fn clean_replay_frames_strips_frozen_moving_vehicle_duplicates_preserving_duration() {
+        let mk = |dt_ms: u32, x: f32, vx: f32, shots: u8| RecordedFrame {
+            dt_ms,
+            pos: [x, 0.0, 0.0],
+            vel: [vx, 0.0, 0.0],
+            in_vehicle: true,
+            vehicle_model: 0x1234,
+            vehicle_pos: [x, 0.0, 0.0],
+            vehicle_vel: [vx, 0.0, 0.0],
+            shots_delta: shots,
+            ..RecordedFrame::default()
+        };
+        let raw = vec![
+            mk(28, 0.0, 10.0, 0),
+            mk(28, 0.28, 10.0, 1),
+            mk(24, 0.28, 10.0, 2), // frozen duplicate while moving at 10 m/s
+            mk(24, 0.76, 10.0, 0),
+        ];
+        let cleaned = clean_replay_frames(&raw);
+        assert_eq!(cleaned.len(), 3);
+        assert_eq!(cleaned[2].dt_ms, 48, "merged dt preserves exact elapsed duration");
+        assert_eq!(cleaned[2].shots_delta, 2, "shots from skipped duplicate are preserved");
+        assert!((cleaned[2].vehicle_pos[0] - 0.76).abs() < 1e-4);
+    }
+
+    #[test]
+    fn replay_timeline_plays_28ms_recording_at_exact_realtime_on_33ms_ticks() {
+        // 100 frames recorded every 28 ms at 10.0 m/s (total 2.8 s, 28.0 m).
+        let frames: Vec<RecordedFrame> = (0..100)
+            .map(|i| {
+                let x = i as f32 * 0.28;
+                RecordedFrame {
+                    dt_ms: 28,
+                    pos: [x, 0.0, 0.0],
+                    vel: [10.0, 0.0, 0.0],
+                    in_vehicle: true,
+                    vehicle_model: 0xabcd,
+                    vehicle_pos: [x, 0.0, 0.0],
+                    vehicle_vel: [10.0, 0.0, 0.0],
+                    ..RecordedFrame::default()
+                }
+            })
+            .collect();
+        let mut tl = ReplayTimeline::default();
+        let (f0, _, _) = tl.step(&frames, 33.0).unwrap();
+        assert!((f0.vehicle_pos[0] - 0.0).abs() < 1e-4);
+        // After 50 ticks of 33 ms (= 1.650 s), exact position must be 16.50 m (1.00x, never 0.85x).
+        let mut last = f0;
+        for _ in 0..50 {
+            let (f, _, wrapped) = tl.step(&frames, 33.0).unwrap();
+            assert!(!wrapped);
+            assert!(f.vehicle_pos[0] > last.vehicle_pos[0], "monotonic motion, never frozen");
+            last = f;
+        }
+        assert!(
+            (last.vehicle_pos[0] - 16.50).abs() < 0.02,
+            "expected 16.50 m at 1.65 s real time, got {:.3} m",
+            last.vehicle_pos[0]
+        );
+    }
+
+    #[test]
+    fn exit_door_offset_uses_left_door_for_driver_and_right_door_for_front_passenger() {
+        // Facing North (heading = 0): right is +X, left is -X.
+        let (dx_drv, dy_drv) = exit_door_offset(DRIVER_SEAT, 0.0);
+        assert!(dx_drv < -1.0 && dy_drv.abs() < 1e-4, "driver exits left door: ({dx_drv}, {dy_drv})");
+        let (dx_pass, dy_pass) = exit_door_offset(0, 0.0);
+        assert!(dx_pass > 1.0 && dy_pass.abs() < 1e-4, "front passenger exits right door: ({dx_pass}, {dy_pass})");
     }
 }

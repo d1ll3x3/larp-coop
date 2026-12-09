@@ -936,6 +936,53 @@ pub unsafe fn destroy(entity: usize) {
     }
 }
 
+/// Whether direct C++ weapon acquisition (`SubmitWeaponAcq`, zero script-VM GC promise)
+/// is available in this build.
+pub fn can_weapons() -> bool {
+    layout::WEAPONS.iter().all(|s| site(*s))
+}
+
+/// Grants `weapon` directly into `ped`'s inventory via the title's own C++ weapon
+/// acquisition transaction (`GetPedInventoryComp` + `SubmitWeaponAcq`), completely
+/// bypassing `GIVE_WEAPON_TO_PED`'s async script-VM GC promise.
+///
+/// # Safety
+/// On the script thread; `ped` exists.
+pub unsafe fn acquire_weapon(ped: Entity, weapon: u32) -> bool {
+    if weapon == 0 || !can_weapons() {
+        return false;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: verified C++ inventory & transaction sites called under `SCRIPT_LOCK`.
+    unsafe {
+        locked(|| {
+            let Some(ped_ptr) = ped_of(ped) else { return false };
+            let Some(entity_num) = read::<u32>(ped_ptr + ENTITY_NUMBER) else { return false };
+            let inv = at::<unsafe extern "system" fn(u32) -> usize>(Site::GetPedInventoryComp)(entity_num);
+            if inv < 0x1_0000 || !readable(inv + layout::INVENTORY_QUEUE, 0x20) {
+                return false;
+            }
+            let invalid_tx = read::<u32>(base + layout::INVALID_TX_SENTINEL).unwrap_or(u32::MAX);
+            let mut tx = invalid_tx;
+            let mut req = layout::WeaponAcqRequest::new(weapon);
+            let mut callbacks = layout::WeaponAcqCallbacks::default();
+            crash::push(
+                super::clock_ms() as u32,
+                crash::phase::ENGINE_CALL,
+                SITES[Site::SubmitWeaponAcq as usize].1 as u64,
+                u64::from(weapon),
+            );
+            at::<unsafe extern "system" fn(usize, *mut u32, *mut layout::WeaponAcqRequest, *mut layout::WeaponAcqCallbacks)>(
+                Site::SubmitWeaponAcq,
+            )(inv + layout::INVENTORY_QUEUE, &raw mut tx, &raw mut req, &raw mut callbacks);
+            tx != invalid_tx
+        })
+    }
+}
+
 // ---- melee action results ----
 
 /// The latest non-zero action hash read from an unarmed swing in this game: a
@@ -987,6 +1034,57 @@ pub unsafe fn active_melee_action_hash(ped: Entity) -> u32 {
 pub fn observe_unarmed_melee_action(hash: u32) {
     if hash != 0 {
         LAST_OBSERVED_MELEE_ACTION.store(hash, Ordering::Relaxed);
+    }
+}
+
+/// Latest non-zero movement clipset hash observed while the local player was crouched:
+/// gives real crouch-walking even when replaying older recordings without `mflag::CLIPSET`.
+static LAST_OBSERVED_CROUCH_CLIPSET: AtomicU32 = AtomicU32::new(0);
+
+pub fn observe_crouch_clipset(hash: u32) {
+    if hash != 0 {
+        LAST_OBSERVED_CROUCH_CLIPSET.store(hash, Ordering::Relaxed);
+    }
+}
+
+pub fn cached_crouch_clipset() -> u32 {
+    LAST_OBSERVED_CROUCH_CLIPSET.load(Ordering::Relaxed)
+}
+
+/// Active movement clipset hash on `ped` (`CPedMotionData +0x218`, else highest non-zero
+/// entry in `+0x58..+0x78`; `0` when default/none or unreadable).
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn ped_movement_clipset(ped: Entity) -> u32 {
+    if !layout::PED_MOTION_DATA.iter().all(|s| site(*s)) {
+        return 0;
+    }
+    // SAFETY: called under `SCRIPT_LOCK` with verified RVAs/prologues (`ResolvePed` & `GetPedMotionData`),
+    // using safe memory reads for every dereference.
+    unsafe {
+        locked(|| {
+            let Some(ped_ptr) = ped_of(ped) else { return 0 };
+            let Some(number) = read::<u32>(ped_ptr + ENTITY_NUMBER) else { return 0 };
+            let motion = at::<unsafe extern "system" fn(u32) -> usize>(Site::GetPedMotionData)(number);
+            if motion < 0x1_0000 {
+                return 0;
+            }
+            if let Some(ov) = read::<u32>(motion + layout::PED_MOTION_OVERRIDE_CLIPSET)
+                && ov != 0
+            {
+                return ov;
+            }
+            for slot in (0..layout::PED_MOTION_STACK_LEN).rev() {
+                let off = layout::PED_MOTION_STACK_CLIPSETS + slot * 4;
+                if let Some(h) = read::<u32>(motion + off)
+                    && h != 0
+                {
+                    return h;
+                }
+            }
+            0
+        })
     }
 }
 
@@ -1142,6 +1240,40 @@ pub unsafe fn set_time_scale_combine_mode(no_slow_mo: bool) -> bool {
 pub fn model_key(entity: usize) -> Option<u64> {
     let model: usize = read(entity + ENTITY_MODEL)?;
     read::<u64>(model + MODEL_KEY).filter(|k| *k != 0)
+}
+
+/// Whether the build supports reading a ped's `crSkeleton*` for universal pose sync.
+pub fn can_skeleton() -> bool {
+    layout::SKELETON_SITES.iter().all(|s| site(*s)) && site(Site::LockEnter) && site(Site::LockLeave)
+}
+
+/// Resolves a live ped's `crSkeleton*` pointer under `SCRIPT_LOCK`, matching
+/// `GetGlobalMtx` (`0x144f60d2b`: virtual `vtable[+0xa8](ped)`, falling back to `Site::GetEntitySkeleton`).
+///
+/// # Safety
+/// Script thread; `entity` is a valid ped handle.
+pub unsafe fn ped_skeleton(entity: Entity) -> Option<usize> {
+    if !can_skeleton() || entity == [0, 0] {
+        return None;
+    }
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    // SAFETY: `ResolvePed` and `vtable[+0xa8]` / `GetEntitySkeleton` (`+0x4e2_58a0`) run under `SCRIPT_LOCK`.
+    unsafe {
+        locked(|| {
+            let ped = ped_of(entity)?;
+            let vfn = read::<usize>(ped)
+                .filter(|&vt| vt >= base && vt < base + size)
+                .and_then(|vt| read::<usize>(vt + 0xa8))
+                .filter(|&f| f >= base && f < base + size);
+            let skel = if let Some(f) = vfn {
+                let func: unsafe extern "system" fn(usize) -> usize = std::mem::transmute(f);
+                func(ped)
+            } else {
+                at::<unsafe extern "system" fn(usize) -> usize>(Site::GetEntitySkeleton)(ped)
+            };
+            (skel >= 0x1_0000).then_some(skel)
+        })
+    }
 }
 
 // ---- vehicles ----
@@ -1340,13 +1472,14 @@ pub fn vehicle_controls(veh_ptr: usize) -> (f32, f32, f32) {
     (steer, throttle, brake)
 }
 
-/// Injects live per-frame `(steering, throttle, brake)` control inputs into a vehicle's
-/// ECS Component `0x0C` (`0x1002` script override flags, matching `SET_VEHICLE_STEER_BIAS`)
-/// so proxies drive their wheels, drivetrain, and suspension squat/dive natively.
+/// Injects live per-frame `(steering, throttle, brake, handbrake)` control inputs into a
+/// vehicle's ECS Component `0x0C` (`0x1002` script override flags, matching
+/// `SET_VEHICLE_STEER_BIAS`) so proxies drive their wheels, drivetrain, and suspension
+/// squat/dive natively without an idle AI driver dragging the handbrake.
 ///
 /// # Safety
 /// On the script thread.
-pub unsafe fn set_vehicle_controls(veh_ptr: usize, steer: f32, throttle: f32, brake: f32) -> bool {
+pub unsafe fn set_vehicle_controls(veh_ptr: usize, steer: f32, throttle: f32, brake: f32, handbrake: f32) -> bool {
     if veh_ptr < 0x1_0000 || !layout::VEHICLE_CONTROLS.iter().all(|s| site(*s)) {
         return false;
     }
@@ -1365,15 +1498,21 @@ pub unsafe fn set_vehicle_controls(veh_ptr: usize, steer: f32, throttle: f32, br
                 return false;
             }
             let set = at::<unsafe extern "system" fn(usize, u64, *const [u32; 2], u32, u32)>(Site::SetVehControlProp);
-            let flags = layout::VEH_CONTROL_OVERRIDE_FLAGS;
-            let write = |key: u32, val: f32| {
+            let write = |key: u32, val: f32, flags: u32| {
                 let v = if val.is_finite() { val } else { 0.0 };
                 let pair = [v.to_bits(), 0u32];
                 set(comp, u64::from(key) << 32, &raw const pair, flags, 0);
             };
-            write(layout::VEH_PROP_STEERING, steer.clamp(-1.0, 1.0));
-            write(layout::VEH_PROP_THROTTLE, throttle.clamp(-1.0, 1.0));
-            write(layout::VEH_PROP_BRAKE, brake.clamp(0.0, 1.0));
+            // Engine vehicle driver (`0x140acb1d7..26d`) & `SetVehicleHandbrake` (`0x145299b5a`)
+            // write `throttle`, `brake`, and `handbrake` with `flags = 0` (direct persistent set).
+            // Using `0x1002` reverts to the idle AI ped's `brake/handbrake = 1.0` on alternate
+            // 60+ FPS physics frames, locking all 4 wheels while moving.
+            let steer_clamped = steer.clamp(-1.0, 1.0);
+            write(layout::VEH_PROP_STEERING, steer_clamped, 0);
+            write(layout::VEH_PROP_STEERING, steer_clamped, layout::VEH_CONTROL_OVERRIDE_FLAGS);
+            write(layout::VEH_PROP_THROTTLE, throttle.clamp(-1.0, 1.0), 0);
+            write(layout::VEH_PROP_BRAKE, brake.clamp(0.0, 1.0), 0);
+            write(layout::VEH_PROP_HANDBRAKE, handbrake.clamp(0.0, 1.0), 0);
             true
         })
     }
@@ -1394,6 +1533,53 @@ pub unsafe fn vehicle_record_of(id: Entity) -> Option<usize> {
         });
     }
     found
+}
+
+/// Reads an entity's positive body-frame principal inertia `[Ix, Iy, Iz]` from its
+/// live physics collider (`Site::GetEntityCollider` -> `[collider + 0x8]` `phInst*` ->
+/// `Site::GetEntityLocalInertia`).
+///
+/// Used to feed exact `L_local = [Ix * d_wx, Iy * d_wy, Iz * d_wz]` into
+/// `APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS(..., local_frame = true, scale_by_inertia = false)`,
+/// bypassing the build `1.0.2.1` `R * I_diag` sign flip at `0x3c2_b2e2`.
+///
+/// # Safety
+/// On the script thread; `record` is a live entity record from the vehicle/ped pool.
+pub unsafe fn entity_local_inertia(record: usize) -> Option<[f32; 3]> {
+    if !in_script_thread()
+        || record == 0
+        || !site(Site::GetEntityCollider)
+        || !site(Site::GetEntityLocalInertia)
+        || !site(Site::LockEnter)
+        || !site(Site::LockLeave)
+    {
+        return None;
+    }
+    let entity_num = read::<u32>(record + ENTITY_NUMBER)?;
+    if entity_num == 0 {
+        return None;
+    }
+    // SAFETY: called under `SCRIPT_LOCK` on the script thread with verified RVAs and prologues (`0x50b_b780` & `0x57_7660`).
+    unsafe {
+        locked(|| {
+            let collider = at::<unsafe extern "system" fn(u32) -> usize>(Site::GetEntityCollider)(entity_num);
+            if collider < 0x1_0000 {
+                return None;
+            }
+            let ph_inst = read::<usize>(collider + 0x8)?;
+            if ph_inst < 0x1_0000 {
+                return None;
+            }
+            let mut out = [0.0f32; 4];
+            at::<unsafe extern "system" fn(usize, *mut [f32; 4])>(Site::GetEntityLocalInertia)(ph_inst, &raw mut out);
+            let inertia = [out[0].abs(), out[1].abs(), out[2].abs()];
+            if inertia.iter().all(|v| v.is_finite() && (1.0..=5_000_000.0).contains(v)) {
+                Some(inertia)
+            } else {
+                None
+            }
+        })
+    }
 }
 
 /// Live `(used, capacity)` of the title's vehicle pool (`VEHICLE_POOL`).

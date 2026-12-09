@@ -20,7 +20,19 @@ pub const LEAD_MAX_M: f32 = 5.5;
 pub const STUCK_GAP_M: f32 = 1.5;
 pub const STUCK_MOVED_M: f32 = 0.3;
 pub const STUCK_MS: f64 = 1500.0;
+/// Faster stuck recovery (ms) when separated vertically across floors/stairs (`|dz| >= 1.35 m`).
+pub const STUCK_FLOOR_MS: f64 = 750.0;
+pub const STUCK_FLOOR_DZ_M: f32 = 1.35;
 pub const STUCK_LOG_MS: f64 = 5000.0;
+/// Maximum distance (m) at which melee playback may hold on-foot catch-up (farther walks/warps first).
+pub const MELEE_CATCHUP_MAX_GAP_M: f32 = 3.0;
+/// Elastic on-foot horizontal velocity assist window (m) for tight tracking without cutting leg anims.
+pub const FOOT_ASSIST_MIN_GAP_M: f32 = 0.28;
+pub const FOOT_ASSIST_MAX_GAP_M: f32 = 5.0;
+pub const FOOT_ASSIST_MAX_DZ_M: f32 = 0.85;
+pub const FOOT_ASSIST_KP: f32 = 2.6;
+pub const FOOT_ASSIST_BLEND: f32 = 0.48;
+pub const FOOT_ASSIST_MAX_SPEED_MS: f32 = 8.5;
 /// After a melee swing, an aim, a burst or a boarding ends, stuck recovery
 /// waits this long (ms) so the stand-in walks back from its footwork instead
 /// of being warped mid-punch (the `stuck recovery warp (2x, gap 2.7 m)` bug).
@@ -41,9 +53,10 @@ pub const DUCK_RETASK_MS: f64 = 900.0;
 /// Maximum distance (m) from the remote target to mirror jump/crouch stance actions.
 pub const STANCE_NEAR_M: f32 = 12.0;
 /// Distance (m) within which an approaching stand-in settles before kneeling in `TASK_DUCK`.
-pub const CROUCH_SETTLE_M: f32 = 0.85;
-/// Speed threshold (m/s) below which stationary crouch (`TASK_DUCK`) holds walk tasks.
-pub const CROUCH_STILL_SPEED_MS: f32 = 0.85;
+pub const CROUCH_SETTLE_M: f32 = 1.40;
+/// Speed threshold (m/s) below which stationary crouch (`TASK_DUCK`) holds walk tasks when
+/// no movement clipset override is active.
+pub const CROUCH_STILL_SPEED_MS: f32 = 1.35;
 /// Maximum distance (m) from the revived position to resurrect an existing stand-in in place.
 pub const IN_PLACE_REVIVE_MAX_M: f32 = 20.0;
 /// Maximum ped-to-vehicle distance (m) for animated `TASK_ENTER_VEHICLE` boarding.
@@ -59,7 +72,7 @@ pub const BOARD_RETRY_MS: f64 = 1_200.0;
 /// A new walk to the door (`TASK_ENTER_VEHICLE`) only starts while the vehicle is this slow
 /// (m/s): a car already driving off seats its occupant directly. Once the walk has begun, it
 /// is kept up to [`BOARD_MAX_VEH_SPEED_MS`] so a car rolling as they climb in does not abort it.
-pub const BOARD_START_MAX_SPEED_MS: f32 = 3.0;
+pub const BOARD_START_MAX_SPEED_MS: f32 = 4.5;
 /// Elapsed boarding duration (ms) after which `SetPedIntoVehicle` seats the stand-in directly.
 pub const BOARD_FALLBACK_MS: f64 = 4_800.0;
 /// Maximum duration (ms) to wait for animated `TASK_LEAVE_VEHICLE` before warping beside `slot.pos`.
@@ -119,14 +132,14 @@ pub struct Tune {
 
 impl Tune {
     pub const DEFAULT: Tune = Tune {
-        lead_s: 0.75,
-        lead_min_m: 1.2,
-        every_ms: 75.0,
-        retell_m: 0.30,
+        lead_s: 0.60,
+        lead_min_m: 1.0,
+        every_ms: 50.0,
+        retell_m: 0.22,
         walk_ms: 1.75,
         run_ms: 4.2,
         sprint_ms: 7.0,
-        catch_up: 0.80,
+        catch_up: 0.95,
         warp_m: 15.0,
     };
 
@@ -306,7 +319,12 @@ impl StuckWatch {
                 return false;
             }
         };
-        if now - anchor.1 < STUCK_MS {
+        let limit_ms = if (target[2] - here[2]).abs() >= STUCK_FLOOR_DZ_M && far(here, target) >= 2.2 {
+            STUCK_FLOOR_MS
+        } else {
+            STUCK_MS
+        };
+        if now - anchor.1 < limit_ms {
             return false;
         }
         self.anchor = None;
@@ -325,6 +343,47 @@ impl StuckWatch {
         self.logged_ms = Some(now);
         Some(std::mem::take(&mut self.unlogged))
     }
+}
+
+/// Whether a stand-in is too far from its player to play melee swings in place
+/// (walk or warp beside the player/bag first so swings never play 11 m away upstairs).
+pub fn melee_too_far(here: Vec3, target: Vec3) -> bool {
+    let g = far(here, target);
+    g.is_finite() && g > MELEE_CATCHUP_MAX_GAP_M
+}
+
+/// Gentle horizontal velocity assist for a walking/running stand-in on foot:
+/// trims locomotion inertia lag down toward centimeters while preserving live
+/// vertical velocity `current_vel[2]` and full leg animations.
+pub fn on_foot_vel_assist(here: Vec3, current_vel: Vec3, slot: &RemotePlayerSlot) -> Option<Vec3> {
+    if slot.flags & (pflag::PAUSED | pflag::DEAD | pflag::IN_VEHICLE | pflag::ON_DECK) != 0 {
+        return None;
+    }
+    if !here.iter().chain(current_vel.iter()).chain(slot.pos.iter()).chain(slot.vel.iter()).all(|c| c.is_finite()) {
+        return None;
+    }
+    let remote_speed = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed);
+    if remote_speed < 0.45 && slot.flags & pflag::SPRINT == 0 {
+        return None;
+    }
+    let dx = slot.pos[0] - here[0];
+    let dy = slot.pos[1] - here[1];
+    let dz = (slot.pos[2] - here[2]).abs();
+    let gap_xy = dx.hypot(dy);
+    if !(FOOT_ASSIST_MIN_GAP_M..=FOOT_ASSIST_MAX_GAP_M).contains(&gap_xy) || dz > FOOT_ASSIST_MAX_DZ_M {
+        return None;
+    }
+    let mut vx = slot.vel[0] + dx * FOOT_ASSIST_KP;
+    let mut vy = slot.vel[1] + dy * FOOT_ASSIST_KP;
+    let mag = vx.hypot(vy);
+    if mag > FOOT_ASSIST_MAX_SPEED_MS {
+        let s = FOOT_ASSIST_MAX_SPEED_MS / mag;
+        vx *= s;
+        vy *= s;
+    }
+    let bx = current_vel[0] + (vx - current_vel[0]) * FOOT_ASSIST_BLEND;
+    let by = current_vel[1] + (vy - current_vel[1]) * FOOT_ASSIST_BLEND;
+    Some([bx, by, current_vel[2]])
 }
 
 pub fn worth_telling(last: Option<&Walk>, next: &Walk, tune: &Tune) -> bool {
@@ -512,6 +571,17 @@ impl MoveGuard {
             || self.climbing
             || self.vaulting)
     }
+
+    /// Parkour sprint-jump-to-ledge grabs: a remote player can latch onto a wall/ledge while
+    /// mid-jump or falling, so `TASK_CLIMB` is allowed to interrupt `jumping` / `falling`.
+    pub fn allows_parkour_climb(&self) -> bool {
+        !(self.dead
+            || self.in_vehicle
+            || self.ragdoll
+            || self.getting_up
+            || self.climbing
+            || self.vaulting)
+    }
 }
 
 /// Stance actions to execute for a remote stand-in on the current tick.
@@ -540,6 +610,7 @@ pub struct StanceController {
     climb_hold_until_ms: f64,
     pre_climb_pos: Option<Vec3>,
     ladder_since_ms: Option<f64>,
+    last_ladder_cmd_ms: f64,
     settle_due_ms: Option<f64>,
     settle_stall_since_ms: Option<f64>,
     stall_since_ms: Option<f64>,
@@ -559,6 +630,7 @@ impl Default for StanceController {
             climb_hold_until_ms: f64::MIN,
             pre_climb_pos: None,
             ladder_since_ms: None,
+            last_ladder_cmd_ms: f64::MIN,
             settle_due_ms: None,
             settle_stall_since_ms: None,
             stall_since_ms: None,
@@ -578,6 +650,11 @@ impl StanceController {
     /// Whether a climb was ordered lately or its hold still runs.
     pub fn climb_holding(&self, now: f64) -> bool {
         now < self.climb_hold_until_ms
+    }
+
+    /// Whether a jump was ordered lately and its airborne hold still runs.
+    pub fn jump_holding(&self, now: f64) -> bool {
+        now < self.jump_hold_until
     }
 
     /// Whether the post-climb settle watcher needs live stand-in ground speed this tick.
@@ -623,37 +700,68 @@ impl StanceController {
             self.settle_due_ms = None;
             self.settle_stall_since_ms = None;
             self.stall_since_ms = None;
-            if near && can_start && !busy && now - self.last_climb_ms >= CLIMB_COOLDOWN_MS {
-                act.climb = true;
-                act.align_to = if rose {
-                    climb_takeoff_align(o.here, self.pre_climb_pos, o.target)
-                } else {
-                    climb_retry_align(o.here, o.target, o.heading)
-                };
-                self.last_climb_ms = now;
-                self.climb_hold_until_ms = now + CLIMB_HOLD_MS;
+            let mut cmd = ladder_command(o.here, o.target, o.vel, o.flags);
+            if busy {
+                // Already natively latched onto the ladder: update `TASK_CLIMB_LADDER` params
+                // in-place (0x1440e0890) so UP / DOWN / PAUSE / FAST track smoothly without
+                // cancelling the ladder task, and NEVER call `put()` unless 3D gap diverges > 2.5 m.
+                if now - self.last_ladder_cmd_ms >= LADDER_UPDATE_MS {
+                    act.ladder_cmd = Some(cmd);
+                    self.last_ladder_cmd_ms = now;
+                }
+                let gap_3d = far(o.here, o.target);
+                if gap_3d.is_finite() && gap_3d > LADDER_NATIVE_MAX_GAP_M {
+                    act.ladder_track = Some(ladder_blend_pos(o.here, o.target));
+                }
+            } else {
+                let elapsed = now - since;
+                let instant_retry = !rose && elapsed >= LADDER_RETRY_INSTANT_MS;
+                if near && can_start && now - self.last_climb_ms >= CLIMB_COOLDOWN_MS {
+                    cmd.instant = instant_retry;
+                    act.climb = true;
+                    act.ladder_cmd = Some(cmd);
+                    // Only align before mounting when far (> 1.2 m) or on the instant retry;
+                    // within 1.2 m let `FindNearestLadder(10 m)` mount naturally without `put()` aborting it.
+                    act.align_to = if rose {
+                        (gap_xy > LADDER_MOUNT_ALIGN_MIN_M)
+                            .then(|| climb_takeoff_align(o.here, self.pre_climb_pos, o.target))
+                            .flatten()
+                    } else if (instant_retry || gap_xy > LADDER_MOUNT_ALIGN_MIN_M) && o.target.iter().all(|c| c.is_finite()) {
+                        Some(o.target)
+                    } else {
+                        None
+                    };
+                    self.last_climb_ms = now;
+                    self.last_ladder_cmd_ms = now;
+                    self.climb_hold_until_ms = now + CLIMB_HOLD_MS;
+                }
+                if elapsed >= LADDER_TRACK_DELAY_MS && o.target.iter().all(|c| c.is_finite()) {
+                    act.ladder_track = Some(ladder_blend_pos(o.here, o.target));
+                }
             }
-            if !busy && now - since >= LADDER_TRACK_DELAY_MS && o.target.iter().all(|c| c.is_finite()) {
-                act.ladder_track = Some(ladder_blend_pos(o.here, o.target));
-            }
-            act.hold_walk = act.climb || act.ladder_track.is_some() || busy || near || now < self.climb_hold_until_ms;
+            act.hold_walk = act.climb || act.ladder_cmd.is_some() || act.ladder_track.is_some() || busy || near || now < self.climb_hold_until_ms;
             return act;
         }
         self.ladder_since_ms = None;
+        self.last_ladder_cmd_ms = f64::MIN;
 
         if climbing {
             self.settle_due_ms = None;
             self.settle_stall_since_ms = None;
             self.stall_since_ms = None;
-            if near && can_start && !busy && now - self.last_climb_ms >= CLIMB_COOLDOWN_MS {
+            let can_parkour = o.guard.allows_parkour_climb() && (!o.guard.swimming || climbing_out_of_water);
+            if near && can_parkour && !busy && now - self.last_climb_ms >= CLIMB_COOLDOWN_MS {
                 act.climb = true;
-                act.align_to = if rose {
+                act.align_to = if o.guard.jumping || o.guard.falling {
+                    climb_align(o.here, o.target)
+                } else if rose {
                     climb_takeoff_align(o.here, self.pre_climb_pos, o.target)
                 } else {
                     climb_retry_align(o.here, o.target, o.heading)
                 };
                 self.last_climb_ms = now;
                 self.climb_hold_until_ms = now + CLIMB_HOLD_MS;
+                self.jump_hold_until = f64::MIN;
             }
         } else if fell {
             self.settle_due_ms = Some(now + CLIMB_SETTLE_DELAY_MS);
@@ -715,6 +823,21 @@ impl StanceController {
     }
 
     pub fn step(&mut self, flags: u16, speed: f32, near: bool, guard: MoveGuard, now: f64) -> StanceAction {
+        self.step_with_clipset(flags, speed, near, guard, false, now)
+    }
+
+    /// Jump and crouch step aware of an active crouch movement clipset (`SET_PED_MOVEMENT_CLIPSET`):
+    /// when a crouch clipset is active and the ped is walking (`speed >= STAND_SPEED`), locomotion
+    /// walks natively crouched instead of cancelling movement with stationary `TASK_DUCK`.
+    pub fn step_with_clipset(
+        &mut self,
+        flags: u16,
+        speed: f32,
+        near: bool,
+        guard: MoveGuard,
+        has_crouch_clipset: bool,
+        now: f64,
+    ) -> StanceAction {
         let jumping = flags & pflag::JUMPING != 0;
         let crouching = flags & pflag::CROUCH != 0;
         let jump_rose = jumping && !self.was_jumping;
@@ -743,14 +866,23 @@ impl StanceController {
             return act;
         }
 
-        // 2. Crouch while stationary/slow; release cleanly the moment CROUCH clears.
-        if crouching && near && guard.allows_crouch() && speed < CROUCH_STILL_SPEED_MS {
+        // 2. Crouch: with a live crouch movement clipset, let walking run crouched and only
+        // hold stationary `TASK_DUCK` when standing still; without a clipset, hold `TASK_DUCK`
+        // while stationary/slow (`speed < CROUCH_STILL_SPEED_MS`).
+        let duck_speed_limit = if has_crouch_clipset { STAND_SPEED } else { CROUCH_STILL_SPEED_MS };
+        if crouching && near && guard.allows_crouch() && speed < duck_speed_limit {
             act.hold_walk = true;
             if now - self.last_duck_ms >= DUCK_RETASK_MS {
                 act.duck = true;
                 self.last_duck_ms = now;
             }
         } else if crouch_fell || (!crouching && self.last_duck_ms != f64::MIN) {
+            self.last_duck_ms = f64::MIN;
+            if guard.allows_crouch() {
+                act.stand_up = true;
+            }
+        } else if crouching && has_crouch_clipset && self.last_duck_ms != f64::MIN {
+            // Transitioning from stationary duck into clipset crouch-walk: release TaskDuck cleanly.
             self.last_duck_ms = f64::MIN;
             if guard.allows_crouch() {
                 act.stand_up = true;
@@ -765,7 +897,7 @@ impl StanceController {
 
 /// `TASK_CLIMB` is never ordered again sooner than this on one stand-in (ms): it traps
 /// when the task pool runs out, so it is never spammed.
-pub const CLIMB_COOLDOWN_MS: f64 = 1_500.0;
+pub const CLIMB_COOLDOWN_MS: f64 = 900.0;
 /// After a climb is ordered, walking and standing orders wait this long (ms) so the
 /// climb is never cancelled before the title has started it.
 pub const CLIMB_HOLD_MS: f64 = 1_100.0;
@@ -802,12 +934,68 @@ pub const CLIMB_PRE_JUMP_MAX_DZ_M: f32 = 0.65;
 /// Stand-off distance (m) before a wall face used when repositioning on a climb retry.
 pub const CLIMB_RETRY_STANDOFF_M: f32 = 0.55;
 /// Grace delay (ms) after `mflag::LADDER` rises before smooth 3D ladder tracking kicks in
-/// if the engine's `TASK_CLIMB` did not latch onto the ladder natively.
-pub const LADDER_TRACK_DELAY_MS: f64 = 450.0;
+/// if the engine's `TASK_CLIMB_LADDER` did not latch onto the ladder natively (long enough
+/// that the ped's approach and rung grab finish without premature `SetEntityCoordsNoOffset`).
+pub const LADDER_TRACK_DELAY_MS: f64 = 2_200.0;
+/// Delay (ms) before retrying `TASK_CLIMB_LADDER` once with `instant = true` if the first
+/// natural mount attempt has not latched yet.
+pub const LADDER_RETRY_INSTANT_MS: f64 = 1_100.0;
+/// Horizontal distance (m) beyond which a stand-in aligns to the ladder entry before mounting.
+pub const LADDER_MOUNT_ALIGN_MIN_M: f32 = 1.2;
+/// In-place `TASK_CLIMB_LADDER` parameter refresh interval (ms) while natively climbing.
+pub const LADDER_UPDATE_MS: f64 = 180.0;
+/// Maximum 3D drift (m) tolerated while natively climbing a ladder before gentle correction.
+pub const LADDER_NATIVE_MAX_GAP_M: f32 = 2.5;
+/// Vertical lead (m) added to `TASK_CLIMB_LADDER`'s `p6` target point so the AI keeps
+/// climbing cleanly up or down instead of pausing one rung early.
+pub const LADDER_GOAL_LEAD_M: f32 = 2.5;
 /// Smooth per-tick blend alpha during fallback 3D ladder tracking (`> 3.5 m` snaps).
 pub const LADDER_BLEND_ALPHA: f32 = 0.45;
 pub const LADDER_SNAP_M: f32 = 3.5;
-/// Curb / low-wall assist: a walking stand-in this near its player horizontally (m) ...
+
+/// Verified `TASK_CLIMB_LADDER` (`0x44c_4690`) steering parameters for one tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LadderCmd {
+    /// `p1` (`[rsi+0x290]`): move blend ratio (`0.0` pause, `1.5` normal climb, `3.0` fast/slide).
+    pub blend: f32,
+    /// `p2` (`[rsi+0x29c]`): fast-climb / slide-down flag.
+    pub fast: bool,
+    /// `p3` (`[rsi+0x29d]`): instant-mount retry flag when initial natural mount did not latch.
+    pub instant: bool,
+    /// `p6` (`[rsi+0x2b0]`): world climb target coordinate (`Z` drives UP vs DOWN cleanly).
+    pub target: Vec3,
+}
+
+/// Computes native `TASK_CLIMB_LADDER` speed, fast/slide flag, and vertical lead target
+/// from the remote player's live position, vertical velocity, and `pflag::SPRINT`.
+pub fn ladder_command(here: Vec3, target: Vec3, vel: Vec3, flags: u16) -> LadderCmd {
+    let vz = if vel[2].is_finite() { vel[2] } else { 0.0 };
+    let dz = if here[2].is_finite() && target[2].is_finite() { target[2] - here[2] } else { 0.0 };
+    let dir: f32 = if vz > 0.15 || dz > 0.25 {
+        1.0
+    } else if vz < -0.15 || dz < -0.25 {
+        -1.0
+    } else {
+        0.0
+    };
+    let fast = flags & pflag::SPRINT != 0 || vz.abs() > 2.2;
+    let blend = if dir == 0.0 {
+        0.0
+    } else if fast {
+        3.0
+    } else {
+        1.5
+    };
+    let goal = if target.iter().all(|c| c.is_finite()) {
+        [target[0], target[1], target[2] + dir * LADDER_GOAL_LEAD_M]
+    } else {
+        [0.0; 3]
+    };
+    LadderCmd { blend, fast, instant: false, target: goal }
+}
+/// Curb / low-wall assist: a walking stand-in within `(CURB_GAP_MIN_M..CURB_GAP_MAX_M)`
+/// horizontally (m) — ignoring `< 0.65 m` micro-offsets beside parked vehicles ...
+pub const CURB_GAP_MIN_M: f32 = 0.65;
 pub const CURB_GAP_MAX_M: f32 = 2.0;
 /// ... whose player stands this much higher (m) ...
 pub const CURB_DZ_MIN_M: f32 = 0.40;
@@ -815,8 +1003,8 @@ pub const CURB_DZ_MAX_M: f32 = 2.65;
 /// ... and that moves slower than this (m/s) ...
 pub const CURB_STALL_SPEED_MS: f32 = 0.35;
 /// ... for this long (ms) tries one climb, at most once per cooldown (ms), before stuck recovery warps it.
-pub const CURB_STALL_MS: f64 = 450.0;
-pub const CURB_COOLDOWN_MS: f64 = 2_500.0;
+pub const CURB_STALL_MS: f64 = 550.0;
+pub const CURB_COOLDOWN_MS: f64 = 4_500.0;
 
 /// What a stand-in's climb step looks at this tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -829,6 +1017,8 @@ pub struct ClimbObs {
     /// Where the stand-in is, and where its player is.
     pub here: Vec3,
     pub target: Vec3,
+    /// Its player's 3D velocity (m/s), used to detect ladder up/down/slide speed.
+    pub vel: Vec3,
     /// Its player's heading (radians) used to align retries flush against high walls.
     pub heading: f32,
     /// A walking order is active.
@@ -846,6 +1036,8 @@ pub struct ClimbAction {
     pub assist: bool,
     /// Put the stand-in here first (horizontally at its player's spot) so the climb meets the obstacle.
     pub align_to: Option<Vec3>,
+    /// Native `TASK_CLIMB_LADDER` initial latch or in-place up/down/fast parameter update.
+    pub ladder_cmd: Option<LadderCmd>,
     /// Smooth 3D ladder follow target when `mflag::LADDER` is active and native latch did not engage.
     pub ladder_track: Option<Vec3>,
     /// After a climb: put the stand-in at its player's spot (left on the wrong side of a fence).
@@ -1180,7 +1372,8 @@ impl CoverController {
 /// low wall (near horizontally, its player standing a step to a wall higher).
 pub fn curb_candidate(here: Vec3, target: Vec3) -> bool {
     let dz = target[2] - here[2];
-    far_xy(here, target) < CURB_GAP_MAX_M && (CURB_DZ_MIN_M..=CURB_DZ_MAX_M).contains(&dz)
+    let xy = far_xy(here, target);
+    (CURB_GAP_MIN_M..CURB_GAP_MAX_M).contains(&xy) && (CURB_DZ_MIN_M..=CURB_DZ_MAX_M).contains(&dz)
 }
 
 /// A live shared vehicle checked when detecting whether an on-foot player is standing on its deck/roof.
@@ -1771,7 +1964,7 @@ mod tests {
         assert_eq!(foot_plan(&stopped, [10.15, 20.0, 1.0], 1.2, true, &t), Foot::Nothing);
 
         // High-speed sprint clamps lead at LEAD_MAX_M (5.5 m) and smooth blend in 1.0..=3.0.
-        let fast = slot([0.0, 0.0, 0.0], [0.0, 9.0, 0.0], 0.0, pflag::SPRINT);
+        let fast = slot([0.0, 0.0, 0.0], [0.0, 10.0, 0.0], 0.0, pflag::SPRINT);
         let w = walk_for(&fast, [0.0, -1.0, 0.0], 0.0, &t).unwrap();
         assert!((w.to[1] - LEAD_MAX_M).abs() < 1e-4);
         let blend = move_blend(&fast, [0.0, -1.0, 0.0], &t).unwrap();
@@ -1827,10 +2020,10 @@ mod tests {
         let _ = vb.step(BoardingObs { vehicle_net_id: 8, vehicle_present: false, ..base }, 100.0);
         assert!(matches!(vb.step(base, 200.0), BoardingStep::StartEnter { .. }));
 
-        // Walking up to a stopped car (<= 3 m/s): the animated door entry.
-        assert_eq!(walked_up(base).step(BoardingObs { vehicle_speed: 3.0, ..base }, 0.0), BoardingStep::StartEnter { net_id: 7, seat: -1, move_blend: 2.0 });
-        // A car already pulling away (> 3 m/s): never a walk after it; seated directly.
-        assert_eq!(walked_up(base).step(BoardingObs { vehicle_speed: 3.5, ..base }, 0.0), seat_now);
+        // Walking up to a stopped/slow car (<= 4.5 m/s): the animated door entry.
+        assert_eq!(walked_up(base).step(BoardingObs { vehicle_speed: 4.5, ..base }, 0.0), BoardingStep::StartEnter { net_id: 7, seat: -1, move_blend: 2.0 });
+        // A car already pulling away (> 4.5 m/s): never a walk after it; seated directly.
+        assert_eq!(walked_up(base).step(BoardingObs { vehicle_speed: 5.0, ..base }, 0.0), seat_now);
         // Once the walk began, the car rolling (up to 9 m/s) does not abort it.
         let mut vb = walked_up(base);
         assert!(matches!(vb.step(base, 0.0), BoardingStep::StartEnter { .. }));
@@ -2081,17 +2274,18 @@ mod tests {
             let a = sc.step_climb(obs(pflag::CLIMBING, climbing, at_fence), t);
             assert!(!a.climb && a.hold_walk, "t={t}");
         }
-        // Its player still climbs (a ladder) but the stand-in stopped: not before the cooldown ...
-        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), 2_400.0);
-        assert!(!a.climb && a.hold_walk, "1.4 s after the order: still inside CLIMB_COOLDOWN_MS");
+        // Its player still climbs but the stand-in stopped: not before the cooldown ...
+        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), 1_000.0 + CLIMB_COOLDOWN_MS - 100.0);
+        assert!(!a.climb && a.hold_walk, "inside CLIMB_COOLDOWN_MS");
         // ... then ordered again (no alignment: not a rising edge).
-        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), 2_500.0);
+        let t_retry = 1_000.0 + CLIMB_COOLDOWN_MS;
+        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), t_retry);
         assert!(a.climb && a.align_to.is_none() && a.hold_walk);
-        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), 2_600.0);
+        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), t_retry + 100.0);
         assert!(!a.climb && a.hold_walk, "never twice inside CLIMB_COOLDOWN_MS");
         // Flapping flag (drop + rise) inside the cooldown: no spam.
-        let _ = sc.step_climb(obs(0, safe, at_fence), 2_650.0);
-        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), 2_700.0);
+        let _ = sc.step_climb(obs(0, safe, at_fence), t_retry + 150.0);
+        let a = sc.step_climb(obs(pflag::CLIMBING, safe, at_fence), t_retry + 200.0);
         assert!(!a.climb, "a new rising edge still waits for the cooldown");
         // The hold runs CLIMB_HOLD_MS after the last order, then walking resumes.
         let mut sc = StanceController::default();
@@ -2112,8 +2306,6 @@ mod tests {
             MoveGuard { in_vehicle: true, ..safe },
             MoveGuard { ragdoll: true, ..safe },
             MoveGuard { getting_up: true, ..safe },
-            MoveGuard { jumping: true, ..safe },
-            MoveGuard { falling: true, ..safe },
             MoveGuard { climbing: true, ..safe },
             MoveGuard { vaulting: true, ..safe },
             MoveGuard { swimming: true, ..safe },
@@ -2441,5 +2633,97 @@ mod tests {
             CoverStep::FallbackCrouch { retask_duck: true }
         );
         assert_eq!(cc2.step(CoverObs { want_cover: false, ..near }, 5_000.0), CoverStep::Exit);
+    }
+
+    #[test]
+    fn elastic_on_foot_assist_floor_stuck_and_melee_reach_behave_cleanly() {
+        let s = RemotePlayerSlot {
+            pos: [10.0, 12.0, 1.0],
+            vel: [0.0, 4.0, 0.0],
+            move_speed: 4.0,
+            ..RemotePlayerSlot::default()
+        };
+        // 1.5 m behind while running: produces gentle horizontal catch-up velocity preserving live vz.
+        let v = on_foot_vel_assist([10.0, 10.5, 1.0], [0.0, 2.0, -0.4], &s).expect("assist active");
+        assert!(v[1] > 3.5 && v[1] <= FOOT_ASSIST_MAX_SPEED_MS, "vel={v:?}");
+        assert!((v[2] - (-0.4)).abs() < 1e-6, "live vz preserved");
+        // Within deadband (< 0.45 m) or different floor (|dz| > 0.85 m): no assist.
+        assert_eq!(on_foot_vel_assist([10.0, 11.8, 1.0], [0.0, 3.0, 0.0], &s), None);
+        assert_eq!(on_foot_vel_assist([10.0, 10.5, 3.5], [0.0, 2.0, 0.0], &s), None);
+
+        // Floor separation (|dz| >= 1.35 m) triggers stuck warp in 750 ms instead of 1500 ms.
+        let mut sw = StuckWatch::default();
+        assert!(!sw.step([0.0, 0.0, 8.5], [2.0, 2.0, 3.2], true, 0.0));
+        assert!(!sw.step([0.0, 0.0, 8.5], [2.0, 2.0, 3.2], true, 700.0));
+        assert!(sw.step([0.0, 0.0, 8.5], [2.0, 2.0, 3.2], true, 800.0));
+
+        // Melee catch-up reach prevents swinging upstairs 11 m from the punching bag.
+        assert!(melee_too_far([0.0, 0.0, 8.5], [0.0, 5.0, 3.2]));
+        assert!(!melee_too_far([0.0, 0.0, 3.2], [0.0, 2.0, 3.2]));
+    }
+
+    #[test]
+    fn parkour_mid_air_ledge_grab_triggers_while_jumping_or_falling() {
+        let mut sc = StanceController::default();
+        let jump_guard = MoveGuard { jumping: true, ..MoveGuard::default() };
+        // Start a sprint jump first (arms jump_hold_until).
+        let j = sc.step(pflag::JUMPING | pflag::SPRINT, 6.5, true, MoveGuard::default(), 1_000.0);
+        assert!(j.jump);
+        assert!(j.hold_walk);
+
+        // 200 ms later while still mid-jump, remote grabs a ledge (`pflag::CLIMBING`).
+        let act = sc.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING | pflag::SPRINT,
+                move_sub: 0,
+                guard: jump_guard,
+                here: [0.0, 0.0, 1.4],
+                target: [0.0, 1.2, 2.2],
+                heading: 0.0,
+                walking: true,
+                actual_speed: 5.0,
+                ..ClimbObs::default()
+            },
+            1_200.0,
+        );
+        assert!(act.climb, "mid-jump ledge grab must fire TASK_CLIMB instead of being blocked by guard.jumping");
+        assert!(act.hold_walk);
+        assert!(act.align_to.is_some());
+    }
+
+    #[test]
+    fn ladder_command_steers_up_down_pause_and_fast_without_fighting_native_latch() {
+        // Normal climb UP.
+        let up = ladder_command([0.0, 0.0, 1.0], [0.0, 0.0, 1.5], [0.0, 0.0, 1.1], pflag::CLIMBING);
+        assert_eq!((up.blend, up.fast), (1.5, false));
+        assert!(up.target[2] > 1.5);
+        // Fast climb / slide DOWN.
+        let fast_down = ladder_command([0.0, 0.0, 5.0], [0.0, 0.0, 4.0], [0.0, 0.0, -3.2], pflag::CLIMBING | pflag::SPRINT);
+        assert_eq!((fast_down.blend, fast_down.fast), (3.0, true));
+        assert!(fast_down.target[2] < 4.0);
+        // Paused on rungs.
+        let pause = ladder_command([0.0, 0.0, 3.0], [0.0, 0.0, 3.1], [0.0, 0.0, 0.0], pflag::CLIMBING);
+        assert_eq!(pause.blend, 0.0);
+
+        // Once natively latched (`guard.climbing == true`), updates `ladder_cmd` in-place every
+        // LADDER_UPDATE_MS without calling `put()` (`ladder_track == None`) inside 2.5 m!
+        let mut sc = StanceController::default();
+        let latched = MoveGuard { climbing: true, ..MoveGuard::default() };
+        let step1 = sc.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING | pflag::SPRINT,
+                move_sub: mflag::LADDER,
+                guard: latched,
+                here: [0.0, 0.0, 3.0],
+                target: [0.0, 0.0, 2.2],
+                vel: [0.0, 0.0, -2.5],
+                ..ClimbObs::default()
+            },
+            2_000.0,
+        );
+        assert!(!step1.climb && step1.ladder_track.is_none());
+        let cmd = step1.ladder_cmd.expect("in-place ladder update");
+        assert_eq!((cmd.blend, cmd.fast), (3.0, true));
+        assert!(cmd.target[2] < 2.2);
     }
 }

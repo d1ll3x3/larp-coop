@@ -372,6 +372,13 @@ pub fn pick_melee_target(
     }
 }
 
+/// Minimum interval (ms) before a distinct `action_hash` combo move re-triggers `TASK_MELEE`
+/// while `pflag::MELEE` stays continuously set (e.g. rapid punching-bag combos).
+pub const MELEE_COMBO_COOLDOWN_MS: f64 = 280.0;
+/// Unconfirmed attempt index after which a prop/bag-bound swing falls back to an untargeted
+/// verified default human punch (`DEFAULT_HUMAN_MELEE_ACTIONS`) so punching bags always play visible hits.
+pub const MELEE_FALLBACK_AFTER_ATTEMPTS: u8 = 1;
+
 /// Per-tick melee swing actions returned by [`MeleeSwingWatch::step_swing`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MeleeSwingStep {
@@ -383,14 +390,23 @@ pub struct MeleeSwingStep {
     pub hold_walk: bool,
     /// Gently clear lingering AI combat (`IsPedInCombat`) once when the swing hold ends.
     pub clear_lingering_combat: bool,
+    /// Initial prop/bag-bound `TASK_MELEE` did not confirm: retry untargeted with a verified
+    /// default human punch (`DEFAULT_HUMAN_MELEE_ACTIONS[combo_index % 4]`).
+    pub use_fallback_untargeted: bool,
+    /// Monotonic swing counter used to cycle left/right/hook default punches cleanly.
+    pub combo_index: u8,
 }
 
-/// Pure rising-edge detector, ~60 ms retry queue, and 1250..1800 ms hold timer for stand-in melee playback.
+/// Pure rising-edge + combo-hash detector, ~60 ms retry queue, and 1250..1800 ms hold timer
+/// for stand-in melee playback (including punching-bag combos).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeleeSwingWatch {
     was_melee: bool,
     active: bool,
     confirmed: bool,
+    last_action_hash: u32,
+    attempt_count: u8,
+    combo_index: u8,
     last_swing_ms: f64,
     last_attempt_ms: f64,
     retry_until_ms: f64,
@@ -404,6 +420,9 @@ impl Default for MeleeSwingWatch {
             was_melee: false,
             active: false,
             confirmed: false,
+            last_action_hash: 0,
+            attempt_count: 0,
+            combo_index: 0,
             last_swing_ms: f64::MIN,
             last_attempt_ms: f64::MIN,
             retry_until_ms: f64::MIN,
@@ -422,12 +441,15 @@ impl MeleeSwingWatch {
         self.active
     }
 
-    /// Full state-machine step with ~60 ms retry queue (up to 550 ms until confirmed),
-    /// 1250 ms base hold (extended up to 1800 ms while `performing_melee` stays true),
-    /// and a single post-swing clear if AI auto-combat lingered.
-    pub fn step_swing(
+    /// Full state-machine step with rising-edge + combo `action_hash` re-triggering,
+    /// ~60 ms retry queue (up to 550 ms until confirmed, escalating to untargeted default
+    /// human punches after [`MELEE_FALLBACK_AFTER_ATTEMPTS`] unconfirmed retries so punching
+    /// bags and prop swings never stay silent), 1250..1800 ms hold, and post-swing clear.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_swing_with_action(
         &mut self,
         melee_flag: bool,
+        action_hash: u32,
         in_range: bool,
         performing_melee: bool,
         in_melee_combat: bool,
@@ -435,11 +457,23 @@ impl MeleeSwingWatch {
         now: f64,
     ) -> MeleeSwingStep {
         let rose = melee_flag && !self.was_melee;
+        let combo_changed = melee_flag
+            && self.was_melee
+            && action_hash != 0
+            && action_hash != self.last_action_hash
+            && now - self.last_swing_ms >= MELEE_COMBO_COOLDOWN_MS;
         self.was_melee = melee_flag;
+        if !melee_flag {
+            self.last_action_hash = 0;
+        }
 
-        if rose && in_range && now - self.last_swing_ms >= MELEE_COOLDOWN_MS {
+        let start_fresh = (rose && now - self.last_swing_ms >= MELEE_COOLDOWN_MS) || combo_changed;
+        if start_fresh && in_range {
             self.active = true;
             self.confirmed = false;
+            self.last_action_hash = action_hash;
+            self.attempt_count = 1;
+            self.combo_index = self.combo_index.wrapping_add(1);
             self.last_swing_ms = now;
             self.last_attempt_ms = now;
             self.retry_until_ms = now + MELEE_RETRY_WINDOW_MS;
@@ -450,6 +484,8 @@ impl MeleeSwingWatch {
                 issue_task: true,
                 hold_walk: true,
                 clear_lingering_combat: false,
+                use_fallback_untargeted: false,
+                combo_index: self.combo_index,
             };
         }
 
@@ -464,24 +500,30 @@ impl MeleeSwingWatch {
         let still_holding = now < self.hold_until_ms || (performing_melee && now < self.max_hold_until_ms);
         if still_holding {
             let mut issue_task = false;
+            let mut use_fallback_untargeted = false;
             if !self.confirmed
                 && in_range
                 && now <= self.retry_until_ms
                 && now - self.last_attempt_ms >= MELEE_RETRY_EVERY_MS
             {
                 self.last_attempt_ms = now;
+                self.attempt_count = self.attempt_count.saturating_add(1);
                 issue_task = true;
+                use_fallback_untargeted = self.attempt_count > MELEE_FALLBACK_AFTER_ATTEMPTS;
             }
             return MeleeSwingStep {
                 clear_first: false,
                 issue_task,
                 hold_walk: true,
                 clear_lingering_combat: false,
+                use_fallback_untargeted,
+                combo_index: self.combo_index,
             };
         }
 
         self.active = false;
         self.confirmed = false;
+        self.attempt_count = 0;
         self.retry_until_ms = f64::MIN;
         self.hold_until_ms = f64::MIN;
         self.max_hold_until_ms = f64::MIN;
@@ -490,7 +532,22 @@ impl MeleeSwingWatch {
             issue_task: false,
             hold_walk: false,
             clear_lingering_combat: in_combat || in_melee_combat || performing_melee,
+            use_fallback_untargeted: false,
+            combo_index: self.combo_index,
         }
+    }
+
+    /// Backwards-compatible wrapper with `action_hash = 0`.
+    pub fn step_swing(
+        &mut self,
+        melee_flag: bool,
+        in_range: bool,
+        performing_melee: bool,
+        in_melee_combat: bool,
+        in_combat: bool,
+        now: f64,
+    ) -> MeleeSwingStep {
+        self.step_swing_with_action(melee_flag, 0, in_range, performing_melee, in_melee_combat, in_combat, now)
     }
 
     /// Returns `true` on the tick a fresh melee swing should fire.
@@ -594,8 +651,14 @@ pub const MAX_QUEUED_SHOTS: u8 = 12;
 /// Maximum wait (ms) for `WeaponSync` to equip a newly drawn firearm before firing queued shots.
 pub const GUNFIRE_EQUIP_WAIT_MS: f64 = 750.0;
 /// Upper-body aiming/shooting stance hold (ms) after any queued or emitted shot so
-/// `TaskStandStill` / `move_on_foot` never snaps the ped's arms down mid-follow-through.
-pub const GUNFIRE_POSTURE_HOLD_MS: f64 = 950.0;
+/// `TaskStandStill` / `move_on_foot` never snaps the ped's arms down between shots in a burst.
+pub const GUNFIRE_POSTURE_HOLD_MS: f64 = 1_600.0;
+/// Duration (ms) passed to stationary `TASK_AIM_GUN_AT_COORD` (`0x44c_5010`); refreshed
+/// every `AIM_RETASK_MS` (350 ms) so arms stay continuously raised without ever dropping.
+pub const AIM_STATIONARY_DURATION_MS: i32 = 1_500;
+/// Grace window (ms) after starting an animated weapon draw or holster (`bForceInHand = false`)
+/// so the draw/holster animation completes smoothly before checking for a forced retry.
+pub const DRAW_ANIM_GRACE_MS: f64 = 600.0;
 /// Shoot rate (`0..=1000`) configured on armed stand-ins via `SET_PED_SHOOT_RATE`.
 pub const STAND_IN_SHOOT_RATE: i32 = 100;
 /// The firing pattern passed with an aim order (it never fires by itself).
@@ -603,6 +666,10 @@ pub const FIRING_PATTERN_BURST: u32 = 0xd6ff_6d61;
 /// The collection and loadout a clone is given to hold the remote player's weapon.
 pub const LOADOUT_COLLECTION: u32 = joaat("loadout_cheat_basic_weapons");
 pub const LOADOUT: u32 = joaat("loadout");
+/// Standard fallback pistol (`0x362c_337e`, verified live in build `1.0.2.1`) from the basic
+/// collection when a remote firearm hash cannot be acquired directly, so aiming/shooting never
+/// aborts empty-handed.
+pub const FALLBACK_PISTOL: u32 = 0x362c_337e;
 /// Empty hands (`joaat("weapon_unarmed")` and build `1.0.2.1`'s default unarmed hash).
 pub const UNARMED: u32 = joaat("weapon_unarmed");
 pub const DEFAULT_UNARMED: u32 = 0x5595_784f;
@@ -614,9 +681,9 @@ pub const fn is_unarmed(weapon: u32) -> bool {
 /// A stand-in aims only this near where it should be (m; farther, it walks first).
 pub const AIM_GAP_M: f32 = 10.0;
 /// An aim order is given again after this long, or sooner when its points move.
-pub const AIM_RETASK_MS: f64 = 400.0;
+pub const AIM_RETASK_MS: f64 = 350.0;
 /// An aim point or destination moved this far is a new order (m).
-pub const AIM_MOVED_M: f32 = 1.0;
+pub const AIM_MOVED_M: f32 = 0.40;
 /// Still (no walking while aiming): slower than this (m/s) and this near (m).
 pub const AIM_STILL_SPEED: f32 = 0.3;
 pub const AIM_STILL_GAP_M: f32 = 0.6;
@@ -944,12 +1011,13 @@ pub fn aim_retask(last: Option<&AimOrder>, next: &AimOrder, since_ms: f64) -> bo
         Some(l) => {
             l.still != next.still
                 || far(l.aim_at, next.aim_at) > AIM_MOVED_M
-                || (!next.still && (far(l.go_to, next.go_to) > AIM_MOVED_M || since_ms >= AIM_RETASK_MS))
+                || since_ms >= AIM_RETASK_MS
+                || (!next.still && far(l.go_to, next.go_to) > AIM_MOVED_M)
         }
     }
 }
 
-/// `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD` for `order`: 13 cells.
+/// `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD` for `order`: 13 cells (moving aim).
 pub fn aim_args(ped: Entity, order: &AimOrder) -> Args {
     Args::new()
         .entity(ped)
@@ -961,6 +1029,35 @@ pub fn aim_args(ped: Entity, order: &AimOrder) -> Args {
         .int(0)
         .cell(u64::from(FIRING_PATTERN_BURST))
         .entity([0, 0])
+}
+
+/// `TASK_AIM_GUN_AT_COORD` (`0x44c_5010`) for continuous stationary aiming: 6 cells
+/// `(ped: Entity, target: Vec3, duration_ms: i32, flags: u64)`.
+pub fn aim_still_args(ped: Entity, aim_at: Vec3) -> Args {
+    Args::new()
+        .entity(ped)
+        .vector(aim_at)
+        .int(AIM_STATIONARY_DURATION_MS)
+        .cell(0)
+}
+
+/// Whether `SET_CURRENT_PED_WEAPON` should skip the draw/holster animation (`bForceInHand`):
+/// `true` when aiming or urgent shots are queued (or on a recovery retry `attempt >= 1`) so
+/// combat never stalls empty-handed, `false` on relaxed non-aiming draw transitions.
+pub const fn equip_force_in_hand(aiming_or_urgent: bool, retry_attempt: u8) -> bool {
+    aiming_or_urgent || retry_attempt >= 1
+}
+
+/// Whether it is safe to spawn `CTaskGun` (`0xcf`: `TaskAimGunAtCoord`,
+/// `TaskGoToCoordWhileAimingAtCoord`, `SetPedShootsAtCoord`) on a stand-in.
+///
+/// Build `1.0.2.1`'s task snapshot (`+0x41e0a4`) dereferences the ped's live weapon object
+/// (`[CPedWeaponManager + slot*8 + 0x88]`) unchecked when `CTaskGun` is active. Right after
+/// spawn/teleport, `GET_SELECTED_PED_WEAPON` can already report the gun hash while the 3D
+/// weapon entity is still streaming (`GET_CURRENT_PED_WEAPON_ENTITY_INDEX == 0`), causing an
+/// instant `0xc0000005` if `CTaskGun` starts early.
+pub const fn can_run_gun_task(held_is_gun: bool, weapon_entity_ready: bool, holstered: bool) -> bool {
+    held_is_gun && weapon_entity_ready && !holstered
 }
 
 /// What to do about a stand-in's weapon this time.
@@ -1043,11 +1140,12 @@ pub struct WeaponSync {
     /// (weapon, refused until).
     refused: Vec<(u32, f64)>,
     last_draw_ms: f64,
+    last_holster_ms: f64,
 }
 
 impl Default for WeaponSync {
     fn default() -> WeaponSync {
-        WeaponSync { state: Weapon::Idle, refused: Vec::new(), last_draw_ms: f64::MIN }
+        WeaponSync { state: Weapon::Idle, refused: Vec::new(), last_draw_ms: f64::MIN, last_holster_ms: f64::MIN }
     }
 }
 
@@ -1068,7 +1166,8 @@ impl WeaponSync {
         if is_unarmed(want) || !valid {
             let armed = matches!(self.state, Weapon::Equipped { .. } | Weapon::Equipping { .. });
             self.state = Weapon::Idle;
-            return if (armed || !is_unarmed(held)) && !is_unarmed(held) {
+            return if (armed || !is_unarmed(held)) && !is_unarmed(held) && now - self.last_holster_ms >= DRAW_ANIM_GRACE_MS {
+                self.last_holster_ms = now;
                 WeaponStep::Holster
             } else {
                 WeaponStep::Nothing
@@ -1115,6 +1214,9 @@ impl WeaponSync {
                         self.last_draw_ms = now;
                         return WeaponStep::Equip(want);
                     }
+                    WeaponStep::Nothing
+                } else if now - self.last_draw_ms < DRAW_ANIM_GRACE_MS {
+                    // Let the native draw animation finish before retrying.
                     WeaponStep::Nothing
                 } else if misses + 1 >= EQUIP_TRIES {
                     self.refuse(want, now);
@@ -1167,6 +1269,14 @@ impl WeaponSync {
 
     pub fn is_idle(&self) -> bool {
         matches!(self.state, Weapon::Idle)
+    }
+
+    /// Current retry attempt (`0` on the initial animated draw, `>= 1` on forced retries).
+    pub fn equip_attempt(&self) -> u8 {
+        match self.state {
+            Weapon::Equipping { misses, .. } => misses,
+            _ => 0,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -1430,9 +1540,10 @@ mod tests {
         assert_eq!(running.blend, 2.0);
         assert_eq!(aim_order([0.0; 3], [0.0; 3], [0.0, 30.0, 1.0], [20.0, 0.0, 0.0]), None, "far behind: walks first");
         assert_eq!(aim_order([0.0; 3], [0.0; 3], [0.3, 0.0, 0.0], [0.0; 3]), None, "the point is on the stand-in");
-        // Retold only when something changed enough.
+        // Retold when target moved enough or refresh cadence elapsed so standing aim stays raised.
         assert!(aim_retask(None, &still, 0.0));
-        assert!(!aim_retask(Some(&still), &still, 5000.0), "standing: never again unless it moves");
+        assert!(!aim_retask(Some(&still), &still, 100.0), "standing: quiet inside refresh window");
+        assert!(aim_retask(Some(&still), &still, AIM_RETASK_MS), "standing: refreshes cleanly to keep gun raised");
         let turned = AimOrder { aim_at: [5.0, 30.0, 1.0], ..still };
         assert!(aim_retask(Some(&still), &turned, 10.0));
         assert!(!aim_retask(Some(&walking), &walking, 100.0));
@@ -1503,16 +1614,22 @@ mod tests {
         let mut s = WeaponSync::default();
         s.step(w, true, false, 0, 0.0);
         assert_eq!(s.step(w, true, true, 0, 300.0), WeaponStep::Equip(w), "the collection had it");
-        // Equipping that never takes: refused after EQUIP_TRIES.
+        // Equipping that never takes: waits DRAW_ANIM_GRACE_MS for the draw anim, then refuses after EQUIP_TRIES.
         let mut s = WeaponSync::default();
-        let mut steps = Vec::new();
-        for k in 0..8 {
-            steps.push(s.step(w, true, true, 0, f64::from(k) * 300.0));
+        assert_eq!(s.step(w, true, true, 0, 0.0), WeaponStep::Equip(w));
+        assert_eq!(s.equip_attempt(), 0);
+        assert!(!equip_force_in_hand(false, s.equip_attempt()));
+        assert_eq!(s.step(w, true, true, 0, 200.0), WeaponStep::Nothing, "lets draw animation finish");
+        let mut steps = vec![WeaponStep::Equip(w)];
+        for k in 1..8 {
+            steps.push(s.step(w, true, true, 0, f64::from(k) * (DRAW_ANIM_GRACE_MS + 50.0)));
         }
         assert_eq!(steps.iter().filter(|x| **x == WeaponStep::Equip(w)).count(), usize::from(EQUIP_TRIES));
         assert!(s.is_refused(w));
+        assert!(equip_force_in_hand(true, 0));
+        assert!(equip_force_in_hand(false, 1));
         // Another weapon meanwhile is asked for at once.
-        assert_eq!(s.step(0x2222, true, false, 0, 3000.0), WeaponStep::Collection);
+        assert_eq!(s.step(0x2222, true, false, 0, 10_000.0), WeaponStep::Collection);
         s.reset();
         assert_eq!(s, WeaponSync::default());
     }
@@ -1697,18 +1814,33 @@ mod tests {
         let s0 = w.step_swing(true, true, false, false, false, 1_000.0);
         assert_eq!(
             s0,
-            MeleeSwingStep { clear_first: true, issue_task: true, hold_walk: true, clear_lingering_combat: false }
+            MeleeSwingStep {
+                clear_first: true,
+                issue_task: true,
+                hold_walk: true,
+                clear_lingering_combat: false,
+                use_fallback_untargeted: false,
+                combo_index: 1,
+            }
         );
         // Before 260 ms: holds walk without cancelling/restarting an air or prop swing during blend-in.
         for t in [1_030.0, 1_060.0, 1_120.0, 1_240.0] {
             let s = w.step_swing(true, true, false, false, false, t);
             assert!(s.hold_walk && !s.issue_task && !s.clear_first, "no early retry at t={t}");
         }
-        // At +260 ms while engine has still not confirmed melee: retries TaskMelee once WITHOUT ClearPedTasks.
+        // At +260 ms while engine has still not confirmed melee: retries TaskMelee once WITHOUT ClearPedTasks
+        // (escalating to untargeted verified punch fallback for props/punching bags).
         let s2 = w.step_swing(false, true, false, false, false, 1_260.0);
         assert_eq!(
             s2,
-            MeleeSwingStep { clear_first: false, issue_task: true, hold_walk: true, clear_lingering_combat: false }
+            MeleeSwingStep {
+                clear_first: false,
+                issue_task: true,
+                hold_walk: true,
+                clear_lingering_combat: false,
+                use_fallback_untargeted: true,
+                combo_index: 1,
+            }
         );
         // Never retries a second time within the 450 ms window (260 + 260 > 450).
         let s2b = w.step_swing(false, true, false, false, false, 1_440.0);
@@ -1725,7 +1857,14 @@ mod tests {
         let s6 = w.step_swing(false, true, false, false, true, 2_500.0);
         assert_eq!(
             s6,
-            MeleeSwingStep { clear_first: false, issue_task: false, hold_walk: false, clear_lingering_combat: true }
+            MeleeSwingStep {
+                clear_first: false,
+                issue_task: false,
+                hold_walk: false,
+                clear_lingering_combat: true,
+                use_fallback_untargeted: false,
+                combo_index: 1,
+            }
         );
         // Next tick is completely idle (no repeated clear).
         assert_eq!(w.step_swing(false, true, false, false, true, 2_550.0), MeleeSwingStep::default());
@@ -1737,8 +1876,12 @@ mod tests {
     }
 
     #[test]
-    fn gunfire_pacer_waits_for_weapon_equip_and_holds_aim_posture_for_950ms() {
-        assert_eq!(GUNFIRE_POSTURE_HOLD_MS, 950.0);
+    fn gunfire_pacer_waits_for_weapon_equip_and_holds_aim_posture_for_burst() {
+        assert_eq!(GUNFIRE_POSTURE_HOLD_MS, 1_600.0);
+        let still = aim_still_args([7, 8], [10.0, 20.0, 3.0]);
+        assert_eq!(still.cells().len(), 6);
+        assert_eq!(still.cells()[4], u64::from(AIM_STATIONARY_DURATION_MS as u32));
+        assert_eq!(still.cells()[5], 0);
         let mut g = GunfirePacer::default();
         g.observe_at(10, 0.0);
         assert_eq!(g.pending(), 0);
@@ -1956,5 +2099,30 @@ mod tests {
         let mut w = MeleeSwingWatch::default();
         let in_range = far(here, [190.0, 150.0, 10.0]) <= MELEE_SPECTATOR_RANGE_M;
         assert!(w.step_swing(true, in_range, false, false, false, 1_000.0).issue_task);
+    }
+
+    #[test]
+    fn melee_watch_retriggers_combos_on_action_hash_and_falls_back_untargeted_for_props() {
+        let mut w = MeleeSwingWatch::default();
+        // Punch 1 on a punching bag with a prop-bound action hash: attempt 1 tries prop target.
+        let s1 = w.step_swing_with_action(true, 0xaaaa_0001, true, false, false, false, 1_000.0);
+        assert!(s1.clear_first && s1.issue_task && !s1.use_fallback_untargeted);
+        // Retry 2 (+260 ms later): still unconfirmed -> falls back to untargeted verified human punch!
+        let s2 = w.step_swing_with_action(true, 0xaaaa_0001, true, false, false, false, 1_260.0);
+        assert!(s2.issue_task && s2.use_fallback_untargeted);
+        // Confirmed playing!
+        let s3 = w.step_swing_with_action(true, 0xaaaa_0001, true, true, false, false, 1_300.0);
+        assert!(!s3.issue_task && s3.hold_walk);
+        // Combo punch 2 arrives while `melee_flag` stays continuously `true` with a new action hash!
+        let c2 = w.step_swing_with_action(true, 0xaaaa_0002, true, true, false, false, 1_350.0);
+        assert!(c2.clear_first && c2.issue_task && c2.combo_index > s1.combo_index);
+    }
+
+    #[test]
+    fn can_run_gun_task_requires_live_3d_weapon_entity_and_unholstered() {
+        assert!(!can_run_gun_task(false, true, false));
+        assert!(!can_run_gun_task(true, false, false), "never spawn CTaskGun while 3D weapon entity is NULL");
+        assert!(!can_run_gun_task(true, true, true), "never spawn CTaskGun while holstered");
+        assert!(can_run_gun_task(true, true, false));
     }
 }

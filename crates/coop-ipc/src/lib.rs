@@ -44,6 +44,8 @@ pub const MAX_POP_PEDS: usize = 36;
 pub const MAX_POP_VEHS: usize = 20;
 /// Maximum MetaPed clothing items carried in `OutfitSnapshot`.
 pub const MAX_OUTFIT_ITEMS: usize = 64;
+/// Maximum synced skeletal pose bones carried per [`PoseSlot`].
+pub const MAX_POSE_BONES: usize = 44;
 /// Capacity of each SPSC event ring buffer (must be a power of 2).
 pub const QUEUE_CAP: usize = 64;
 const QUEUE_MASK: u32 = (QUEUE_CAP as u32) - 1;
@@ -1194,6 +1196,56 @@ impl<T: Copy> Region<T> {
     }
 }
 
+/// One compressed local-space bone rotation in IPC (`bone_id`, smallest-3 `quat`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct PoseBone {
+    pub bone_id: u32,
+    pub quat: u32,
+}
+
+/// One full skeletal pose snapshot exchanged over shared-memory IPC (`384 B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct PoseSlot {
+    pub active: u8,
+    pub player_id: u8,
+    pub count: u8,
+    pub _pad0: u8,
+    pub time_ms: u32,
+    pub age_ms: u32,
+    pub root_bone_id: u32,
+    pub pelvis_bone_id: u32,
+    pub root_delta_mm: [i16; 3],
+    pub pelvis_delta_mm: [i16; 3],
+    pub bones: [PoseBone; MAX_POSE_BONES],
+}
+
+impl Default for PoseSlot {
+    fn default() -> PoseSlot {
+        PoseSlot {
+            active: 0,
+            player_id: 0,
+            count: 0,
+            _pad0: 0,
+            time_ms: 0,
+            age_ms: 0,
+            root_bone_id: u32::MAX,
+            pelvis_bone_id: u32::MAX,
+            root_delta_mm: [0; 3],
+            pelvis_delta_mm: [0; 3],
+            bones: [PoseBone::default(); MAX_POSE_BONES],
+        }
+    }
+}
+
+/// Interpolated skeletal pose table for up to [`MAX_REMOTES`] remote players (`1536 B`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct RemotePoseTable {
+    pub slots: [PoseSlot; MAX_REMOTES],
+}
+
 /// Complete shared-memory file layout (v22).
 #[repr(C, align(64))]
 pub struct IpcFile {
@@ -1204,6 +1256,8 @@ pub struct IpcFile {
     pub pop_remote: Region<RemotePopSnapshot>,
     pub game_to_client: SpscQueue,
     pub client_to_game: SpscQueue,
+    pub pose_local: Region<PoseSlot>,
+    pub pose_remote: Region<RemotePoseTable>,
 }
 
 pub const FILE_SIZE: usize = size_of::<IpcFile>();
@@ -1234,9 +1288,15 @@ const _: () = {
     assert!(size_of::<LocalPopSnapshot>().is_multiple_of(8));
     assert!(size_of::<RemotePopSnapshot>() == 3408);
     assert!(size_of::<RemotePopSnapshot>().is_multiple_of(8));
+    assert!(size_of::<PoseBone>() == 8);
+    assert!(size_of::<PoseSlot>() == 384);
+    assert!(size_of::<PoseSlot>().is_multiple_of(8));
+    assert!(size_of::<RemotePoseTable>() == 1536);
+    assert!(size_of::<RemotePoseTable>().is_multiple_of(8));
     // Every seqlock payload fits inside the 4 KiB stack buffer of `Region::read`.
     assert!(size_of::<ClientState>() <= 4096 && size_of::<LocalSnapshot>() <= 4096);
     assert!(size_of::<LocalPopSnapshot>() <= 4096 && size_of::<RemotePopSnapshot>() <= 4096);
+    assert!(size_of::<PoseSlot>() <= 4096 && size_of::<RemotePoseTable>() <= 4096);
     assert!(offset_of!(IpcFile, header) == 0);
     assert!(offset_of!(Header, bot_cam_orbit) == 92);
     assert!(offset_of!(IpcFile, local) == 128);
@@ -1245,7 +1305,9 @@ const _: () = {
     assert!(offset_of!(IpcFile, pop_remote) == 8000);
     assert!(offset_of!(IpcFile, game_to_client) == 11520);
     assert!(offset_of!(IpcFile, client_to_game) == 16768);
-    assert!(FILE_SIZE == 22_016);
+    assert!(offset_of!(IpcFile, pose_local) == 22016);
+    assert!(offset_of!(IpcFile, pose_remote) == 22464);
+    assert!(FILE_SIZE == 24_064);
     // `scenario_hash` reuses the 4-byte pad right after `deck_offset`: the v22 layout is unchanged.
     assert!(offset_of!(LocalSnapshot, scenario_hash) == offset_of!(LocalSnapshot, deck_offset) + 12);
     assert!(offset_of!(LocalSnapshot, owned) == offset_of!(LocalSnapshot, scenario_hash) + 4);
@@ -1413,6 +1475,22 @@ impl Ipc {
 
     pub fn write_pop_remote(&self, value: &RemotePopSnapshot) {
         self.file().pop_remote.write(value);
+    }
+
+    pub fn read_local_pose(&self) -> Option<PoseSlot> {
+        self.file().pose_local.read()
+    }
+
+    pub fn write_local_pose(&self, value: &PoseSlot) {
+        self.file().pose_local.write(value);
+    }
+
+    pub fn read_remote_poses(&self) -> Option<RemotePoseTable> {
+        self.file().pose_remote.read()
+    }
+
+    pub fn write_remote_poses(&self, value: &RemotePoseTable) {
+        self.file().pose_remote.write(value);
     }
 
     /// Submits a launcher co-op activity command through the header atomic mailbox
@@ -1897,7 +1975,7 @@ mod tests {
     #[test]
     fn v22_layout_and_feature_flags_are_exact() {
         assert_eq!(VERSION, 22);
-        assert_eq!(FILE_SIZE, 22_016);
+        assert_eq!(FILE_SIZE, 24_064);
         assert_eq!(feature::DEFAULT & feature::CLIMB_ASSIST, 0, "climb assist stays OFF");
         for f in [
             feature::VEHICLES,

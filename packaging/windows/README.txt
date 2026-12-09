@@ -1,4 +1,4 @@
-larp-coop v2.0.0-alpha.25 (Windows x86_64)
+larp-coop v2.0.0-alpha.38 (Windows x86_64)
 =========================================
 
 Independent, open-source (GPL-3.0-or-later) Client-Server co-op mod for build 1.0.2.1

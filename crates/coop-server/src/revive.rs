@@ -51,8 +51,9 @@ pub const CROUCH_GRACE_MS: f64 = 650.0;
 pub const STAND_STILL_SPEED_MPS: f32 = 0.45;
 /// Time a helper must stand nearly still beside a downed teammate to auto-revive (ms).
 pub const STAND_STILL_HOLD_MS: f64 = 400.0;
-/// Time a downed player waits for a revive before bleeding out (ms).
-pub const BLEED_OUT_MS: f64 = 45_000.0;
+/// Grace delay (ms) after EVERY connected player is downed/dead before triggering
+/// a synchronized team wipe (`ReviveKind::Dead` for all players).
+pub const TEAM_WIPE_DELAY_MS: f64 = 2_500.0;
 /// Brief pause after an interruption before revive progress begins decaying (ms).
 pub const DECAY_DELAY_MS: f64 = 350.0;
 /// Progress lost per second while nobody revives after [`DECAY_DELAY_MS`] (percent).
@@ -253,6 +254,10 @@ impl ReviveBook {
         }
 
         let helpers_snap = self.helpers.clone();
+        // While ANY connected player is still alive and up, downed teammates wait
+        // indefinitely for rescue (never bleed out). Only a full team wipe (zero living
+        // players left) transitions everyone to `ReviveKind::Dead` after `TEAM_WIPE_DELAY_MS`.
+        let any_living_player = players.iter().any(|p| alive_ids.contains(&p.id) && !p.dead);
         let mut out = Vec::new();
         for p in players {
             let reviver_for = |target: &ReviveInput, current_state: ReviveKind, prefer: u8| -> Option<(u8, ReviveMode)> {
@@ -335,9 +340,15 @@ impl ReviveBook {
                         if decay_dt_ms > 0.0 {
                             e.progress = (e.progress - decay_dt_ms / 1000.0 * DECAY_PCT_PER_S).max(0.0);
                         }
-                        e.bled_ms += dt_ms;
-                        if e.bled_ms >= BLEED_OUT_MS {
-                            *e = Entry { state: ReviveKind::Dead, ..Entry::default() };
+                        if any_living_player {
+                            // Infinite wait while any teammate is still alive.
+                            e.bled_ms = 0.0;
+                        } else {
+                            // Team wipe (or solo player): settle briefly, then mark Dead together.
+                            e.bled_ms += dt_ms;
+                            if e.bled_ms >= TEAM_WIPE_DELAY_MS {
+                                *e = Entry { state: ReviveKind::Dead, ..Entry::default() };
+                            }
                         }
                     }
                 },
@@ -535,9 +546,31 @@ mod tests {
     }
 
     #[test]
+    fn downed_player_waits_indefinitely_while_teammate_is_alive_and_wipes_when_all_down() {
+        let mut b = ReviveBook::default();
+        // Player 1 goes down while Player 2 is alive across the map.
+        b.step(&[p(1, 0.0, false, false), p(2, 500.0, false, false)], 100.0);
+        b.step(&[p(1, 0.0, true, false), p(2, 500.0, false, false)], 100.0);
+        assert_eq!(b.state_of(1), ReviveKind::Downed);
+
+        // Even after 5 full minutes (300,000 ms >> old 45 s bleed-out), Player 1 stays Downed!
+        let wait = run(&mut b, &[p(1, 0.0, true, false), p(2, 500.0, false, false)], 300_000.0);
+        assert!(wait.is_empty(), "downed player must never bleed out while a teammate is alive");
+        assert_eq!(b.state_of(1), ReviveKind::Downed);
+
+        // Player 2 also goes down -> Team Wipe! Both transition to Dead after TEAM_WIPE_DELAY_MS.
+        let down2 = b.step(&[p(1, 0.0, true, false), p(2, 500.0, true, false)], 100.0);
+        assert_eq!(down2, vec![ReviveUpdate { player_id: 2, state: ReviveKind::Downed, reviver_id: 0, progress_pct: 0 }]);
+        let wipe = run(&mut b, &[p(1, 0.0, true, false), p(2, 500.0, true, false)], TEAM_WIPE_DELAY_MS + 200.0);
+        assert!(wipe.iter().any(|u| u.player_id == 1 && u.state == ReviveKind::Dead));
+        assert!(wipe.iter().any(|u| u.player_id == 2 && u.state == ReviveKind::Dead));
+        assert_eq!((b.state_of(1), b.state_of(2)), (ReviveKind::Dead, ReviveKind::Dead));
+    }
+
+    #[test]
     fn bleeding_out_ends_dead_until_the_respawn() {
         let mut b = ReviveBook::default();
-        let ups = run(&mut b, &[p(1, 0.0, true, false)], BLEED_OUT_MS + 200.0);
+        let ups = run(&mut b, &[p(1, 0.0, true, false)], TEAM_WIPE_DELAY_MS + 200.0);
         assert_eq!(ups.last().unwrap().state, ReviveKind::Dead);
         assert_eq!(b.state_of(1), ReviveKind::Dead);
         assert_eq!(b.snapshot().len(), 1);

@@ -255,7 +255,7 @@ impl WorldPop {
                         return;
                     }
                 }
-                let weapon = if ev.u32_b != 0 { ev.u32_b } else { 0x1b06_d571 };
+                let weapon = if ev.u32_b != 0 { ev.u32_b } else { crate::combat::FALLBACK_PISTOL };
                 call(
                     Native::ApplyDamageToPed,
                     Args::new()
@@ -878,11 +878,16 @@ impl WorldPop {
                 let is_mission = asks(Native::IsEntityAMissionEntity, id);
                 let driver = call(Native::GetPedInVehicleSeat, Args::new().entity(id).int(i32::from(DRIVER_SEAT))).and_then(entity_of);
                 let has_driver = driver.is_some();
+                let cop_hash = combat::joaat("COP");
+                let driver_rel = driver
+                    .and_then(|drv| call(Native::GetPedRelationshipGroupHash, Args::new().entity(drv)))
+                    .map_or(0, |r| r[0] as u32);
+                let driver_is_cop = driver_rel != 0 && (driver_rel == cop_hash || self.cop_rel_group == Some(driver_rel));
                 let vel = world_velocity_of(id).unwrap_or([0.0; 3]);
                 let speed_xy = vel[0].hypot(vel[1]);
                 let (kind, prio) = if is_mission && c.mission_wingman_on && c.in_mission {
                     (PopVehKind::MissionLocked, 0u8)
-                } else if siren && c.police_ai_on {
+                } else if (siren || driver_is_cop) && c.police_ai_on {
                     (PopVehKind::Police, 1u8)
                 } else if has_driver || speed_xy >= MOVING_TRAFFIC_SPEED_MPS {
                     (PopVehKind::Ambient, 2u8)
@@ -890,13 +895,8 @@ impl WorldPop {
                     (PopVehKind::Ambient, 3u8)
                 };
                 // Learn cop relationship group automatically from driver of any siren vehicle.
-                if siren
-                    && self.cop_rel_group.is_none()
-                    && let Some(drv) = driver
-                    && let Some(rel) = call(Native::GetPedRelationshipGroupHash, Args::new().entity(drv)).map(|r| r[0] as u32)
-                    && rel != 0
-                {
-                    self.cop_rel_group = Some(rel);
+                if siren && self.cop_rel_group.is_none() && driver_rel != 0 {
+                    self.cop_rel_group = Some(driver_rel);
                 }
 
                 let net_id = if let Some(&nid) = self.owner_veh_ids.get(&id) {
@@ -991,7 +991,8 @@ impl WorldPop {
                     seat = if is_drv { DRIVER_SEAT } else { 0 };
                 }
 
-                let is_cop = self.cop_rel_group.is_some_and(|cg| cg == rel_group);
+                let is_cop = rel_group != 0
+                    && (rel_group == combat::joaat("COP") || self.cop_rel_group.is_some_and(|cg| cg == rel_group));
                 let (kind, prio, mission_friendly) = if is_mission && c.mission_wingman_on && c.in_mission {
                     if in_combat || rel_to_me >= 4 || has_blip {
                         (PopPedKind::MissionHostile, 0u8, false)
@@ -1622,18 +1623,21 @@ unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlo
                     MirrorVehStage::Here { record, .. } => record,
                     _ => 0,
                 };
-                if rec == 0 || !rt::set_vehicle_controls(rec, steer_bias, drive.throttle, drive.brake) {
+                let handbrake_f = if want_hb { 1.0 } else { 0.0 };
+                if rec == 0 || !rt::set_vehicle_controls(rec, steer_bias, drive.throttle, drive.brake, handbrake_f) {
                     call(Native::SetVehicleSteerBias, Args::new().entity(vid).float(steer_bias));
                 }
                 if mv.handbrake != Some(want_hb) {
                     mv.handbrake = Some(want_hb);
                     call(Native::SetVehicleHandbrake, Args::new().entity(vid).flag(want_hb));
                 }
-                // Rotation first, wheel wake + velocity last: the collider keeps the velocity written last.
+                // Rotation first, wheel wake OR velocity last (never both on the same tick).
                 match rotation {
                     RotationPlan::Nothing => {}
                     RotationPlan::Heading(h) => {
-                        call(Native::SetEntityHeading, Args::new().entity(vid).float(h));
+                        let want_rot = [slot.rot[0], slot.rot[1], h];
+                        let preserved = vehicle::preserve_slope_rotation(cur_rot, want_rot, h, vehicle::DEFAULT_DT_S);
+                        call(Native::SetEntityRotation, Args::new().entity(vid).vector(preserved).int(2).flag(true));
                     }
                     RotationPlan::Full(r) => {
                         call(Native::SetEntityRotation, Args::new().entity(vid).vector(r).int(2).flag(true));
@@ -1641,8 +1645,9 @@ unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlo
                 }
                 if let Some(fwd_speed) = drive.wheel_wake_speed {
                     call(Native::SetVehicleForwardSpeed, Args::new().entity(vid).float(fwd_speed).flag(false));
+                } else {
+                    call(Native::SetEntityVelocity, Args::new().entity(vid).vector(velocity));
                 }
-                call(Native::SetEntityVelocity, Args::new().entity(vid).vector(velocity));
             }
         }
     }
