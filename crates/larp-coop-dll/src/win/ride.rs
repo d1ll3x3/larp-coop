@@ -311,6 +311,7 @@ pub struct Found {
     pub role_switch: bool,
     pub user_pause: bool,
     pub pose_sync: bool,
+    pub expr_pose: bool,
 }
 
 /// Seats the DLL among the scripts of the running title.
@@ -404,6 +405,20 @@ pub unsafe fn attach(base: usize, size: usize, info: Option<&crate::title::PeInf
                 Ordering::Release,
             );
         }
+        let expr_pose_slot = pose_slot + 1;
+        let can_divert_expr = can_divert_pose
+            && super::mem::image_bytes(base, size, crate::layout::EXPR_JOB_AT, crate::layout::EXPR_JOB_HEAD.len()).as_deref()
+                == Some(crate::layout::EXPR_JOB_HEAD);
+        if can_divert_expr {
+            let copy = prepare_fn(
+                expr_pose_slot,
+                super::pose_hook::expr_pose_hook as *const () as usize,
+                (base + crate::layout::EXPR_JOB_AT) as *const u8,
+                crate::layout::EXPR_JOB_HEAD,
+                page,
+            );
+            super::pose_hook::ORIGINAL_EXPR_JOB.store(copy, Ordering::Release);
+        }
         let mut old = 0;
         VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old);
         let mut ranges: Vec<(usize, usize)> = RIDES.iter().enumerate().map(|(i, (_, head))| (base + place(i), head.len())).collect();
@@ -413,9 +428,13 @@ pub unsafe fn attach(base: usize, size: usize, info: Option<&crate::title::PeInf
         if can_divert_pose {
             ranges.push((base + crate::layout::SKELETON_POSE_AT, crate::layout::SKELETON_POSE_HEAD.len()));
         }
+        if can_divert_expr {
+            ranges.push((base + crate::layout::EXPR_JOB_AT, crate::layout::EXPR_JOB_HEAD.len()));
+        }
         let mut all = false;
         let mut user_pause = false;
         let mut pose_sync = false;
+        let mut expr_pose = false;
         let changed = with_others_stopped(&ranges, || {
             all = true;
             for (i, (_, head)) in RIDES.iter().enumerate() {
@@ -437,8 +456,17 @@ pub unsafe fn attach(base: usize, size: usize, info: Option<&crate::title::PeInf
                     page,
                 );
             }
+            if can_divert_expr {
+                expr_pose = divert(
+                    expr_pose_slot,
+                    (base + crate::layout::EXPR_JOB_AT) as *mut u8,
+                    crate::layout::EXPR_JOB_HEAD.len(),
+                    page,
+                );
+            }
         });
         super::pose_hook::HOOK_INSTALLED.store(pose_sync, Ordering::Release);
+        super::pose_hook::EXPR_HOOK_INSTALLED.store(expr_pose, Ordering::Release);
         if !(changed && all) {
             return Err("the game's code would not take the change (threads could not be stopped clear of it)".into());
         }
@@ -453,6 +481,7 @@ pub unsafe fn attach(base: usize, size: usize, info: Option<&crate::title::PeInf
             role_switch,
             user_pause,
             pose_sync,
+            expr_pose,
         })
     }
 }

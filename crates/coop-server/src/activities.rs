@@ -28,8 +28,6 @@
 //!    [`ReviveKind`] (continues while teammates revive; fails only if all
 //!    active participants are simultaneously `Dead` or abandon the zone).
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Default pre-start lobby countdown (ms).
@@ -50,18 +48,6 @@ pub enum ReviveKind {
     Downed = 1,
     Reviving = 2,
     Dead = 3,
-}
-
-impl ReviveKind {
-    pub fn from_u8(v: u8) -> Option<ReviveKind> {
-        match v {
-            0 => Some(ReviveKind::Alive),
-            1 => Some(ReviveKind::Downed),
-            2 => Some(ReviveKind::Reviving),
-            3 => Some(ReviveKind::Dead),
-            _ => None,
-        }
-    }
 }
 
 /// How a [`CheckpointRunConfig`] advances from one checkpoint to the next.
@@ -190,17 +176,6 @@ pub enum FailReason {
 }
 
 impl FailReason {
-    pub fn from_u8(v: u8) -> Option<FailReason> {
-        match v {
-            1 => Some(FailReason::TimeExpired),
-            2 => Some(FailReason::PartyWiped),
-            3 => Some(FailReason::AbandonedZone),
-            4 => Some(FailReason::AllPlayersDisconnected),
-            5 => Some(FailReason::Cancelled),
-            _ => None,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             FailReason::TimeExpired => "TIME EXPIRED",
@@ -264,18 +239,6 @@ impl ActivityPhase {
             ActivityPhase::Cooldown { .. } => 6,
         }
     }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            ActivityPhase::Idle => "idle",
-            ActivityPhase::Lobby { .. } => "lobby",
-            ActivityPhase::Countdown { .. } => "countdown",
-            ActivityPhase::Active { .. } => "active",
-            ActivityPhase::Completed { .. } => "completed",
-            ActivityPhase::Failed { .. } => "failed",
-            ActivityPhase::Cooldown { .. } => "cooldown",
-        }
-    }
 }
 
 /// Side effects emitted by [`ActivityEngine`] for `coop-server` to broadcast.
@@ -322,6 +285,7 @@ pub struct ActivitySnapshot {
     pub objective: String,
 }
 
+#[cfg(test)]
 impl ActivitySnapshot {
     /// Formats a compact JSON representation for `coop-launcher` / diagnostics.
     pub fn to_json(&self) -> String {
@@ -494,11 +458,13 @@ impl ActivityEngine {
     }
 
     /// Best completion time (ms) recorded for a given activity ID.
+    #[cfg(test)]
     pub fn best_time_ms(&self, activity_id: &str) -> Option<u64> {
         self.best_times_ms.get(activity_id).copied()
     }
 
     /// Checkpoint splits recorded during the current or most recent `CheckpointRun`.
+    #[cfg(test)]
     pub fn last_splits(&self) -> &[CheckpointSplit] {
         &self.last_splits
     }
@@ -1351,6 +1317,7 @@ fn dist_xy(a: [f32; 3], b: [f32; 3]) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
+#[cfg(test)]
 fn write_str(out: &mut Vec<u8>, s: &str, max_bytes: usize) {
     let mut cut = s.len().min(max_bytes);
     while cut > 0 && !s.is_char_boundary(cut) {
@@ -1361,6 +1328,7 @@ fn write_str(out: &mut Vec<u8>, s: &str, max_bytes: usize) {
     out.extend_from_slice(bytes);
 }
 
+#[cfg(test)]
 fn read_str(buf: &[u8], pos: &mut usize) -> Result<String, &'static str> {
     if *pos >= buf.len() {
         return Err("truncated string len");
@@ -1376,6 +1344,7 @@ fn read_str(buf: &[u8], pos: &mut usize) -> Result<String, &'static str> {
     Ok(s.to_owned())
 }
 
+#[cfg(test)]
 fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');

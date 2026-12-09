@@ -123,6 +123,8 @@ pub struct FeatureToggles {
     pub police_ai: bool,
     /// Phase 4: mirrored mission hostiles & damage forwarding.
     pub mission_wingman: bool,
+    /// Universal skeletal pose sync (`crFrame` pre-expressions + `crSkeleton` fallback).
+    pub pose_sync: bool,
 }
 
 impl Default for FeatureToggles {
@@ -142,6 +144,7 @@ impl Default for FeatureToggles {
             open_world: true,
             police_ai: true,
             mission_wingman: true,
+            pose_sync: true,
         }
     }
 }
@@ -174,6 +177,9 @@ impl FeatureToggles {
         }
         if self.dedup_secondary {
             mask |= feature::DEDUP_SECONDARY;
+        }
+        if self.pose_sync {
+            mask |= feature::POSE_SYNC;
         }
         if self.vehicles {
             mask |= feature::VEHICLES;
@@ -298,7 +304,8 @@ impl LauncherConfig {
              shared_wanted={}\n\
              open_world={}\n\
              police_ai={}\n\
-             mission_wingman={}\n",
+             mission_wingman={}\n\
+             pose_sync={}\n",
             self.mode.as_str(),
             clean(&self.player_name),
             clean(&self.secret),
@@ -327,6 +334,7 @@ impl LauncherConfig {
             b(self.toggles.open_world),
             b(self.toggles.police_ai),
             b(self.toggles.mission_wingman),
+            b(self.toggles.pose_sync),
         )
     }
 
@@ -460,6 +468,11 @@ impl LauncherConfig {
                 "mission_wingman" => {
                     if let Some(v) = parse_bool(val) {
                         cfg.toggles.mission_wingman = v;
+                    }
+                }
+                "pose_sync" => {
+                    if let Some(v) = parse_bool(val) {
+                        cfg.toggles.pose_sync = v;
                     }
                 }
                 _ => {}
@@ -722,6 +735,7 @@ mod tests {
                 open_world: true,
                 police_ai: false,
                 mission_wingman: true,
+                pose_sync: false,
             },
         };
         let ini = cfg.to_ini();

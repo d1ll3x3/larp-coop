@@ -1526,7 +1526,7 @@ impl Avatar {
                 slot.flags & (pflag::MELEE | pflag::SCENARIO) != 0,
                 (slot.pos[2] - here[2]).abs() > 0.40 && slot.vel[2].abs() > 0.25,
             );
-            let pose_want = !sprint_yield
+            let pose_fresh = !sprint_yield
                 && crate::pose::should_apply_pose(
                     ctx.remote_pose.is_some_and(|p| p.active != 0),
                     ctx.remote_pose.map_or(u32::MAX, |p| p.age_ms),
@@ -1535,7 +1535,7 @@ impl Avatar {
                     downed || guard.dead || self.was_dead,
                     guard.ragdoll || guard.getting_up || impact_held,
                 );
-            let pose_w = self.pose_blend.step(pose_want, now);
+            let pose_w = self.pose_blend.step(pose_fresh, now);
             if let Some(ref rp) = ctx.remote_pose
                 && pose_w > 1e-4
             {
@@ -1544,12 +1544,17 @@ impl Avatar {
                 super::pose_hook::clear_slot(self.pose_slot_idx);
             }
 
-            // When universal skeletal pose sync is active (`pose_w >= 0.5`), the post-pose hook
-            // already renders the exact live animation for ladders, climbing, cover, crouching,
-            // melee/punching bag, scenarios, and aiming. Suppress conflicting AI tasks (`TaskClimb`,
-            // `TaskClimbLadder`, `TaskMelee`, `TaskStartScenario`, `TaskDuck`) so nothing hijacks
-            // the stand-in's capsule or fights its heading.
+            // When universal skeletal pose sync is active (`pose_w >= 0.5`, or ramping in with
+            // a fresh pose sample), the pre-expressions `crFrame` hook already renders the exact
+            // live animation for ladders, climbing, cover, crouching, melee/punching bag,
+            // scenarios, and aiming. Suppress conflicting legacy AI tasks (`TaskClimb`,
+            // `TaskClimbLadder`, `TaskMelee`, `TaskStartScenario`, `TaskDuck`) and close-range
+            // `StuckWatch` teleports so nothing hijacks the stand-in's capsule or jolts cloth.
             let pose_drives_all = pose_w >= 0.5 && !want_in && !downed && !guard.dead && !guard.ragdoll && !guard.getting_up;
+            let pose_suppress_legacy = pose_drives_all || pose_fresh;
+            if pose_drives_all && gap < 5.0 {
+                self.stuck.pause_for_action(now);
+            }
             let vertical_glide = pose_drives_all
                 && crate::pose::should_pose_glide_vertical(
                     pose_w,
@@ -1591,12 +1596,12 @@ impl Avatar {
             }
 
             let decision = self.anim.step(&OnFootInput {
-                flags: if pose_drives_all {
+                flags: if pose_suppress_legacy {
                     slot.flags & !(pflag::CLIMBING | pflag::MELEE | pflag::SCENARIO | pflag::AIM | pflag::CROUCH)
                 } else {
                     slot.flags
                 },
-                move_sub: if pose_drives_all {
+                move_sub: if pose_suppress_legacy {
                     slot.move_sub & !(coop_proto::mflag::LADDER | coop_proto::mflag::VAULTING)
                 } else {
                     slot.move_sub
@@ -4227,6 +4232,7 @@ unsafe fn tick_inner() {
     // 8. Remote stand-ins (up to 3 active remote players, on-foot + outfits + seats + combat).
     let allow_spawn = world_settled && server_connected && crate::spawn_enabled(spawn_forced(), client_alive, feature_flags);
     let outfits_on = feature_flags & feature::OUTFITS != 0;
+    let pose_sync_on = feature_flags & feature::POSE_SYNC != 0;
     let mut active_slots: Vec<RemotePlayerSlot> = Vec::with_capacity(MAX_REMOTES);
     if let Some(cs) = &client_state {
         for slot in &cs.remotes {
@@ -4345,9 +4351,12 @@ unsafe fn tick_inner() {
                 } else {
                     None
                 };
-                let remote_pose = g
-                    .last_remote_poses
-                    .and_then(|tbl| tbl.slots.into_iter().find(|p| p.active != 0 && p.player_id == slot.player_id));
+                let remote_pose = if pose_sync_on {
+                    g.last_remote_poses
+                        .and_then(|tbl| tbl.slots.into_iter().find(|p| p.active != 0 && p.player_id == slot.player_id))
+                } else {
+                    None
+                };
                 let ctx = AvatarCtx {
                     me,
                     local_pos,
@@ -5162,7 +5171,7 @@ unsafe fn tick_inner() {
                 SAMPLED_MS.store(now as u64, Ordering::Relaxed);
             }
             if let Some(ipc) = IPC.get() {
-                let pose_slot = if snap.flags & (pflag::IN_VEHICLE | pflag::DEAD) == 0 && !g.fight.is_downed() {
+                let pose_slot = if pose_sync_on && snap.flags & (pflag::IN_VEHICLE | pflag::DEAD) == 0 && !g.fight.is_downed() {
                     unsafe { super::pose_hook::sample_local_pose(me, snap.time_ms) }.unwrap_or_default()
                 } else {
                     coop_ipc::PoseSlot::default()

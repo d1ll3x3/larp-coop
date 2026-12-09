@@ -108,6 +108,16 @@ pub const SKEL_DATA_BONES: usize = 0x28;
 pub const SKEL_DATA_BONE_STRIDE: usize = 0x50;
 pub const SKEL_DATA_PARENTS: usize = 0x40;
 pub const SKEL_DATA_NUM_BONES: usize = 0x6c;
+/// Verified `crExpressions` composer job & `crFrame` DOF-map offsets (build 1.0.2.1:
+/// `0x02_df9e..0x02_e025`, `0x48b_3530`, `0x4e3_f530`, `0x508_9470`, `0x4da_580f`, `0x4da_5a80`).
+pub const EXPR_JOB_FRAME_BUF: usize = 0x28;
+pub const EXPR_JOB_FRAME_DATA: usize = 0x30;
+pub const EXPR_JOB_SKEL_COMP: usize = 0x40;
+pub const EXPR_JOB_DOF_MAP_PTR: usize = 0x48;
+pub const FRAME_DATA_BYTE_SIZE: usize = 0x34;
+pub const SKEL_COMP_SKEL: usize = 0x40;
+pub const DOF_MAP_ENTRY_HEADER: usize = 0x20;
+pub const DOF_MAP_BONE_STRIDE: usize = 12;
 /// Sites needed to inspect a ped's `crSkeleton*`.
 pub const SKELETON_SITES: &[Site] = &[Site::ResolvePed, Site::GetEntitySkeleton];
 
@@ -176,11 +186,19 @@ pub const SKELETON_POSE_HEAD: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41
 /// pure lock-free multi-part FK across `0..total_bones` (`part 0..num_parts`, `extra_parents` + LOD ancestors).
 pub const SKELETON_UPDATE_AT: usize = 0x4da_4db0;
 pub const SKELETON_UPDATE_HEAD: &[u8] = &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x81, 0xd4, 0x01, 0x00, 0x00];
+/// Verified `crmtComposer` expression-evaluation job entry (build 1.0.2.1 `0x1448b3530`, queued by `0x14002df9e`):
+/// 8-byte zero-RIP-relative prologue (`push r15; push r14; push r13; push r12`) fitting in one cache line (`0x30..0x38`).
+/// Injecting remote skeletal DOFs into `crFrame` here runs BEFORE `crExpressions` evaluates so all secondary
+/// muscle/roll/cloth/clothing helper bones (`MH_*`, `RB_*`, `part 1..N`) and `phVerletCloth` compute natively.
+pub const EXPR_JOB_AT: usize = 0x48b_3530;
+pub const EXPR_JOB_HEAD: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 const _: () = {
     assert!(USER_PAUSE_HEAD.len() >= 5 && USER_PAUSE_HEAD.len() <= 8);
     assert!(USER_PAUSE_AT % 64 <= 64 - 8);
     assert!(SKELETON_POSE_HEAD.len() >= 5 && SKELETON_POSE_HEAD.len() <= 8);
     assert!(SKELETON_POSE_AT.is_multiple_of(64));
+    assert!(EXPR_JOB_HEAD.len() >= 5 && EXPR_JOB_HEAD.len() <= 8);
+    assert!(EXPR_JOB_AT % 64 <= 64 - 8);
 };
 
 /// Pause / frontend UI globals in `.data` (build `1.0.2.1`): used read-only to avoid
@@ -631,6 +649,7 @@ mod tests {
         assert_eq!(SITES.len(), 47);
         assert_eq!(USER_PAUSE_HEAD.len(), 7);
         assert_eq!(SKELETON_POSE_HEAD.len(), 8);
+        assert_eq!((EXPR_JOB_AT, EXPR_JOB_HEAD.len()), (0x48b_3530, 8));
         assert_eq!((SKEL_EXTRA_PARENTS, SKELETON_UPDATE_AT, SKELETON_UPDATE_HEAD.len()), (0x198, 0x4da_4db0, 12));
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].1, 0x222_6a90);
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].2, &[0x89, 0x0d, 0x1a, 0x0e, 0x95, 0x08, 0xc3]);

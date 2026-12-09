@@ -120,6 +120,59 @@ pub fn should_suppress_local_ambient(server_connected: bool, open_world_on: bool
     server_connected && (!open_world_on || (!solo && !is_owner))
 }
 
+/// Minimum continuous duration (ms) a connected ambient suppression state flip
+/// (`true <-> false`) must persist before toggling `DisableAmbientRoadPopulation` /
+/// `EnableAmbientRoadPopulation`, absorbing rapid `128 m` cell-seam crossings and brief
+/// menu/cutscene blips without thrashing the ambient sweeper. Disconnects always restore immediately.
+pub const AMBIENT_TRANSITION_HOLD_MS: f64 = 3_500.0;
+
+/// Hysteresis gate for Phase 4 local ambient road/ped population suppression.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AmbientSuppressionGate {
+    initialized: bool,
+    active: bool,
+    pending_since_ms: Option<f64>,
+}
+
+impl AmbientSuppressionGate {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Evaluates the debounced suppression state for this tick.
+    ///
+    /// - When `!server_connected`, resets immediately and returns `false` (instant native restore).
+    /// - On the first connected tick, adopts `want_suppress` immediately (frame-0 suppression).
+    /// - Subsequent flips must hold continuously for [`AMBIENT_TRANSITION_HOLD_MS`] before switching.
+    pub fn step(&mut self, server_connected: bool, want_suppress: bool, now_ms: f64) -> bool {
+        if !server_connected {
+            self.reset();
+            return false;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.active = want_suppress;
+            self.pending_since_ms = None;
+            return self.active;
+        }
+        if want_suppress == self.active {
+            self.pending_since_ms = None;
+            return self.active;
+        }
+        match self.pending_since_ms {
+            None => {
+                self.pending_since_ms = Some(now_ms);
+            }
+            Some(since) if now_ms - since >= AMBIENT_TRANSITION_HOLD_MS => {
+                self.active = want_suppress;
+                self.pending_since_ms = None;
+            }
+            Some(_) => {}
+        }
+        self.active
+    }
+}
+
 /// Population types the title gives its own random ambient peds and vehicles
 /// (random permanent, parked, patrol, scenario, ambient); `6` permanent, `7`
 /// mission/script-created and `0` unknown are never ambient.
@@ -1051,6 +1104,19 @@ mod tests {
 
         assert_eq!(holding_anchor([10.0, 20.0, 30.0]), [10.0, 20.0, -35.0]);
         assert_eq!(holding_anchor([10.0, 20.0, -180.0]), [10.0, 20.0, -200.0]);
+
+        // AmbientSuppressionGate adopts frame-0 state immediately, absorbs rapid cell-seam
+        // ping-pong under 3.5 s, commits sustained transitions, and restores instantly on disconnect.
+        let mut gate = AmbientSuppressionGate::default();
+        assert!(gate.step(true, true, 1_000.0), "frame-0 suppression applies immediately");
+        assert!(gate.step(true, false, 2_000.0), "brief cell-seam flip absorbed");
+        assert!(gate.step(true, false, 4_000.0), "still inside 3.5 s dwell");
+        assert!(gate.step(true, true, 4_200.0), "bouncing back resets pending dwell");
+        assert!(gate.step(true, false, 5_000.0), "new dwell starts fresh");
+        assert!(!gate.step(true, false, 8_500.0), "sustained >= 3.5 s flip commits");
+        assert!(!gate.step(true, true, 12_100.0), "flip back also starts dwell");
+        assert!(gate.step(true, true, 15_600.0), "sustained >= 3.5 s re-suppress commits");
+        assert!(!gate.step(false, true, 15_700.0), "disconnect restores immediately");
     }
 
     #[test]

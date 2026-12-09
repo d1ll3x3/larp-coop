@@ -1578,6 +1578,7 @@ impl LauncherApp {
                             changed |= ui.checkbox(&mut t.role_switch, "Auto Role Switch (CHANGE_PLAYER_PED)").changed();
                             ui.end_row();
                             changed |= ui.checkbox(&mut t.dedup_secondary, "Park Duplicate Secondary Protagonist").changed();
+                            changed |= ui.checkbox(&mut t.pose_sync, "Universal Pose Sync").changed();
                             ui.end_row();
                             changed |= ui.checkbox(&mut t.vehicles, "Vehicles (shared, network ownership)").changed();
                             changed |= ui.checkbox(&mut t.combat, "Combat & Impacts").changed();

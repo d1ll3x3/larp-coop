@@ -92,9 +92,11 @@ pub mod feature {
     pub const POLICE_AI: u32 = 1 << 14;
     /// Phase 4: host-driven story mission hostile mirroring & safe locks.
     pub const MISSION_WINGMAN: u32 = 1 << 15;
+    /// Universal skeletal pose sync (`crFrame` pre-expressions + `crSkeleton` fallback).
+    pub const POSE_SYNC: u32 = 1 << 16;
 
     pub const PHASE1_DEFAULT: u32 =
-        PLAYERS | OUTFITS | BLIPS | WAYPOINTS | CLOCK_WEATHER | ROLE_SWITCH | DEDUP_SECONDARY;
+        PLAYERS | OUTFITS | BLIPS | WAYPOINTS | CLOCK_WEATHER | ROLE_SWITCH | DEDUP_SECONDARY | POSE_SYNC;
     /// Phase 2 + 3 additions.
     pub const PHASE23: u32 = VEHICLES | COMBAT | REVIVE | SHARED_WANTED;
     /// Phase 4 open-world, police AI, and mission wingman additions (`2.0.0-alpha.3`).
@@ -2009,6 +2011,7 @@ mod tests {
             feature::OPEN_WORLD,
             feature::POLICE_AI,
             feature::MISSION_WINGMAN,
+            feature::POSE_SYNC,
         ];
         for (i, f) in all.iter().enumerate() {
             assert_eq!(f.count_ones(), 1);
@@ -2021,6 +2024,8 @@ mod tests {
         assert_ne!(feature::PHASE1_DEFAULT & feature::PLAYERS, 0);
         assert_ne!(feature::PHASE1_DEFAULT & feature::OUTFITS, 0);
         assert_ne!(feature::PHASE1_DEFAULT & feature::CLOCK_WEATHER, 0);
+        assert_ne!(feature::PHASE1_DEFAULT & feature::POSE_SYNC, 0);
+        assert_ne!(feature::DEFAULT & feature::POSE_SYNC, 0);
     }
 
     #[test]

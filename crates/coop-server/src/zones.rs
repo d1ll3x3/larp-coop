@@ -24,8 +24,6 @@
 //!    - Delta suppression, scope-exit despawns, and MTU-safe chunking
 //!      (`<= 1050 B`).
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Width and height of one horizontal spatial cell (metres).
@@ -40,6 +38,10 @@ pub const SOLO_DISJOINT_DIST_M: f32 = 180.0;
 pub const SCOPE_EXIT_DIST_M: f32 = 190.0;
 /// Hysteresis margin before migrating cell ownership on movement (m).
 pub const OWNER_HYSTERESIS_M: f32 = 20.0;
+/// Minimum dwell time (ms) a healthy cell owner holds a cell before a soft
+/// proximity migration (`CloserCandidate`) can hand it off, preventing rapid
+/// border ping-pong when two players roam near a cell seam.
+pub const OWNER_MIN_DWELL_MS: u64 = 5_000;
 /// Pool pressure threshold (%) above which a cell owner migrates away.
 pub const OWNER_POOL_PRESSURE_PCT: u8 = 75;
 /// Pool pressure threshold (%) at which a recipient's target cap scales down.
@@ -73,6 +75,7 @@ pub const VEL_EPSILON_MPS: f32 = 0.25;
 pub const HEADING_EPSILON_RAD: f32 = 0.04;
 
 /// Maximum serialized chunk payload size (bytes), safely below `coop-proto`'s 1100 B MTU.
+#[cfg(test)]
 pub const MAX_WORLD_CHUNK_BYTES: usize = 1050;
 /// Driver seat index (matches `coop_proto::DRIVER_SEAT`).
 pub const DRIVER_SEAT: i8 = -1;
@@ -122,6 +125,7 @@ impl CellId {
     }
 
     /// Returns `true` if `other` is the same cell or one of the 8 neighbors.
+    #[cfg(test)]
     pub fn is_adjacent_or_same(self, other: CellId) -> bool {
         (self.cx - other.cx).abs() <= 1 && (self.cy - other.cy).abs() <= 1
     }
@@ -213,6 +217,7 @@ pub struct PlayerZoneInput {
 
 impl PlayerZoneInput {
     /// Helper for a healthy player at `pos`.
+    #[cfg(test)]
     pub fn healthy(player_id: u8, pos: [f32; 3]) -> PlayerZoneInput {
         PlayerZoneInput {
             player_id,
@@ -300,6 +305,7 @@ pub enum WorldEntityKind {
 }
 
 impl WorldEntityKind {
+    #[cfg(test)]
     pub fn from_u8(v: u8) -> Option<WorldEntityKind> {
         match v {
             1 => Some(WorldEntityKind::Npc),
@@ -344,6 +350,7 @@ impl SyncTier {
         }
     }
 
+    #[cfg(test)]
     pub fn from_u8(v: u8) -> Option<SyncTier> {
         match v {
             1 => Some(SyncTier::Tier1),
@@ -419,14 +426,6 @@ impl WorldEntity {
             WorldEntityKind::Npc => 8,
         }
     }
-
-    /// Priority rank (lower value = higher priority).
-    ///
-    /// Order: `Mission` > `Police` > `CombatNpc` > `VehicleDriver / MovingTraffic` >
-    /// `ParkedTraffic` > `Passenger` > `CalmPedestrian`.
-    pub fn priority_rank(&self) -> u8 {
-        self.priority_rank_with_driver(false)
-    }
 }
 
 /// Input descriptor used by an owner to register or update a world entity.
@@ -461,6 +460,7 @@ pub enum WorldWireOp {
     },
 }
 
+#[cfg(test)]
 impl WorldWireOp {
     /// Exact serialized byte length of this operation inside a chunk.
     pub fn encoded_len(&self) -> usize {
@@ -498,6 +498,7 @@ struct RecipientSyncState {
 #[derive(Debug, Clone)]
 struct CellRecord {
     owner_id: u8,
+    owner_since_ms: u64,
     solo: bool,
     members: Vec<u8>,
 }
@@ -569,16 +570,9 @@ impl ZoneAuthority {
         ids
     }
 
-    pub fn profile(&self) -> PopulationProfile {
-        self.profile
-    }
-
+    #[cfg(test)]
     pub fn set_profile(&mut self, profile: PopulationProfile) {
         self.profile = profile;
-    }
-
-    pub fn entity_count(&self) -> usize {
-        self.entities.len()
     }
 
     pub fn entity(&self, id: WorldEntityId) -> Option<&WorldEntity> {
@@ -600,6 +594,7 @@ impl ZoneAuthority {
     }
 
     /// Returns the number of world entities currently tracked on `recipient_id`.
+    #[cfg(test)]
     pub fn recipient_known_count(&self, recipient_id: u8) -> usize {
         self.recipients.get(&recipient_id).map_or(0, |r| r.known.len())
     }
@@ -685,9 +680,12 @@ impl ZoneAuthority {
             members.sort_unstable();
             members.dedup();
             let solo = members.len() == 1 && self.is_player_solo(members[0]);
-            let old_owner = self.cells.get(&cell).map(|r| r.owner_id);
+            let old_rec = self.cells.get(&cell);
+            let old_owner = old_rec.map(|r| r.owner_id);
+            let old_since_ms = old_rec.map_or(now_ms, |r| r.owner_since_ms);
 
-            let (new_owner, reason) = self.select_cell_owner(cell, old_owner, &members);
+            let (new_owner, reason) = self.select_cell_owner(cell, old_owner, old_since_ms, now_ms, &members);
+            let owner_since_ms = if old_owner == Some(new_owner) { old_since_ms } else { now_ms };
             if old_owner != Some(new_owner) {
                 events.push(ZoneEvent::OwnerChanged {
                     cell,
@@ -702,7 +700,7 @@ impl ZoneAuthority {
                     }
                 }
             }
-            self.cells.insert(cell, CellRecord { owner_id: new_owner, solo, members });
+            self.cells.insert(cell, CellRecord { owner_id: new_owner, owner_since_ms, solo, members });
         }
 
         events
@@ -712,6 +710,8 @@ impl ZoneAuthority {
         &self,
         cell: CellId,
         old_owner: Option<u8>,
+        old_since_ms: u64,
+        now_ms: u64,
         members: &[u8],
     ) -> (u8, MigrationReason) {
         // Priority lock (active story mission host or Test Bot sim-owner). A headless test
@@ -727,7 +727,7 @@ impl ZoneAuthority {
         // real clients are candidates, and a headless incumbent yields at once.
         let real: Vec<u8> = members.iter().copied().filter(|id| !self.players[id].is_headless_bot).collect();
         if !real.is_empty() && real.len() < members.len() {
-            let (owner, reason) = self.select_cell_owner(cell, old_owner, &real);
+            let (owner, reason) = self.select_cell_owner(cell, old_owner, old_since_ms, now_ms, &real);
             let reason = match old_owner {
                 Some(old) if old != owner && self.players.get(&old).is_some_and(|p| p.is_headless_bot) => MigrationReason::RealPlayerPriority,
                 _ => reason,
@@ -764,7 +764,7 @@ impl ZoneAuthority {
                         return (curr, MigrationReason::Initial);
                     }
                     // Incumbent left the cell by > 20 m. If another healthy player is inside the
-                    // cell, migrate immediately; otherwise require 20 m closer to center.
+                    // cell, migrate immediately; otherwise require 20 m closer to center AND dwell.
                     let healthy_inside = members.iter().copied().any(|id| {
                         id != curr
                             && self.players[&id].is_healthy_owner()
@@ -772,6 +772,8 @@ impl ZoneAuthority {
                     });
                     if healthy_inside {
                         migrate_reason = MigrationReason::OwnerLeftCell;
+                    } else if now_ms.saturating_sub(old_since_ms) < OWNER_MIN_DWELL_MS {
+                        return (curr, MigrationReason::Initial);
                     } else {
                         let curr_d = dist_to_center(curr);
                         let clearly_closer = members.iter().copied().any(|id| {
@@ -1215,15 +1217,21 @@ fn angle_diff(a: f32, b: f32) -> f32 {
 
 // ---- MTU-safe wire chunking (<= 1050 B) ----
 
+#[cfg(test)]
 const CHUNK_MAGIC: [u8; 2] = *b"W4";
+#[cfg(test)]
 const CHUNK_HEADER_BYTES: usize = 4;
+#[cfg(test)]
 const OP_SPAWN: u8 = 1;
+#[cfg(test)]
 const OP_UPDATE: u8 = 2;
+#[cfg(test)]
 const OP_DESPAWN: u8 = 3;
 
 /// Packs an ordered slice of [`WorldWireOp`] into MTU-safe chunks where every
 /// chunk is guaranteed `<= max_bytes` (clamped to [`MAX_WORLD_CHUNK_BYTES`]).
 /// Preserves exact op ordering so linked vehicles remain ahead of occupants.
+#[cfg(test)]
 pub fn encode_world_chunks(ops: &[WorldWireOp], max_bytes: usize) -> Vec<Vec<u8>> {
     let limit = max_bytes.clamp(CHUNK_HEADER_BYTES + 50, MAX_WORLD_CHUNK_BYTES);
     if ops.is_empty() {
@@ -1258,6 +1266,7 @@ pub fn encode_world_chunks(ops: &[WorldWireOp], max_bytes: usize) -> Vec<Vec<u8>
     chunks
 }
 
+#[cfg(test)]
 fn write_op(out: &mut Vec<u8>, op: &WorldWireOp) {
     match op {
         WorldWireOp::Spawn(e) => {
@@ -1310,6 +1319,7 @@ fn write_op(out: &mut Vec<u8>, op: &WorldWireOp) {
 }
 
 /// Decodes one MTU-safe chunk produced by [`encode_world_chunks`].
+#[cfg(test)]
 pub fn decode_world_chunk(bytes: &[u8]) -> Result<Vec<WorldWireOp>, &'static str> {
     if bytes.len() < CHUNK_HEADER_BYTES || bytes[0..2] != CHUNK_MAGIC {
         return Err("invalid chunk header");
@@ -2073,5 +2083,33 @@ mod tests {
             vec![road_car, road_drv],
             "moving road car and its driver must spawn immediately after parked-car eviction"
         );
+    }
+
+    #[test]
+    fn closer_candidate_migration_respects_minimum_owner_dwell_cooldown() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Light);
+        // Cell (0, 0) center is (64, 64). Both players are coupled in neighboring cell (1, 0):
+        // Player 1 is initially closer to (0, 0) and owns it at t = 1_000 ms, then moves farther away than Player 2.
+        let mut p1 = PlayerZoneInput::healthy(1, [155.0, 64.0, 0.0]);
+        let p2 = PlayerZoneInput::healthy(2, [160.0, 64.0, 0.0]);
+        z.update_players(&[p1, p2], 1_000);
+        assert_eq!(z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, 1);
+
+        // Player 1 moves 35 m farther from (0, 0) while still inside the 5 s dwell window -> NO flip yet!
+        p1.pos = [190.0, 64.0, 0.0];
+        let early = z.update_players(&[p1, p2], 3_000);
+        assert_eq!(z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, 1);
+        assert!(!early.iter().any(|e| matches!(
+            e,
+            ZoneEvent::OwnerChanged { cell: CellId { cx: 0, cy: 0 }, reason: MigrationReason::CloserCandidate, .. }
+        )));
+
+        // Once >= OWNER_MIN_DWELL_MS (5 s) elapses, soft migration proceeds cleanly.
+        let late = z.update_players(&[p1, p2], 6_500);
+        assert_eq!(z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, 2);
+        assert!(late.iter().any(|e| matches!(
+            e,
+            ZoneEvent::OwnerChanged { cell: CellId { cx: 0, cy: 0 }, new_owner: 2, reason: MigrationReason::CloserCandidate, .. }
+        )));
     }
 }

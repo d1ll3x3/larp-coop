@@ -35,10 +35,10 @@ use crate::combat::{self, HitWatch};
 use crate::crash::{self, phase};
 use crate::native::{Args, Entity, Native, entity_of, float_of, vector_of};
 use crate::pool::{
-    DormantEntity, EntityRecyclePool, HealthGate, NEARBY_UNBOUND_VEH_RANGE_M, NEARBY_UNBOUND_VEH_SCAN_MS, PopPedInput, PopPedPlan,
-    AMBIENT_SWEEP_ASK_GUARD_M, AMBIENT_SWEEP_MAX_PER_PASS, AMBIENT_SWEEP_RANGE_M, PopPedSmoother, PopVehInput, PopVehPlan, PopVehSmoother,
-    ambient_sweep_due, holding_anchor, is_ambient_population, min_anchor_distance, should_suppress_local_ambient, should_suppress_local_cops,
-    street_vehicle_flags,
+    AMBIENT_SWEEP_ASK_GUARD_M, AMBIENT_SWEEP_MAX_PER_PASS, AMBIENT_SWEEP_RANGE_M, AmbientSuppressionGate, DormantEntity,
+    EntityRecyclePool, HealthGate, NEARBY_UNBOUND_VEH_RANGE_M, NEARBY_UNBOUND_VEH_SCAN_MS, PopPedInput, PopPedPlan, PopPedSmoother,
+    PopVehInput, PopVehPlan, PopVehSmoother, ambient_sweep_due, holding_anchor, is_ambient_population, min_anchor_distance,
+    should_suppress_local_ambient, should_suppress_local_cops, street_vehicle_flags,
 };
 use crate::vehicle::{self, CollisionGate, CollisionMode, RotationPlan};
 use crate::walk::{self, Vec3, far};
@@ -178,6 +178,8 @@ pub struct WorldPop {
     promoted: HashMap<u16, f64>,
     /// Timestamp of the last shared-cell status log entry (ms).
     last_status_log_ms: f64,
+    /// Debounces `Disable/EnableAmbientRoadPopulation` transitions across 128 m cell seams.
+    ambient_gate: AmbientSuppressionGate,
 }
 
 /// Collects `c.local_pos` plus live positions of every stand-in / protected ped so nearby
@@ -309,6 +311,7 @@ impl WorldPop {
         self.owner_id_to_ped.clear();
         self.owner_id_to_veh.clear();
         self.promoted.clear();
+        self.ambient_gate.reset();
     }
 
     /// Whether the title's road population is held off by this module.
@@ -612,7 +615,7 @@ impl WorldPop {
         self.hands_off.extend(c.protected_vehs.iter().copied().chain(c.local_veh).chain(c.entering_veh).chain(self.last_local_veh));
         unsafe { self.detach_promoted(c) };
         let zone = c.remote_pop.filter(|_| c.open_world_on).map(|r| r.zone);
-        let suppress = match zone {
+        let want_suppress = match zone {
             None => should_suppress_local_ambient(c.server_connected, c.open_world_on, true, false),
             Some(z) => {
                 // Until the server assigns a cell (owner 0) the client reports solo.
@@ -621,6 +624,7 @@ impl WorldPop {
                 should_suppress_local_ambient(c.server_connected, open, z.solo != 0 || !assigned, z.is_owner != 0)
             }
         };
+        let suppress = self.ambient_gate.step(c.server_connected, want_suppress, c.now);
         unsafe { self.sync_ambient_suppression(c, suppress) };
 
         // 1. Always pump paced dormant-pool evictions (<= 1 Destroy / 250 ms).

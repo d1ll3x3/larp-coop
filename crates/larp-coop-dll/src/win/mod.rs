@@ -390,7 +390,7 @@ fn worker_main() {
     match unsafe { ride::attach(base, size, info.as_ref()) } {
         Ok(found) => {
             log!(
-                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}, user_pause {}, pose_sync {}",
+                "riding the script thread: {}/{} commands, people {}, outfit_items {}, secondary {}, visibility {}, waypoint {}, role_switch {}, user_pause {}, pose_sync {}, expr_pose {}",
                 found.commands,
                 found.of,
                 found.people,
@@ -401,6 +401,7 @@ fn worker_main() {
                 if found.role_switch { "ok" } else { "no" },
                 if found.user_pause { "ok" } else { "no" },
                 if found.pose_sync { "ok" } else { "no" },
+                if found.expr_pose { "ok" } else { "no" },
             );
             ATTACH.store(AttachState::Attached as u8, Ordering::Release);
             publish(|s| {
@@ -424,14 +425,18 @@ fn worker_main() {
         if last_said.elapsed() >= Duration::from_secs(60) {
             last_said = Instant::now();
             let ticks = ride::ticks();
-            let (hook_calls, pose_overlays) = pose_hook::hook_stats();
+            let (hook_calls, pose_overlays, expr_calls, expr_applied, frame_fb, skel_fb) = pose_hook::hook_stats();
             log!(
-                "alive: {} ticks on the script thread in the last minute, {} stand-ins, {} shared vehicles here, {} pose overlays ({} hook calls)",
+                "alive: {} ticks on the script thread in the last minute, {} stand-ins, {} shared vehicles here, {} pose overlays ({} hook calls, {} pre-expr/{} expr calls, {} frame-fb, {} skel-fb)",
                 ticks - last_ticks,
                 game::stand_ins(),
                 game::shared_vehicles(),
                 pose_overlays,
-                hook_calls
+                hook_calls,
+                expr_applied,
+                expr_calls,
+                frame_fb,
+                skel_fb
             );
             last_ticks = ticks;
         }

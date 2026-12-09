@@ -12,11 +12,18 @@ use coop_proto::pose::{encode_delta_mm, normalize_quat, pack_quat, slerp_quat};
 /// Sized for intercontinental links (`150-220 ms` RTT + jitter buffer + occasional packet drop)
 /// so transient jitter never dips `pose_w` to `0.5` mid-stride.
 pub const POSE_MAX_AGE_MS: u32 = 950;
-/// Unarmed running/sprinting speed (m/s) above which skeletal overlay yields cleanly to RAGE's
-/// native 812-bone locomotion so unsynced roll/muscle/cloth helper bones stay 100% in phase.
-pub const POSE_SPRINT_YIELD_SPEED_MS: f32 = 2.8;
+/// Unarmed full-sprint speed (m/s) above which skeletal overlay yields cleanly to native
+/// full-rig locomotion over high-latency links (`150+ ms`). With pre-expressions `crFrame`
+/// injection driving all clothing/muscle/roll helper bones natively, walking and jogging stay
+/// 100% pose-synced and only full unarmed sprint yields.
+pub const POSE_SPRINT_YIELD_SPEED_MS: f32 = 4.5;
 /// Hysteresis speed (m/s) below which unarmed locomotion resumes full skeletal pose overlay.
-pub const POSE_SPRINT_RESUME_SPEED_MS: f32 = 2.2;
+pub const POSE_SPRINT_RESUME_SPEED_MS: f32 = 3.8;
+/// Verified build `1.0.2.1` bone IDs for split-root humanoid rigs (`SKEL_ROOT` has two depth-1
+/// hubs: `SKEL_Spine_Root` with zero translation delta and `SKEL_Pelvis` carrying real crouch /
+/// bend translation, plus `FB_Root` for hierarchical facial rigs with `< 10` direct children).
+pub const BONE_ID_SKEL_PELVIS: u32 = 0x8133_de19;
+pub const BONE_ID_FB_ROOT: u32 = 0xd98e_1b63;
 /// Smooth fade-in / fade-out duration (ms) when enabling or disabling skeletal overlay.
 pub const POSE_BLEND_RATE_PER_S: f32 = 7.5;
 /// Heading deadband (rad, ~1.5 deg) inside which `SetEntityHeading` is skipped so RAGE's
@@ -299,19 +306,24 @@ pub fn build_pose_slot(bones: &[SampledBone], time_ms: u32) -> PoseSlot {
         depth[i] = d;
     }
 
-    // Detect facial/expression hubs (`FACIAL_*` under Head): high direct fanout (`>= 10`)
-    // with NO real limb-length bones anywhere below them (`max_subtree_len < 0.12 m`).
+    // Detect facial/expression hubs (`FACIAL_*` / `FB_Root` under Head):
+    // 1. Flat facial hubs: `depth >= 3`, high direct fanout (`>= 10`), `max_subtree_len < 0.12 m`.
+    // 2. Hierarchical facial roots (`FB_Root` `0xd98e_1b63` -> `FB_UpperFace`/`FB_Jaw` -> ...):
+    //    `depth >= 4`, `descendants >= 12`, tiny offset (`default_len < 0.04 m`, which preserves
+    //    `SKEL_Head` and `SKEL_Hand` whose bone lengths are `>= 0.06 m`), `max_subtree_len < 0.12 m`.
     let mut is_facial_hub = vec![false; n];
-    for i in 0..n {
-        if depth[i] >= 3 && direct_children[i] >= 10 && max_subtree_len[i] < 0.12 {
+    for (i, b) in bones.iter().enumerate() {
+        let flat_hub = depth[i] >= 3 && direct_children[i] >= 10 && max_subtree_len[i] < 0.12;
+        let nested_hub = depth[i] >= 4 && descendants[i] >= 12 && default_len[i] < 0.04 && max_subtree_len[i] < 0.12;
+        if flat_hub || nested_hub || b.bone_id == BONE_ID_FB_ROOT {
             is_facial_hub[i] = true;
         }
     }
     let mut excluded_facial = vec![false; n];
     for (i, b) in bones.iter().enumerate() {
-        // Exclude a tiny-offset hub itself (e.g. `FACIAL_C_FacialRoot` at Head origin),
+        // Exclude a tiny-offset hub itself (e.g. `FACIAL_C_FacialRoot` / `FB_Root`),
         // while keeping `SKEL_Head` (`default_len >= 0.04 m`) if facial bones hang directly off it.
-        if is_facial_hub[i] && default_len[i] < 0.04 {
+        if is_facial_hub[i] && (default_len[i] < 0.04 || b.bone_id == BONE_ID_FB_ROOT) {
             excluded_facial[i] = true;
             continue;
         }
@@ -342,12 +354,19 @@ pub fn build_pose_slot(bones: &[SampledBone], time_ms: u32) -> PoseSlot {
         rb.local_pos[2] - rb.default_pos[2],
     ]);
 
-    // Pelvis translation bone: strictly prefer depth-1 hub (falling back to depth-2 only if none),
-    // deterministic across frames and never picking a facial hub.
-    if let Some(pelvis_pos) = (0..n)
-        .filter(|&i| i != root_pos && !excluded_facial[i] && (depth[i] == 1 || depth[i] == 2) && descendants[i] >= 2)
-        .max_by_key(|&i| (u16::MAX - depth[i], descendants[i], usize::MAX - i))
-    {
+    // Pelvis translation bone: on split-root humanoid rigs (`SKEL_ROOT` -> `SKEL_Spine_Root` +
+    // `SKEL_Pelvis`), `SKEL_Spine_Root` has the most descendants (spine + arms + head) while
+    // `SKEL_Pelvis` (`0x8133_de19`) carries the actual vertical/horizontal crouch/bend translation!
+    // Prefer verified `SKEL_Pelvis` if present among depth 1..=2 hubs; otherwise on single-pelvis
+    // rigs pick the highest-fanout depth-1 (or depth-2) hub deterministically.
+    let pelvis_pos = (0..n)
+        .find(|&i| i != root_pos && !excluded_facial[i] && (depth[i] == 1 || depth[i] == 2) && bones[i].bone_id == BONE_ID_SKEL_PELVIS)
+        .or_else(|| {
+            (0..n)
+                .filter(|&i| i != root_pos && !excluded_facial[i] && (depth[i] == 1 || depth[i] == 2) && descendants[i] >= 2)
+                .max_by_key(|&i| (u16::MAX - depth[i], descendants[i], usize::MAX - i))
+        });
+    if let Some(pelvis_pos) = pelvis_pos {
         let pb = &bones[pelvis_pos];
         out.pelvis_bone_id = pb.bone_id;
         out.pelvis_delta_mm = encode_delta_mm([
@@ -383,6 +402,135 @@ pub fn build_pose_slot(bones: &[SampledBone], time_ms: u32) -> PoseSlot {
     out.count = count as u8;
     out.active = u8::from(count > 0);
     out
+}
+
+/// One 12-byte bone entry in the title's `crFrame` DOF map (`0x4da_580f`, `0x4da_5a80`):
+/// each `u16` offset is masked `& 0x7fff` and indexes 4-byte words (`frame_buf + off * 4`),
+/// with offset `0` pointing at the 16-byte `0xffffffff` absent-DOF sentinel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct DofMapEntry {
+    pub pos_off: u16,
+    pub quat_off: u16,
+    pub scale_off: u16,
+    pub _pad: [u16; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<DofMapEntry>() == 12);
+
+/// Summary of which pose targets were injected directly into a `crFrame` buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CrFrameApplyResult {
+    /// Bitmask (`bit i` = `bone_targets[i]`) of rotations written into `crFrame`.
+    pub patched_mask: u64,
+    pub patched_quats: usize,
+    pub patched_root: bool,
+    pub patched_pelvis: bool,
+}
+
+/// Blends an incoming remote skeletal pose directly into a `crFrame` raw DOF buffer (`frame_u32s`)
+/// using the engine's own `dof_map` (`12` bytes/bone, matching `0x4da_5a80` bit-for-bit).
+///
+/// Running this BEFORE `crExpressions` (`0x48b_3530`) lets the title's own expression graphs and
+/// cloth solver (`phVerletCloth` / `0x48aa_a10`) compute every secondary `MH_*`, `RB_*`, and
+/// multi-part clothing deformer bone natively from the synced core `SKEL_*` joints.
+///
+/// Safety invariants enforced purely in Rust:
+/// - Never writes to offset `0` (the shared 16-byte `0xffffffff` absent-DOF sentinel).
+/// - Requires 16-byte (`4`-word) alignment and strict bounds (`off + 4 <= frame_u32s.len()`).
+/// - Handles unpopulated `0xffffffff` slots cleanly by blending from `default_quats`/`default_pos`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_pose_to_crframe(
+    frame_u32s: &mut [u32],
+    dof_map: &[DofMapEntry],
+    part0_bones: usize,
+    weight: f32,
+    root_idx: Option<u16>,
+    root_default_pos: [f32; 3],
+    root_delta: [f32; 3],
+    pelvis_idx: Option<u16>,
+    pelvis_default_pos: [f32; 3],
+    pelvis_delta: [f32; 3],
+    bone_targets: &[(u16, [f32; 4])],
+    default_quats: &[[f32; 4]],
+) -> CrFrameApplyResult {
+    let mut res = CrFrameApplyResult::default();
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 1e-4 || frame_u32s.len() < 8 || dof_map.is_empty() {
+        return res;
+    }
+    let limit = part0_bones.min(dof_map.len());
+
+    // 1. Blend target local rotations directly into `crFrame`'s dedicated bone slots.
+    for (i, &(bidx, target_q)) in bone_targets.iter().enumerate() {
+        let bi = usize::from(bidx);
+        if bi >= limit {
+            continue;
+        }
+        let off = usize::from(dof_map[bi].quat_off & 0x7fff);
+        if off < 4 || !off.is_multiple_of(4) || off + 4 > frame_u32s.len() {
+            continue;
+        }
+        let raw = [frame_u32s[off], frame_u32s[off + 1], frame_u32s[off + 2], frame_u32s[off + 3]];
+        let tgt_q = normalize_quat(target_q);
+        let out_q = if w >= 0.999 {
+            tgt_q
+        } else {
+            let def_q = default_quats.get(i).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let cur_q = if raw == [u32::MAX; 4] {
+                normalize_quat(def_q)
+            } else {
+                let f = [f32::from_bits(raw[0]), f32::from_bits(raw[1]), f32::from_bits(raw[2]), f32::from_bits(raw[3])];
+                if f.iter().all(|c| c.is_finite()) { normalize_quat(f) } else { normalize_quat(def_q) }
+            };
+            slerp_quat(cur_q, tgt_q, w)
+        };
+        for k in 0..4 {
+            frame_u32s[off + k] = out_q[k].to_bits();
+        }
+        if i < 64 {
+            res.patched_mask |= 1u64 << i;
+        }
+        res.patched_quats += 1;
+    }
+
+    // 2. Blend root and pelvis local translations directly into `crFrame`.
+    for (is_root, opt_idx, default_pos, delta) in [
+        (true, root_idx, root_default_pos, root_delta),
+        (false, pelvis_idx, pelvis_default_pos, pelvis_delta),
+    ] {
+        let Some(bi) = opt_idx.map(usize::from) else { continue };
+        if bi >= limit || !default_pos.iter().all(|c| c.is_finite()) || !delta.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let off = usize::from(dof_map[bi].pos_off & 0x7fff);
+        if off < 4 || !off.is_multiple_of(4) || off + 4 > frame_u32s.len() {
+            continue;
+        }
+        let raw = [frame_u32s[off], frame_u32s[off + 1], frame_u32s[off + 2], frame_u32s[off + 3]];
+        let (cur_pos, w_lane) = if raw == [u32::MAX; 4] {
+            (default_pos, 0.0f32)
+        } else {
+            let f = [f32::from_bits(raw[0]), f32::from_bits(raw[1]), f32::from_bits(raw[2]), f32::from_bits(raw[3])];
+            if f[..3].iter().all(|c| c.is_finite()) {
+                ([f[0], f[1], f[2]], if f[3].is_finite() { f[3] } else { 0.0 })
+            } else {
+                (default_pos, 0.0)
+            }
+        };
+        for k in 0..3 {
+            let target = default_pos[k] + delta[k];
+            let blended = cur_pos[k] + (target - cur_pos[k]) * w;
+            frame_u32s[off + k] = blended.to_bits();
+        }
+        frame_u32s[off + 3] = w_lane.to_bits();
+        if is_root {
+            res.patched_root = true;
+        } else {
+            res.patched_pelvis = true;
+        }
+    }
+    res
 }
 
 /// Blends an incoming pose onto a stand-in's local `QTransform` buffer (rotations + absolute
@@ -865,22 +1013,127 @@ mod tests {
     #[test]
     fn pose_sprint_yield_uses_hysteresis_and_preserves_combat_and_actions() {
         let mut gate = PoseSprintYield::default();
-        // Walking / slow jog keeps full skeletal pose overlay.
+        // Walking and jogging keep full pre-expressions skeletal pose sync.
         assert!(!gate.should_yield(1.6, false, false, false, false, false, false));
-        assert!(!gate.should_yield(2.5, false, false, false, false, false, false));
-        // Fast unarmed run/sprint yields cleanly to native full-rig locomotion.
-        assert!(gate.should_yield(3.4, false, false, false, false, false, false));
-        // Hysteresis holds native sprint inside 2.2..2.8 m/s without flickering.
-        assert!(gate.should_yield(2.4, false, false, false, false, false, false));
-        // Slowing down below 2.2 m/s resumes skeletal pose overlay.
-        assert!(!gate.should_yield(2.0, false, false, false, false, false, false));
+        assert!(!gate.should_yield(3.4, false, false, false, false, false, false));
+        // Full unarmed sprint yields cleanly to native full-rig locomotion.
+        assert!(gate.should_yield(5.0, false, false, false, false, false, false));
+        // Hysteresis holds native sprint inside 3.8..4.5 m/s without flickering.
+        assert!(gate.should_yield(4.1, false, false, false, false, false, false));
+        // Slowing down below 3.8 m/s resumes skeletal pose overlay.
+        assert!(!gate.should_yield(3.5, false, false, false, false, false, false));
         // Pulling/holding a gun, aiming, crouching, climbing, or melee NEVER yields even at sprint speed.
-        assert!(!gate.should_yield(4.5, true, false, false, false, false, false));
-        assert!(!gate.should_yield(4.5, false, true, false, false, false, false));
-        assert!(!gate.should_yield(4.5, false, false, true, false, false, false));
-        assert!(!gate.should_yield(4.5, false, false, false, true, false, false));
-        assert!(!gate.should_yield(4.5, false, false, false, false, true, false));
-        assert!(!gate.should_yield(4.5, false, false, false, false, false, true));
+        assert!(!gate.should_yield(5.5, true, false, false, false, false, false));
+        assert!(!gate.should_yield(5.5, false, true, false, false, false, false));
+        assert!(!gate.should_yield(5.5, false, false, true, false, false, false));
+        assert!(!gate.should_yield(5.5, false, false, false, true, false, false));
+        assert!(!gate.should_yield(5.5, false, false, false, false, true, false));
+        assert!(!gate.should_yield(5.5, false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn build_pose_slot_picks_real_pelvis_on_split_root_rig_and_excludes_fb_root() {
+        let mut bones = Vec::new();
+        let mut push = |id: u32, parent: i16, default_z: f32, live_z: f32| -> i16 {
+            let idx = bones.len() as u16;
+            bones.push(SampledBone {
+                bone_idx: idx,
+                bone_id: id,
+                parent_idx: parent,
+                local_quat: [0.0, 0.0, 0.0, 1.0],
+                local_pos: [0.0, 0.0, live_z],
+                default_quat: [0.0, 0.0, 0.0, 1.0],
+                default_pos: [0.0, 0.0, default_z],
+            });
+            idx as i16
+        };
+        let root = push(0x6686_685c, -1, 0.0, 0.0);
+        // Split-root rig: Spine_Root has WAY more descendants, zero translation delta.
+        let spine_root = push(0x9e0f_b7af, root, 0.0, 0.0);
+        let mut p = spine_root;
+        for k in 0..7u32 {
+            p = push(0x1000 + k, p, 0.12, 0.12);
+        }
+        let neck = push(0x37cb, p, 0.10, 0.10);
+        let head = push(0x34c5_3e77, neck, 0.10, 0.10);
+        // Hierarchical facial rig (`FB_Root` has only 2 direct children, `FB_Jaw` + `FB_Upper`)
+        let fb_root = push(BONE_ID_FB_ROOT, head, 0.0, 0.0);
+        let fb_jaw = push(0x067c_5eca, fb_root, 0.02, 0.02);
+        let fb_upper = push(0x2222_0001, fb_root, 0.02, 0.02);
+        for k in 0..10u32 {
+            push(0x3333_0000 + k, fb_jaw, 0.01, 0.01);
+            push(0x4444_0000 + k, fb_upper, 0.01, 0.01);
+        }
+        // Pelvis has fewer descendants (just legs), but carries real -0.42 m deadlift/crouch translation!
+        let pelvis = push(BONE_ID_SKEL_PELVIS, root, 0.95, 0.53);
+        for leg in [0x5000u32, 0x6000u32] {
+            let thigh = push(leg, pelvis, 0.42, 0.42);
+            let calf = push(leg + 1, thigh, 0.40, 0.40);
+            push(leg + 2, calf, 0.12, 0.12);
+        }
+
+        let slot = build_pose_slot(&bones, 777);
+        assert_eq!(slot.pelvis_bone_id, BONE_ID_SKEL_PELVIS, "must choose SKEL_Pelvis over SKEL_Spine_Root");
+        assert_eq!(slot.pelvis_delta_mm, [0, 0, -420], "must capture real crouch/bend pelvis translation");
+        let chosen: Vec<u32> = slot.bones[..usize::from(slot.count)].iter().map(|b| b.bone_id).collect();
+        assert!(chosen.contains(&0x34c5_3e77), "SKEL_Head stays included");
+        assert!(!chosen.contains(&BONE_ID_FB_ROOT), "FB_Root must be excluded");
+        assert!(!chosen.contains(&0x067c_5eca), "FB_Jaw must be excluded");
+    }
+
+    #[test]
+    fn apply_pose_to_crframe_patches_valid_slots_handles_absent_and_guards_sentinel() {
+        // 48 u32s = 12 16-byte slots:
+        //   slot 0 (0..4):   0xffffffff absent sentinel (MUST NEVER be modified!)
+        //   slot 1 (4..8):   bone 0 pos (currently 0.0, 0.0, 1.05, 0.0)
+        //   slot 2 (8..12):  bone 0 quat (currently identity)
+        //   slot 3 (12..16): bone 1 quat (currently 0xffffffff absent -> blends from default_quat!)
+        let mut frame = [u32::MAX; 48];
+        for (k, v) in [0.0f32, 0.0, 1.05, 0.0].iter().enumerate() {
+            frame[4 + k] = v.to_bits();
+        }
+        for (k, v) in [0.0f32, 0.0, 0.0, 1.0].iter().enumerate() {
+            frame[8 + k] = v.to_bits();
+        }
+        let dof_map = [
+            DofMapEntry { pos_off: 4 | 0x8000, quat_off: 8, scale_off: 0, _pad: [0; 3] },
+            DofMapEntry { pos_off: 0, quat_off: 12, scale_off: 0, _pad: [0; 3] },
+            DofMapEntry { pos_off: 0, quat_off: 0, scale_off: 0, _pad: [0; 3] }, // sentinel-only bone!
+        ];
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let targets = [
+            (0u16, [half, 0.0, 0.0, half]),
+            (1u16, [0.0, 0.0, half, half]),
+            (2u16, [0.0, half, 0.0, half]),
+        ];
+        let defaults = [[0.0, 0.0, 0.0, 1.0]; 3];
+
+        let res = apply_pose_to_crframe(
+            &mut frame,
+            &dof_map,
+            3,
+            0.5,
+            None,
+            [0.0; 3],
+            [0.0; 3],
+            Some(0),
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -0.35],
+            &targets,
+            &defaults,
+        );
+        // Sentinel slot 0 MUST stay untouched `0xffffffff`!
+        assert_eq!(&frame[0..4], &[u32::MAX; 4]);
+        // Bone 0 & 1 patched (mask bits 0 & 1 set), bone 2 (sentinel-only) NOT patched (bit 2 clear).
+        assert_eq!(res.patched_quats, 2);
+        assert_eq!(res.patched_mask, 0b011);
+        assert!(res.patched_pelvis && !res.patched_root);
+        // Bone 0 pos blended 50% from 1.05 toward (1.0 - 0.35 = 0.65) -> 0.85
+        assert!((f32::from_bits(frame[6]) - 0.85).abs() < 1e-5, "got {}", f32::from_bits(frame[6]));
+        // Bone 0 quat SLERPed 50% toward +90X -> +45X (sin 22.5 deg ~= 0.3827)
+        assert!((f32::from_bits(frame[8]) - 0.3827).abs() < 1e-3);
+        // Bone 1 (previously 0xffffffff) blended 50% from default identity toward +90Z -> +45Z
+        assert!((f32::from_bits(frame[14]) - 0.3827).abs() < 1e-3);
     }
 
     #[test]
