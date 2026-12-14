@@ -152,6 +152,18 @@ pub mod sandbox {
     pub const CMD_TELEPORT_TEAMMATE: u8 = 4;
     /// Cleanly recreate live remote stand-ins and proxy vehicles without disconnecting.
     pub const CMD_RESYNC: u8 = 5;
+    /// Switch the local player ped to a verified character model (`u64_a = 64-bit model key`,
+    /// [`MODEL_ANY_CHARACTER`] to cycle live engine ped models, or [`MODEL_CAPTURE_NEAREST`]
+    /// to adopt the nearest non-player NPC's model).
+    pub const CMD_SET_CHARACTER: u8 = 6;
+    /// Restore the original story protagonist after a custom character switch.
+    pub const CMD_RESTORE_CHARACTER: u8 = 7;
+    /// Special `u64_a` sentinel for [`CMD_SET_CHARACTER`]: dynamically discover and cycle
+    /// verified playable ped models from the title's live model registry.
+    pub const MODEL_ANY_CHARACTER: u64 = 1;
+    /// Special `u64_a` sentinel for [`CMD_SET_CHARACTER`]: capture and switch into the
+    /// character model of the nearest ambient/story NPC around the local player.
+    pub const MODEL_CAPTURE_NEAREST: u64 = 2;
 }
 
 /// Session option flag bits stored atomically in [`Header::session_flags`].

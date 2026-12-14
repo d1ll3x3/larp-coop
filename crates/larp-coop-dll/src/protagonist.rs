@@ -517,6 +517,7 @@ pub struct LocalRoleSwitch {
     story_requested: bool,
     story_ready_since: Option<f64>,
     pending_orig: Option<(Entity, Vec3)>,
+    custom_model: Option<u64>,
 }
 
 impl LocalRoleSwitch {
@@ -538,15 +539,51 @@ impl LocalRoleSwitch {
         matches!(self.state, SwitchState::Active { .. })
     }
 
-    /// Whether a switch is loading or should start (enabled, and the player
-    /// plays another protagonist than the one assigned, whose model is
-    /// known): what else moves the player waits for it to come first.
+    /// Requests switching the local player ped to a specific verified character
+    /// model (`Some(model)`) or restoring the original protagonist (`None`).
+    /// Rejects zero and the loading-screen placeholder model.
+    pub fn set_custom_model(&mut self, model: Option<u64>) -> bool {
+        match model {
+            Some(m) => {
+                if !is_playable_model(m) {
+                    return false;
+                }
+                self.custom_model = Some(m);
+                if matches!(self.state, SwitchState::Cooldown { .. }) {
+                    self.state = SwitchState::Idle;
+                }
+                true
+            }
+            None => {
+                self.custom_model = None;
+                true
+            }
+        }
+    }
+
+    pub fn clear_custom_model(&mut self) {
+        self.custom_model = None;
+    }
+
+    pub fn custom_model(&self) -> Option<u64> {
+        self.custom_model
+    }
+
+    pub fn has_custom_model(&self) -> bool {
+        self.custom_model.is_some()
+    }
+
+    /// Whether a switch is loading or should start (enabled, and either a custom
+    /// character was requested or the player plays another protagonist than the
+    /// one assigned, whose model is known): what else moves the player waits for it.
     pub fn wants_to_switch(&self, enabled: bool, local_role: u8, local_model: u64) -> bool {
         match self.state {
             SwitchState::Loading { .. } => true,
-            SwitchState::Active { .. } => false,
+            SwitchState::Active { target_model, .. } => self.custom_model.is_some_and(|m| m != target_model),
             SwitchState::Idle | SwitchState::Cooldown { .. } | SwitchState::Respawn { .. } => {
-                enabled && role_mismatch(local_role, local_model) && known_model_for_role(local_role) != 0
+                enabled
+                    && (self.custom_model.is_some_and(|m| m != local_model)
+                        || (role_mismatch(local_role, local_model) && known_model_for_role(local_role) != 0))
             }
         }
     }
@@ -560,9 +597,22 @@ impl LocalRoleSwitch {
     }
 
     /// Restores the original story protagonist immediately (e.g. session ended,
-    /// left playable world, or borrowed ped died).
+    /// left playable world, or mission started) and clears any custom selection.
     pub fn restore(&mut self, w: &mut impl SwitchWorld, current_pos: Option<Vec3>, reason: &'static str) -> SwitchEvent {
+        self.restore_inner(w, current_pos, reason, true)
+    }
+
+    fn restore_inner(
+        &mut self,
+        w: &mut impl SwitchWorld,
+        current_pos: Option<Vec3>,
+        reason: &'static str,
+        clear_custom: bool,
+    ) -> SwitchEvent {
         self.clear_story_pending();
+        if clear_custom {
+            self.custom_model = None;
+        }
         match self.state {
             SwitchState::Loading { target_model, asked, .. } => {
                 w.release_model(target_model, asked);
@@ -614,14 +664,26 @@ impl LocalRoleSwitch {
                 if !enabled {
                     return self.restore(w, Some(pos), "session paused or ended");
                 }
-                if local_role != target_role {
+                let is_custom = target_role == ROLE_ANY;
+                if is_custom {
+                    match self.custom_model {
+                        None => return self.restore(w, Some(pos), "restored protagonist"),
+                        Some(next_m) if next_m != target_model => {
+                            return self.restore_inner(w, Some(pos), "switching character", false);
+                        }
+                        Some(_) => {}
+                    }
+                } else if self.custom_model.is_some_and(|m| m != target_model) {
+                    return self.restore_inner(w, Some(pos), "switching character", false);
+                } else if self.custom_model.is_none() && local_role != target_role {
                     return self.restore(w, Some(pos), "assigned role changed");
                 }
                 if me != borrowed_id {
                     // The game or character wheel switched player control elsewhere:
                     // make sure the original story ped is unparked at a playable
-                    // elevation (never leaving the player underground at `PARK_Z`)
+                    // elevation (never leaving the player parked out of play)
                     // and yield cleanly.
+                    self.custom_model = None;
                     if w.exists(orig_id) {
                         let at = if me == orig_id && is_playable_pos(pos) { pos } else { orig_saved };
                         w.unpark_original(orig_id, at);
@@ -635,25 +697,35 @@ impl LocalRoleSwitch {
                 }
                 if !w.exists(borrowed_id) {
                     let ev = self.restore(w, Some(pos), "borrowed ped removed");
-                    self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
+                    self.state = if is_custom { SwitchState::Idle } else { SwitchState::Cooldown { until: now + SWITCH_RETRY_MS } };
                     return ev;
                 }
                 if w.dead(borrowed_id) {
                     let ev = self.restore(w, Some(pos), "borrowed ped died");
-                    // A death, not a failure: back as soon as the respawn settled.
-                    self.state = SwitchState::Respawn { calm_since: None };
+                    // Auto-role returns after respawn settles; custom switch yields cleanly to protagonist.
+                    self.state = if is_custom { SwitchState::Idle } else { SwitchState::Respawn { calm_since: None } };
                     return ev;
                 }
                 SwitchEvent::Nothing
             }
             SwitchState::Loading { target_role, target_model, number, asked, since } => {
-                if !enabled || local_role != target_role {
+                let is_custom = target_role == ROLE_ANY;
+                let still_wanted = if is_custom {
+                    self.custom_model == Some(target_model)
+                } else {
+                    self.custom_model.is_none() && local_role == target_role
+                };
+                if !enabled || !still_wanted {
+                    if !enabled {
+                        self.custom_model = None;
+                    }
                     self.clear_story_pending();
                     w.release_model(target_model, asked);
                     self.state = SwitchState::Idle;
                     return SwitchEvent::Nothing;
                 }
-                if !role_mismatch(local_role, local_model) {
+                let already_target = if is_custom { local_model == target_model } else { !role_mismatch(local_role, local_model) };
+                if already_target {
                     if self.story_requested
                         && let Some((orig_id, orig_saved)) = self.pending_orig.take()
                         && me != orig_id
@@ -681,15 +753,21 @@ impl LocalRoleSwitch {
                             borrowed_id: me,
                         };
                     }
+                    if is_custom {
+                        self.custom_model = None;
+                    }
                     self.clear_story_pending();
                     w.release_model(target_model, asked);
                     self.state = SwitchState::Idle;
                     return SwitchEvent::Nothing;
                 }
                 if now - since > SWITCH_MODEL_WAIT_MS {
+                    if is_custom {
+                        self.custom_model = None;
+                    }
                     self.clear_story_pending();
                     w.release_model(target_model, asked);
-                    self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
+                    self.state = if is_custom { SwitchState::Idle } else { SwitchState::Cooldown { until: now + SWITCH_RETRY_MS } };
                     return SwitchEvent::Failed { reason: "model did not load in time" };
                 }
                 if busy {
@@ -738,9 +816,12 @@ impl LocalRoleSwitch {
                     return SwitchEvent::Nothing;
                 }
                 let Some((ped, new_id)) = w.spawn_ped(number, pos, heading, fallback_outfit) else {
+                    if is_custom {
+                        self.custom_model = None;
+                    }
                     self.clear_story_pending();
                     w.release_model(target_model, asked);
-                    self.state = SwitchState::Cooldown { until: now + SWITCH_RETRY_MS };
+                    self.state = if is_custom { SwitchState::Idle } else { SwitchState::Cooldown { until: now + SWITCH_RETRY_MS } };
                     return SwitchEvent::Failed { reason: "could not spawn role ped" };
                 };
                 self.clear_story_pending();
@@ -757,9 +838,12 @@ impl LocalRoleSwitch {
                     };
                     SwitchEvent::Switched { role: target_role, model: target_model, orig_id: me, borrowed_id: new_id }
                 } else {
+                    if is_custom {
+                        self.custom_model = None;
+                    }
                     w.destroy_ped(ped, new_id);
                     w.release_model(target_model, asked);
-                    self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
+                    self.state = if is_custom { SwitchState::Idle } else { SwitchState::Cooldown { until: now + SWITCH_YIELD_MS } };
                     SwitchEvent::Failed { reason: "CHANGE_PLAYER_PED refused" }
                 }
             }
@@ -785,27 +869,45 @@ impl LocalRoleSwitch {
                 self.step(w, enabled, local_role, local_model, me, pos, heading, busy, fallback_outfit, now)
             }
             SwitchState::Idle => {
-                if !enabled || busy || !w.can_switch() || !role_mismatch(local_role, local_model) {
+                if !enabled || busy || !w.can_switch() {
                     return SwitchEvent::Nothing;
                 }
-                let target_model = known_model_for_role(local_role);
-                if target_model == 0 {
-                    return SwitchEvent::Nothing;
-                }
+                let (target_role, target_model) = if let Some(custom) = self.custom_model {
+                    if local_model == custom {
+                        self.custom_model = None;
+                        return SwitchEvent::Nothing;
+                    }
+                    (ROLE_ANY, custom)
+                } else {
+                    if !role_mismatch(local_role, local_model) {
+                        return SwitchEvent::Nothing;
+                    }
+                    let m = known_model_for_role(local_role);
+                    if m == 0 {
+                        return SwitchEvent::Nothing;
+                    }
+                    (local_role, m)
+                };
+                let is_custom = target_role == ROLE_ANY;
                 let Some(number) = w.model_number(target_model) else {
-                    self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
+                    if is_custom {
+                        self.custom_model = None;
+                        self.state = SwitchState::Idle;
+                    } else {
+                        self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
+                    }
                     return SwitchEvent::Failed { reason: "role model not in this build" };
                 };
-                let already_there = w
-                    .story_protagonist_ped(target_model)
-                    .is_some_and(|id| id != me && w.exists(id) && !w.dead(id));
-                let story_ok = already_there || w.request_story_protagonist(target_model);
+                let already_there = target_model == MODEL_SECONDARY
+                    && w.story_protagonist_ped(target_model)
+                        .is_some_and(|id| id != me && w.exists(id) && !w.dead(id));
+                let story_ok = target_model == MODEL_SECONDARY && (already_there || w.request_story_protagonist(target_model));
                 let asked = w.request_model(target_model);
                 self.story_requested = story_ok;
                 self.story_ready_since = already_there.then_some(now);
                 self.pending_orig = Some((me, pos));
-                self.state = SwitchState::Loading { target_role: local_role, target_model, number, asked, since: now };
-                SwitchEvent::Loading { role: local_role, model: target_model }
+                self.state = SwitchState::Loading { target_role, target_model, number, asked, since: now };
+                SwitchEvent::Loading { role: target_role, model: target_model }
             }
         }
     }
@@ -1696,5 +1798,101 @@ mod tests {
         assert!(!is_playable_pos([4000.0, 4000.0, 20.0]), "holding area");
         assert!(!is_playable_pos([100.0, 200.0, 2500.0]), "above playable ceiling");
         assert!(!is_playable_pos([f32::NAN, 0.0, 10.0]));
+    }
+
+    #[test]
+    fn custom_character_switch_preserves_original_across_swaps_and_restores_cleanly() {
+        const CUSTOM_A: u64 = 0xaaaa_1111_2222_3333;
+        const CUSTOM_B: u64 = 0xbbbb_4444_5555_6666;
+        struct CustomMock {
+            loaded: bool,
+            current: Entity,
+            next_id: u64,
+            alive: Vec<Entity>,
+            destroyed: Vec<Entity>,
+        }
+        impl SwitchWorld for CustomMock {
+            fn can_switch(&self) -> bool { true }
+            fn model_number(&mut self, model: u64) -> Option<u32> {
+                match model {
+                    CUSTOM_A => Some(101),
+                    CUSTOM_B => Some(102),
+                    _ => None,
+                }
+            }
+            fn request_model(&mut self, _: u64) -> bool { true }
+            fn model_loaded(&mut self, _: u64) -> bool { self.loaded }
+            fn release_model(&mut self, _: u64, _: bool) {}
+            fn spawn_ped(&mut self, number: u32, _: Vec3, _: f32, _: u32) -> Option<(usize, Entity)> {
+                let id = [self.next_id, 0];
+                self.next_id += 1;
+                self.alive.push(id);
+                Some((number as usize + 0x1000, id))
+            }
+            fn change_player_ped(&mut self, new_ped: Entity) -> bool {
+                self.current = new_ped;
+                true
+            }
+            fn player_ped(&mut self) -> Option<Entity> { Some(self.current) }
+            fn exists(&mut self, id: Entity) -> bool { self.alive.contains(&id) }
+            fn dead(&mut self, _: Entity) -> bool { false }
+            fn coords(&mut self, _: Entity) -> Option<Vec3> { Some([10.0, 20.0, 27.0]) }
+            fn park_original(&mut self, _: Entity, _: Vec3) {}
+            fn unpark_original(&mut self, _: Entity, _: Vec3) {}
+            fn destroy_ped(&mut self, _: usize, id: Entity) {
+                self.destroyed.push(id);
+                self.alive.retain(|e| *e != id);
+            }
+        }
+        let mut w = CustomMock { loaded: false, current: ME, next_id: 200, alive: vec![ME], destroyed: Vec::new() };
+        let mut sw = LocalRoleSwitch::default();
+        let p0 = [10.0, 20.0, 27.0];
+
+        assert!(!sw.set_custom_model(Some(0)));
+        assert!(!sw.set_custom_model(Some(MODEL_PLACEHOLDER)));
+        assert!(sw.set_custom_model(Some(CUSTOM_A)));
+
+        // Starts loading CUSTOM_A and switches into borrowed ped A while parking ME.
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_PRIMARY, MODEL_PRIMARY, ME, p0, 0.0, false, 0, 100.0),
+            SwitchEvent::Loading { role: ROLE_ANY, model: CUSTOM_A }
+        );
+        w.loaded = true;
+        let ev = sw.step(&mut w, true, ROLE_PRIMARY, MODEL_PRIMARY, ME, p0, 0.0, false, 0, 200.0);
+        let SwitchEvent::Switched { role: ROLE_ANY, model: CUSTOM_A, orig_id: ME, borrowed_id: id_a } = ev else {
+            panic!("expected switch to CUSTOM_A, got {ev:?}");
+        };
+        assert_eq!(sw.parked_orig(), Some(ME));
+
+        // Request CUSTOM_B while already in CUSTOM_A: first restores ME cleanly without clearing CUSTOM_B...
+        assert!(sw.set_custom_model(Some(CUSTOM_B)));
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_PRIMARY, CUSTOM_A, id_a, [12.0, 20.0, 27.0], 0.0, false, 0, 300.0),
+            SwitchEvent::Restored { reason: "switching character", orig_id: ME }
+        );
+        assert_eq!(sw.custom_model(), Some(CUSTOM_B));
+        assert_eq!(w.current, ME);
+        assert_eq!(w.destroyed, vec![id_a]);
+
+        // ...then next tick loads & switches to CUSTOM_B, still preserving ME as original!
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_PRIMARY, MODEL_PRIMARY, ME, [12.0, 20.0, 27.0], 0.0, false, 0, 400.0),
+            SwitchEvent::Loading { role: ROLE_ANY, model: CUSTOM_B }
+        );
+        let ev_b = sw.step(&mut w, true, ROLE_PRIMARY, MODEL_PRIMARY, ME, [12.0, 20.0, 27.0], 0.0, false, 0, 500.0);
+        let SwitchEvent::Switched { role: ROLE_ANY, model: CUSTOM_B, orig_id: ME, borrowed_id: id_b } = ev_b else {
+            panic!("expected switch to CUSTOM_B, got {ev_b:?}");
+        };
+        assert_eq!(sw.parked_orig(), Some(ME));
+
+        // Clear custom model -> restores ME immediately.
+        sw.clear_custom_model();
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_PRIMARY, CUSTOM_B, id_b, [15.0, 20.0, 27.0], 0.0, false, 0, 600.0),
+            SwitchEvent::Restored { reason: "restored protagonist", orig_id: ME }
+        );
+        assert!(!sw.is_active());
+        assert_eq!(w.current, ME);
+        assert_eq!(w.destroyed, vec![id_a, id_b]);
     }
 }

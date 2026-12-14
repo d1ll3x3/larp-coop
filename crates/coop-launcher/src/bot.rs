@@ -346,6 +346,8 @@ pub enum BotAction {
     CycleWeapon,
     /// `RT` / `X` / `J`: punch (fists) or fire one shot (pistol).
     Attack,
+    /// Override the Bot's 64-bit character model key (`0` = automatic role model).
+    SetModel(u64),
 }
 
 /// What the Test Bot holds in its hands.
@@ -1032,6 +1034,8 @@ pub struct BotStatus {
     pub sim_pop_hits: u32,
     /// What the Bot holds (fists or pistol).
     pub weapon: BotWeapon,
+    /// Active 64-bit model key sent by the Bot (`0` before connecting).
+    pub model_key: u64,
     pub last_event: String,
 }
 
@@ -1081,6 +1085,7 @@ impl Default for BotStatus {
             sim_open_world: false,
             sim_pop_hits: 0,
             weapon: BotWeapon::Unarmed,
+            model_key: 0,
             last_event: "Idle".into(),
         }
     }
@@ -2375,6 +2380,7 @@ fn run_bot_loop(
     let mut shots: u8 = 0;
     // Hands, choreographed attacks and the gamepad's held/edge buttons.
     let mut bot_weapon = BotWeapon::Unarmed;
+    let mut custom_model_key: u64 = 0;
     let mut combat = BotCombatAction::Idle;
     let mut y_button = HoldButton::default();
     let mut prev_rt: f32 = 0.0;
@@ -3552,6 +3558,14 @@ fn run_bot_loop(
                     }
                     last_event = format!("Bot weapon: {}", w.name());
                 }
+                BotAction::SetModel(k) => {
+                    custom_model_key = k;
+                    last_event = if k == 0 {
+                        "Bot character: Auto role".into()
+                    } else {
+                        format!("Bot character: {k:#018x}")
+                    };
+                }
                 BotAction::CycleWeapon => {
                     bot_weapon = bot_weapon.flipped();
                     if bot_weapon == BotWeapon::Unarmed {
@@ -4233,11 +4247,17 @@ fn run_bot_loop(
                 flags |= pflag::IN_VEHICLE;
             }
 
-            if connected {
-                let model_key = match role {
+            let active_model_key = if custom_model_key != 0 {
+                custom_model_key
+            } else {
+                match role {
                     Protagonist::Primary => PRIMARY_MODEL_KEY,
                     _ => SECONDARY_MODEL_KEY,
-                };
+                }
+            };
+
+            if connected {
+                let model_key = active_model_key;
                 let at_player = locked_on
                     || matches!(combat, BotCombatAction::ShootBurst { at_player: true, .. } | BotCombatAction::ShootFollow { at_player: true, .. })
                     || (combat_out.armed && combat_out.face.is_some());
@@ -4444,6 +4464,7 @@ fn run_bot_loop(
                 sim_open_world,
                 sim_pop_hits,
                 weapon: bot_weapon,
+                model_key: if connected { active_model_key } else { custom_model_key },
                 last_event: last_event.clone(),
             };
         }

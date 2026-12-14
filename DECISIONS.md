@@ -10,6 +10,8 @@ Living engineering ledger for this repository. Read this file before starting an
 - **Ped Animation & Combat Sync**: Engine-native tasks, movement clipsets, and a single-owner per-tick arbiter (`PedAnimArbiter`) keep all secondary engine systems (clothing, hair, facial expressions, physics, hitboxes, audio) 100% intact and scalable to world NPCs.
 - **OneSync World Population**: Single cell owner per shared cell with ownership dwell hysteresis and debounced ambient suppression prevents rapid border flip-flopping and duplicate ambient traffic.
 - **Release Packaging & Auto-Updater**: Release packages must include `PACKAGES-SHA256SUMS.txt` alongside platform archives so the launcher's built-in updater verifies and applies updates cleanly.
+- **Stability & Entity-Cap Foundations (`alpha.47`)**: In-place stand-in gap recovery (`LargeGapRecovery`) eliminates recreate loops; secondary protagonist parking uses safe sky elevation (`PARK_Z = 1800 m`) with invisibility/invincibility (never negative-Z void/water kill planes); mission vehicles release cleanly via same-tick `SetEntityAsMissionEntity` + `SetEntityAsNoLongerNeeded` with read-only pending-vehicle (`cap 100`) and script-ref pool monitors plus 1-per-tick collision scheduling.
+- **Studio Launcher UI & Safe Character Selector (`alpha.48`)**: Left-rail 6-section desktop layout with HiDPI vector icons; custom character switching reuses `LocalRoleSwitch` (single owner per tick, preserves original story ped across swaps, rejects invisible/no-outfit MetaPeds, auto-restores on mission start) with live `CModelInfo` ped discovery, nearby NPC adoption, MurmurHash3 key hashing, persisted Favorites roster, and Test Bot character sync.
 
 ---
 

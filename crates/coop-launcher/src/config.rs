@@ -210,6 +210,13 @@ impl FeatureToggles {
 
 pub const WEATHER_PRESETS: &[&str] = &["clear", "extrasunny", "clouds", "overcast", "rain", "thunder", "foggy", "snow"];
 
+/// One user-saved story/custom character entry persisted in `larp-coop-launcher.ini`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FavoriteCharacter {
+    pub name: String,
+    pub model_key: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LauncherConfig {
     pub mode: Mode,
@@ -229,6 +236,10 @@ pub struct LauncherConfig {
     /// Skips only the startup intro movie (`LARP_SKIP_INTRO=1`), leaving all in-game/mission movies intact.
     pub skip_intro: bool,
     pub toggles: FeatureToggles,
+    /// Optional custom 64-bit model key for the Test Bot (`0` = automatic role model).
+    pub bot_model_key: u64,
+    /// User-saved character roster (`favorite_char=<label>|0x<hex>`).
+    pub favorites: Vec<FavoriteCharacter>,
 }
 
 impl Default for LauncherConfig {
@@ -250,6 +261,8 @@ impl Default for LauncherConfig {
             auto_restore_save: true,
             skip_intro: true,
             toggles: FeatureToggles::default(),
+            bot_model_key: 0,
+            favorites: Vec::new(),
         }
     }
 }
@@ -278,7 +291,7 @@ impl LauncherConfig {
     pub fn to_ini(&self) -> String {
         let b = |v: bool| if v { "1" } else { "0" };
         let clean = |s: &str| s.replace(['\r', '\n'], "");
-        format!(
+        let mut out = format!(
             "# larp-coop v2 launcher configuration\n\
              mode={}\n\
              player_name={}\n\
@@ -340,7 +353,17 @@ impl LauncherConfig {
             b(self.toggles.police_ai),
             b(self.toggles.mission_wingman),
             b(self.toggles.pose_sync),
-        )
+        );
+        if self.bot_model_key != 0 {
+            out.push_str(&format!("bot_model_key={:#018x}\n", self.bot_model_key));
+        }
+        for fav in &self.favorites {
+            let safe_name = clean(&fav.name).replace('|', "-");
+            if !safe_name.trim().is_empty() && fav.model_key != 0 {
+                out.push_str(&format!("favorite_char={}|{:#018x}\n", safe_name.trim(), fav.model_key));
+            }
+        }
+        out
     }
 
     pub fn from_ini(text: &str) -> LauncherConfig {
@@ -483,6 +506,22 @@ impl LauncherConfig {
                 "pose_sync" => {
                     if let Some(v) = parse_bool(val) {
                         cfg.toggles.pose_sync = v;
+                    }
+                }
+                "bot_model_key" => {
+                    if let Some(k) = coop_proto::parse_model_key(val) {
+                        cfg.bot_model_key = k;
+                    }
+                }
+                "favorite_char" => {
+                    if let Some((raw_name, raw_key)) = val.split_once('|') {
+                        let name = raw_name.trim();
+                        if !name.is_empty()
+                            && let Some(model_key) = coop_proto::parse_model_key(raw_key)
+                            && !cfg.favorites.iter().any(|f| f.model_key == model_key)
+                        {
+                            cfg.favorites.push(FavoriteCharacter { name: name.to_owned(), model_key });
+                        }
                     }
                 }
                 _ => {}
@@ -749,6 +788,11 @@ mod tests {
                 mission_wingman: true,
                 pose_sync: false,
             },
+            bot_model_key: 0x1234_5678_9abc_def0,
+            favorites: vec![FavoriteCharacter {
+                name: "Sidekick".into(),
+                model_key: coop_proto::SECONDARY_MODEL_KEY,
+            }],
         };
         let ini = cfg.to_ini();
         assert_eq!(LauncherConfig::from_ini(&ini), cfg);

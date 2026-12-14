@@ -61,6 +61,8 @@ pub struct LiveStatus {
     pub game_live: bool,
     pub local_player_id: u8,
     pub local_role: String,
+    /// Live 64-bit character model key reported by the local game DLL (`0` if offline/unknown).
+    pub local_model_key: u64,
     pub rtt_ms: u16,
     pub interp_delay_ms: u16,
     pub server_tick: u32,
@@ -124,6 +126,7 @@ impl Default for LiveStatus {
             game_live: false,
             local_player_id: 0,
             local_role: "-".into(),
+            local_model_key: 0,
             rtt_ms: 0,
             interp_delay_ms: 0,
             server_tick: 0,
@@ -340,6 +343,7 @@ impl IpcMonitor {
                 st.pop_pool_hits = h.pop_pool_hits;
                 st.veh_guard_armed = h.veh_guard_armed;
                 if let Some(loc) = ipc.read_local() {
+                    st.local_model_key = loc.model_key;
                     st.natives_found = loc.natives_found;
                     st.natives_total = loc.natives_total;
                     st.stand_ins = loc.stand_ins;

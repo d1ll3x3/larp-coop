@@ -404,6 +404,8 @@ pub const NO_MODEL: u32 = 0x3f_ffff;
 pub const MODEL_KIND_OFFSET: usize = 0x99;
 pub const MODEL_KIND_MASK: u8 = 0x7;
 pub const MODEL_KIND_VEHICLE: u8 = 5;
+/// Verified build `1.0.2.1` `CModelInfo` kind for ped models (`FUN_14075f0e0`).
+pub const MODEL_KIND_PED: u8 = 6;
 pub const VEHICLE_TYPE_OFFSET: usize = 0x1dc;
 /// Verified build `1.0.2.1` `m_vehicleType` value for helicopters (`0x213_bd70` / `IsThisModelAHeli`).
 pub const VEHICLE_TYPE_HELI: u32 = 5;

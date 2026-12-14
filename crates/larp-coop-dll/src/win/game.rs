@@ -403,7 +403,12 @@ impl SwitchWorld for Live {
             );
             rt::set_visible(id, true);
             let vis = rt::is_visible(id);
-            log!("auto role switch: spawned fallback role ped (dress {dress:?}, vis {vis:?}) at {pos:.1?}");
+            if matches!(dress, rt::DressOutcome::NoOutfitHandle) || vis == Some(false) {
+                log!("character switch: rejecting model {number:#x} with unusable outfit/visibility (dress {dress:?}, vis {vis:?})");
+                rt::destroy(ped);
+                return None;
+            }
+            log!("character switch: spawned ped (dress {dress:?}, vis {vis:?}) at {pos:.1?}");
             Some((ped, id))
         }
     }
@@ -4449,11 +4454,11 @@ unsafe fn tick_inner() {
         }
     }
 
-    // 7. Equal client role switch (CHANGE_PLAYER_PED to match server's assigned_role).
-    let switch_enabled = world_settled
-        && server_connected
+    // 7. Equal client role switch & custom character selector (CHANGE_PLAYER_PED).
+    let role_switch_auto = server_connected
         && feature_flags & feature::ROLE_SWITCH != 0
         && AUTO_ROLE_SWITCH_OFF.load(Ordering::Relaxed) == 0;
+    let switch_enabled = world_settled && (role_switch_auto || g.role_switch.has_custom_model());
     let role_gate = mission::role_switch_gate(switch_enabled, story, g.role_switch.is_active());
     if let (Some(pos), Some(h)) = (local_pos, unsafe { heading(me) }) {
         crash::push(now as u32, phase::ROLE_SWITCH, u64::from(assigned_role), local_model);
@@ -5381,6 +5386,59 @@ unsafe fn tick_inner() {
                     log!("sandbox: co-op resync complete (stand-ins and proxy vehicles refreshed cleanly)");
                     g.coop_menu.set_toast("CO-OP RESYNCED", now);
                 },
+                ipc_sandbox::CMD_SET_CHARACTER => {
+                    if story.in_mission {
+                        log!("sandbox: character switch skipped during active story mission");
+                        g.coop_menu.set_toast("DISABLED IN MISSION", now);
+                    } else if !rt::can_people() || !rt::has_change_player_ped() {
+                        log!("sandbox: character switch unavailable (missing engine switch support)");
+                        g.coop_menu.set_toast("SWITCH UNAVAILABLE", now);
+                    } else if arg == ipc_sandbox::MODEL_ANY_CHARACTER {
+                        match unsafe { rt::next_discovered_ped_model() } {
+                            Some((model, num, total)) => {
+                                if g.role_switch.set_custom_model(Some(model)) {
+                                    log!("sandbox: cycling engine catalog character #{num}/{total} ({model:#018x})");
+                                    g.coop_menu.set_toast(&format!("CHAR #{num}/{total}"), now);
+                                }
+                            }
+                            None => {
+                                log!("sandbox: no verified ped models found in engine registry");
+                                g.coop_menu.set_toast("NO PED MODELS FOUND", now);
+                            }
+                        }
+                    } else if arg == ipc_sandbox::MODEL_CAPTURE_NEAREST {
+                        if let Some(pos) = local_pos {
+                            let exclude: Vec<Entity> = g.avatars.iter().filter_map(|a| a.id()).collect();
+                            match unsafe { rt::nearest_other_ped_model(me, pos, &exclude, 25.0) } {
+                                Some((model, dist)) => {
+                                    if g.role_switch.set_custom_model(Some(model)) {
+                                        log!("sandbox: adopting nearby NPC character {model:#018x} ({dist:.1} m away)");
+                                        g.coop_menu.set_toast(&format!("ADOPTED NPC ({dist:.0}M)"), now);
+                                    }
+                                }
+                                None => {
+                                    log!("sandbox: no living human NPC found within 25 m to adopt");
+                                    g.coop_menu.set_toast("NO NPC WITHIN 25M", now);
+                                }
+                            }
+                        }
+                    } else if protagonist::is_playable_model(arg)
+                        && unsafe { asks_model(Native::IsModelValid, arg) }
+                    {
+                        if g.role_switch.set_custom_model(Some(arg)) {
+                            log!("sandbox: switching to character {arg:#018x}");
+                            g.coop_menu.set_toast("SWITCHING CHARACTER", now);
+                        }
+                    } else {
+                        log!("sandbox: character model {arg:#018x} is not valid in this build");
+                        g.coop_menu.set_toast("INVALID CHARACTER MODEL", now);
+                    }
+                }
+                ipc_sandbox::CMD_RESTORE_CHARACTER => {
+                    g.role_switch.clear_custom_model();
+                    log!("sandbox: restoring original story protagonist");
+                    g.coop_menu.set_toast("PROTAGONIST RESTORED", now);
+                }
                 _ => {}
             }
         }

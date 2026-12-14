@@ -68,6 +68,97 @@ pub const MAX_SEAT: i8 = 15;
 pub const MAX_WANTED: u8 = 6;
 /// Largest damage one [`Impact`] may carry.
 pub const MAX_IMPACT_DAMAGE: u16 = 1000;
+/// Verified build `1.0.2.1` 64-bit model keys for the primary and secondary protagonists
+/// and the non-playable loading-screen placeholder ped.
+pub const PRIMARY_MODEL_KEY: u64 = 0xfbf1_dae4_1545_b75d;
+pub const SECONDARY_MODEL_KEY: u64 = 0x6b13_b6b4_3f95_9856;
+pub const PLACEHOLDER_MODEL_KEY: u64 = 0xb7b4_fc80_6678_d5d2;
+
+/// Standard `MurmurHash3_x64_128` hash returning `(low_64, high_64)`.
+pub fn murmur3_x64_128(data: &[u8], seed: u64) -> (u64, u64) {
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+
+    #[inline]
+    fn fmix64(mut k: u64) -> u64 {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^ (k >> 33)
+    }
+
+    let mut h1 = seed;
+    let mut h2 = seed;
+    let (blocks, tail) = data.as_chunks::<16>();
+    for block in blocks {
+        let mut k1 = u64::from_le_bytes(block[0..8].try_into().unwrap());
+        let mut k2 = u64::from_le_bytes(block[8..16].try_into().unwrap());
+        k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        h1 ^= k1;
+        h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dc_e729);
+        k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        h2 ^= k2;
+        h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+    }
+
+    if !tail.is_empty() {
+        let mut k1 = 0u64;
+        let mut k2 = 0u64;
+        for (i, &b) in tail.iter().enumerate() {
+            if i < 8 {
+                k1 |= u64::from(b) << (i * 8);
+            } else {
+                k2 |= u64::from(b) << ((i - 8) * 8);
+            }
+        }
+        if tail.len() > 8 {
+            k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+            h2 ^= k2;
+        }
+        k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        h1 ^= k1;
+    }
+
+    let len = data.len() as u64;
+    h1 ^= len;
+    h2 ^= len;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    h1 = fmix64(h1);
+    h2 = fmix64(h2);
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    (h1, h2)
+}
+
+/// Computes build `1.0.2.1`'s 64-bit model key for an asset name: lowercase ASCII
+/// fed to `MurmurHash3_x64_128(name, seed = 0)` taking the low 64 bits.
+pub fn model_key(name: &str) -> u64 {
+    let lower: Vec<u8> = name.trim().bytes().map(|b| b.to_ascii_lowercase()).collect();
+    if lower.is_empty() {
+        return 0;
+    }
+    murmur3_x64_128(&lower, 0).0
+}
+
+/// Parses either a 64-bit hex model key (`0x...` or 16 hex digits) or a model asset name
+/// (hashed via [`model_key`]), returning `None` for empty or invalid/zero hex input.
+pub fn parse_model_key(input: &str) -> Option<u64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        let clean: String = hex.chars().filter(|&c| c != '_').collect();
+        return u64::from_str_radix(&clean, 16).ok().filter(|&v| v != 0);
+    }
+    if trimmed.len() == 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return u64::from_str_radix(trimmed, 16).ok().filter(|&v| v != 0);
+    }
+    let key = model_key(trimmed);
+    (key != 0).then_some(key)
+}
 
 /// Player state flag bitmask carried on every [`PlayerState`].
 pub mod pflag {
@@ -2685,5 +2776,19 @@ mod tests {
         let pkt = seal_unreliable(&key, 2, 7, 99, &UnreliableMsg::PedPose(st.clone()));
         assert!(pkt.len() <= MAX_DATAGRAM, "sealed pose packet {} > MTU", pkt.len());
         assert_eq!(open_packet(&key, &pkt).unwrap().1, Packet::Unreliable(UnreliableMsg::PedPose(st)));
+    }
+
+    #[test]
+    fn murmur3_model_key_matches_verified_secondary_protagonist() {
+        assert_eq!(model_key("player_story000_00"), SECONDARY_MODEL_KEY);
+        assert_eq!(model_key("  PLAYER_STORY000_00  "), SECONDARY_MODEL_KEY);
+        assert_eq!(model_key(""), 0);
+        assert_eq!(parse_model_key("player_story000_00"), Some(SECONDARY_MODEL_KEY));
+        assert_eq!(parse_model_key("0x6b13b6b43f959856"), Some(SECONDARY_MODEL_KEY));
+        assert_eq!(parse_model_key("0x6b13_b6b4_3f95_9856"), Some(SECONDARY_MODEL_KEY));
+        assert_eq!(parse_model_key("6b13b6b43f959856"), Some(SECONDARY_MODEL_KEY));
+        assert_eq!(parse_model_key("0x0"), None);
+        assert_eq!(parse_model_key("0xnot_hex"), None);
+        assert_eq!(parse_model_key("   "), None);
     }
 }
