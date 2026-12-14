@@ -66,10 +66,10 @@ def check(cond, what):
 
 a = json.loads((run / "wine-reads-linux.json").read_text() or "null")
 b = json.loads((run / "linux-reads-wine.json").read_text() or "null")
-check(a and a["magic"] == "LARPC23" and a["version"] == 23 and a["struct_size"] == 24256,
-      "Wine (MapViewOfFile) reads Linux-written IPC v23 header (24256 bytes)")
-check(b and b["magic"] == "LARPC23" and b["version"] == 23 and b["struct_size"] == 24256,
-      "Linux (mmap) reads Wine-written IPC v23 header (24256 bytes)")
+check(a and a["magic"] == "LARPC24" and a["version"] == 24 and a["struct_size"] == 74688,
+      "Wine (MapViewOfFile) reads Linux-written IPC v24 header (74688 bytes)")
+check(b and b["magic"] == "LARPC24" and b["version"] == 24 and b["struct_size"] == 74688,
+      "Linux (mmap) reads Wine-written IPC v24 header (74688 bytes)")
 check(a and a["server_connected"] is True and a["assigned_role"] == "primary",
       f"Linux client connected as primary (got {a and a.get('assigned_role')})")
 check(b and b["server_connected"] is True and b["assigned_role"] == "secondary",

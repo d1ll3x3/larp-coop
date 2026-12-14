@@ -32,8 +32,8 @@ pub use pose::{MAX_POSE_BONES, PackedBone, PedPoseState, PoseBuffer, PoseEntityK
 pub use reliable::{ACK_FLUSH_MS, MAX_RETRIES, OutboundReliable, RELIABLE_HEADER_BYTES, RETRANSMIT_MS, ReliableChannel};
 pub use seal::{HEADER as SEAL_HEADER, Key, OpenError, ReplayGuard, TAG as SEAL_TAG, new_run};
 
-/// Wire protocol version (`v2.3` — native task signatures on [`PlayerState`]).
-pub const VERSION: u8 = 23;
+/// Wire protocol version (`v2.4` — exact vehicle recipe appearance sync).
+pub const VERSION: u8 = 24;
 /// Maximum sealed UDP datagram size (bytes) to avoid IP fragmentation.
 pub const MAX_DATAGRAM: usize = 1100;
 /// Maximum concurrent players supported by a `coop-server` instance.
@@ -44,6 +44,14 @@ pub const MAX_NAME_BYTES: usize = 32;
 pub const MAX_ACTIVITY_LABEL_BYTES: usize = 64;
 /// Maximum clothing/appearance items per chunk (64 * 8 = 512 B, well under MTU).
 pub const MAX_OUTFIT_ITEMS: usize = 64;
+/// Maximum fitted visual recipe hashes carried for one vehicle.
+pub const MAX_VEH_RECIPES: usize = 192;
+/// Maximum vehicle recipe hashes carried in a single reliable chunk (128 * 4 = 512 B, well under MTU).
+pub const VEH_APPEARANCE_CHUNK_RECIPES: usize = 128;
+/// Vehicle appearance mode: native 5-category fallback (additive only).
+pub const VEH_LOOK_CATEGORIES: u8 = 0;
+/// Vehicle appearance mode: full fitted recipe list (diff remove + add).
+pub const VEH_LOOK_FULL: u8 = 1;
 /// Maximum Phase 4 world peds per `PopPedBatch` datagram (sealed `<= 1050 B`).
 pub const MAX_POP_PED_BATCH: usize = 18;
 /// Maximum Phase 4 world vehicles per `PopVehBatch` datagram (sealed `<= 1050 B`).
@@ -944,6 +952,17 @@ pub enum ReliableMsg {
     VehicleDespawn {
         net_id: u32,
     },
+    /// Visual recipe snapshot for a shared vehicle (`is_pop == false`) or an
+    /// OneSync world/NPC vehicle (`is_pop == true`), split into MTU-safe chunks.
+    VehicleAppearance {
+        is_pop: bool,
+        net_id: u32,
+        mode: u8,
+        look_hash: u32,
+        chunk_idx: u8,
+        chunk_count: u8,
+        recipes: Vec<u32>,
+    },
     /// Attacker -> server -> the target's owner.
     Impact(Impact),
     /// Server -> everyone: the authoritative revive state of `player_id`.
@@ -1058,6 +1077,7 @@ pub mod kind {
     pub const VEHICLE_REQUEST_CONTROL: u8 = 34;
     pub const VEHICLE_OWNER_CHANGED: u8 = 35;
     pub const VEHICLE_DESPAWN: u8 = 36;
+    pub const VEHICLE_APPEARANCE: u8 = 37;
 
     pub const IMPACT: u8 = 40;
     pub const REVIVE_STATE: u8 = 41;
@@ -1110,6 +1130,7 @@ impl ReliableMsg {
             ReliableMsg::VehicleRequestControl { .. } => kind::VEHICLE_REQUEST_CONTROL,
             ReliableMsg::VehicleOwnerChanged { .. } => kind::VEHICLE_OWNER_CHANGED,
             ReliableMsg::VehicleDespawn { .. } => kind::VEHICLE_DESPAWN,
+            ReliableMsg::VehicleAppearance { .. } => kind::VEHICLE_APPEARANCE,
             ReliableMsg::Impact(_) => kind::IMPACT,
             ReliableMsg::ReviveState { .. } => kind::REVIVE_STATE,
             ReliableMsg::WantedReport { .. } => kind::WANTED_REPORT,
@@ -1521,6 +1542,19 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
         ReliableMsg::VehicleDespawn { net_id } => {
             w.u32(*net_id);
         }
+        ReliableMsg::VehicleAppearance { is_pop, net_id, mode, look_hash, chunk_idx, chunk_count, recipes } => {
+            let count = recipes.len().min(VEH_APPEARANCE_CHUNK_RECIPES);
+            w.u8(u8::from(*is_pop));
+            w.u32(*net_id);
+            w.u8(*mode);
+            w.u32(*look_hash);
+            w.u8(*chunk_idx);
+            w.u8(*chunk_count);
+            w.u8(count as u8);
+            for &recipe in recipes.iter().take(count) {
+                w.u32(recipe);
+            }
+        }
         ReliableMsg::Impact(i) => {
             w.u8(i.target_id);
             w.u8(i.attacker_id);
@@ -1733,6 +1767,38 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
             ReliableMsg::VehicleOwnerChanged { net_id, new_owner_id }
         }
         kind::VEHICLE_DESPAWN => ReliableMsg::VehicleDespawn { net_id: r.u32()? },
+        kind::VEHICLE_APPEARANCE => {
+            let is_pop_byte = r.u8()?;
+            let net_id = r.u32()?;
+            let mode = r.u8()?;
+            let look_hash = r.u32()?;
+            let chunk_idx = r.u8()?;
+            let chunk_count = r.u8()?;
+            let count = usize::from(r.u8()?);
+            if is_pop_byte > 1
+                || net_id == 0
+                || mode > VEH_LOOK_FULL
+                || chunk_count == 0
+                || chunk_count > 4
+                || chunk_idx >= chunk_count
+                || count > VEH_APPEARANCE_CHUNK_RECIPES
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+            let mut recipes = Vec::with_capacity(count);
+            for _ in 0..count {
+                recipes.push(r.u32()?);
+            }
+            ReliableMsg::VehicleAppearance {
+                is_pop: is_pop_byte == 1,
+                net_id,
+                mode,
+                look_hash,
+                chunk_idx,
+                chunk_count,
+                recipes,
+            }
+        }
         kind::IMPACT => {
             let target_id = r.u8()?;
             let attacker_id = r.u8()?;
@@ -2182,6 +2248,38 @@ pub fn appearance_chunks(player_id: u8, model_key: u64, outfit_hash: u32, items:
         .collect()
 }
 
+/// Splits a vehicle visual recipe list into MTU-safe reliable `VehicleAppearance` chunks.
+pub fn vehicle_appearance_chunks(is_pop: bool, net_id: u32, mode: u8, look_hash: u32, recipes: &[u32]) -> Vec<ReliableMsg> {
+    let clamped = &recipes[..recipes.len().min(MAX_VEH_RECIPES)];
+    if clamped.is_empty() {
+        return vec![ReliableMsg::VehicleAppearance {
+            is_pop,
+            net_id,
+            mode,
+            look_hash,
+            chunk_idx: 0,
+            chunk_count: 1,
+            recipes: Vec::new(),
+        }];
+    }
+    let chunks: Vec<&[u32]> = clamped.chunks(VEH_APPEARANCE_CHUNK_RECIPES).collect();
+    let total = chunks.len().min(4) as u8;
+    chunks
+        .into_iter()
+        .take(total as usize)
+        .enumerate()
+        .map(|(idx, slice)| ReliableMsg::VehicleAppearance {
+            is_pop,
+            net_id,
+            mode,
+            look_hash,
+            chunk_idx: idx as u8,
+            chunk_count: total,
+            recipes: slice.to_vec(),
+        })
+        .collect()
+}
+
 /// Splits a slice of [`PopPedState`] into MTU-safe `PopPedBatch` messages (each sealed `<= 1050 B`).
 pub fn pop_ped_batches(cell_x: i16, cell_y: i16, seq: u16, peds: &[PopPedState]) -> Vec<UnreliableMsg> {
     peds.chunks(MAX_POP_PED_BATCH)
@@ -2453,7 +2551,34 @@ mod tests {
     #[test]
     fn phase4_messages_roundtrip_and_worst_case_batches_stay_under_1050_bytes() {
         let key = Key::from_secret("phase4-mtu");
-        assert_eq!(VERSION, 23);
+        assert_eq!(VERSION, 24);
+
+        // VehicleAppearance worst-case 192-recipe split stays well under MAX_DATAGRAM.
+        let recipes: Vec<u32> = (1..=MAX_VEH_RECIPES as u32).map(|i| i.wrapping_mul(0x9e37_79b1)).collect();
+        let veh_chunks = vehicle_appearance_chunks(true, 42, VEH_LOOK_FULL, 0xabcd_1234, &recipes);
+        assert_eq!(veh_chunks.len(), 2);
+        let mut rebuilt = Vec::new();
+        for (idx, msg) in veh_chunks.iter().enumerate() {
+            let frame = OutboundReliable {
+                rel_seq: idx as u32 + 1,
+                ack: 0,
+                ack_bits: 0,
+                kind: msg.kind(),
+                payload: encode_reliable_payload(msg),
+            };
+            let sealed = seal_reliable(&key, 1, 1, idx as u32 + 1, &frame);
+            assert!(sealed.len() <= MAX_DATAGRAM, "veh appearance chunk {idx} too large: {}", sealed.len());
+            match open_packet(&key, &sealed).unwrap().1 {
+                Packet::Reliable { msg: decoded, .. } => {
+                    assert_eq!(&decoded, msg);
+                    if let ReliableMsg::VehicleAppearance { recipes: r, .. } = decoded {
+                        rebuilt.extend(r);
+                    }
+                }
+                other => panic!("unexpected packet: {other:?}"),
+            }
+        }
+        assert_eq!(rebuilt, recipes);
 
         // Worst-case full keyframe PopPedBatch (18 peds all carrying 64-bit model_hash).
         let peds: Vec<PopPedState> = (1..=MAX_POP_PED_BATCH as u16)

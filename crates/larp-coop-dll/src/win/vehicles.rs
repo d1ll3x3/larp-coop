@@ -444,6 +444,16 @@ impl Vehicles {
         self.owned.iter().map(|o| o.id).chain(self.proxies.iter().filter_map(|p| p.car.here())).collect()
     }
 
+    /// Live owned shared vehicles `(net_id, entity, record)` eligible for appearance capture.
+    pub fn owned_entities(&self) -> Vec<(u32, Entity, usize)> {
+        self.owned.iter().filter(|o| o.net_id != 0).map(|o| (o.net_id, o.id, o.record)).collect()
+    }
+
+    /// Live proxy shared vehicles `(net_id, entity, record)` eligible for appearance apply.
+    pub fn proxy_entities(&self) -> Vec<(u32, Entity, usize)> {
+        self.proxies.iter().filter_map(|p| p.car.here().map(|id| (p.net_id, id, p.record))).collect()
+    }
+
     /// Live shared vehicles formatted for standing-on-deck detection.
     ///
     /// # Safety

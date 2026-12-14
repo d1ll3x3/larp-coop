@@ -28,10 +28,10 @@ use std::mem::{align_of, offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
-/// Shared-memory magic bytes (`v2.2`).
-pub const MAGIC: [u8; 8] = *b"LARPC23\0";
+/// Shared-memory magic bytes (`v2.4`).
+pub const MAGIC: [u8; 8] = *b"LARPC24\0";
 /// Shared-memory layout version.
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 24;
 /// Maximum remote players stored in `ClientState`.
 pub const MAX_REMOTES: usize = 4;
 /// Maximum shared vehicles mirrored to the DLL in `ClientState`.
@@ -44,6 +44,11 @@ pub const MAX_POP_PEDS: usize = 36;
 pub const MAX_POP_VEHS: usize = 20;
 /// Maximum MetaPed clothing items carried in `OutfitSnapshot`.
 pub const MAX_OUTFIT_ITEMS: usize = 64;
+/// Maximum fitted visual recipe hashes carried for one vehicle in [`VehLookSlot`].
+pub const MAX_VEH_RECIPES: usize = 192;
+/// Capacity of each vehicle-appearance SPSC ring buffer (must be a power of 2).
+pub const VEH_LOOK_QUEUE_CAP: usize = 32;
+const VEH_LOOK_QUEUE_MASK: u32 = (VEH_LOOK_QUEUE_CAP as u32) - 1;
 /// Maximum synced skeletal pose bones carried per [`PoseSlot`].
 pub const MAX_POSE_BONES: usize = 44;
 /// Most native task type ids carried in one [`TaskSigSlot`] (matches `coop_proto::MAX_TASK_SIG`).
@@ -158,12 +163,32 @@ pub mod sandbox {
     pub const CMD_SET_CHARACTER: u8 = 6;
     /// Restore the original story protagonist after a custom character switch.
     pub const CMD_RESTORE_CHARACTER: u8 = 7;
-    /// Special `u64_a` sentinel for [`CMD_SET_CHARACTER`]: dynamically discover and cycle
-    /// verified playable ped models from the title's live model registry.
+    /// Special `u64_a` sentinel for [`CMD_SET_CHARACTER`]: dynamically discover and cycle forward
+    /// through verified playable ped models from the title's live model registry.
     pub const MODEL_ANY_CHARACTER: u64 = 1;
     /// Special `u64_a` sentinel for [`CMD_SET_CHARACTER`]: capture and switch into the
     /// character model of the nearest ambient/story NPC around the local player.
     pub const MODEL_CAPTURE_NEAREST: u64 = 2;
+    /// Special `u64_a` sentinel for [`CMD_SET_CHARACTER`]: step backward through the
+    /// verified playable ped catalog.
+    pub const MODEL_PREV_CHARACTER: u64 = 3;
+    /// Special `u64_a` sentinel for [`CMD_SET_CHARACTER`]: pick a random verified playable
+    /// ped model from the catalog.
+    pub const MODEL_RANDOM_CHARACTER: u64 = 4;
+    /// Sidecar catalog file written beside the IPC file with discovered playable ped models.
+    pub const PED_CATALOG_FILE: &str = "larp-coop-peds.txt";
+    /// Sidecar user-roster file written by the launcher beside the IPC file for in-game F7 browsing.
+    pub const PED_ROSTER_FILE: &str = "larp-coop-roster.txt";
+}
+
+/// Returns the sidecar ped-catalog path stored beside `ipc_path`.
+pub fn ped_catalog_path(ipc_path: &Path) -> PathBuf {
+    ipc_path.with_file_name(sandbox::PED_CATALOG_FILE)
+}
+
+/// Returns the sidecar user-roster path stored beside `ipc_path`.
+pub fn ped_roster_path(ipc_path: &Path) -> PathBuf {
+    ipc_path.with_file_name(sandbox::PED_ROSTER_FILE)
 }
 
 /// Session option flag bits stored atomically in [`Header::session_flags`].
@@ -1286,7 +1311,113 @@ pub struct RemotePoseTable {
     pub slots: [PoseSlot; MAX_REMOTES],
 }
 
-/// Complete shared-memory file layout (v23).
+/// One complete vehicle visual recipe list exchanged over shared-memory IPC (`784 B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct VehLookSlot {
+    pub net_id: u32,
+    pub look_hash: u32,
+    /// `0` = shared vehicle (`VehicleSlot`), `1` = OneSync world/NPC vehicle (`PopVehSlot`).
+    pub is_pop: u8,
+    /// `0` = native 5-category fallback (additive), `1` = full fitted recipe list (diff).
+    pub mode: u8,
+    pub count: u16,
+    pub _pad0: u32,
+    pub recipes: [u32; MAX_VEH_RECIPES],
+}
+
+impl Default for VehLookSlot {
+    fn default() -> VehLookSlot {
+        VehLookSlot {
+            net_id: 0,
+            look_hash: 0,
+            is_pop: 0,
+            mode: 0,
+            count: 0,
+            _pad0: 0,
+            recipes: [0; MAX_VEH_RECIPES],
+        }
+    }
+}
+
+impl VehLookSlot {
+    pub fn new(is_pop: bool, net_id: u32, mode: u8, look_hash: u32, recipes: &[u32]) -> VehLookSlot {
+        let mut slot = VehLookSlot {
+            net_id,
+            look_hash,
+            is_pop: u8::from(is_pop),
+            mode,
+            count: recipes.len().min(MAX_VEH_RECIPES) as u16,
+            _pad0: 0,
+            recipes: [0; MAX_VEH_RECIPES],
+        };
+        let n = usize::from(slot.count);
+        slot.recipes[..n].copy_from_slice(&recipes[..n]);
+        slot
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        &self.recipes[..usize::from(self.count).min(MAX_VEH_RECIPES)]
+    }
+}
+
+/// Lock-free Single-Producer Single-Consumer ring buffer of [`VehLookSlot`].
+#[repr(C, align(64))]
+pub struct VehLookQueue {
+    head: AtomicU32,
+    _pad_head: [u8; 60],
+    tail: AtomicU32,
+    dropped: AtomicU32,
+    _pad_tail: [u8; 56],
+    slots: [VehLookSlot; VEH_LOOK_QUEUE_CAP],
+}
+
+impl VehLookQueue {
+    /// Pushes one vehicle recipe snapshot (producer side only).
+    ///
+    /// # Safety
+    /// Only one thread/process may call `push` on this queue at a time.
+    pub unsafe fn push(&self, slot: &VehLookSlot) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= VEH_LOOK_QUEUE_CAP as u32 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let idx = (head & VEH_LOOK_QUEUE_MASK) as usize;
+        // SAFETY: SPSC contract guarantees consumer never reads `idx` until
+        // `head` is published with `Release` below.
+        unsafe {
+            let dst = self.slots.as_ptr().add(idx) as *mut VehLookSlot;
+            std::ptr::write_volatile(dst, *slot);
+        }
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Pops the oldest vehicle recipe snapshot (consumer side only), or `None` if empty.
+    ///
+    /// # Safety
+    /// Only one thread/process may call `pop` on this queue at a time.
+    pub unsafe fn pop(&self) -> Option<VehLookSlot> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let idx = (tail & VEH_LOOK_QUEUE_MASK) as usize;
+        // SAFETY: Producer finished writing `idx` before advancing `head` with `Release`.
+        let out = unsafe { std::ptr::read_volatile(self.slots.as_ptr().add(idx)) };
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(out)
+    }
+
+    pub fn dropped(&self) -> u32 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Complete shared-memory file layout (v24).
 #[repr(C, align(64))]
 pub struct IpcFile {
     pub header: Header,
@@ -1298,6 +1429,8 @@ pub struct IpcFile {
     pub client_to_game: SpscQueue,
     pub pose_local: Region<PoseSlot>,
     pub pose_remote: Region<RemotePoseTable>,
+    pub veh_look_g2c: VehLookQueue,
+    pub veh_look_c2g: VehLookQueue,
 }
 
 pub const FILE_SIZE: usize = size_of::<IpcFile>();
@@ -1347,7 +1480,12 @@ const _: () = {
     assert!(offset_of!(IpcFile, client_to_game) == 16960);
     assert!(offset_of!(IpcFile, pose_local) == 22208);
     assert!(offset_of!(IpcFile, pose_remote) == 22656);
-    assert!(FILE_SIZE == 24_256);
+    assert!(size_of::<VehLookSlot>() == 784);
+    assert!(size_of::<VehLookSlot>().is_multiple_of(8));
+    assert!(size_of::<VehLookQueue>() == 25_216);
+    assert!(offset_of!(IpcFile, veh_look_g2c) == 24_256);
+    assert!(offset_of!(IpcFile, veh_look_c2g) == 49_472);
+    assert!(FILE_SIZE == 74_688);
     // `scenario_hash` reuses the 4-byte pad right after `deck_offset`; v23 appends `tasks` to both records.
     assert!(offset_of!(LocalSnapshot, scenario_hash) == offset_of!(LocalSnapshot, deck_offset) + 12);
     assert!(offset_of!(LocalSnapshot, owned) == offset_of!(LocalSnapshot, scenario_hash) + 4);
@@ -1363,10 +1501,11 @@ pub enum Opened {
     ResetVersion(u32),
 }
 
-/// Mapped handle to the v21 shared-memory file.
+/// Mapped handle to the v24 shared-memory file.
 pub struct Ipc {
     map: platform::Mapping,
     opened: Opened,
+    path: PathBuf,
 }
 
 // SAFETY: `Ipc` wraps a process-wide shared mapping whose fields are synchronized
@@ -1409,14 +1548,14 @@ impl Ipc {
                 None => Opened::Created,
             }
         };
-        Ok(Ipc { map, opened })
+        Ok(Ipc { map, opened, path: path.to_path_buf() })
     }
 
     /// Opens an existing IPC file without creating or resetting it.
     pub fn open_existing(path: &Path) -> io::Result<Ipc> {
         let meta = std::fs::metadata(path)?;
         if meta.len() < FILE_SIZE as u64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "IPC file smaller than v21 layout"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "IPC file smaller than v24 layout"));
         }
         let map = platform::Mapping::open(path, FILE_SIZE)?;
         // SAFETY: mapping is valid for `FILE_SIZE`.
@@ -1427,7 +1566,12 @@ impl Ipc {
                 format!("unexpected IPC header (v{}, {} bytes)", file.header.version, file.header.struct_size),
             ));
         }
-        Ok(Ipc { map, opened: Opened::Attached })
+        Ok(Ipc { map, opened: Opened::Attached, path: path.to_path_buf() })
+    }
+
+    /// Path of the mapped IPC file.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn opened(&self) -> Opened {
@@ -1532,6 +1676,42 @@ impl Ipc {
 
     pub fn write_remote_poses(&self, value: &RemotePoseTable) {
         self.file().pose_remote.write(value);
+    }
+
+    /// Game -> client: enqueue one vehicle recipe appearance snapshot.
+    ///
+    /// # Safety
+    /// Producer side (`larp_coop.dll` script thread) only.
+    pub unsafe fn push_veh_look_to_client(&self, slot: &VehLookSlot) -> bool {
+        // SAFETY: caller upholds SPSC producer contract.
+        unsafe { self.file().veh_look_g2c.push(slot) }
+    }
+
+    /// Game -> client: pop the oldest vehicle recipe appearance snapshot.
+    ///
+    /// # Safety
+    /// Consumer side (`coop-client`) only.
+    pub unsafe fn pop_veh_look_from_game(&self) -> Option<VehLookSlot> {
+        // SAFETY: caller upholds SPSC consumer contract.
+        unsafe { self.file().veh_look_g2c.pop() }
+    }
+
+    /// Client -> game: enqueue one remote vehicle recipe appearance snapshot.
+    ///
+    /// # Safety
+    /// Producer side (`coop-client`) only.
+    pub unsafe fn push_veh_look_to_game(&self, slot: &VehLookSlot) -> bool {
+        // SAFETY: caller upholds SPSC producer contract.
+        unsafe { self.file().veh_look_c2g.push(slot) }
+    }
+
+    /// Client -> game: pop the oldest remote vehicle recipe appearance snapshot.
+    ///
+    /// # Safety
+    /// Consumer side (`larp_coop.dll` script thread) only.
+    pub unsafe fn pop_veh_look_from_client(&self) -> Option<VehLookSlot> {
+        // SAFETY: caller upholds SPSC consumer contract.
+        unsafe { self.file().veh_look_c2g.pop() }
     }
 
     /// Submits a launcher co-op activity command through the header atomic mailbox
@@ -2014,9 +2194,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v23_layout_and_feature_flags_are_exact() {
-        assert_eq!(VERSION, 23);
-        assert_eq!(FILE_SIZE, 24_256);
+    fn v24_layout_and_feature_flags_are_exact() {
+        assert_eq!(VERSION, 24);
+        assert_eq!(FILE_SIZE, 74_688);
         assert_eq!(feature::DEFAULT & feature::CLIMB_ASSIST, 0, "climb assist stays OFF");
         for f in [
             feature::VEHICLES,

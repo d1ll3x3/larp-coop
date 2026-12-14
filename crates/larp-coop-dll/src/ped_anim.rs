@@ -13,9 +13,12 @@ use crate::walk::MoveGuard;
 /// Exclusive primary on-foot task owner for a synced ped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnFootMode {
-    /// Walking, jogging, sprinting, crouching (via clipset or stationary duck), or idle.
+    /// Walking, jogging, sprinting, crouch-walking, turning in place, or standing idle.
     #[default]
     Locomotion,
+    /// Brief 1-2 tick exclusive hold for native `TASK_SET_CROUCH_MOVEMENT(ped, 0|1, true)`
+    /// so walking/standing orders never overwrite the stance task before it commits.
+    CrouchTransition,
     /// Rising-edge jump and airborne hold.
     Jump,
     /// World or hash-driven scenario playback (smoking, leaning, sitting, NPC ambient).
@@ -74,6 +77,7 @@ pub struct OnFootInput {
     pub guard: MoveGuard,
     pub climb_holding: bool,
     pub jump_holding: bool,
+    pub crouch_transition: bool,
 }
 
 /// Output of one [`PedAnimArbiter::step`] tick.
@@ -136,6 +140,8 @@ impl PedAnimArbiter {
             OnFootMode::Scenario
         } else if (i.flags & pflag::JUMPING != 0) || i.jump_holding || i.guard.jumping {
             OnFootMode::Jump
+        } else if i.crouch_transition {
+            OnFootMode::CrouchTransition
         } else {
             OnFootMode::Locomotion
         };
@@ -329,5 +335,21 @@ mod tests {
         // Boarding a vehicle or swimming resets cleanly.
         assert_eq!(cs.step(pflag::CROUCH | pflag::SWIMMING, 0, 0, crouch_hash, true), ClipsetAction::Reset);
         assert_eq!(cs.step(pflag::CROUCH, mflag::CLIPSET, crouch_hash, crouch_hash, false), ClipsetAction::None);
+    }
+
+    #[test]
+    fn crouch_transition_owns_primary_task_above_locomotion_and_below_jump() {
+        let mut arb = PedAnimArbiter::default();
+        let enter = arb.step(&OnFootInput { crouch_transition: true, ..base_input() });
+        assert_eq!(enter.mode, OnFootMode::CrouchTransition);
+        assert!(enter.changed && enter.forget_walk);
+
+        // Jump preempts CrouchTransition cleanly.
+        let jump = arb.step(&OnFootInput { crouch_transition: true, flags: pflag::JUMPING, ..base_input() });
+        assert_eq!(jump.mode, OnFootMode::Jump);
+
+        // Once committed, yields back to Locomotion.
+        let back = arb.step(&base_input());
+        assert_eq!(back.mode, OnFootMode::Locomotion);
     }
 }

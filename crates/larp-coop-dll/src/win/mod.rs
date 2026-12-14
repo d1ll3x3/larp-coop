@@ -301,7 +301,7 @@ fn worker_main() {
     game::set_climb_sync_off(climb_off);
     log!(
         "climb sync: {}",
-        if climb_off { "disabled (LARP_COOP_CLIMB_SYNC=0)" } else { "enabled (copied climbs + curb assist, 1.5 s TASK_CLIMB cooldown)" }
+        if climb_off { "disabled (LARP_COOP_CLIMB_SYNC=0)" } else { "enabled (copied climbs + curb assist, 0.9 s TASK_CLIMB cooldown)" }
     );
     let task_probe_off = env::var_any(env::TASK_PROBE, env::TASK_PROBE_ALT).is_some_and(|v| v.trim() == "0");
     game::set_task_probe_off(task_probe_off);

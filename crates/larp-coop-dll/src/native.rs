@@ -573,15 +573,11 @@ natives! {
     GetEntitySubmergedLevel = 0xc026_17ce_b588_3c08 @ 0x3c0_a970;
     // (ped: Entity) -> bool: two cells; true when buoyancy submergence ratio equals 1.0f.
     IsPedSwimmingUnderWater = 0xac66_d0cb_3fdb_7965 @ 0x4bd_1a30;
-    // (ped: Entity, threat_pos: Vector3, timeout_ms: i32, allow_peeking: bool, p4: i32, p5: i32, p6: i32, cover_point: i32, p8: i32, can_peek_and_aim: bool): twelve cells; constructs CTaskCover (0x19d).
-    TaskSeekCoverFromPos = 0x941e_0131_be8d_c6c1 @ 0x44c_7cf0;
     // Non-warp rigid-body physics impulse / angular-impulse at center of mass (build 1.0.2.1; byte-verified at 0x3c0_57c0 -> 0x3c2_b200).
     // (entity: Entity [2], force_type: i32 [1], vec: Vector3 [2], unused: i32 [1], is_dir_rel: bool [1], scale_by_mass_or_inertia: bool [1], apply_to_attachments: bool [1]): nine cells.
     // force_type 1 = linear impulse (vtable +0xf8), 5 = angular impulse (vtable +0x100); never calls SetMatrix(bWarp=1) or resets vehicle contact state.
     ApplyForceToEntityCenterOfMass = 0xaccb_24c8_ce25_8313 @ 0x3c0_57c0;
     // Unified Layer-1 on-foot animation natives (build 1.0.2.1; byte-verified via disassembly).
-    // (ped: Entity [2], target: Vector3 [2], duration_ms: i32 [1], flags: u64 [1]): six cells; constructs CTaskGun (0x37) for continuous stationary aiming.
-    TaskAimGunAtCoord = 0x40b4_9b1b_a7bd_7db7 @ 0x44c_5010;
     // (ped: Entity [2], clipset_hash: u32 [1]): three cells; applies a movement clipset override on CPedMotionData (+0x218).
     SetPedMovementClipset = 0xee6a_12b8_ebb9_4842 @ 0x4bd_a2a0;
     // (ped: Entity [2]): two cells; clears the active movement clipset override on CPedMotionData (+0x218 -> 0).
@@ -601,7 +597,7 @@ natives! {
     TaskShootWithWeapon = 0xd675_188d_f755_6a17 @ 0x44c_8cf0;
     // (ped: Entity [2], unused: i32 [1], immediately: bool [1]): four cells; hides held weapons cleanly on holster.
     HidePedWeapons = 0x21c3_9c13_0333_7791 @ 0x4a8_85a0;
-    // (ped: Entity [2], stance: u32 [1], instant: bool [1]): four cells; native on-foot crouch/stealth/prone stance (0..=4).
+    // (ped: Entity [2], stance: u32 [1], apply: bool [1]): four cells; sets native on-foot crouch/stealth/prone stance (0..=4) when `apply == true`.
     TaskSetCrouchMovement = 0x1979_0927_da74_ab5d @ 0x44c_8120;
     // (ped: Entity [2], action_hash: u32 [1]) -> bool: three cells; chains melee action on active CTaskMelee.
     SetPedMeleeAction = 0xc8e3_8bf8_3b75_0bdf @ 0x4bd_9c20;
@@ -609,6 +605,27 @@ natives! {
     GetEntityBoneIndexByName = 0x3893_edb1_4535_7016 @ 0x3c0_9b00;
     // (entity: Entity [2], bone_index: i32 [1]) -> Vector3: three cells; world position of entity bone.
     GetWorldPositionOfEntityBone = 0xcb97_e35a_7d30_5af1 @ 0x3c0_ccf0;
+    // Native Block-1 locomotion controller (build 1.0.2.1; handler-verified via decompilation).
+    // (ped: Entity [2], heading_rad: f32 [1], timeout_ms: i32 [1]): four cells; turns ped cleanly in place (cmd id 0x02).
+    TaskAchieveHeading = 0x6780_e0c2_6c46_c5c8 @ 0x44c_42e0;
+    // (ped: Entity [2], rate: f32 [1]): three cells; scales locomotion playback rate (engine-clamped to <= 1.15).
+    SetPedMoveRateOverride = 0x5af5_c62e_f7a4_07f0 @ 0x4bd_6370;
+    // (ped: Entity [2], cmd_id: u32 [1]) -> i32: three cells; live script task status (0/1=active, >=3=ended/absent).
+    GetScriptTaskStatus = 0x79cd_772a_880e_4147 @ 0x44b_f470;
+    // Exact vehicle variation recipe commands (build 1.0.2.1; handler-verified via decompilation).
+    // (vehicle: Entity [2], recipe_hash: u32 [1]): three cells; queues adding a visual recipe.
+    AddVehicleRecipe = 0xf8d9_720a_b963_3c40 @ 0x4a7_e390;
+    // (vehicle: Entity [2], recipe_hash: u32 [1]): three cells; queues removing a visual recipe.
+    RemoveVehicleRecipe = 0xbaf4_5734_dd93_7c4e @ 0x4a8_cf40;
+    // (vehicle: Entity [2], category_hash: u32 [1]) -> i32: three cells; active recipe hash in category (0 if none).
+    GetVehicleRecipeInCategory = 0x5f92_5840_40af_fa8b @ 0x4a8_2780;
+    // Gameplay camera relative angle preservation across character switches (build 1.0.2.1; disassembly-verified).
+    // () -> f32: zero cells; gameplay camera relative heading in radians.
+    GetGameplayCamRelativeHeading = 0xfb76_6755_3b54_0ac9 @ 0x3cd_1f00;
+    // () -> f32: zero cells; gameplay camera relative pitch in radians.
+    GetGameplayCamRelativePitch = 0x57fc_07d8_6655_2144 @ 0x3cd_1f60;
+    // (heading_rad: f32 [1], pitch_rad: f32 [1]): two cells; sets both immediately with zero blend.
+    SetGameplayCamRelativeRotation = 0x19a2_2eb7_9460_2c16 @ 0x3cd_0020;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -753,7 +770,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 262);
+        assert_eq!(NATIVES.len(), 269);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

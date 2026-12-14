@@ -150,6 +150,109 @@ fn initials_of(name: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PedSex {
+    Male,
+    Female,
+    Unknown,
+}
+
+impl PedSex {
+    fn tag(self) -> &'static str {
+        match self {
+            PedSex::Male => "M",
+            PedSex::Female => "F",
+            PedSex::Unknown => "-",
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            PedSex::Male => ACCENT_BLUE,
+            PedSex::Female => ACCENT_VIOLET,
+            PedSex::Unknown => STATUS_GRAY,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PedFilter {
+    All,
+    Male,
+    Female,
+    Favorites,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PedCatalogEntry {
+    /// 1-based catalog index (`1..=total`).
+    index: usize,
+    model_key: u64,
+    sex: PedSex,
+}
+
+/// Parses the sidecar `larp-coop-peds.txt` exported by `larp_coop.dll`.
+fn parse_ped_catalog(raw: &str) -> Vec<PedCatalogEntry> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hex_tok) = parts.next() else { continue };
+        let hex = hex_tok.strip_prefix("0x").or_else(|| hex_tok.strip_prefix("0X")).unwrap_or(hex_tok);
+        let Ok(model_key) = u64::from_str_radix(hex, 16) else { continue };
+        if model_key == 0 {
+            continue;
+        }
+        let sex = match parts.next() {
+            Some("M" | "m") => PedSex::Male,
+            Some("F" | "f") => PedSex::Female,
+            _ => PedSex::Unknown,
+        };
+        entries.push(PedCatalogEntry { index: entries.len() + 1, model_key, sex });
+    }
+    entries
+}
+
+/// Filters `catalog` by sex/favorites pill and search query (`#42`, `42`, favorite name, or hex).
+fn filter_ped_catalog(
+    catalog: &[PedCatalogEntry],
+    favorites: &[FavoriteCharacter],
+    filter: PedFilter,
+    query: &str,
+) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    let q_num = q.strip_prefix('#').unwrap_or(&q);
+    let mut out = Vec::with_capacity(catalog.len());
+    for (pos, entry) in catalog.iter().enumerate() {
+        let fav = favorites.iter().find(|f| f.model_key == entry.model_key);
+        let pass_filter = match filter {
+            PedFilter::All => true,
+            PedFilter::Male => entry.sex == PedSex::Male,
+            PedFilter::Female => entry.sex == PedSex::Female,
+            PedFilter::Favorites => fav.is_some(),
+        };
+        if !pass_filter {
+            continue;
+        }
+        if !q.is_empty() {
+            let idx_str = entry.index.to_string();
+            let hex_str = format!("{:#018x}", entry.model_key);
+            let name_match = fav.is_some_and(|f| f.name.to_ascii_lowercase().contains(&q));
+            let idx_match = idx_str.contains(q_num);
+            let hex_match = hex_str.contains(&q);
+            let default_lbl_match = format!("npc #{}", entry.index).contains(&q);
+            if !name_match && !idx_match && !hex_match && !default_lbl_match {
+                continue;
+            }
+        }
+        out.push(pos);
+    }
+    out
+}
+
 fn filter_log_lines(raw: &str, needle: &str) -> String {
     let q = needle.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -468,6 +571,15 @@ struct LauncherApp {
     trainer_custom_vehicle: String,
     char_input_name: String,
     char_input_model: String,
+    ped_catalog: Vec<PedCatalogEntry>,
+    ped_catalog_mtime: Option<std::time::SystemTime>,
+    ped_catalog_last_check: Instant,
+    ped_filter: PedFilter,
+    ped_search: String,
+    ped_cursor: usize,
+    ped_rand_nonce: u64,
+    recent_characters: Vec<u64>,
+    last_observed_model: u64,
 }
 
 impl LauncherApp {
@@ -543,10 +655,24 @@ impl LauncherApp {
             trainer_custom_vehicle: String::new(),
             char_input_name: String::new(),
             char_input_model: String::new(),
+            ped_catalog: Vec::new(),
+            ped_catalog_mtime: None,
+            ped_catalog_last_check: Instant::now() - Duration::from_secs(5),
+            ped_filter: PedFilter::All,
+            ped_search: String::new(),
+            ped_cursor: 0,
+            ped_rand_nonce: 1,
+            recent_characters: Vec::new(),
+            last_observed_model: 0,
         };
+        if !app.cfg.favorites.is_empty() {
+            app.ped_filter = PedFilter::Favorites;
+        }
         app.refresh_addresses();
         app.refresh_dll_status();
         app.refresh_file_logs();
+        app.refresh_ped_catalog(true);
+        app.sync_ped_roster_file();
         // Recover any Guest solo save left backed up from a previous crashed or unclean session.
         if app.has_synced_solo_backup() && app.cfg.auto_restore_save && !updater::is_larp_running(false) {
             app.try_auto_restore_solo_save("recovered previous session", false);
@@ -749,12 +875,147 @@ impl LauncherApp {
         if let Some(existing) = self.cfg.favorites.iter_mut().find(|f| f.model_key == model_key) {
             existing.name = clean.clone();
             self.mark_dirty();
+            self.sync_ped_roster_file();
             self.set_toast(format!("Updated favorite '{clean}'"), ACCENT_BLUE);
         } else {
             self.cfg.favorites.push(FavoriteCharacter { name: clean.clone(), model_key });
             self.mark_dirty();
+            self.sync_ped_roster_file();
             self.set_toast(format!("Saved '{clean}' to Characters roster"), ACCENT_GREEN);
         }
+    }
+
+    fn toggle_favorite_character(&mut self, default_name: &str, model_key: u64) {
+        if model_key == 0 {
+            return;
+        }
+        if let Some(pos) = self.cfg.favorites.iter().position(|f| f.model_key == model_key) {
+            let removed = self.cfg.favorites.remove(pos);
+            self.mark_dirty();
+            self.sync_ped_roster_file();
+            self.set_toast(format!("Removed '{}' from favorites", removed.name), STATUS_GRAY);
+        } else {
+            self.save_favorite_character(default_name, model_key);
+        }
+    }
+
+    /// Exports the user's saved roster (`self.cfg.favorites`) beside the IPC file so
+    /// in-game `F7` backward/forward browsing steps through the same character list.
+    fn sync_ped_roster_file(&self) {
+        let path = coop_ipc::ped_roster_path(self.ipc.path());
+        if self.cfg.favorites.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut buf = String::from("# larp-coop user character roster v1\n");
+        for fav in &self.cfg.favorites {
+            use std::fmt::Write;
+            let _ = writeln!(buf, "{:#018x} # {}", fav.model_key, fav.name);
+        }
+        let tmp = path.with_extension("txt.tmp");
+        if std::fs::write(&tmp, &buf).is_ok() {
+            let _ = std::fs::rename(&tmp, &path).or_else(|_| std::fs::write(&path, &buf));
+        } else {
+            let _ = std::fs::write(&path, &buf);
+        }
+    }
+
+    fn record_recent_character(&mut self, model_key: u64) {
+        if model_key == 0 || model_key == PRIMARY_MODEL_KEY || model_key == SECONDARY_MODEL_KEY {
+            return;
+        }
+        self.recent_characters.retain(|&k| k != model_key);
+        self.recent_characters.insert(0, model_key);
+        self.recent_characters.truncate(8);
+    }
+
+    fn refresh_ped_catalog(&mut self, force: bool) {
+        if !force && self.ped_catalog_last_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.ped_catalog_last_check = Instant::now();
+        let path = coop_ipc::ped_catalog_path(self.ipc.path());
+        let Ok(meta) = std::fs::metadata(&path) else { return };
+        let mtime = meta.modified().ok();
+        if !force && mtime.is_some() && mtime == self.ped_catalog_mtime && !self.ped_catalog.is_empty() {
+            return;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let parsed = parse_ped_catalog(&raw);
+            if !parsed.is_empty() {
+                self.ped_catalog = parsed;
+                self.ped_catalog_mtime = mtime;
+                if self.ped_cursor >= self.ped_catalog.len() {
+                    self.ped_cursor = 0;
+                }
+            }
+        }
+    }
+
+    fn switch_to_browser_entry(&mut self, rows: &[(usize, u64, PedSex, String, bool)], row_idx: usize) {
+        let Some((display_num, key, _, label, _)) = rows.get(row_idx) else { return };
+        self.ped_cursor = row_idx;
+        self.record_recent_character(*key);
+        self.send_sandbox_cmd(
+            ipc_sandbox::CMD_SET_CHARACTER,
+            *key,
+            format!("Switching to {label} (#{display_num}/{})...", rows.len()),
+        );
+    }
+
+    fn step_browser_rows(&mut self, rows: &[(usize, u64, PedSex, String, bool)], active_key: u64, delta: isize) {
+        if rows.is_empty() {
+            // Fallback before catalog file exists: step live inside the DLL.
+            let sentinel = if delta < 0 {
+                ipc_sandbox::MODEL_PREV_CHARACTER
+            } else if delta == 0 {
+                ipc_sandbox::MODEL_RANDOM_CHARACTER
+            } else {
+                ipc_sandbox::MODEL_ANY_CHARACTER
+            };
+            let msg = if delta < 0 {
+                "Switching to previous character..."
+            } else if delta == 0 {
+                "Picking a random character..."
+            } else {
+                "Switching to next character..."
+            };
+            self.send_sandbox_cmd(ipc_sandbox::CMD_SET_CHARACTER, sentinel, msg);
+            return;
+        }
+        let len = rows.len();
+        let cur_idx = rows
+            .iter()
+            .position(|r| r.1 == active_key)
+            .or_else(|| (self.ped_cursor < len).then_some(self.ped_cursor));
+        let next_idx = if delta == 0 {
+            self.ped_rand_nonce = self.ped_rand_nonce.wrapping_add(1);
+            let mut z = self.ped_rand_nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (len as u64);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z ^= z >> 31;
+            let mut pick = (z as usize) % len;
+            if len > 1 && cur_idx == Some(pick) {
+                pick = (pick + 1) % len;
+            }
+            pick
+        } else {
+            match cur_idx {
+                Some(i) => ((i as isize + delta).rem_euclid(len as isize)) as usize,
+                None => {
+                    if delta < 0 {
+                        len - 1
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+        self.switch_to_browser_entry(rows, next_idx);
     }
 
     fn resolve_remote_server_addr(&self) -> Result<std::net::SocketAddr, String> {
@@ -1694,9 +1955,27 @@ impl LauncherApp {
     // ---- View 2: Characters (Story & Custom Character Selector) ----
 
     fn render_characters_view(&mut self, ui: &mut egui::Ui, running: bool) {
+        self.refresh_ped_catalog(false);
         let st = self.ipc.status().clone();
         let can_switch_live = st.client_live && st.game_live;
-        let (active_name, active_initials, active_col) = describe_character_key(st.local_model_key, &self.cfg.favorites);
+
+        // Track live character switches (including those triggered from in-game F7 or Adopt Nearby).
+        if st.local_model_key != 0 && st.local_model_key != self.last_observed_model {
+            self.last_observed_model = st.local_model_key;
+            self.record_recent_character(st.local_model_key);
+            if let Some(pos) = self.ped_catalog.iter().position(|e| e.model_key == st.local_model_key) {
+                self.ped_cursor = pos;
+            }
+        }
+
+        let active_cat_entry = self.ped_catalog.iter().find(|e| e.model_key == st.local_model_key).copied();
+        let active_is_fav = st.local_model_key != 0 && self.cfg.favorites.iter().any(|f| f.model_key == st.local_model_key);
+        let (mut active_name, active_initials, active_col) = describe_character_key(st.local_model_key, &self.cfg.favorites);
+        if let Some(ce) = active_cat_entry
+            && !active_is_fav
+        {
+            active_name = format!("NPC #{}", ce.index);
+        }
 
         // 1. Active Character Hero Card
         theme::card_frame().show(ui, |ui| {
@@ -1705,7 +1984,15 @@ impl LauncherApp {
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new("CURRENT IN-GAME CHARACTER").size(10.5).strong().color(TEXT_MUTED));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("CURRENT IN-GAME CHARACTER").size(10.5).strong().color(TEXT_MUTED));
+                        if let Some(ce) = active_cat_entry {
+                            theme::status_pill(ui, &format!("#{}/{}", ce.index, self.ped_catalog.len()), ACCENT_BLUE, false);
+                            if ce.sex != PedSex::Unknown {
+                                theme::status_pill(ui, ce.sex.tag(), ce.sex.color(), false);
+                            }
+                        }
+                    });
                     ui.label(RichText::new(&active_name).size(16.0).strong().color(TEXT_PRIMARY));
                     if st.local_model_key != 0 {
                         ui.label(RichText::new(format!("Model key: {:#018x}", st.local_model_key)).small().monospace().color(TEXT_MUTED));
@@ -1724,20 +2011,31 @@ impl LauncherApp {
                         }
                     });
                     if st.local_model_key != 0 {
+                        if st.local_model_key != PRIMARY_MODEL_KEY && st.local_model_key != SECONDARY_MODEL_KEY {
+                            let fav_lbl = if active_is_fav { "★ Favorited" } else { "☆ Favorite" };
+                            let fav_col = if active_is_fav { ACCENT_AMBER } else { ACCENT_GREEN };
+                            if theme::tinted_button(ui, fav_lbl, fav_col, Vec2::new(0.0, 34.0))
+                                .on_hover_text("1-click save or remove the current character from your Favorites roster")
+                                .clicked()
+                            {
+                                let def_name = active_cat_entry
+                                    .map(|e| format!("NPC #{}", e.index))
+                                    .unwrap_or_else(|| format!("NPC {:04x}", (st.local_model_key & 0xffff) as u16));
+                                self.toggle_favorite_character(&def_name, st.local_model_key);
+                            }
+                        }
                         if ui.add_sized([0.0, 34.0], egui::Button::new("Copy Key")).clicked() {
                             let hex = format!("{:#018x}", st.local_model_key);
                             ui.ctx().copy_text(hex.clone());
                             self.set_toast(format!("Copied {hex}"), ACCENT_BLUE);
                         }
-                        if theme::tinted_button(ui, "Use Current in Save Form", ACCENT_VIOLET, Vec2::new(0.0, 34.0))
-                            .on_hover_text("Copies your live in-game character key into the save box below so you can name and save it to your Favorites roster")
+                        if theme::tinted_button(ui, "Name / Edit", ACCENT_VIOLET, Vec2::new(0.0, 34.0))
+                            .on_hover_text("Loads this model key into the custom save form below so you can give it a custom name")
                             .clicked()
                         {
                             self.char_input_model = format!("{:#018x}", st.local_model_key);
-                            if self.char_input_name.trim().is_empty() {
-                                self.char_input_name = format!("Character {:04x}", (st.local_model_key & 0xffff) as u16);
-                            }
-                            self.set_toast("Loaded active model key into Custom Character form.", ACCENT_VIOLET);
+                            self.char_input_name = active_name.clone();
+                            self.set_toast("Loaded active model into Custom Character form.", ACCENT_VIOLET);
                         }
                     }
                 });
@@ -1746,7 +2044,331 @@ impl LauncherApp {
 
         ui.add_space(10.0);
 
-        // 2. Protagonist Role Cards
+        // 2. Interactive Character & NPC Catalog Browser (Scrollable List + Backward/Forward Navigation)
+        let total_cat = self.ped_catalog.len();
+        let male_count = self.ped_catalog.iter().filter(|e| e.sex == PedSex::Male).count();
+        let female_count = self.ped_catalog.iter().filter(|e| e.sex == PedSex::Female).count();
+        let has_sex_tags = male_count > 0 && female_count > 0;
+        if !has_sex_tags && matches!(self.ped_filter, PedFilter::Male | PedFilter::Female) {
+            self.ped_filter = if self.cfg.favorites.is_empty() { PedFilter::All } else { PedFilter::Favorites };
+        }
+        let fav_total = self.cfg.favorites.len();
+        // Build unified rows `(1_based_num, model_key, sex, display_name, is_fav)` so Favorites
+        // works immediately at startup even before the full engine ped catalog is exported.
+        let browser_rows: Vec<(usize, u64, PedSex, String, bool)> = if self.ped_filter == PedFilter::Favorites {
+            let q = self.ped_search.trim().to_ascii_lowercase();
+            let q_num = q.strip_prefix('#').unwrap_or(&q);
+            self.cfg
+                .favorites
+                .iter()
+                .enumerate()
+                .filter_map(|(i, fav)| {
+                    let num = i + 1;
+                    let sex = self
+                        .ped_catalog
+                        .iter()
+                        .find(|e| e.model_key == fav.model_key)
+                        .map_or(PedSex::Unknown, |e| e.sex);
+                    if !q.is_empty() {
+                        let hex_str = format!("{:#018x}", fav.model_key);
+                        let ok = fav.name.to_ascii_lowercase().contains(&q)
+                            || num.to_string().contains(q_num)
+                            || hex_str.contains(&q);
+                        if !ok {
+                            return None;
+                        }
+                    }
+                    Some((num, fav.model_key, sex, fav.name.clone(), true))
+                })
+                .collect()
+        } else {
+            let filtered = filter_ped_catalog(&self.ped_catalog, &self.cfg.favorites, self.ped_filter, &self.ped_search);
+            filtered
+                .into_iter()
+                .map(|cat_pos| {
+                    let e = self.ped_catalog[cat_pos];
+                    let fav = self.cfg.favorites.iter().find(|f| f.model_key == e.model_key);
+                    let name = fav.map(|f| f.name.clone()).unwrap_or_else(|| format!("NPC #{}", e.index));
+                    (e.index, e.model_key, e.sex, name, fav.is_some())
+                })
+                .collect()
+        };
+        let active_row_pos = browser_rows.iter().position(|r| r.1 == st.local_model_key);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::section_header(
+                    ui,
+                    "Character & NPC Browser",
+                    Some("Step backward/forward, jump +/-10, roll random, filter, or click any character directly from the scrollable list (camera stays locked on switch; also in-game via F7)."),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Refresh").on_hover_text("Reload the discovered engine ped list from disk").clicked() {
+                        self.refresh_ped_catalog(true);
+                        self.sync_ped_roster_file();
+                        self.set_toast(format!("Catalog refreshed ({} engine NPCs, {} roster)", self.ped_catalog.len(), self.cfg.favorites.len()), ACCENT_BLUE);
+                    }
+                    let count_lbl = if self.ped_filter == PedFilter::Favorites {
+                        format!("{}/{fav_total} roster", browser_rows.len())
+                    } else if total_cat > 0 {
+                        format!("{}/{total_cat} NPCs", browser_rows.len())
+                    } else {
+                        "Waiting for game scan...".to_owned()
+                    };
+                    theme::status_pill(ui, &count_lbl, if !browser_rows.is_empty() { ACCENT_BLUE } else { STATUS_GRAY }, false);
+                });
+            });
+            ui.add_space(8.0);
+
+            // 2a. Backward / Forward / +/-10 / Random / Adopt Nearby Navigation Bar
+            theme::subcard_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(can_switch_live, |ui| {
+                        if ui
+                            .add_sized([0.0, 32.0], egui::Button::new("« -10"))
+                            .on_hover_text("Jump 10 characters backward in the current list")
+                            .clicked()
+                        {
+                            self.step_browser_rows(&browser_rows, st.local_model_key, -10);
+                        }
+                        if theme::tinted_button(ui, "◀ Prev", ACCENT_BLUE, Vec2::new(0.0, 32.0))
+                            .on_hover_text("Step 1 character backward")
+                            .clicked()
+                        {
+                            self.step_browser_rows(&browser_rows, st.local_model_key, -1);
+                        }
+
+                        let pos_label = if let Some(ri) = active_row_pos {
+                            format!("#{} / {}", ri + 1, browser_rows.len())
+                        } else if !browser_rows.is_empty() {
+                            format!("#{} / {}", self.ped_cursor.min(browser_rows.len() - 1) + 1, browser_rows.len())
+                        } else {
+                            "Live".to_owned()
+                        };
+                        theme::status_pill(ui, &pos_label, ACCENT_VIOLET, false);
+
+                        if theme::tinted_button(ui, "Next ▶", ACCENT_BLUE, Vec2::new(0.0, 32.0))
+                            .on_hover_text("Step 1 character forward")
+                            .clicked()
+                        {
+                            self.step_browser_rows(&browser_rows, st.local_model_key, 1);
+                        }
+                        if ui
+                            .add_sized([0.0, 32.0], egui::Button::new("+10 »"))
+                            .on_hover_text("Jump 10 characters forward in the current list")
+                            .clicked()
+                        {
+                            self.step_browser_rows(&browser_rows, st.local_model_key, 10);
+                        }
+                        if theme::tinted_button(ui, "Random", ACCENT_GREEN, Vec2::new(0.0, 32.0))
+                            .on_hover_text("Pick a random character from the current list")
+                            .clicked()
+                        {
+                            self.step_browser_rows(&browser_rows, st.local_model_key, 0);
+                        }
+                        ui.separator();
+                        if theme::tinted_button(ui, "Adopt Nearby (25 m)", ACCENT_VIOLET, Vec2::new(0.0, 32.0))
+                            .on_hover_text("Become the closest living human NPC standing within 25 m of you")
+                            .clicked()
+                        {
+                            self.send_sandbox_cmd(
+                                ipc_sandbox::CMD_SET_CHARACTER,
+                                ipc_sandbox::MODEL_CAPTURE_NEAREST,
+                                "Adopting nearest NPC character within 25 m...",
+                            );
+                        }
+                    });
+                    if !can_switch_live {
+                        ui.label(RichText::new("Attach to a live session for instant switching.").small().color(TEXT_MUTED));
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // 2b. Filter Pills & Live Search
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.ped_filter, PedFilter::Favorites, format!("Story / Favorites ({fav_total})"));
+                ui.selectable_value(&mut self.ped_filter, PedFilter::All, format!("All Engine NPCs ({total_cat})"));
+                if has_sex_tags {
+                    ui.selectable_value(&mut self.ped_filter, PedFilter::Male, format!("Male ({male_count})"));
+                    ui.selectable_value(&mut self.ped_filter, PedFilter::Female, format!("Female ({female_count})"));
+                }
+                ui.add_space(8.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ped_search)
+                        .hint_text("Search #num, name, or hex...")
+                        .desired_width(210.0),
+                );
+                if !self.ped_search.is_empty() && ui.small_button("✕").clicked() {
+                    self.ped_search.clear();
+                }
+            });
+
+            // 2c. Recent History Strip (quick jump back to recently tried characters)
+            if !self.recent_characters.is_empty() {
+                ui.add_space(6.0);
+                let recents = self.recent_characters.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Recent:").small().strong().color(TEXT_MUTED));
+                    for key in recents {
+                        let lbl = self
+                            .cfg
+                            .favorites
+                            .iter()
+                            .find(|f| f.model_key == key)
+                            .map(|f| f.name.clone())
+                            .or_else(|| self.ped_catalog.iter().find(|e| e.model_key == key).map(|e| format!("#{}", e.index)))
+                            .unwrap_or_else(|| format!("{:#06x}", (key & 0xffff) as u16));
+                        let is_cur = st.local_model_key == key;
+                        ui.add_enabled_ui(can_switch_live, |ui| {
+                            if ui.selectable_label(is_cur, RichText::new(&lbl).small()).clicked() {
+                                self.record_recent_character(key);
+                                self.send_sandbox_cmd(ipc_sandbox::CMD_SET_CHARACTER, key, format!("Switching to {lbl}..."));
+                            }
+                        });
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+
+            // 2d. Virtualized Scrollable List
+            if browser_rows.is_empty() {
+                theme::subcard_frame().show(ui, |ui| {
+                    let msg = if self.ped_filter != PedFilter::Favorites && total_cat == 0 {
+                        "Enter the game once and wait for the world to load: the DLL automatically exports every verified playable engine NPC here so you can browse, filter, and click them directly."
+                    } else {
+                        "No characters match the current filter or search."
+                    };
+                    ui.label(RichText::new(msg).small().color(TEXT_MUTED));
+                });
+            } else {
+                let row_h = 34.0;
+                let mut click_play: Option<usize> = None;
+                let mut click_bot: Option<(u64, String)> = None;
+                let mut click_fav: Option<(String, u64)> = None;
+                let mut click_edit: Option<(String, u64)> = None;
+
+                egui::Frame::new()
+                    .fill(BG_SUBCARD)
+                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("npc_catalog_scroll")
+                            .max_height(310.0)
+                            .auto_shrink([false, false])
+                            .show_rows(ui, row_h, browser_rows.len(), |ui, row_range| {
+                                for vis_i in row_range {
+                                    let (display_num, model_key, sex, ref display_name, is_fav) = browser_rows[vis_i];
+                                    let is_active = st.local_model_key == model_key;
+                                    let is_bot = self.cfg.bot_model_key == model_key;
+
+                                    let fill = if is_active {
+                                        ACCENT_GREEN.linear_multiply(0.14)
+                                    } else if vis_i == self.ped_cursor {
+                                        ACCENT_BLUE.linear_multiply(0.08)
+                                    } else if vis_i % 2 == 1 {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let stroke = if is_active {
+                                        Stroke::new(1.0, ACCENT_GREEN)
+                                    } else {
+                                        Stroke::NONE
+                                    };
+
+                                    egui::Frame::new()
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("#{:02}", display_num))
+                                                        .small()
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(if is_active { ACCENT_GREEN } else { TEXT_MUTED }),
+                                                );
+                                                if sex != PedSex::Unknown {
+                                                    theme::status_pill(ui, sex.tag(), sex.color(), false);
+                                                }
+                                                let name_resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(display_name)
+                                                            .strong()
+                                                            .color(if is_active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                                                    )
+                                                    .sense(egui::Sense::click()),
+                                                );
+                                                if name_resp.clicked() && can_switch_live {
+                                                    click_play = Some(vis_i);
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!("{model_key:#018x}"))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                if is_active {
+                                                    theme::status_pill(ui, "Active", ACCENT_GREEN, false);
+                                                }
+                                                if is_bot {
+                                                    theme::status_pill(ui, "Bot", ACCENT_BLUE, false);
+                                                }
+
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    let star = if is_fav { "★" } else { "☆" };
+                                                    if ui
+                                                        .small_button(RichText::new(star).color(if is_fav { ACCENT_AMBER } else { TEXT_MUTED }))
+                                                        .on_hover_text(if is_fav { "Remove from favorites" } else { "Add to favorites" })
+                                                        .clicked()
+                                                    {
+                                                        click_fav = Some((display_name.clone(), model_key));
+                                                    }
+                                                    if ui.small_button("Name").on_hover_text("Load into custom form to rename").clicked() {
+                                                        click_edit = Some((display_name.clone(), model_key));
+                                                    }
+                                                    if ui.small_button("Bot").on_hover_text("Assign this character to the Test Bot").clicked() {
+                                                        click_bot = Some((model_key, display_name.clone()));
+                                                    }
+                                                    ui.add_enabled_ui(can_switch_live, |ui| {
+                                                        if theme::tinted_button(ui, "Play", ACCENT_BLUE, Vec2::ZERO).clicked() {
+                                                            click_play = Some(vis_i);
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                        });
+                                }
+                            });
+                    });
+
+                if let Some(vis_i) = click_play {
+                    self.switch_to_browser_entry(&browser_rows, vis_i);
+                }
+                if let Some((key, name)) = click_bot {
+                    self.apply_bot_character(key, &name);
+                }
+                if let Some((name, key)) = click_fav {
+                    self.toggle_favorite_character(&name, key);
+                }
+                if let Some((name, key)) = click_edit {
+                    self.char_input_name = name;
+                    self.char_input_model = format!("{key:#018x}");
+                    self.set_toast("Loaded character into Custom form to rename.", ACCENT_VIOLET);
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 3. Protagonist Role Cards
         theme::card_frame().show(ui, |ui| {
             theme::section_header(
                 ui,
@@ -1805,48 +2427,14 @@ impl LauncherApp {
 
         ui.add_space(10.0);
 
-        // 3. Story & Custom Character Discovery + MurmurHash3 Lookup
+        // 4. Custom Asset Name / 64-bit Hex Key Form
         theme::card_frame().show(ui, |ui| {
             theme::section_header(
                 ui,
-                "Story & Custom Character Switcher",
-                Some("Become any story NPC you meet in the world, cycle the live engine ped catalog, or enter an asset name / 64-bit model key. Mission-safe: automatically restores your protagonist when a story mission begins."),
+                "Custom Name or 64-bit Model Key",
+                Some("Name and save any catalog NPC, or type an asset name (hashed via MurmurHash3) / 64-bit hex key directly."),
             );
-            ui.add_space(10.0);
-
-            // Live engine discovery buttons
-            theme::subcard_frame().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Live Discovery:").small().strong().color(TEXT_SECONDARY));
-                    ui.add_enabled_ui(can_switch_live, |ui| {
-                        if theme::tinted_button(ui, "Adopt Nearby NPC (25 m)", ACCENT_VIOLET, Vec2::new(0.0, 32.0))
-                            .on_hover_text("Finds the closest living human NPC within 25 m (story allies, vendors, bystanders) and switches your player into their model. Save them to Favorites right after!")
-                            .clicked()
-                        {
-                            self.send_sandbox_cmd(
-                                ipc_sandbox::CMD_SET_CHARACTER,
-                                ipc_sandbox::MODEL_CAPTURE_NEAREST,
-                                "Adopting nearest NPC character within 25 m...",
-                            );
-                        }
-                        if theme::tinted_button(ui, "Next Engine Catalog Ped", ACCENT_BLUE, Vec2::new(0.0, 32.0))
-                            .on_hover_text("Scans the title's live model registry and cycles through verified playable ped models one by one")
-                            .clicked()
-                        {
-                            self.send_sandbox_cmd(
-                                ipc_sandbox::CMD_SET_CHARACTER,
-                                ipc_sandbox::MODEL_ANY_CHARACTER,
-                                "Cycling to next verified engine character model...",
-                            );
-                        }
-                    });
-                    if !can_switch_live {
-                        ui.label(RichText::new("Attach to a live session to use instant in-game switching.").small().color(TEXT_MUTED));
-                    }
-                });
-            });
-
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
             // Custom Name / Model Key input with live MurmurHash3 preview
             let parsed_key = parse_model_key(&self.char_input_model);
@@ -2003,6 +2591,7 @@ impl LauncherApp {
                 if let Some(i) = remove_idx {
                     let removed = self.cfg.favorites.remove(i);
                     self.mark_dirty();
+                    self.sync_ped_roster_file();
                     self.set_toast(format!("Removed '{}' from roster.", removed.name), STATUS_GRAY);
                 }
             }
@@ -3701,5 +4290,23 @@ mod tests {
         assert_eq!(filter_log_lines(log, "error"), "ERROR: failed\n");
         assert_eq!(filter_log_lines(log, ""), log);
         assert!(filter_log_lines(log, "missing").contains("No log lines matched"));
+    }
+
+    #[test]
+    fn ped_catalog_parses_and_filters_by_sex_favorites_and_search() {
+        let raw = "# larp-coop ped catalog v1\n0x0000000000001111 M\n0x0000000000002222 F\n0x0000000000003333 U\n";
+        let cat = parse_ped_catalog(raw);
+        assert_eq!(cat.len(), 3);
+        assert_eq!(cat[0], PedCatalogEntry { index: 1, model_key: 0x1111, sex: PedSex::Male });
+        assert_eq!(cat[1], PedCatalogEntry { index: 2, model_key: 0x2222, sex: PedSex::Female });
+        assert_eq!(cat[2], PedCatalogEntry { index: 3, model_key: 0x3333, sex: PedSex::Unknown });
+
+        let favs = vec![FavoriteCharacter { name: "Street Cop".into(), model_key: 0x2222 }];
+        assert_eq!(filter_ped_catalog(&cat, &favs, PedFilter::Male, ""), vec![0]);
+        assert_eq!(filter_ped_catalog(&cat, &favs, PedFilter::Female, ""), vec![1]);
+        assert_eq!(filter_ped_catalog(&cat, &favs, PedFilter::Favorites, ""), vec![1]);
+        assert_eq!(filter_ped_catalog(&cat, &favs, PedFilter::All, "cop"), vec![1]);
+        assert_eq!(filter_ped_catalog(&cat, &favs, PedFilter::All, "#3"), vec![2]);
+        assert_eq!(filter_ped_catalog(&cat, &favs, PedFilter::All, "1111"), vec![0]);
     }
 }

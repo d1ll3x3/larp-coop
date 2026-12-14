@@ -88,40 +88,16 @@ sites! {
     GetEntityLocalInertia = 0x57_7660, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x83, 0xe1, 0xf0, 0x48, 0x89, 0xd6];
     // `(entity_num: u32) -> usize` (0: none): resolves `CPedMotionData` component `+0x2e` (type `0x60000`).
     GetPedMotionData = 0x4dd_79f0, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a];
-    // `(entity_ptr: usize) -> usize` (0: none): resolves an entity's live `crSkeleton*` (build 1.0.2.1 `0x144e258a0`).
-    GetEntitySkeleton = 0x4e2_58a0, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0xe8, 0x43, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc0];
     // `(entity_num: u32) -> usize` (0: none): resolves ped locomotion stance component (`+0x14` current, `+0x18` target, 0..=4).
     PedLocoFromNumber = 0x4d9_f7c0, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00];
+    // `(entity_num: u32) -> usize` (0: none): resolves Vehicle appearance component (type `0x40000`, slot `+0x1e`).
+    VehAppearanceComp = 0x4e6_8150, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3a];
 }
 
-/// Verified `crSkeleton` & `crSkeletonData` offsets (build 1.0.2.1: `0x4da_4db0`, `0x4da_5740`, `0x4da_5a50`, `0x502_6220`, `0x04_7dc0`).
-pub const SKEL_BUF: usize = 0x00;
-pub const SKEL_NUM_PARTS: usize = 0x14;
-pub const SKEL_PARTS: usize = 0x18;
-pub const SKEL_EXTRA_PARENTS: usize = 0x198;
-pub const SKEL_PART0_BONES: usize = 0x1d0;
-pub const SKEL_TOTAL_BONES: usize = 0x1d4;
-pub const SKEL_ACTIVE_SLOTS: usize = 0x1d8;
-pub const SKEL_QTRANSFORM_STRIDE: usize = 0x30;
-pub const SKEL_DATA_HASH_CAP: usize = 0x18;
-pub const SKEL_DATA_HASH_COUNT: usize = 0x1c;
-pub const SKEL_DATA_HASH_TABLE: usize = 0x20;
-pub const SKEL_DATA_BONES: usize = 0x28;
-pub const SKEL_DATA_BONE_STRIDE: usize = 0x50;
-pub const SKEL_DATA_PARENTS: usize = 0x40;
-pub const SKEL_DATA_NUM_BONES: usize = 0x6c;
-/// Verified `crExpressions` composer job & `crFrame` DOF-map offsets (build 1.0.2.1:
-/// `0x02_df9e..0x02_e025`, `0x48b_3530`, `0x4e3_f530`, `0x508_9470`, `0x4da_580f`, `0x4da_5a80`).
-pub const EXPR_JOB_FRAME_BUF: usize = 0x28;
-pub const EXPR_JOB_FRAME_DATA: usize = 0x30;
-pub const EXPR_JOB_SKEL_COMP: usize = 0x40;
-pub const EXPR_JOB_DOF_MAP_PTR: usize = 0x48;
-pub const FRAME_DATA_BYTE_SIZE: usize = 0x34;
-pub const SKEL_COMP_SKEL: usize = 0x40;
-pub const DOF_MAP_ENTRY_HEADER: usize = 0x20;
-pub const DOF_MAP_BONE_STRIDE: usize = 12;
-/// Sites needed to inspect a ped's `crSkeleton*`.
-pub const SKELETON_SITES: &[Site] = &[Site::ResolvePed, Site::GetEntitySkeleton];
+/// Verified `CVehicleAppearanceComponent` read-only fitted recipe list offsets (build `1.0.2.1`, `FUN_141244dc0`).
+pub const VEH_APP_FITTED_COUNT: usize = 0x304;
+pub const VEH_APP_FITTED_ITEMS: usize = 0x308;
+pub const VEH_APP_ITEM_RECIPE_HASH: usize = 0x20;
 
 /// Verified `CPedMotionData` offsets (build 1.0.2.1: `0x3c9_70b0`, `0x3c9_71c0`, `0x3c9_72f0`):
 /// script override clipset hash (`+0x218`) and 8-slot active movement clipset stack (`+0x58`).
@@ -202,27 +178,9 @@ pub const MELEE_ACTIONS: &[Site] = &[Site::ResolvePed, Site::PedFromNumber, Site
 /// so `Esc` / map / settings menus open while the 3D world runs live underneath.
 pub const USER_PAUSE_AT: usize = 0x222_69b0;
 pub const USER_PAUSE_HEAD: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30];
-/// Verified `crSkeleton::PoseFromFrameAndUpdate` entry (build 1.0.2.1 `0x144da5740`):
-/// 8-byte zero-RIP-relative prologue (`push r15; push r14; push r13; push r12`) on a 64-byte boundary.
-pub const SKELETON_POSE_AT: usize = 0x4da_5740;
-pub const SKELETON_POSE_HEAD: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
-/// Verified `crSkeleton::Update(crSkeleton*)` entry (build 1.0.2.1 `0x144da4db0`):
-/// pure lock-free multi-part FK across `0..total_bones` (`part 0..num_parts`, `extra_parents` + LOD ancestors).
-pub const SKELETON_UPDATE_AT: usize = 0x4da_4db0;
-pub const SKELETON_UPDATE_HEAD: &[u8] = &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x81, 0xd4, 0x01, 0x00, 0x00];
-/// Verified `crmtComposer` expression-evaluation job entry (build 1.0.2.1 `0x1448b3530`, queued by `0x14002df9e`):
-/// 8-byte zero-RIP-relative prologue (`push r15; push r14; push r13; push r12`) fitting in one cache line (`0x30..0x38`).
-/// Injecting remote skeletal DOFs into `crFrame` here runs BEFORE `crExpressions` evaluates so all secondary
-/// muscle/roll/cloth/clothing helper bones (`MH_*`, `RB_*`, `part 1..N`) and `phVerletCloth` compute natively.
-pub const EXPR_JOB_AT: usize = 0x48b_3530;
-pub const EXPR_JOB_HEAD: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 const _: () = {
     assert!(USER_PAUSE_HEAD.len() >= 5 && USER_PAUSE_HEAD.len() <= 8);
     assert!(USER_PAUSE_AT % 64 <= 64 - 8);
-    assert!(SKELETON_POSE_HEAD.len() >= 5 && SKELETON_POSE_HEAD.len() <= 8);
-    assert!(SKELETON_POSE_AT.is_multiple_of(64));
-    assert!(EXPR_JOB_HEAD.len() >= 5 && EXPR_JOB_HEAD.len() <= 8);
-    assert!(EXPR_JOB_AT % 64 <= 64 - 8);
 };
 
 /// Pause / frontend UI globals in `.data` (build `1.0.2.1`): used read-only to avoid
@@ -715,9 +673,6 @@ mod tests {
     fn every_site_is_listed_once_and_in_order() {
         assert_eq!(SITES.len(), 48);
         assert_eq!(USER_PAUSE_HEAD.len(), 7);
-        assert_eq!(SKELETON_POSE_HEAD.len(), 8);
-        assert_eq!((EXPR_JOB_AT, EXPR_JOB_HEAD.len()), (0x48b_3530, 8));
-        assert_eq!((SKEL_EXTRA_PARENTS, SKELETON_UPDATE_AT, SKELETON_UPDATE_HEAD.len()), (0x198, 0x4da_4db0, 12));
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].1, 0x222_6a90);
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].2, &[0x89, 0x0d, 0x1a, 0x0e, 0x95, 0x08, 0xc3]);
         assert_eq!(SITES[Site::GetEntityCollider as usize].1, 0x50b_b780);

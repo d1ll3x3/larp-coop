@@ -180,6 +180,7 @@ pub struct WorldPop {
     owner_veh_ids: HashMap<Entity, u16>,
     owner_id_to_ped: HashMap<u16, Entity>,
     owner_id_to_veh: HashMap<u16, Entity>,
+    owner_id_to_veh_rec: HashMap<u16, usize>,
     next_local_id: u16,
     cop_rel_group: Option<u32>,
     last_scan_ms: f64,
@@ -346,6 +347,7 @@ impl WorldPop {
         self.owner_veh_ids.clear();
         self.owner_id_to_ped.clear();
         self.owner_id_to_veh.clear();
+        self.owner_id_to_veh_rec.clear();
         self.owner_published_vehs.clear();
         self.owner_published_peds.clear();
         self.owner_density_cap = None;
@@ -609,6 +611,29 @@ impl WorldPop {
             .filter_map(|v| match v.stage {
                 MirrorVehStage::Here { record, id, model } => Some((id, record, model)),
                 _ => None,
+            })
+            .collect()
+    }
+
+    /// Mirrored world vehicles here `(net_id, entity, record)` for appearance sync.
+    pub fn mirror_vehicle_entries(&self) -> Vec<(u16, Entity, usize)> {
+        self.mirror_vehs
+            .iter()
+            .filter_map(|(&nid, v)| match v.stage {
+                MirrorVehStage::Here { record, id, .. } => Some((nid, id, record)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Owner-published world vehicles `(local_net_id, entity, record)` for appearance capture.
+    pub fn owner_published_vehicle_entries(&self) -> Vec<(u16, Entity, usize)> {
+        self.owner_published_vehs
+            .iter()
+            .filter_map(|id| {
+                let &nid = self.owner_veh_ids.get(id)?;
+                let rec = self.owner_id_to_veh_rec.get(&nid).copied().unwrap_or(0);
+                Some((nid, *id, rec))
             })
             .collect()
     }
@@ -877,11 +902,13 @@ impl WorldPop {
                 };
 
                 let net_id = if let Some(&nid) = self.owner_veh_ids.get(&id) {
+                    self.owner_id_to_veh_rec.insert(nid, rec);
                     nid
                 } else {
                     let nid = self.alloc_local_id();
                     self.owner_veh_ids.insert(id, nid);
                     self.owner_id_to_veh.insert(nid, id);
+                    self.owner_id_to_veh_rec.insert(nid, rec);
                     nid
                 };
                 seen_vehs.push(id);
@@ -1104,11 +1131,13 @@ impl WorldPop {
                 }
 
                 let net_id = if let Some(&nid) = self.owner_veh_ids.get(&id) {
+                    self.owner_id_to_veh_rec.insert(nid, rec);
                     nid
                 } else {
                     let nid = self.alloc_local_id();
                     self.owner_veh_ids.insert(id, nid);
                     self.owner_id_to_veh.insert(nid, id);
+                    self.owner_id_to_veh_rec.insert(nid, rec);
                     nid
                 };
 
@@ -1150,6 +1179,7 @@ impl WorldPop {
             let keep = self.owner_published_vehs.contains(id);
             if !keep {
                 self.owner_id_to_veh.remove(nid);
+                self.owner_id_to_veh_rec.remove(nid);
                 push_game_event(IpcEvent::pop_despawn(true, *nid));
             }
             keep

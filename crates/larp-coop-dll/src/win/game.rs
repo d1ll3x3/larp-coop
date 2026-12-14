@@ -56,6 +56,7 @@ use crate::combat::{
 };
 use crate::crash::{self, phase};
 use crate::health::{self, PoolSample, RecreateReason, SessionHealth};
+use crate::loco::{self, CrouchController, CrouchStep, FootObs, FootOrder, FootWalker, JumpController, TaskGate};
 use crate::map::{BLIP_STYLES, BLIPS_EVERY_MS, Keeper, OnKeeper, STYLES_AGAIN_MS, WaypointBlip, blip_at, plan_waypoint_blips, waypoint_styles};
 use crate::mission::{self, RoleGate, Signals, Story, StoryWatch};
 use crate::native::{Args, Entity, Native, entity_of, float_of, vector_of};
@@ -72,7 +73,7 @@ use crate::sky::{Sky, SkyFollow, SkyPlan};
 use crate::task_mirror::{self, TaskMirrorDiff};
 use crate::task_tree::TaskTreeLogger;
 use crate::tune::TuneFile;
-use crate::walk::{self, Foot, ModelFrom, StuckWatch, Tune, Vec3, Walk};
+use crate::walk::{self, ModelFrom, StuckWatch, Tune, Vec3, Walk};
 
 const SAMPLE_EVERY_MS: f64 = 16.0;
 const SLOW_EVERY_MS: f64 = 1_000.0;
@@ -254,8 +255,15 @@ pub(super) unsafe fn velocity_of(e: Entity) -> Option<Vec3> {
 }
 
 pub(super) unsafe fn put(e: Entity, at: Vec3) {
-    // SAFETY: script thread.
+    // SAFETY: script thread; verified 8-cell SET_ENTITY_COORDS_NO_OFFSET (`keep_tasks = false`).
     unsafe { call(Native::SetEntityCoordsNoOffset, Args::new().entity(e).vector(at).flag(false).flag(false).flag(false).float(0.0)) };
+}
+
+/// Task-preserving relocate (`keep_tasks = true`, arg 3 -> bit `0x10` in `141b74440`/`1459bf440`):
+/// skips `ClearPedTasksImmediately` inside `141caad90` when relocating within `<= 19.5 m`.
+pub(super) unsafe fn put_keep_tasks(e: Entity, at: Vec3) {
+    // SAFETY: script thread; verified 8-cell SET_ENTITY_COORDS_NO_OFFSET (`keep_tasks = true`).
+    unsafe { call(Native::SetEntityCoordsNoOffset, Args::new().entity(e).vector(at).flag(true).flag(false).flag(false).float(0.0)) };
 }
 
 pub(super) unsafe fn place(e: Entity, at: Vec3, h: f32) {
@@ -369,6 +377,12 @@ impl PedWorld for Live {
     }
 }
 
+thread_local! {
+    /// Holds `(rel_heading_rad, rel_pitch_rad, ticks_left)` right after `change_player_ped`
+    /// so the third-person gameplay camera stays at the exact viewing angle (e.g. facing the ped).
+    static CAM_SWITCH_HOLD: std::cell::Cell<Option<(f32, f32, u8)>> = const { std::cell::Cell::new(None) };
+}
+
 impl SwitchWorld for Live {
     fn can_switch(&self) -> bool {
         rt::can_people() && rt::has_change_player_ped()
@@ -436,7 +450,22 @@ impl SwitchWorld for Live {
         }
     }
     fn change_player_ped(&mut self, new_ped: Entity) -> bool {
-        unsafe { rt::change_player_ped(new_ped) }
+        unsafe {
+            let saved_cam = (
+                call(Native::GetGameplayCamRelativeHeading, Args::new()).map(float_of),
+                call(Native::GetGameplayCamRelativePitch, Args::new()).map(float_of),
+            );
+            let ok = rt::change_player_ped(new_ped);
+            if ok
+                && let (Some(ch), Some(cp)) = saved_cam
+                && ch.is_finite()
+                && cp.is_finite()
+            {
+                let _ = call(Native::SetGameplayCamRelativeRotation, Args::new().float(ch).float(cp));
+                CAM_SWITCH_HOLD.with(|c| c.set(Some((ch, cp, 4))));
+            }
+            ok
+        }
     }
     fn player_ped(&mut self) -> Option<Entity> {
         unsafe { call(Native::PlayerPedId, Args::new()).and_then(entity_of) }
@@ -495,9 +524,11 @@ struct Avatar {
     outfit: u32,
     hold: ModelHold,
     stage: Stage,
-    walk: Option<Walk>,
-    told_ms: f64,
-    standing: bool,
+    walker: FootWalker,
+    crouch: CrouchController,
+    jump: JumpController,
+    swim_walk: Option<Walk>,
+    swim_told_ms: f64,
     stuck: StuckWatch,
     stance: walk::StanceController,
     was_dead: bool,
@@ -542,8 +573,7 @@ struct Avatar {
     aim_ms: f64,
     /// Hold window after a native `TASK_SHOOT_WITH_WEAPON(MODE_FIRE)` shot so recoil finishes cleanly.
     fire_hold_until_ms: f64,
-    /// Tracks whether native on-foot crouch stance (`TASK_SET_CROUCH_MOVEMENT`) is currently active.
-    crouch_stance_active: bool,
+    crouch_said: bool,
     shot_said: bool,
     /// When the obedience lock was last applied, the last flee/fight check, and the last clear (ms).
     obedience_ms: f64,
@@ -638,9 +668,11 @@ impl Avatar {
             outfit: 0,
             hold: ModelHold::default(),
             stage: Stage::None,
-            walk: None,
-            told_ms: f64::MIN,
-            standing: false,
+            walker: FootWalker::default(),
+            crouch: CrouchController::default(),
+            jump: JumpController::default(),
+            swim_walk: None,
+            swim_told_ms: f64::MIN,
             stuck: StuckWatch::default(),
             stance: walk::StanceController::default(),
             was_dead: false,
@@ -675,7 +707,7 @@ impl Avatar {
             last_valid_aim: None,
             aim_ms: f64::MIN,
             fire_hold_until_ms: f64::MIN,
-            crouch_stance_active: false,
+            crouch_said: false,
             shot_said: false,
             obedience_ms: f64::MIN,
             obedience_check_ms: f64::MIN,
@@ -712,9 +744,14 @@ impl Avatar {
     }
 
     fn forget_orders(&mut self) {
-        self.walk = None;
-        self.standing = false;
+        self.walker.forget();
+        self.swim_walk = None;
         self.stuck.reset();
+    }
+
+    fn on_tasks_cleared(&mut self) {
+        self.forget_orders();
+        self.crouch.on_tasks_cleared();
     }
 
     fn is_here(&self) -> bool {
@@ -761,12 +798,14 @@ impl Avatar {
         self.stage = Stage::None;
         self.large_gap.reset();
         self.forget_orders();
+        self.crouch.reset();
+        self.jump.reset();
         self.stance.reset();
         self.anim.reset();
         self.clipset.reset();
         self.action_mode = false;
         self.fire_hold_until_ms = f64::MIN;
-        self.crouch_stance_active = false;
+        self.crouch_said = false;
         self.was_dead = false;
         self.dressing.reset();
         self.appearance_next_ms = f64::MIN;
@@ -950,8 +989,9 @@ impl Avatar {
                             self.riding = None;
                             self.boarding.reset();
                             self.on_deck = false;
-                            self.forget_orders();
+                            self.on_tasks_cleared();
                             self.stance.reset();
+                            self.jump.reset();
                             self.melee_swing.reset();
                             self.melee_target = None;
                             self.last_pick = None;
@@ -994,8 +1034,9 @@ impl Avatar {
                             self.revive_grace_until_ms = now + 750.0;
                             self.hits.reset();
                             self.fightable = Some(ctx.combat_on);
-                            self.forget_orders();
+                            self.on_tasks_cleared();
                             self.stance.reset();
+                            self.jump.reset();
                             self.boarding.reset();
                             self.riding = None;
                             self.on_deck = false;
@@ -1117,7 +1158,15 @@ impl Avatar {
             self.obedience_check_ms = now;
             let vehicle_busy = slot.flags & (pflag::IN_VEHICLE | pflag::ON_DECK) != 0 || self.riding.is_some() || self.boarding.is_active() || self.on_deck;
             let downed = self.was_dead || walk::remote_is_downed(slot.flags, slot.revive);
-            if vehicle_busy || downed {
+            let mode_busy = matches!(
+                self.anim.mode(),
+                OnFootMode::Swim
+                    | OnFootMode::Ladder
+                    | OnFootMode::Parkour
+                    | OnFootMode::Scenario
+                    | OnFootMode::CrouchTransition
+            ) || self.reload.holding();
+            if vehicle_busy || downed || mode_busy {
                 return;
             }
             let ordered_combat = self.melee_swing.is_active()
@@ -1134,7 +1183,9 @@ impl Avatar {
                 lock_stand_in_obedience(id);
                 self.obedience_ms = now;
                 self.obedience_clear_ms = now;
-                self.forget_orders();
+                self.on_tasks_cleared();
+                self.jump.reset();
+                self.anim.reset();
                 log!("{}: stand-in started to {} on its own; stopped and locked obedient again", self.name, if fleeing { "flee" } else { "fight" });
             }
         }
@@ -1412,8 +1463,9 @@ impl Avatar {
                                         self.driver_locked_veh = Some(vid);
                                         self.driver_lock_ms = now;
                                     }
-                                    if self.standing || asks(Native::IsPedDucking, id) {
+                                    if self.walker.is_standing() || asks(Native::IsPedDucking, id) {
                                         call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                                        self.on_tasks_cleared();
                                     }
                                     // Verified 8-cell TASK_ENTER_VEHICLE(ped, veh, timeout_ms, seat, speed, flags).
                                     call(
@@ -1429,8 +1481,9 @@ impl Avatar {
                                     log!("{}: boarding shared vehicle #{net_id} (seat {seat}, blend {move_blend:.1})", self.name);
                                 }
                             }
-                            self.forget_orders();
+                            self.on_tasks_cleared();
                             self.stance.reset();
+                            self.jump.reset();
                             self.aim = None;
                             return;
                         }
@@ -1505,8 +1558,9 @@ impl Avatar {
                                 call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
                             }
                             call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(id).int(0));
-                            self.forget_orders();
+                            self.on_tasks_cleared();
                             self.stance.reset();
+                            self.jump.reset();
                         }
                     }
                 }
@@ -1590,8 +1644,9 @@ impl Avatar {
                     self.obedience_ms = now;
                     place(id, deck_pos, slot.heading);
                     call(Native::SetEntityVelocity, Args::new().entity(id).vector(veh_vel));
-                    self.forget_orders();
+                    self.on_tasks_cleared();
                     self.stance.reset();
+                    self.jump.reset();
                     return;
                 }
                 let speed = veh_vel[0].hypot(veh_vel[1]);
@@ -1611,14 +1666,17 @@ impl Avatar {
                 }
                 let mut deck_slot = *slot;
                 deck_slot.pos = deck_pos;
-                self.sync_clipset(id, &deck_slot, !self.was_dead);
+                if deck_slot.flags & pflag::CROUCH == 0 {
+                    self.sync_clipset(id, &deck_slot, !self.was_dead);
+                }
                 let holding_melee = if ctx.combat_on && !self.was_dead && !walk::remote_is_downed(deck_slot.flags, deck_slot.revive) {
                     self.melee_swing(id, &deck_slot, now, ctx)
                 } else {
                     false
                 };
                 if !holding_melee && let Some(here) = coords(id) {
-                    let guard = walk::MoveGuard {
+                    let gate = TaskGate {
+                        present: true,
                         dead: asks(Native::IsEntityDead, id),
                         in_vehicle: false,
                         ragdoll: asks(Native::IsPedRagdoll, id),
@@ -1631,7 +1689,18 @@ impl Avatar {
                         swimming: false,
                     };
                     let gap = walk::far(here, deck_slot.pos);
-                    self.move_on_foot(id, &deck_slot, here, gap, guard, now, tune, ctx.reviving_target, true);
+                    let want_crouch = !self.was_dead
+                        && !walk::remote_is_downed(deck_slot.flags, deck_slot.revive)
+                        && ((deck_slot.flags & pflag::CROUCH != 0) || ctx.reviving_target.is_some());
+                    let live_stance = rt::ped_loco_stance(id);
+                    if self.crouch.wants_exclusive(want_crouch, live_stance, gate.allows_crouch(), now) {
+                        self.run_crouch_transition(id, want_crouch, live_stance, gate, now);
+                    } else if (deck_slot.flags & pflag::JUMPING != 0) || self.jump.is_holding(now) || gate.jumping {
+                        self.run_jump_mode(id, &deck_slot, here, gap, gate, now, tune);
+                    } else {
+                        self.jump.observe_remote(deck_slot.flags & pflag::JUMPING != 0);
+                        self.drive_locomotion(id, &deck_slot, here, gap, gate, now, tune, ctx.reviving_target, true);
+                    }
                 }
                 return;
             }
@@ -1640,10 +1709,11 @@ impl Avatar {
                 call(Native::SetPedCanRagdoll, Args::new().entity(id).flag(ctx.combat_on));
             }
 
-            // Synchronize active movement clipset (`CPedMotionData` -> `SET/RESET_PED_MOVEMENT_CLIPSET`)
-            // and combat action stance (`SET_PED_USING_ACTION_MODE`) cleanly on transitions.
+            // Synchronize non-crouch movement clipsets and combat action stance cleanly on transitions.
             let want_in = slot.flags & pflag::IN_VEHICLE != 0 || self.riding.is_some() || self.boarding.is_active();
-            self.sync_clipset(id, slot, !want_in && !self.was_dead);
+            if slot.flags & pflag::CROUCH == 0 {
+                self.sync_clipset(id, slot, !want_in && !self.was_dead);
+            }
             let want_action_mode = ctx.combat_on
                 && !want_in
                 && !self.was_dead
@@ -1656,22 +1726,10 @@ impl Avatar {
                 call(Native::SetPedUsingActionMode, Args::new().entity(id).flag(want_action_mode).int(-1));
                 self.action_mode = want_action_mode;
             }
-            // Native on-foot crouch stance (`TASK_SET_CROUCH_MOVEMENT`, build 1.0.2.1 `0x44c_8120`):
-            // works while standing, walking, and aiming without cancelling locomotion tasks.
-            let want_crouch_stance = !want_in
-                && !self.was_dead
-                && !walk::remote_is_downed(slot.flags, slot.revive)
-                && ((slot.flags & pflag::CROUCH != 0) || ctx.reviving_target.is_some());
-            if want_crouch_stance != self.crouch_stance_active {
-                let stance_id = if want_crouch_stance { 1 } else { 0 };
-                if call(Native::TaskSetCrouchMovement, Args::new().entity(id).int(stance_id).flag(false)).is_some() {
-                    self.crouch_stance_active = want_crouch_stance;
-                }
-            }
 
             // Unified Layer-1 single-owner on-foot state machine: exactly one mode owns
             // primary ped tasks this tick so aim, ladder, climb, swim, melee, scenario,
-            // jump, crouch, and walk never fight or cancel each other.
+            // jump, crouch transition, and locomotion never fight or cancel each other.
             if !protagonist::is_playable_pos(slot.pos) {
                 // Remote player is briefly in an off-map holding area or underground
                 // during a character switch/load: hold the stand-in in place instead of
@@ -1692,9 +1750,9 @@ impl Avatar {
                     self.obedience_ms = now;
                     self.health_delta.ped_warps = self.health_delta.ped_warps.saturating_add(1);
                     self.health_delta.note_gap(gap);
-                    self.forget_orders();
-                    self.stuck.reset();
+                    self.on_tasks_cleared();
                     self.stance.reset();
+                    self.jump.reset();
                     self.anim.reset();
                     self.scenario.reset();
                     self.aim = None;
@@ -1713,14 +1771,15 @@ impl Avatar {
             let warp_m = if self.stuck.paused(now) { tune.warp_m.max(walk::MELEE_WARP_M) } else { tune.warp_m };
             if gap > warp_m {
                 if gap <= walk::SOFT_CONVERGE_MAX_GAP_M && !self.was_dead {
-                    // Inside build 1.0.2.1's <= 20 m task-preserving radius: relocate without
-                    // clearing active animations, aim, climb, or melee tasks.
-                    put(id, slot.pos);
+                    // Inside build 1.0.2.1's <= 20 m task-preserving radius (`keep_tasks = true`):
+                    // relocate without calling ClearPedTasksImmediately.
+                    put_keep_tasks(id, slot.pos);
                     call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
                 } else {
                     teleport_ped(id, slot.pos, slot.heading);
-                    self.forget_orders();
+                    self.on_tasks_cleared();
                     self.stance.reset();
+                    self.jump.reset();
                     self.anim.reset();
                 }
                 self.health_delta.ped_warps = self.health_delta.ped_warps.saturating_add(1);
@@ -1742,10 +1801,17 @@ impl Avatar {
                 vaulting: asks(Native::IsPedVaulting, id),
                 swimming: asks(Native::IsPedSwimming, id) || asks(Native::IsPedSwimmingUnderWater, id),
             };
+            let gate = TaskGate::from_guard(true, guard);
             let posture_hold = self.gunfire.holding_posture(now);
             let aim_armed_ready = is_gun(self.held) || ((slot.flags & pflag::AIM != 0 || posture_hold) && is_gun(slot.weapon_hash));
             let impact_held = self.impact_hold.holding(now, slot.flags & pflag::RAGDOLL != 0);
             let downed = walk::remote_is_downed(slot.flags, slot.revive);
+            let want_crouch = !want_in
+                && !self.was_dead
+                && !downed
+                && ((slot.flags & pflag::CROUCH != 0) || ctx.reviving_target.is_some());
+            let live_stance = rt::ped_loco_stance(id);
+            let crouch_transition = self.crouch.wants_exclusive(want_crouch, live_stance, gate.allows_crouch() && !self.on_deck, now);
             let decision = self.anim.step(&OnFootInput {
                 flags: slot.flags,
                 move_sub: slot.move_sub,
@@ -1764,7 +1830,8 @@ impl Avatar {
                 scenario_active: self.scenario.active().is_some(),
                 guard,
                 climb_holding: self.stance.climb_holding(now),
-                jump_holding: self.stance.jump_holding(now),
+                jump_holding: self.jump.is_holding(now),
+                crouch_transition,
             });
 
             if decision.pause_stuck {
@@ -1774,9 +1841,11 @@ impl Avatar {
                 call(Native::SetPedShouldPlayNormalScenarioExit, Args::new().entity(id));
                 call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
                 self.scenario.reset();
+                self.crouch.on_tasks_cleared();
             }
             if decision.clear_tasks_on_exit {
                 call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                self.crouch.on_tasks_cleared();
             }
             if decision.forget_walk {
                 self.forget_orders();
@@ -1797,45 +1866,66 @@ impl Avatar {
                 .iter()
                 .any(|v| v.active != 0 && v.pos.iter().all(|c| c.is_finite()) && walk::far(slot.pos, v.pos) < 6.5);
 
+            if decision.mode != OnFootMode::Jump {
+                self.jump.observe_remote(slot.flags & pflag::JUMPING != 0);
+            }
+            if !matches!(decision.mode, OnFootMode::Ladder | OnFootMode::Parkour) {
+                self.stance.observe_approach(slot.flags, slot.pos);
+            }
+
             match decision.mode {
-                OnFootMode::Downed | OnFootMode::Ragdoll => return,
+                OnFootMode::Downed | OnFootMode::Ragdoll => {}
                 OnFootMode::Ladder | OnFootMode::Parkour => {
+                    self.jump.note_climb_activity(now);
                     if self.run_climb_mode(id, slot, here, gap, guard, near_vehicle, now) {
                         return;
                     }
                     // Stand-in is still farther than `CLIMB_ALIGN_MAX_M` from the ladder/wall:
-                    // keep swimming or walking briskly toward the obstacle instead of freezing.
+                    // keep swimming or walking briskly toward the obstacle (never re-run climb this tick).
                     if guard.swimming || slot.flags & pflag::SWIMMING != 0 {
                         if let Some(facing) = heading(id) {
                             self.run_swim_mode(id, slot, here, facing, gap, now, tune);
                         }
                         return;
                     }
+                    self.drive_locomotion(id, slot, here, gap, gate, now, tune, ctx.reviving_target, false);
                 }
                 OnFootMode::Swim => {
                     if let Some(facing) = heading(id) {
                         self.run_swim_mode(id, slot, here, facing, gap, now, tune);
                     }
-                    return;
                 }
                 OnFootMode::Melee => {
                     let _ = self.melee_swing(id, slot, now, ctx);
-                    return;
                 }
                 OnFootMode::Aim => {
-                    if self.aiming(id, slot, here, now) {
-                        return;
+                    if !self.aiming(id, slot, here, now) {
+                        self.drive_locomotion(id, slot, here, gap, gate, now, tune, ctx.reviving_target, false);
                     }
                 }
                 OnFootMode::Scenario => {
-                    if self.scenario(id, slot, now, want_in) {
-                        return;
+                    if !self.scenario(id, slot, now, want_in) {
+                        self.drive_locomotion(id, slot, here, gap, gate, now, tune, ctx.reviving_target, false);
                     }
                 }
-                OnFootMode::Jump | OnFootMode::Locomotion => {}
+                OnFootMode::Jump => {
+                    self.run_jump_mode(id, slot, here, gap, gate, now, tune);
+                }
+                OnFootMode::CrouchTransition => {
+                    self.run_crouch_transition(id, want_crouch, live_stance, gate, now);
+                }
+                OnFootMode::Locomotion => {
+                    // Post-climb settle or curb assist runs strictly once per tick in Locomotion mode.
+                    if !near_vehicle
+                        && (self.stance.needs_speed_probe() || (self.walker.is_walking() && walk::curb_candidate(here, slot.pos)))
+                        && self.run_climb_mode(id, slot, here, gap, guard, near_vehicle, now)
+                    {
+                        self.jump.note_climb_activity(now);
+                        return;
+                    }
+                    self.drive_locomotion(id, slot, here, gap, gate, now, tune, ctx.reviving_target, false);
+                }
             }
-
-            self.move_on_foot(id, slot, here, gap, guard, now, tune, ctx.reviving_target, near_vehicle);
         }
     }
 
@@ -2359,7 +2449,6 @@ impl Avatar {
                 self.last_valid_aim = None;
                 if self.aim.take().is_some() {
                     self.forget_orders();
-                    self.told_ms = f64::MIN;
                 }
                 return false;
             }
@@ -2374,7 +2463,6 @@ impl Avatar {
             if !gun_ready && !(wants_aim && (held_is_gun || want_is_gun)) {
                 if self.aim.take().is_some() {
                     self.forget_orders();
-                    self.told_ms = f64::MIN;
                 }
                 return false;
             }
@@ -2389,8 +2477,7 @@ impl Avatar {
                     if dx.hypot(dy) > 0.5 {
                         call(Native::SetPedDesiredHeading, Args::new().entity(id).float((-dx).atan2(dy)));
                     }
-                    self.walk = None;
-                    self.standing = false;
+                    self.walker.forget();
                     return true;
                 }
                 return false;
@@ -2398,15 +2485,13 @@ impl Avatar {
             let Some(order) = combat::aim_order(slot.pos, slot.vel, target_at, here) else {
                 if self.aim.take().is_some() {
                     self.forget_orders();
-                    self.told_ms = f64::MIN;
                 }
                 return false;
             };
             // While a native `TASK_SHOOT_WITH_WEAPON(MODE_FIRE)` recoil shot is playing out,
             // keep the aiming mode active without overwriting the recoil animation.
             if now < self.fire_hold_until_ms {
-                self.walk = None;
-                self.standing = false;
+                self.walker.forget();
                 return true;
             }
             let expired_fire = self.fire_hold_until_ms != f64::MIN;
@@ -2430,8 +2515,7 @@ impl Avatar {
                 }
                 self.aim = Some(order);
                 self.aim_ms = now;
-                self.walk = None;
-                self.standing = false;
+                self.walker.forget();
             }
             true
         }
@@ -2547,7 +2631,7 @@ impl Avatar {
             return false;
         }
         unsafe {
-            let walking = self.walk.is_some();
+            let walking = self.walker.is_walking();
             let actual_speed = if slot.flags & pflag::CLIMBING == 0
                 && !near_vehicle
                 && (self.stance.needs_speed_probe() || (walking && walk::curb_candidate(here, slot.pos)))
@@ -2574,7 +2658,7 @@ impl Avatar {
                 place(id, slot.pos, slot.heading);
                 self.health_delta.ped_warps = self.health_delta.ped_warps.saturating_add(1);
                 self.health_delta.note_gap(gap);
-                self.forget_orders();
+                self.on_tasks_cleared();
                 log!("{}: left behind the obstacle after a climb (gap {gap:.1} m); put beside its player", self.name);
                 return true;
             }
@@ -2589,12 +2673,13 @@ impl Avatar {
                 let clear_before = if climb.ladder_cmd.is_some() {
                     // Clear active swim/walk/stand/crouch tasks before mounting a ladder so
                     // `TASK_GO_STRAIGHT_TO_COORD` never blocks `CTaskClimbLadder` from latching.
-                    self.standing || self.walk.is_some() || guard.swimming || asks(Native::IsPedDucking, id)
+                    self.walker.is_standing() || self.walker.is_walking() || guard.swimming || asks(Native::IsPedDucking, id)
                 } else {
-                    self.standing || asks(Native::IsPedDucking, id)
+                    self.walker.is_standing() || asks(Native::IsPedDucking, id)
                 };
                 if clear_before {
                     call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                    self.crouch.on_tasks_cleared();
                 }
                 if let Some(lcmd) = climb.ladder_cmd {
                     // Verified 9-cell TASK_CLIMB_LADDER (`0x44c_4690`): blend (p1), fast/slide (p2),
@@ -2615,8 +2700,8 @@ impl Avatar {
                     call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(climb_blend));
                     call(Native::TaskClimb, Args::new().entity(id));
                 }
-                self.walk = None;
-                self.standing = false;
+                self.walker.forget();
+                self.swim_walk = None;
                 if let Some(lcmd) = climb.ladder_cmd {
                     if !self.ladder_said || lcmd.instant {
                         self.ladder_said = true;
@@ -2659,8 +2744,8 @@ impl Avatar {
                 }
                 put(id, at);
                 call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
-                self.walk = None;
-                self.standing = false;
+                self.walker.forget();
+                self.swim_walk = None;
             }
             if climb.hold_walk {
                 self.stuck.pause_for_action(now);
@@ -2686,10 +2771,8 @@ impl Avatar {
             let remote_swimming = slot.flags & pflag::SWIMMING != 0;
             let mut swim = walk::swim_plan(slot, here, facing, tune);
             // Hands off: once the engine swims the stand-in itself, stop pushing its position
-            // and velocity unless it fell well behind (live: per-tick pushes kept the engine
-            // from ever starting its own swim, so no stroke or dive animation could play).
-            // Only while its player swims too: a stand-in left in the water after its player
-            // climbed out must still be pulled out (live: it stayed stuck swimming for 33 s).
+            // and velocity unless it fell well behind (only while BOTH sides swim, so a stand-in
+            // left in water after its player climbed out still gets pulled ashore cleanly).
             if hands_off(HANDS_OFF_SWIM)
                 && remote_swimming
                 && (asks(Native::IsPedSwimming, id) || asks(Native::IsPedSwimmingUnderWater, id))
@@ -2714,25 +2797,24 @@ impl Avatar {
             }
             if let Some(next) = swim.walk {
                 let desired_blend = swim.blend.unwrap_or(next.pace).clamp(1.0, 3.0);
-                if self.walk.is_some() {
+                if self.swim_walk.is_some() {
                     call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(desired_blend));
                 }
-                let soon = now - self.told_ms < f64::from(tune.every_ms);
-                if (!soon || walk::changes_kind(self.walk.as_ref(), &next)) && walk::worth_telling(self.walk.as_ref(), &next, tune) {
+                let soon = now - self.swim_told_ms < loco::GO_RENEW_MIN_MS;
+                if (!soon || walk::changes_kind(self.swim_walk.as_ref(), &next)) && walk::worth_telling(self.swim_walk.as_ref(), &next, tune) {
                     let mut args = Args::new().entity(id);
                     for cell in walk::walk_cells(&next) {
                         args = args.cell(cell);
                     }
                     call(Native::TaskGoStraightToCoord, args);
                     call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(desired_blend));
-                    self.walk = Some(next);
-                    self.standing = false;
-                    self.told_ms = now;
+                    self.swim_walk = Some(next);
+                    self.swim_told_ms = now;
+                    self.walker.forget();
                 }
-            } else if self.standing {
+            } else if self.walker.is_standing() {
                 call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
-                self.standing = false;
-                self.walk = None;
+                self.on_tasks_cleared();
             }
             if !self.swim_said && remote_swimming {
                 self.swim_said = true;
@@ -2742,44 +2824,59 @@ impl Avatar {
         }
     }
 
+    /// Exclusive `OnFootMode::CrouchTransition` executor: issues native
+    /// `TASK_SET_CROUCH_MOVEMENT(ped, stance, true)` (`0x44c_8120`) and holds the primary
+    /// task slot for 1-2 ticks until `CPedLoco` commits the stance (standing or crouching).
+    unsafe fn run_crouch_transition(
+        &mut self,
+        id: Entity,
+        want_crouch: bool,
+        live_stance: Option<u32>,
+        gate: TaskGate,
+        now: f64,
+    ) {
+        unsafe {
+            match self.crouch.step(want_crouch, live_stance, gate.allows_crouch(), now) {
+                CrouchStep::Apply { stance } => {
+                    crash::push(now as u32, phase::STANCE, 0x1979_0927_da74_ab5d, id[0]);
+                    if self.walker.is_standing() {
+                        call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                    }
+                    call(Native::TaskSetCrouchMovement, Args::new().entity(id).int(stance).flag(true));
+                    self.walker.forget();
+                    if stance == 1 && !self.crouch_said {
+                        self.crouch_said = true;
+                        log!("{}: native crouch stance engaged (TASK_SET_CROUCH_MOVEMENT, live={live_stance:?})", self.name);
+                    }
+                }
+                CrouchStep::Hold | CrouchStep::Idle => {}
+            }
+        }
+    }
+
+    /// Exclusive `OnFootMode::Jump` executor: rising-edge `TASK_JUMP` with post-climb
+    /// suppression and airborne hold (never re-tasks walking mid-jump).
     #[allow(clippy::too_many_arguments)]
-    unsafe fn move_on_foot(
+    unsafe fn run_jump_mode(
         &mut self,
         id: Entity,
         slot: &RemotePlayerSlot,
         here: Vec3,
         gap: f32,
-        guard: walk::MoveGuard,
+        gate: TaskGate,
         now: f64,
         tune: &Tune,
-        reviving_target: Option<Vec3>,
-        near_vehicle: bool,
     ) {
         unsafe {
-            let Some(facing) = heading(id) else { return };
-            // Post-climb settle & curb assist while walking.
-            if self.run_climb_mode(id, slot, here, gap, guard, near_vehicle, now) {
-                return;
-            }
-
             let speed = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed);
             let near = gap <= walk::STANCE_NEAR_M;
-            let mut stance_flags = slot.flags;
-            if reviving_target.is_some() {
-                stance_flags |= pflag::CROUCH;
-            }
-            let has_crouch_clipset = (stance_flags & pflag::CROUCH != 0) && (self.crouch_stance_active || self.clipset.has_active());
-            // If catching up (> 1.40 m away while actively walking without a crouch clipset), settle before kneeling.
-            if stance_flags & pflag::CROUCH != 0 && !has_crouch_clipset && gap > walk::CROUCH_SETTLE_M && self.walk.is_some() {
-                stance_flags &= !pflag::CROUCH;
-            }
-            let stance = self.stance.step_with_clipset(stance_flags, speed, near, guard, has_crouch_clipset, now);
+            let remote_jump = slot.flags & pflag::JUMPING != 0;
+            let act = self.jump.step(remote_jump, near, gate, now);
             let live_blend = walk::move_blend(slot, here, tune);
-            if stance.jump {
+            if act.trigger {
                 crash::push(now as u32, phase::STANCE, 0xfb1f_984e_f51b_f79e, id[0]);
-                // Only break TaskStandStill(-1) or crouch before TASK_JUMP; clearing while
-                // running/sprinting zeroes locomotion momentum and causes a stiff hop.
-                if self.standing || asks(Native::IsPedDucking, id) {
+                // Break only TaskStandStill(-1) before TASK_JUMP; clearing while running zeroes momentum.
+                if self.walker.is_standing() {
                     call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
                 }
                 if let Some(blend) = live_blend
@@ -2788,73 +2885,51 @@ impl Avatar {
                     call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(blend));
                 }
                 call(Native::TaskJump, Args::new().entity(id));
-                self.walk = None;
-                self.standing = false;
+                self.walker.forget();
+                self.crouch.on_tasks_cleared();
             }
-            if stance.duck {
-                crash::push(now as u32, phase::STANCE, 0x6794_53dc_5eb4_a040, id[0]);
-                if self.standing {
-                    call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
-                }
-                if let Some(downed_pos) = reviving_target {
-                    let dx = downed_pos[0] - here[0];
-                    let dy = downed_pos[1] - here[1];
-                    if dx.hypot(dy) > 0.15 {
-                        call(Native::SetPedDesiredHeading, Args::new().entity(id).float((-dx).atan2(dy)));
-                    }
-                }
-                call(Native::TaskDuck, Args::new().entity(id).int(walk::DUCK_DURATION_MS));
-                self.walk = None;
-                self.standing = false;
-            }
-            if stance.stand_up {
-                crash::push(now as u32, phase::STANCE, 0xe950_0d32_1e10_c3ed, id[0]);
-                call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
-                self.forget_orders();
-            }
-
-            // Aim facing hint while moving toward aim range or waiting on weapon draw.
-            if slot.flags & pflag::AIM != 0
-                && slot.aim_at != [0.0; 3]
-                && slot.aim_at.iter().all(|c| c.is_finite())
+            if (act.hold_walk || gate.jumping)
+                && speed >= walk::STAND_SPEED
+                && let Some(blend) = live_blend
             {
-                let dx = slot.aim_at[0] - here[0];
-                let dy = slot.aim_at[1] - here[1];
-                if dx.hypot(dy) > 0.5 {
-                    let aim_heading = (-dx).atan2(dy);
-                    call(Native::SetPedDesiredHeading, Args::new().entity(id).float(aim_heading));
-                }
+                call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(blend));
             }
+        }
+    }
 
-            // Hold walk/stand-still orders while jumping or crouched so TASK_JUMP / TASK_DUCK is never cancelled.
-            if stance.hold_walk {
-                if (guard.jumping || stance.jump)
-                    && speed >= walk::STAND_SPEED
-                    && let Some(blend) = live_blend
-                {
-                    call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(blend));
-                }
-                if !self.on_deck
-                    && !guard.ragdoll
-                    && let Some(nudged) = walk::soft_converge_pos(here, slot.pos, true, 1.0 / 60.0)
-                {
-                    put(id, nudged);
-                }
+    /// Exclusive `OnFootMode::Locomotion` executor: long-horizon native `TASK_GO_STRAIGHT_TO_COORD`,
+    /// continuous blend, `SET_PED_MOVE_RATE_OVERRIDE` (`<= 1.15x`), native `TASK_ACHIEVE_HEADING`
+    /// in-place turns, `GET_SCRIPT_TASK_STATUS` liveness, and bounded task-preserving soft convergence.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn drive_locomotion(
+        &mut self,
+        id: Entity,
+        slot: &RemotePlayerSlot,
+        here: Vec3,
+        _gap: f32,
+        gate: TaskGate,
+        now: f64,
+        tune: &Tune,
+        reviving_target: Option<Vec3>,
+        on_deck: bool,
+    ) {
+        unsafe {
+            if !gate.allows_locomotion() {
                 return;
             }
+            let Some(facing) = heading(id) else { return };
 
-            // Stuck recovery (the curb assist above tries one climb first; suppressed briefly
-            // right after leaving a vehicle so TaskLeaveVehicle never triggers a sideways warp).
+            // Stuck recovery (suppressed briefly after leaving a vehicle so TaskLeaveVehicle never warps sideways).
             if now < self.post_veh_grace_until_ms {
                 self.stuck.reset();
-            } else if self.stuck.step(here, slot.pos, self.walk.is_some(), now) {
+            } else if self.stuck.step(here, slot.pos, self.walker.is_walking(), now) {
                 let stuck_gap = walk::far(here, slot.pos);
                 if stuck_gap <= walk::SOFT_CONVERGE_MAX_GAP_M {
-                    put(id, slot.pos);
+                    put_keep_tasks(id, slot.pos);
                     call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
                 } else {
                     teleport_ped(id, slot.pos, slot.heading);
-                    self.forget_orders();
+                    self.on_tasks_cleared();
                 }
                 self.health_delta.stuck_warps = self.health_delta.stuck_warps.saturating_add(1);
                 self.health_delta.note_gap(stuck_gap);
@@ -2864,55 +2939,69 @@ impl Avatar {
                 return;
             }
 
-            let (next, turning) = match walk::foot_plan(slot, here, facing, self.standing, tune) {
-                Foot::Nothing => return,
-                Foot::StandStill => {
+            let _ = on_deck;
+            let go_task_ended = self.walker.wants_go_status()
+                && call(Native::GetScriptTaskStatus, Args::new().entity(id).cell(u64::from(loco::CMD_ID_GO_STRAIGHT)))
+                    .is_some_and(|r| (r[0] as i32) >= 3);
+            let turn_task_ended = self.walker.wants_turn_status()
+                && call(Native::GetScriptTaskStatus, Args::new().entity(id).cell(u64::from(loco::CMD_ID_ACHIEVE_HEADING)))
+                    .is_some_and(|r| (r[0] as i32) >= 3);
+
+            // Face downed teammate cleanly while reviving, otherwise follow remote heading.
+            let target_heading = reviving_target
+                .and_then(|downed_pos| {
+                    let dx = downed_pos[0] - here[0];
+                    let dy = downed_pos[1] - here[1];
+                    (dx.hypot(dy) > 0.15).then(|| (-dx).atan2(dy))
+                })
+                .unwrap_or(slot.heading);
+
+            let plan = self.walker.step(
+                &FootObs {
+                    here,
+                    facing,
+                    target_pos: slot.pos,
+                    target_vel: slot.vel,
+                    target_heading,
+                    target_move_speed: slot.move_speed,
+                    sprinting: slot.flags & pflag::SPRINT != 0,
+                    crouching: (slot.flags & pflag::CROUCH != 0) || reviving_target.is_some(),
+                    paused: slot.flags & pflag::PAUSED != 0,
+                    go_task_ended,
+                    turn_task_ended,
+                    now_ms: now,
+                },
+                tune,
+            );
+
+            if let Some(rate) = plan.move_rate {
+                call(Native::SetPedMoveRateOverride, Args::new().entity(id).float(rate));
+            }
+            if let Some(blend) = plan.desired_blend {
+                call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(blend));
+            }
+            match plan.order {
+                FootOrder::None => {}
+                FootOrder::GoStraight(go) => {
+                    let mut args = Args::new().entity(id);
+                    for cell in go.cells() {
+                        args = args.cell(cell);
+                    }
+                    call(Native::TaskGoStraightToCoord, args);
+                    if let Some(blend) = plan.desired_blend {
+                        call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(blend));
+                    }
+                }
+                FootOrder::AchieveHeading { heading: h, timeout_ms } => {
+                    call(Native::TaskAchieveHeading, Args::new().entity(id).float(h).int(timeout_ms));
+                }
+                FootOrder::StandStill => {
                     call(Native::TaskStandStill, Args::new().entity(id).int(-1));
-                    self.walk = None;
-                    self.standing = true;
-                    self.told_ms = now;
-                    return;
-                }
-                Foot::Walk(w) => (w, false),
-                Foot::Turn(w) => (w, true),
-            };
-
-            // Feed smooth continuous move blend every tick and apply bounded task-preserving
-            // soft coordinate convergence (`SET_ENTITY_COORDS_NO_OFFSET`, clear_tasks=0) instead
-            // of external `SetEntityVelocity` writes that fight `TASK_GO_STRAIGHT_TO_COORD`.
-            let desired_blend = live_blend.unwrap_or(next.pace).clamp(1.0, 3.0);
-            if self.walk.is_some() {
-                call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(desired_blend));
-                if !guard.swimming
-                    && !guard.ragdoll
-                    && !self.on_deck
-                    && let Some(nudged) = walk::soft_converge_pos(
-                        here,
-                        slot.pos,
-                        guard.jumping || guard.falling || guard.climbing || guard.vaulting,
-                        1.0 / 60.0,
-                    )
-                {
-                    put(id, nudged);
                 }
             }
-
-            let soon = now - self.told_ms < f64::from(tune.every_ms);
-            if (soon && !walk::changes_kind(self.walk.as_ref(), &next)) || !walk::worth_telling(self.walk.as_ref(), &next, tune) {
-                return;
+            if let Some(h) = plan.desired_heading {
+                call(Native::SetPedDesiredHeading, Args::new().entity(id).float(h));
             }
-            if turning {
-                call(Native::SetPedDesiredHeading, Args::new().entity(id).float(next.heading));
-            }
-            let mut args = Args::new().entity(id);
-            for cell in walk::walk_cells(&next) {
-                args = args.cell(cell);
-            }
-            call(Native::TaskGoStraightToCoord, args);
-            call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(desired_blend));
-            self.walk = Some(next);
-            self.standing = false;
-            self.told_ms = now;
         }
     }
 
@@ -3667,6 +3756,8 @@ struct Game {
     tune_file: Option<TuneFile>,
     tune: Tune,
     vehicles: Vehicles,
+    veh_looks: crate::veh_look::VehLookLedger,
+    ped_catalog_exported: bool,
     fight: Fight,
     world_pop: WorldPop,
     hud: super::hud::Hud,
@@ -3766,6 +3857,8 @@ impl Default for Game {
             tune_file: None,
             tune: Tune::DEFAULT,
             vehicles: Vehicles::default(),
+            veh_looks: crate::veh_look::VehLookLedger::default(),
+            ped_catalog_exported: false,
             fight: Fight::default(),
             world_pop: WorldPop::default(),
             hud: super::hud::Hud::default(),
@@ -4300,10 +4393,21 @@ unsafe fn tick_inner() {
                         }
                     }
                     EventKind::VehicleSpawned | EventKind::VehicleOwnerChanged | EventKind::VehicleDespawn => {
+                        if ev.event_kind() == EventKind::VehicleDespawn
+                            || (ev.event_kind() == EventKind::VehicleOwnerChanged && ev.player_id == local_id)
+                        {
+                            g.veh_looks.forget(crate::veh_look::VehLookKey::shared(ev.u32_a));
+                        }
                         unsafe { g.vehicles.on_event(&ev, local_id, now) };
                     }
                     EventKind::Impact => impacts.push(ev),
+                    EventKind::ZoneAssignment => {
+                        g.veh_looks.clear_pop();
+                    }
                     EventKind::PopDespawn => {
+                        if ev.flags != 0 {
+                            g.veh_looks.forget(crate::veh_look::VehLookKey::pop(ev.u32_a as u16));
+                        }
                         unsafe { g.world_pop.on_despawn(ev.flags != 0, ev.u32_a as u16, local_pos, now) };
                     }
                     EventKind::PopEntityImpact => pop_impacts.push(ev),
@@ -4322,6 +4426,11 @@ unsafe fn tick_inner() {
                     _ => {}
                 }
             }
+            // Drain inbound remote vehicle appearance snapshots from coop-client.
+            // SAFETY: DLL script thread is the sole consumer of `veh_look_c2g`.
+            while let Some(slot) = unsafe { ipc.pop_veh_look_from_client() } {
+                g.veh_looks.ingest_desired(&slot);
+            }
             let hdr = ipc.header();
             let alive = g.client_live.observe(hdr.client_heartbeat, CLIENT_FRESH_MS);
             let connected = alive && hdr.server_connected;
@@ -4336,6 +4445,7 @@ unsafe fn tick_inner() {
             } else {
                 g.last_client_state = None;
                 g.last_pop_remote = None;
+                g.veh_looks.clear();
                 (None, None)
             };
             (alive, connected, hdr.assigned_role, hdr.feature_flags, cs, rp)
@@ -4616,6 +4726,14 @@ unsafe fn tick_inner() {
             }
         }
     }
+    CAM_SWITCH_HOLD.with(|cell| {
+        if let Some((ch, cp, rem)) = cell.get() {
+            unsafe {
+                let _ = call(Native::SetGameplayCamRelativeRotation, Args::new().float(ch).float(cp));
+            }
+            cell.set(if rem > 1 { Some((ch, cp, rem - 1)) } else { None });
+        }
+    });
 
     // 8. Remote stand-ins (up to 3 active remote players, on-foot + outfits + seats + combat).
     if world_settled && server_connected {
@@ -5205,6 +5323,9 @@ unsafe fn tick_inner() {
         now,
     };
     let (pop_local_opt, pop_tel) = unsafe { g.world_pop.tick(&wctx, &mut g.col_scheduler) };
+    if world_settled && server_connected && !hard_cutscene {
+        unsafe { step_vehicle_looks(g, remote_pop.as_ref(), now) };
+    }
     if let Some(col_pos) = g.col_scheduler.finish_tick() {
         unsafe { call(Native::RequestCollisionAtCoord, Args::new().vector(col_pos)) };
     }
@@ -5261,7 +5382,18 @@ unsafe fn tick_inner() {
     let waypoints_on = world_settled && server_connected && feature_flags & feature::WAYPOINTS != 0;
     unsafe { show_on_map(&mut g.map, &active_slots, blips_on, waypoints_on, now) };
 
-    // 10b. In-game `F7` Co-op / Trainer menu + HUD, 3D teammate nameplates, 3D objective/revive beacons & radar blips.
+    // 10b. Export discovered playable ped catalog once for the launcher list, and tick `F7` menu + HUD.
+    if world_settled && !g.ped_catalog_exported && !signals.loading {
+        g.ped_catalog_exported = true;
+        if let Some(ipc) = IPC.get() {
+            let roster_path = coop_ipc::ped_roster_path(ipc.path());
+            unsafe { rt::refresh_user_roster(&roster_path) };
+            let cat_path = coop_ipc::ped_catalog_path(ipc.path());
+            if let Some(n) = unsafe { rt::export_ped_catalog(&cat_path) } {
+                log!("sandbox: exported {n} verified playable ped models to {}", cat_path.display());
+            }
+        }
+    }
     let (synced_ff, synced_nameplates) = IPC.get().map_or((true, true), |ipc| (ipc.friendly_fire(), ipc.nameplates_enabled()));
     if world_settled && !signals.loading && !in_cutscene && !player_switching && !mute_active {
         let keys = poll_menu_keys();
@@ -5277,6 +5409,11 @@ unsafe fn tick_inner() {
                 }
             }
             crate::menu::MenuAction::SpawnVehicle(model) => sandbox_cmds.push((ipc_sandbox::CMD_SPAWN_VEHICLE, model)),
+            crate::menu::MenuAction::PrevCharacter => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_PREV_CHARACTER)),
+            crate::menu::MenuAction::NextCharacter => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_ANY_CHARACTER)),
+            crate::menu::MenuAction::RandomCharacter => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_RANDOM_CHARACTER)),
+            crate::menu::MenuAction::AdoptNearbyNpc => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_CAPTURE_NEAREST)),
+            crate::menu::MenuAction::RestoreCharacter => sandbox_cmds.push((ipc_sandbox::CMD_RESTORE_CHARACTER, 0)),
             crate::menu::MenuAction::SetTime { hour, minute } => {
                 if let Some(ipc) = IPC.get() {
                     ipc.submit_world_cmd(Some(hour), Some(minute), None, None, None);
@@ -5308,6 +5445,8 @@ unsafe fn tick_inner() {
     } else if in_cutscene || signals.loading {
         g.coop_menu.close();
     }
+    let (cat_cur, cat_total) = rt::ped_catalog_status();
+    g.coop_menu.sync_catalog(cat_cur, cat_total);
     let menu_view = g.coop_menu.view(now);
     let nameplates_on = IPC.get().map_or(synced_nameplates, |ipc| ipc.nameplates_enabled());
     crash::push(
@@ -5515,12 +5654,26 @@ unsafe fn tick_inner() {
                     } else if !rt::can_people() || !rt::has_change_player_ped() {
                         log!("sandbox: character switch unavailable (missing engine switch support)");
                         g.coop_menu.set_toast("SWITCH UNAVAILABLE", now);
-                    } else if arg == ipc_sandbox::MODEL_ANY_CHARACTER {
-                        match unsafe { rt::next_discovered_ped_model() } {
+                    } else if arg == ipc_sandbox::MODEL_ANY_CHARACTER
+                        || arg == ipc_sandbox::MODEL_PREV_CHARACTER
+                        || arg == ipc_sandbox::MODEL_RANDOM_CHARACTER
+                    {
+                        if let Some(ipc) = IPC.get() {
+                            unsafe { rt::refresh_user_roster(&coop_ipc::ped_roster_path(ipc.path())) };
+                        }
+                        let step = if arg == ipc_sandbox::MODEL_PREV_CHARACTER {
+                            -1
+                        } else if arg == ipc_sandbox::MODEL_RANDOM_CHARACTER {
+                            0
+                        } else {
+                            1
+                        };
+                        let seed = (now.to_bits()).wrapping_add(u64::from(g.shots)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        match unsafe { rt::step_discovered_ped_model(step, seed) } {
                             Some((model, num, total)) => {
                                 if g.role_switch.set_custom_model(Some(model)) {
-                                    log!("sandbox: cycling engine catalog character #{num}/{total} ({model:#018x})");
-                                    g.coop_menu.set_toast(&format!("CHAR #{num}/{total}"), now);
+                                    log!("sandbox: catalog character #{num}/{total} ({model:#018x})");
+                                    g.coop_menu.set_toast(&format!("NPC #{num}/{total}"), now);
                                 }
                             }
                             None => {
@@ -5533,6 +5686,7 @@ unsafe fn tick_inner() {
                             let exclude: Vec<Entity> = g.avatars.iter().filter_map(|a| a.id()).collect();
                             match unsafe { rt::nearest_other_ped_model(me, pos, &exclude, 25.0) } {
                                 Some((model, dist)) => {
+                                    let _ = rt::sync_discovered_ped_cursor(model);
                                     if g.role_switch.set_custom_model(Some(model)) {
                                         log!("sandbox: adopting nearby NPC character {model:#018x} ({dist:.1} m away)");
                                         g.coop_menu.set_toast(&format!("ADOPTED NPC ({dist:.0}M)"), now);
@@ -5547,9 +5701,15 @@ unsafe fn tick_inner() {
                     } else if protagonist::is_playable_model(arg)
                         && unsafe { asks_model(Native::IsModelValid, arg) }
                     {
+                        let pos_tag = rt::sync_discovered_ped_cursor(arg);
                         if g.role_switch.set_custom_model(Some(arg)) {
-                            log!("sandbox: switching to character {arg:#018x}");
-                            g.coop_menu.set_toast("SWITCHING CHARACTER", now);
+                            if let Some((num, total)) = pos_tag {
+                                log!("sandbox: switching to catalog character #{num}/{total} ({arg:#018x})");
+                                g.coop_menu.set_toast(&format!("NPC #{num}/{total}"), now);
+                            } else {
+                                log!("sandbox: switching to character {arg:#018x}");
+                                g.coop_menu.set_toast("SWITCHING CHARACTER", now);
+                            }
                         }
                     } else {
                         log!("sandbox: character model {arg:#018x} is not valid in this build");
@@ -5689,5 +5849,108 @@ unsafe fn tick_inner() {
 
     if let Some(report) = g.session_health.poll_periodic(now, health_report_every_ms()) {
         log!("{report}");
+    }
+}
+
+/// Captures exact vehicle visual variations for owned shared vehicles and owned
+/// OneSync world vehicles, and applies minimal native recipe diffs to remote
+/// proxies and mirrored world vehicles (budgeted per tick for zero hitching).
+///
+/// # Safety
+/// On the title's script thread with settled world state.
+unsafe fn step_vehicle_looks(g: &mut Game, remote_pop: Option<&coop_ipc::RemotePopSnapshot>, now: f64) {
+    use std::collections::HashSet;
+
+    use crate::veh_look::{MAX_APPLIES_PER_TICK, MAX_CAPTURES_PER_TICK, VehLookKey};
+
+    // 1. Outbound capture pass (shared owned vehicles + zone-owner world vehicles).
+    let mut owned_shared = g.vehicles.owned_entities();
+    let live_shared: HashSet<VehLookKey> = owned_shared.iter().map(|&(nid, ..)| VehLookKey::shared(nid)).collect();
+    g.veh_looks.retain_captured(false, &live_shared);
+
+    let zone_owner_shared = remote_pop.is_some_and(|rp| rp.zone.is_owner != 0 && rp.zone.solo == 0);
+    let mut owned_pop = if zone_owner_shared { g.world_pop.owner_published_vehicle_entries() } else { Vec::new() };
+    let live_pop: HashSet<VehLookKey> = owned_pop.iter().map(|&(nid, ..)| VehLookKey::pop(nid)).collect();
+    g.veh_looks.retain_captured(true, &live_pop);
+
+    let mut captures = 0usize;
+    if let Some(ipc) = IPC.get() {
+        for (nid, id, rec) in owned_shared.drain(..) {
+            if captures >= MAX_CAPTURES_PER_TICK {
+                break;
+            }
+            let key = VehLookKey::shared(nid);
+            if !g.veh_looks.needs_capture(key, now) || !unsafe { exists(id) } {
+                continue;
+            }
+            captures += 1;
+            if let Some((mode, raw)) = unsafe { rt::capture_vehicle_look(id, rec) }
+                && let Some(slot) = g.veh_looks.record_capture(key, mode, &raw, now)
+            {
+                // SAFETY: DLL script thread is the sole producer of `veh_look_g2c`.
+                let _ = unsafe { ipc.push_veh_look_to_client(&slot) };
+            }
+        }
+        for (nid, id, rec) in owned_pop.drain(..) {
+            if captures >= MAX_CAPTURES_PER_TICK {
+                break;
+            }
+            let key = VehLookKey::pop(nid);
+            if !g.veh_looks.needs_capture(key, now) || !unsafe { exists(id) } {
+                continue;
+            }
+            captures += 1;
+            if let Some((mode, raw)) = unsafe { rt::capture_vehicle_look(id, rec) }
+                && let Some(slot) = g.veh_looks.record_capture(key, mode, &raw, now)
+            {
+                // SAFETY: DLL script thread is the sole producer of `veh_look_g2c`.
+                let _ = unsafe { ipc.push_veh_look_to_client(&slot) };
+            }
+        }
+    }
+
+    // 2. Inbound apply pass (shared proxies + mirrored OneSync world vehicles).
+    let mut applies = 0usize;
+    for (nid, id, rec) in g.vehicles.proxy_entities() {
+        if applies >= MAX_APPLIES_PER_TICK {
+            break;
+        }
+        let key = VehLookKey::shared(nid);
+        if !unsafe { exists(id) } {
+            continue;
+        }
+        let Some((want, is_verify)) = g.veh_looks.pending_apply(key, id, now).map(|(w, v)| (w.clone(), v)) else {
+            continue;
+        };
+        applies += 1;
+        if let Some((rem, add)) = unsafe { rt::apply_vehicle_look(id, rec, &want) } {
+            g.veh_looks.mark_applied(key, id, want.hash, is_verify, now);
+            if !is_verify || rem > 0 || add > 0 {
+                let kind = if want.mode == coop_proto::VEH_LOOK_FULL { "full" } else { "cat5" };
+                let pass = if is_verify { "verify" } else { "apply" };
+                log!("veh_look: {pass} shared #{nid} ({kind}, -{rem}/+{add}, {} recipes)", want.recipes.len());
+            }
+        }
+    }
+    for (nid, id, rec) in g.world_pop.mirror_vehicle_entries() {
+        if applies >= MAX_APPLIES_PER_TICK {
+            break;
+        }
+        let key = VehLookKey::pop(nid);
+        if !unsafe { exists(id) } {
+            continue;
+        }
+        let Some((want, is_verify)) = g.veh_looks.pending_apply(key, id, now).map(|(w, v)| (w.clone(), v)) else {
+            continue;
+        };
+        applies += 1;
+        if let Some((rem, add)) = unsafe { rt::apply_vehicle_look(id, rec, &want) } {
+            g.veh_looks.mark_applied(key, id, want.hash, is_verify, now);
+            if !is_verify || rem > 0 || add > 0 {
+                let kind = if want.mode == coop_proto::VEH_LOOK_FULL { "full" } else { "cat5" };
+                let pass = if is_verify { "verify" } else { "apply" };
+                log!("veh_look: {pass} pop #{nid} ({kind}, -{rem}/+{add}, {} recipes)", want.recipes.len());
+            }
+        }
     }
 }

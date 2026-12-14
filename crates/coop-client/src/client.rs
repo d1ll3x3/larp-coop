@@ -22,14 +22,14 @@ use anyhow::{Context, Result, bail};
 use coop_ipc::{
     ActivityState, AuthoritativeWorld, ClientState, EventKind, Ipc, IpcEvent, Liveness, MAX_OUTFIT_ITEMS, MAX_POP_PEDS, MAX_POP_VEHS,
     MAX_POSE_BONES, MAX_REMOTES, MAX_VEHICLE_SLOTS, OutfitItemSnapshot, OutfitSnapshot, PartyState, PopPedSlot, PopVehSlot, PoseBone, PoseSlot,
-    RemotePlayerSlot, RemotePopSnapshot, RemotePoseTable, VehicleSlot, WaypointSnapshot, ZoneControlState, put_str,
+    RemotePlayerSlot, RemotePopSnapshot, RemotePoseTable, VehLookSlot, VehicleSlot, WaypointSnapshot, ZoneControlState, put_str,
 };
 use coop_proto::interp::{DelayMode, Track, VEHICLE_DELAY_MS, VehicleTrack, distance, mix_angle, mix_signed_angle};
 use coop_proto::{
     Impact, ImpactKind, Key, PackedBone, Packet, PedPoseState, PlayerState, PopPedKind, PopPedState, PopVehKind, PopVehState, PoseBuffer,
     PoseEntityKind, Protagonist, ReliableChannel, ReliableMsg, ReplayGuard, ReviveKind, UnreliableMsg, VERSION, VehicleKind, VehicleState,
     appearance_chunks, encode_reliable_payload, new_run, open_packet, pflag, pop_ped_batches, pop_pflag, pop_veh_batches, seal_reliable,
-    seal_unreliable, vflag,
+    seal_unreliable, vehicle_appearance_chunks, vflag,
 };
 
 const HELLO_EVERY_MS: u64 = 500;
@@ -532,6 +532,15 @@ impl ClientHealthStats {
     }
 }
 
+#[derive(Debug, Default)]
+struct VehLookAssembly {
+    look_hash: u32,
+    mode: u8,
+    expected_chunks: u8,
+    received_mask: u8,
+    chunks: Vec<Vec<u32>>,
+}
+
 pub struct Client {
     cfg: ClientConfig,
     ipc: Ipc,
@@ -572,6 +581,8 @@ pub struct Client {
     activity: ActivityState,
     pop_peds: BTreeMap<u16, PopPedInterp>,
     pop_vehs: BTreeMap<u16, PopVehInterp>,
+    /// In-flight reliable chunk reassembly for incoming `VehicleAppearance` (`(is_pop, net_id)`).
+    veh_look_asm: BTreeMap<(bool, u32), VehLookAssembly>,
     last_health_sent_ms: u64,
     last_pop_sent_ms: u64,
     pop_out_seq: u16,
@@ -653,6 +664,7 @@ impl Client {
             activity: ActivityState::default(),
             pop_peds: BTreeMap::new(),
             pop_vehs: BTreeMap::new(),
+            veh_look_asm: BTreeMap::new(),
             last_health_sent_ms: 0,
             last_pop_sent_ms: 0,
             pop_out_seq: 1,
@@ -840,6 +852,7 @@ impl Client {
         }
         self.pop_peds.clear();
         self.pop_vehs.clear();
+        self.veh_look_asm.clear();
         self.connected = false;
         self.local_id = 0;
         self.assigned_role = Protagonist::Any;
@@ -1111,7 +1124,44 @@ impl Client {
                 if self.vehicles.remove(&net_id).is_some() {
                     self.logger.log(&format!("vehicle #{net_id} despawned"));
                 }
+                self.veh_look_asm.remove(&(false, net_id));
                 self.push_event_to_game(IpcEvent::vehicle_despawn(net_id));
+            }
+            ReliableMsg::VehicleAppearance { is_pop, net_id, mode, look_hash, chunk_idx, chunk_count, recipes } => {
+                if net_id == 0 || chunk_count == 0 || chunk_count > 4 || chunk_idx >= chunk_count {
+                    return;
+                }
+                if chunk_count == 1 {
+                    let slot = VehLookSlot::new(is_pop, net_id, mode, look_hash, &recipes);
+                    // SAFETY: `coop-client` is the sole producer for `veh_look_c2g`.
+                    let _ = unsafe { self.ipc.push_veh_look_to_game(&slot) };
+                    return;
+                }
+                let key = (is_pop, net_id);
+                if self.veh_look_asm.len() >= 64 && !self.veh_look_asm.contains_key(&key) {
+                    self.veh_look_asm.clear();
+                }
+                let asm = self.veh_look_asm.entry(key).or_default();
+                if asm.look_hash != look_hash || asm.expected_chunks != chunk_count || asm.mode != mode {
+                    asm.look_hash = look_hash;
+                    asm.mode = mode;
+                    asm.expected_chunks = chunk_count;
+                    asm.received_mask = 0;
+                    asm.chunks = vec![Vec::new(); usize::from(chunk_count)];
+                }
+                asm.chunks[usize::from(chunk_idx)] = recipes;
+                asm.received_mask |= 1u8 << chunk_idx;
+                let want_mask = (1u8 << chunk_count) - 1;
+                if asm.received_mask == want_mask {
+                    let mut full = Vec::with_capacity(coop_ipc::MAX_VEH_RECIPES);
+                    for ch in &asm.chunks {
+                        full.extend_from_slice(ch);
+                    }
+                    let slot = VehLookSlot::new(is_pop, net_id, mode, look_hash, &full);
+                    self.veh_look_asm.remove(&key);
+                    // SAFETY: `coop-client` is the sole producer for `veh_look_c2g`.
+                    let _ = unsafe { self.ipc.push_veh_look_to_game(&slot) };
+                }
             }
             ReliableMsg::Impact(i) => {
                 if i.target_id == self.local_id {
@@ -1179,6 +1229,7 @@ impl Client {
                 }
                 for id in vehicles {
                     self.pop_vehs.remove(&id);
+                    self.veh_look_asm.remove(&(true, u32::from(id)));
                     self.push_event_to_game(IpcEvent::pop_despawn(true, id));
                 }
             }
@@ -1304,6 +1355,17 @@ impl Client {
         }
         if !despawn_peds.is_empty() || !despawn_vehs.is_empty() {
             self.queue_reliable(&ReliableMsg::PopDespawn { peds: despawn_peds, vehicles: despawn_vehs });
+        }
+
+        // Drain outbound vehicle appearance snapshots captured by the DLL and send reliably.
+        // SAFETY: `coop-client` is the sole consumer for `veh_look_g2c`.
+        while let Some(slot) = unsafe { self.ipc.pop_veh_look_from_game() } {
+            if !self.connected || slot.net_id == 0 {
+                continue;
+            }
+            for chunk in vehicle_appearance_chunks(slot.is_pop != 0, slot.net_id, slot.mode, slot.look_hash, slot.as_slice()) {
+                self.queue_reliable(&chunk);
+            }
         }
 
         let g_hb = self.ipc.header_raw().game_heartbeat.load(Ordering::Acquire);

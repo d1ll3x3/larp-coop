@@ -12,8 +12,8 @@ use super::mem::{read, readable};
 use crate::crash;
 use crate::layout::{
     self, ENTITY_ID, ENTITY_KIND, ENTITY_MODEL, ENTITY_NUMBER, KIND_VEHICLE, METAPED_ITEMS_CHUNKS, METAPED_ITEMS_COUNT, METAPED_LAYER_TYPES,
-    METAPED_LAYERS, MODEL_KEY, MODEL_NUMBER, Matrix, NO_MODEL, OutfitHandle, PED_POOL, PedRecord, Pool, SCRIPT_LOCK, SITES, Site, VEHICLE_POOL,
-    VehicleAsk, Zeroes,
+    METAPED_LAYERS, MODEL_KEY, MODEL_NUMBER, Matrix, NO_MODEL, OutfitHandle, PED_POOL, PedRecord, Pool, SCRIPT_LOCK, SITES, Site,
+    VEH_APP_FITTED_COUNT, VEH_APP_FITTED_ITEMS, VEH_APP_ITEM_RECIPE_HASH, VEHICLE_POOL, VehicleAsk, Zeroes,
 };
 use crate::native::{self, Args, CELLS, Context, Entity, Handler, NATIVES, Native};
 use crate::outfit;
@@ -1376,7 +1376,14 @@ pub unsafe fn vehicle_kind_of_model(model: u64) -> Option<coop_proto::VehicleKin
 }
 
 static DISCOVERED_HELIS: Mutex<Option<(Vec<u64>, usize)>> = Mutex::new(None);
-static DISCOVERED_PEDS: Mutex<Option<(Vec<u64>, usize)>> = Mutex::new(None);
+type PedCatalogState = Option<(Vec<(u64, u8)>, Option<usize>)>;
+type PedRosterState = Option<(Vec<u64>, Option<usize>, Option<std::time::SystemTime>)>;
+
+/// Cached live-discovered playable ped models `(model_key, sex_tag)` from `CModelInfo`
+/// plus the currently active 0-based cursor (`None` until first selection).
+static DISCOVERED_PEDS: Mutex<PedCatalogState> = Mutex::new(None);
+/// Optional user-saved character roster loaded from `larp-coop-roster.txt` beside the IPC file.
+static USER_ROSTER: Mutex<PedRosterState> = Mutex::new(None);
 
 /// Scans build `1.0.2.1`'s live `CModelInfo` registry (`0x76d_5cd0` / `0x76d_5c98`, verified
 /// from `Site::ModelId` `0x0bf_810`, `0x4e9_29d0`, and `IsThisModelAHeli` `0x213_bd70`) once,
@@ -1498,32 +1505,26 @@ pub unsafe fn next_discovered_heli_model() -> Option<(u64, usize, usize)> {
 
 /// Scans build `1.0.2.1`'s live `CModelInfo` registry once for playable ped models
 /// (`kind & 7 == MODEL_KIND_PED`), excludes protagonists and the non-playable placeholder,
-/// double-verifies each key with `IsModelValid`, and cycles through them on each call:
-/// returns `(model_key, 1_based_idx, total)`.
+/// double-verifies each key with `IsModelValid`, and tags sex (`b'M'`, `b'F'`, or `b'U'`)
+/// by self-calibrating `Site::ModelSex` against the two known protagonists.
 ///
 /// # Safety
 /// On the script thread.
-pub unsafe fn next_discovered_ped_model() -> Option<(u64, usize, usize)> {
+pub unsafe fn ensure_ped_catalog() -> usize {
     {
-        let mut guard = DISCOVERED_PEDS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((ref models, ref mut cursor)) = *guard
-            && !models.is_empty()
-        {
-            let idx = *cursor % models.len();
-            let model = models[idx];
-            *cursor = (idx + 1) % models.len();
-            return Some((model, idx + 1, models.len()));
+        let guard = DISCOVERED_PEDS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref models, _)) = *guard {
+            return models.len();
         }
     }
-
     if !site(Site::ModelId) || !site(Site::LockEnter) || !site(Site::LockLeave) {
-        return None;
+        return 0;
     }
     let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
     if base == 0 || layout::MODEL_INFO_HT_BUCKETS + 8 > size {
-        return None;
+        return 0;
     }
-    let mut candidates = unsafe {
+    let Some(mut candidates) = (unsafe {
         locked(|| {
             let num_buckets = read::<u32>(base + layout::MODEL_INFO_HT_BUCKETS)? as usize;
             let ptr_array = read::<usize>(base + layout::MODEL_INFO_PTRS)?;
@@ -1591,27 +1592,233 @@ pub unsafe fn next_discovered_ped_model() -> Option<(u64, usize, usize)> {
             }
             Some(found)
         })
-    }?;
+    }) else {
+        return 0;
+    };
     candidates.sort_unstable();
     candidates.dedup();
 
-    let mut verified = Vec::with_capacity(candidates.len());
+    // Self-calibrate ModelSex against the two known story protagonists (male vs female).
+    let sex_ref = if site(Site::ModelSex) {
+        unsafe {
+            locked(|| {
+                let f = at::<unsafe extern "system" fn(u64) -> u32>(Site::ModelSex);
+                let s_pri = f(crate::protagonist::MODEL_PRIMARY) & 1;
+                let s_sec = f(crate::protagonist::MODEL_SECONDARY) & 1;
+                (s_pri != s_sec).then_some((s_pri, s_sec))
+            })
+        }
+    } else {
+        None
+    };
+
+    let mut verified: Vec<(u64, u8)> = Vec::with_capacity(candidates.len());
     for hash in candidates {
         // SAFETY: script thread; `IsModelValid` takes the 64-bit model key alone.
         let is_valid = unsafe { call(Native::IsModelValid, Args::new().cell(hash)) }.is_some_and(|r| r[0] as u8 != 0);
-        if is_valid {
-            verified.push(hash);
+        if !is_valid {
+            continue;
         }
+        let sex_tag = if let Some((s_pri, s_sec)) = sex_ref {
+            let s = unsafe { locked(|| at::<unsafe extern "system" fn(u64) -> u32>(Site::ModelSex)(hash) & 1) };
+            if s == s_pri {
+                b'M'
+            } else if s == s_sec {
+                b'F'
+            } else {
+                b'U'
+            }
+        } else {
+            b'U'
+        };
+        verified.push((hash, sex_tag));
     }
-    if verified.is_empty() {
+    let total = verified.len();
+    if total == 0 {
+        return 0;
+    }
+    let mut guard = DISCOVERED_PEDS.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((verified, None));
+    total
+}
+
+/// Writes the discovered playable ped catalog to `path` (`<hex_key> <M|F|U>` per line)
+/// so `coop-launcher` can display the full searchable/scrollable list.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn export_ped_catalog(path: &std::path::Path) -> Option<usize> {
+    // SAFETY: as this function's.
+    let total = unsafe { ensure_ped_catalog() };
+    if total == 0 {
         return None;
     }
-    let first = verified[0];
-    let total = verified.len();
-    let next_cursor = usize::from(total > 1);
+    let snapshot: Vec<(u64, u8)> = {
+        let guard = DISCOVERED_PEDS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|(v, _)| v.clone()).unwrap_or_default()
+    };
+    if snapshot.is_empty() {
+        return None;
+    }
+    let mut buf = String::with_capacity(snapshot.len() * 22 + 32);
+    buf.push_str("# larp-coop ped catalog v1\n");
+    for (key, sex) in &snapshot {
+        use std::fmt::Write;
+        let _ = writeln!(buf, "{key:#018x} {}", *sex as char);
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, path).or_else(|_| std::fs::write(path, &buf));
+    } else {
+        let _ = std::fs::write(path, &buf);
+    }
+    Some(snapshot.len())
+}
+
+/// Reloads the user's saved character roster (`larp-coop-roster.txt`) beside the IPC file
+/// whenever its modification time changes, verifying each key with `IsModelValid`.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn refresh_user_roster(path: &std::path::Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        let mut guard = USER_ROSTER.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        return;
+    };
+    let mtime = meta.modified().ok();
+    {
+        let guard = USER_ROSTER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, prev_mtime)) = *guard
+            && mtime.is_some()
+            && prev_mtime == mtime
+        {
+            return;
+        }
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else { return };
+    let mut keys = Vec::new();
+    for line in raw.lines() {
+        let tok = line.split_whitespace().next().unwrap_or("");
+        if tok.is_empty() || tok.starts_with('#') {
+            continue;
+        }
+        let hex = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
+        let Ok(key) = u64::from_str_radix(hex, 16) else { continue };
+        if key == 0 || keys.contains(&key) || !crate::protagonist::is_playable_model(key) {
+            continue;
+        }
+        // SAFETY: script thread; `IsModelValid` checks the 64-bit model key.
+        let valid = unsafe { call(Native::IsModelValid, Args::new().cell(key)) }.is_some_and(|r| r[0] as u8 != 0);
+        if valid {
+            keys.push(key);
+        }
+    }
+    let mut guard = USER_ROSTER.lock().unwrap_or_else(|e| e.into_inner());
+    if keys.is_empty() {
+        *guard = None;
+    } else {
+        let prev_cur = guard.as_ref().and_then(|(_, c, _)| *c).filter(|&i| i < keys.len());
+        *guard = Some((keys, prev_cur, mtime));
+    }
+}
+
+/// Steps backward (`step < 0`), forward (`step > 0`), or randomly (`step == 0`) through the
+/// user's saved roster (if present) or else the full discovered playable ped catalog:
+/// returns `(model_key, 1_based_idx, total)`.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn step_discovered_ped_model(step: i32, rand_seed: u64) -> Option<(u64, usize, usize)> {
+    {
+        let mut rguard = USER_ROSTER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref models, ref mut cursor, _)) = *rguard
+            && !models.is_empty()
+        {
+            let len = models.len();
+            let next_idx = pick_step_index(len, *cursor, step, rand_seed);
+            *cursor = Some(next_idx);
+            return Some((models[next_idx], next_idx + 1, len));
+        }
+    }
+    // SAFETY: as this function's.
+    if unsafe { ensure_ped_catalog() } == 0 {
+        return None;
+    }
     let mut guard = DISCOVERED_PEDS.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((verified, next_cursor));
-    Some((first, 1, total))
+    let (models, cursor) = guard.as_mut()?;
+    let len = models.len();
+    if len == 0 {
+        return None;
+    }
+    let next_idx = pick_step_index(len, *cursor, step, rand_seed);
+    *cursor = Some(next_idx);
+    Some((models[next_idx].0, next_idx + 1, len))
+}
+
+fn pick_step_index(len: usize, cursor: Option<usize>, step: i32, rand_seed: u64) -> usize {
+    if step == 0 {
+        let mut z = rand_seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let mut pick = (z as usize) % len;
+        if len > 1 && cursor == Some(pick) {
+            pick = (pick + 1) % len;
+        }
+        pick
+    } else if step > 0 {
+        let s = (step as usize) % len;
+        match cursor {
+            None => 0,
+            Some(c) => (c + s) % len,
+        }
+    } else {
+        let s = (step.unsigned_abs() as usize) % len;
+        match cursor {
+            None => len - 1,
+            Some(c) => (c + len - s) % len,
+        }
+    }
+}
+
+/// Syncs the roster/catalog cursor when switching directly to `model_key` and returns `(1_based_idx, total)` if found.
+pub fn sync_discovered_ped_cursor(model_key: u64) -> Option<(usize, usize)> {
+    let mut roster_hit = None;
+    {
+        let mut rguard = USER_ROSTER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref models, ref mut cursor, _)) = *rguard
+            && let Some(idx) = models.iter().position(|&k| k == model_key)
+        {
+            *cursor = Some(idx);
+            roster_hit = Some((idx + 1, models.len()));
+        }
+    }
+    let mut guard = DISCOVERED_PEDS.lock().unwrap_or_else(|e| e.into_inner());
+    let cat_hit = guard.as_mut().and_then(|(models, cursor)| {
+        models.binary_search_by_key(&model_key, |&(k, _)| k).ok().map(|idx| {
+            *cursor = Some(idx);
+            (idx + 1, models.len())
+        })
+    });
+    roster_hit.or(cat_hit)
+}
+
+/// Returns `(current_1_based_idx_or_0, total)` for in-game F7 menu display (prefers user roster when present).
+pub fn ped_catalog_status() -> (usize, usize) {
+    {
+        let rguard = USER_ROSTER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref models, cur, _)) = *rguard
+            && !models.is_empty()
+        {
+            return (cur.map_or(0, |c| c + 1), models.len());
+        }
+    }
+    let guard = DISCOVERED_PEDS.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some((models, cur)) => (cur.map_or(0, |c| c + 1), models.len()),
+        None => (0, 0),
+    }
 }
 
 /// Finds the closest living human non-player NPC within `max_dist_m` of `my_pos`
@@ -1868,6 +2075,127 @@ pub unsafe fn vehicle_record_of(id: Entity) -> Option<usize> {
         });
     }
     found
+}
+
+/// Reads a vehicle's complete fitted visual recipe list (paint, finish, livery,
+/// wheels, bumpers, roof, extras) from its `CVehicleAppearanceComponent` (read-only).
+///
+/// Returns `None` if the component site is unavailable or the fitted list is not
+/// populated yet, letting callers fall back cleanly to the native 5-category query.
+///
+/// # Safety
+/// On the script thread; `record` is a live vehicle pool record.
+pub unsafe fn vehicle_fitted_recipes(record: usize) -> Option<Vec<u32>> {
+    if !in_script_thread() || record < 0x1_0000 || !site(Site::VehAppearanceComp) {
+        return None;
+    }
+    let entity_num = read::<u32>(record + ENTITY_NUMBER)?;
+    if entity_num == 0 {
+        return None;
+    }
+    // SAFETY: verified build 1.0.2.1 ECS component lookup (`0x4e6_8150`) under `SCRIPT_LOCK`,
+    // with every pointer/length checked via `read`/`readable` before dereferencing.
+    unsafe {
+        locked(|| {
+            let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::VehAppearanceComp)(entity_num);
+            if comp < 0x1_0000 {
+                return None;
+            }
+            let count = read::<u32>(comp + VEH_APP_FITTED_COUNT)? as usize;
+            if count == 0 || count > 512 {
+                return None;
+            }
+            let items_ptr = read::<usize>(comp + VEH_APP_FITTED_ITEMS)?;
+            if items_ptr < 0x1_0000 || !readable(items_ptr, count * 8) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(count.min(coop_ipc::MAX_VEH_RECIPES));
+            for i in 0..count {
+                let item_ptr = read::<usize>(items_ptr + i * 8)?;
+                if item_ptr < 0x1_0000 {
+                    continue;
+                }
+                if let Some(hash) = read::<u32>(item_ptr + VEH_APP_ITEM_RECIPE_HASH)
+                    && hash != 0
+                {
+                    out.push(hash);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        })
+    }
+}
+
+/// Pure-native 5-category fallback (`PAINT1/2/3`, `PAINT1_TYPE`, `LIVERY`) via
+/// `GET_VEHICLE_RECIPE_IN_CATEGORY`.
+///
+/// # Safety
+/// On the script thread; `id` is a live vehicle script handle.
+pub unsafe fn vehicle_category_recipes(id: Entity) -> Vec<u32> {
+    let mut out = Vec::with_capacity(crate::veh_look::FALLBACK_CATEGORIES.len());
+    for cat in crate::veh_look::FALLBACK_CATEGORIES {
+        // SAFETY: verified 3-cell native (`0x5f92_5840_40af_fa8b`).
+        if let Some(r) = unsafe { call(Native::GetVehicleRecipeInCategory, Args::new().entity(id).cell(u64::from(cat))) } {
+            let h = r[0] as u32;
+            if h != 0 {
+                out.push(h);
+            }
+        }
+    }
+    out
+}
+
+/// Captures a vehicle's visual variation as `(mode, raw_recipes)`, preferring the
+/// complete fitted recipe list and falling back to the pure-native 5-category query.
+///
+/// # Safety
+/// On the script thread; `id` is a live vehicle script handle (`record` may be `0`).
+pub unsafe fn capture_vehicle_look(id: Entity, record: usize) -> Option<(u8, Vec<u32>)> {
+    // SAFETY: as this function's.
+    let rec = if record >= 0x1_0000 { Some(record) } else { unsafe { vehicle_record_of(id) } };
+    if let Some(r) = rec
+        && let Some(full) = unsafe { vehicle_fitted_recipes(r) }
+    {
+        return Some((coop_proto::VEH_LOOK_FULL, full));
+    }
+    let fallback = unsafe { vehicle_category_recipes(id) };
+    (!fallback.is_empty()).then_some((coop_proto::VEH_LOOK_CATEGORIES, fallback))
+}
+
+/// Applies the minimal recipe delta to make vehicle `id` visually match `target`.
+///
+/// Uses official `REMOVE_VEHICLE_RECIPE` / `ADD_VEHICLE_RECIPE` native script commands.
+/// Returns `Some((removed_count, added_count))` on execution.
+///
+/// # Safety
+/// On the script thread; `id` is a live vehicle script handle (`record` may be `0`).
+pub unsafe fn apply_vehicle_look(id: Entity, record: usize, target: &crate::veh_look::DesiredLook) -> Option<(usize, usize)> {
+    // SAFETY: as this function's.
+    let rec = if record >= 0x1_0000 { Some(record) } else { unsafe { vehicle_record_of(id) } };
+    let (diff_mode, current) = if target.mode == coop_proto::VEH_LOOK_FULL {
+        if let Some(r) = rec
+            && let Some(full) = unsafe { vehicle_fitted_recipes(r) }
+        {
+            (coop_proto::VEH_LOOK_FULL, full)
+        } else {
+            // If current fitted list cannot be inspected yet, fall back to additive-only
+            // so we never strip unknown base parts blindly.
+            (coop_proto::VEH_LOOK_CATEGORIES, unsafe { vehicle_category_recipes(id) })
+        }
+    } else {
+        (coop_proto::VEH_LOOK_CATEGORIES, unsafe { vehicle_category_recipes(id) })
+    };
+
+    let diff = crate::veh_look::plan_diff(diff_mode, &current, &target.recipes);
+    for &r in &diff.remove {
+        // SAFETY: verified 3-cell native (`0xbaf4_5734_dd93_7c4e`).
+        let _ = unsafe { call(Native::RemoveVehicleRecipe, Args::new().entity(id).cell(u64::from(r))) };
+    }
+    for &r in &diff.add {
+        // SAFETY: verified 3-cell native (`0xf8d9_720a_b963_3c40`).
+        let _ = unsafe { call(Native::AddVehicleRecipe, Args::new().entity(id).cell(u64::from(r))) };
+    }
+    Some((diff.remove.len(), diff.add.len()))
 }
 
 /// Reads an entity's positive body-frame principal inertia `[Ix, Iy, Iz]` from its

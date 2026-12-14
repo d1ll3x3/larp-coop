@@ -90,6 +90,7 @@ struct Peer {
     latest_appearance: Vec<ReliableMsg>,
     latest_waypoint: Option<(bool, f32, f32, f32)>,
     latest_state: Option<PlayerState>,
+    last_state_ms: u64,
     ped_pool_pct: u8,
     veh_pool_pct: u8,
     alloc_frag_pct: u8,
@@ -200,6 +201,12 @@ pub struct Server {
     canon_is_veh: HashSet<WorldEntityId>,
     pop_ped_meta: HashMap<WorldEntityId, PopPedState>,
     pop_veh_meta: HashMap<WorldEntityId, PopVehState>,
+    /// Latest reliable appearance chunks for live shared vehicles (`net_id` -> chunks).
+    shared_veh_looks: HashMap<u32, Vec<ReliableMsg>>,
+    /// Latest reliable appearance chunks for live OneSync world vehicles (canonical `WorldEntityId` -> chunks).
+    pop_veh_looks: HashMap<WorldEntityId, Vec<ReliableMsg>>,
+    /// Pending world-vehicle appearance chunks received before `PopVehBatch` assigned a canonical id.
+    pop_veh_looks_pending: HashMap<(u8, u16), Vec<ReliableMsg>>,
     activities: ActivityEngine,
     activity_waypoint: [f32; 3],
     last_activity_broadcast_ms: u64,
@@ -263,6 +270,9 @@ impl Server {
             canon_is_veh: HashSet::new(),
             pop_ped_meta: HashMap::new(),
             pop_veh_meta: HashMap::new(),
+            shared_veh_looks: HashMap::new(),
+            pop_veh_looks: HashMap::new(),
+            pop_veh_looks_pending: HashMap::new(),
             activities: ActivityEngine::default(),
             activity_waypoint: [0.0; 3],
             last_activity_broadcast_ms: 0,
@@ -288,6 +298,7 @@ impl Server {
                     self.broadcast_reliable(&ReliableMsg::VehicleOwnerChanged { net_id, new_owner_id });
                 }
                 RegistryEvent::Despawned { net_id } => {
+                    self.shared_veh_looks.remove(&net_id);
                     self.logger.log(&format!("vehicle #{net_id}: despawned (nobody streams it)"));
                     self.broadcast_reliable(&ReliableMsg::VehicleDespawn { net_id });
                 }
@@ -445,6 +456,7 @@ impl Server {
                 st.player_id = peer_id;
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
                     peer.latest_state = Some(st);
+                    peer.last_state_ms = now_ms;
                 }
                 let seat = (st.has(pflag::IN_VEHICLE) && st.vehicle_net_id != 0).then_some((st.vehicle_net_id, st.seat));
                 self.vehicles.set_occupancy(peer_id, seat);
@@ -546,9 +558,14 @@ impl Server {
             ReliableMsg::VehicleDespawn { net_id } => {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
                 if self.vehicles.despawn(id, net_id) {
+                    self.shared_veh_looks.remove(&net_id);
                     self.logger.log(&format!("vehicle #{net_id}: despawned by its owner #{id}"));
                     self.broadcast_reliable_except(id, &ReliableMsg::VehicleDespawn { net_id });
                 }
+            }
+            ReliableMsg::VehicleAppearance { is_pop, net_id, mode, look_hash, chunk_idx, chunk_count, recipes } => {
+                let Some(&id) = self.addr_to_id.get(&addr) else { return };
+                self.handle_vehicle_appearance(id, is_pop, net_id, mode, look_hash, chunk_idx, chunk_count, recipes);
             }
             ReliableMsg::Impact(impact) => {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
@@ -735,6 +752,11 @@ impl Server {
         }
         for e in self.vehicles.iter() {
             existing_events.push(spawned_msg(e, 0));
+            if let Some(chunks) = self.shared_veh_looks.get(&e.net_id) {
+                for ch in chunks {
+                    existing_events.push(ch.clone());
+                }
+            }
         }
         for u in self.revive.snapshot() {
             existing_events.push(revive_msg(u));
@@ -758,6 +780,7 @@ impl Server {
                 latest_appearance: Vec::new(),
                 latest_waypoint: None,
                 latest_state: None,
+                last_state_ms: 0,
                 ped_pool_pct: POOL_PCT_UNKNOWN,
                 veh_pool_pct: POOL_PCT_UNKNOWN,
                 alloc_frag_pct: POOL_PCT_UNKNOWN,
@@ -963,6 +986,11 @@ impl Server {
             .values()
             .filter_map(|p| {
                 let st = p.latest_state?;
+                // If a peer's game window closed while its launcher stayed connected, stop
+                // counting its stale PlayerState as a live zone owner (prevents 0/0 Mirror traps).
+                if now_ms.saturating_sub(p.last_state_ms) > 5_000 {
+                    return None;
+                }
                 // Fold allocator fragmentation into pool pressure so severe fragmentation triggers migration/throttle.
                 let eff_ped = if p.alloc_frag_pct == POOL_PCT_UNKNOWN {
                     p.ped_pool_pct
@@ -1016,6 +1044,85 @@ impl Server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_vehicle_appearance(
+        &mut self,
+        sender_id: u8,
+        is_pop: bool,
+        net_id: u32,
+        mode: u8,
+        look_hash: u32,
+        chunk_idx: u8,
+        chunk_count: u8,
+        recipes: Vec<u32>,
+    ) {
+        if !is_pop {
+            // Shared vehicle: only its current authoritative owner sets its visual look.
+            if !self.vehicles.get(net_id).is_some_and(|e| e.owner_id == sender_id) {
+                return;
+            }
+            let relay = ReliableMsg::VehicleAppearance {
+                is_pop: false,
+                net_id,
+                mode,
+                look_hash,
+                chunk_idx,
+                chunk_count,
+                recipes,
+            };
+            let entry = self.shared_veh_looks.entry(net_id).or_default();
+            if chunk_idx == 0 {
+                entry.clear();
+            }
+            entry.push(relay.clone());
+            self.broadcast_reliable_except(sender_id, &relay);
+            return;
+        }
+
+        // OneSync world/NPC vehicle: translate owner-local net_id -> canonical WorldEntityId.
+        let local_id = net_id as u16;
+        if local_id == 0 {
+            return;
+        }
+        let key = (sender_id, true, local_id);
+        if let Some(&canon_id) = self.owner_to_canon.get(&key) {
+            let relay = ReliableMsg::VehicleAppearance {
+                is_pop: true,
+                net_id: u32::from(canon_id as u16),
+                mode,
+                look_hash,
+                chunk_idx,
+                chunk_count,
+                recipes,
+            };
+            let entry = self.pop_veh_looks.entry(canon_id).or_default();
+            if chunk_idx == 0 {
+                entry.clear();
+            }
+            entry.push(relay.clone());
+            self.broadcast_reliable_except(sender_id, &relay);
+        } else {
+            // Appearance arrived slightly before the first PopVehBatch registered this vehicle;
+            // hold it briefly and promote as soon as PopVehBatch assigns its canonical ID.
+            if self.pop_veh_looks_pending.len() >= 128 && !self.pop_veh_looks_pending.contains_key(&(sender_id, local_id)) {
+                return;
+            }
+            let pending = self.pop_veh_looks_pending.entry((sender_id, local_id)).or_default();
+            if chunk_idx == 0 {
+                pending.clear();
+            }
+            pending.push(ReliableMsg::VehicleAppearance {
+                is_pop: true,
+                net_id,
+                mode,
+                look_hash,
+                chunk_idx,
+                chunk_count,
+                recipes,
+            });
+        }
+    }
+
     fn handle_pop_veh_batch(&mut self, owner_id: u8, entities: &[PopVehState], now_ms: u64) {
         if self.pop_profile == PopProfile::Off {
             return;
@@ -1040,7 +1147,9 @@ impl Server {
                 self.zones.remove_entity(owner_id, old_id);
                 self.canon_to_owner.remove(&old_id);
                 self.pop_veh_meta.remove(&old_id);
+                self.pop_veh_looks.remove(&old_id);
             }
+            let mut newly_registered: Option<WorldEntityId> = None;
             let canon = if let Some(&id) = self.owner_to_canon.get(&key) {
                 if self.zones.update_entity(owner_id, id, v.pos, v.vel, v.rot[2], None, 0, false, now_ms) {
                     Some(id)
@@ -1066,8 +1175,32 @@ impl Server {
                         self.canon_is_veh.retain(|&eid| eid >= cutoff || self.pop_veh_meta.contains_key(&eid));
                     }
                     self.canon_is_veh.insert(id);
+                    newly_registered = Some(id);
                 })
             };
+            if let Some(canon_id) = newly_registered
+                && let Some(chunks) = self.pop_veh_looks_pending.remove(&(owner_id, v.net_id))
+            {
+                let mut promoted = Vec::with_capacity(chunks.len());
+                for ch in chunks {
+                    if let ReliableMsg::VehicleAppearance { mode, look_hash, chunk_idx, chunk_count, recipes, .. } = ch {
+                        let relay = ReliableMsg::VehicleAppearance {
+                            is_pop: true,
+                            net_id: u32::from(canon_id as u16),
+                            mode,
+                            look_hash,
+                            chunk_idx,
+                            chunk_count,
+                            recipes,
+                        };
+                        self.broadcast_reliable_except(owner_id, &relay);
+                        promoted.push(relay);
+                    }
+                }
+                if !promoted.is_empty() {
+                    self.pop_veh_looks.insert(canon_id, promoted);
+                }
+            }
             if let Some(id) = canon {
                 let mut stored = v;
                 stored.net_id = id as u16;
@@ -1156,10 +1289,12 @@ impl Server {
             }
         }
         for &local_id in vehicles {
+            self.pop_veh_looks_pending.remove(&(owner_id, local_id));
             if let Some(canon) = self.owner_to_canon.remove(&(owner_id, true, local_id)) {
                 self.zones.remove_entity(owner_id, canon);
                 self.canon_to_owner.remove(&canon);
                 self.pop_veh_meta.remove(&canon);
+                self.pop_veh_looks.remove(&canon);
             }
         }
     }
@@ -1172,8 +1307,10 @@ impl Server {
             }
             self.pop_ped_meta.remove(&id);
             self.pop_veh_meta.remove(&id);
+            self.pop_veh_looks.remove(&id);
         }
         self.owner_to_canon.retain(|&(o, _, _), _| o != owner_id);
+        self.pop_veh_looks_pending.retain(|&(o, _), _| o != owner_id);
     }
 
     fn pump_world_population(&mut self, now_ms: u64) {
@@ -1184,6 +1321,7 @@ impl Server {
             }
             self.pop_ped_meta.remove(&stale_id);
             self.pop_veh_meta.remove(&stale_id);
+            self.pop_veh_looks.remove(&stale_id);
         }
 
         let keyframe = now_ms.saturating_sub(self.last_pop_keyframe_ms) >= POP_KEYFRAME_MS;
@@ -1208,6 +1346,7 @@ impl Server {
             let mut out_peds: Vec<PopPedState> = Vec::new();
             let mut despawn_peds: Vec<u16> = Vec::new();
             let mut despawn_vehs: Vec<u16> = Vec::new();
+            let mut spawn_veh_looks: Vec<ReliableMsg> = Vec::new();
 
             for op in ops {
                 match op {
@@ -1215,6 +1354,9 @@ impl Server {
                         if e.kind.is_vehicle() {
                             if let Some(&meta) = self.pop_veh_meta.get(&e.id) {
                                 out_vehs.push(meta);
+                            }
+                            if let Some(chunks) = self.pop_veh_looks.get(&e.id) {
+                                spawn_veh_looks.extend(chunks.iter().cloned());
                             }
                         } else if let Some(&meta) = self.pop_ped_meta.get(&e.id) {
                             out_peds.push(meta);
@@ -1261,6 +1403,9 @@ impl Server {
 
             if !despawn_peds.is_empty() || !despawn_vehs.is_empty() {
                 self.queue_reliable(pid, &ReliableMsg::PopDespawn { peds: despawn_peds, vehicles: despawn_vehs });
+            }
+            for look_msg in &spawn_veh_looks {
+                self.queue_reliable(pid, look_msg);
             }
             // Send vehicles BEFORE peds so linked occupants always see their vehicle first.
             if !out_vehs.is_empty() {

@@ -205,6 +205,7 @@ fn phase4_zones_population_wingman_impact_and_activities_end_to_end() {
     };
 
     // Wait for server-paced spawn ramp to deliver the vehicle + all 3 peds cleanly to Mirror (#2).
+    let mut veh_canon_id = 0u16;
     let mut hostile_canon_id = 0u16;
     let mut friendly_canon_id = 0u16;
     wait_until(5_000, "Mirror receives linked police car, seated driver, hostile & friendly mission peds", || {
@@ -217,6 +218,7 @@ fn phase4_zones_population_wingman_impact_and_activities_end_to_end() {
             if let (Some(v), Some(d), Some(h), Some(f)) = (veh, driver, hostile, friendly)
                 && d.veh_net_id == v.net_id
             {
+                veh_canon_id = v.net_id;
                 hostile_canon_id = h.net_id;
                 friendly_canon_id = f.net_id;
                 return true;
@@ -224,6 +226,27 @@ fn phase4_zones_population_wingman_impact_and_activities_end_to_end() {
         }
         false
     });
+
+    // 2b. Exact vehicle recipe appearance sync across Owner -> Server (id translation) -> Mirror (2 chunks).
+    let want_recipes: Vec<u32> = (1..=160u32).map(|i| i.wrapping_mul(0x9e37_79b1)).collect();
+    let look_out = coop_ipc::VehLookSlot::new(true, 100, coop_proto::VEH_LOOK_FULL, 0xdead_beef, &want_recipes);
+    // SAFETY: sole producer for `ipc1.veh_look_g2c` in this test.
+    unsafe { assert!(ipc1.push_veh_look_to_client(&look_out)) };
+    let mut got_look: Option<coop_ipc::VehLookSlot> = None;
+    wait_until(3_000, "Mirror receives reassembled 160-recipe appearance for canonical pop vehicle", || {
+        tick_both(Some(&pop1));
+        // SAFETY: sole consumer for `ipc2.veh_look_c2g`.
+        while let Some(slot) = unsafe { ipc2.pop_veh_look_from_client() } {
+            if slot.is_pop != 0 && slot.net_id == u32::from(veh_canon_id) {
+                got_look = Some(slot);
+            }
+        }
+        got_look.is_some()
+    });
+    let got_look = got_look.expect("mirror vehicle look");
+    assert_eq!(got_look.mode, coop_proto::VEH_LOOK_FULL);
+    assert_eq!(got_look.look_hash, 0xdead_beef);
+    assert_eq!(got_look.as_slice(), want_recipes.as_slice());
 
     // 3. Mission Wingman PopEntityImpact:
     //    - Friendly NPC hit MUST be discarded server-side.

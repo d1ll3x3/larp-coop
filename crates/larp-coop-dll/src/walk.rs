@@ -16,7 +16,7 @@ pub const TURN: f32 = 0.2;
 pub const STAND_WITHIN_M: f32 = 0.28;
 pub const STAND_SPEED: f32 = 0.25;
 pub const STAND_TURN: f32 = 0.28;
-pub const LEAD_MAX_M: f32 = 8.0;
+pub const LEAD_MAX_M: f32 = 5.5;
 pub const STUCK_GAP_M: f32 = 1.5;
 pub const STUCK_MOVED_M: f32 = 0.3;
 pub const STUCK_MS: f64 = 1500.0;
@@ -138,15 +138,15 @@ pub struct Tune {
 
 impl Tune {
     pub const DEFAULT: Tune = Tune {
-        lead_s: 0.85,
-        lead_min_m: 1.6,
+        lead_s: 0.60,
+        lead_min_m: 1.0,
         every_ms: 50.0,
         retell_m: 0.22,
         walk_ms: 1.75,
         run_ms: 4.2,
         sprint_ms: 7.0,
         catch_up: 0.95,
-        warp_m: 20.0,
+        warp_m: 15.0,
     };
 
     pub fn with(mut self, text: &str) -> Tune {
@@ -366,50 +366,6 @@ pub fn melee_too_far(here: Vec3, target: Vec3) -> bool {
 /// Maximum distance (m) for build `1.0.2.1` `PedSetCoordsNoOffset_Inner` (`0x59bf440`)
 /// to update position + physics capsule WITHOUT cancelling active tasks or animations.
 pub const SOFT_CONVERGE_MAX_GAP_M: f32 = 19.5;
-/// Horizontal deadband (m) below which soft position convergence does nothing.
-pub const SOFT_CONVERGE_MIN_XY_M: f32 = 0.10;
-/// Base maximum step (m) per 60 Hz frame (~3.3 m/s invisible drift correction).
-pub const SOFT_CONVERGE_MAX_STEP_60HZ_M: f32 = 0.055;
-
-/// Computes a bounded, task-preserving position nudge for `SET_ENTITY_COORDS_NO_OFFSET(..., false, false, false, 0.0)`.
-///
-/// Unlike external `SetEntityVelocity` writes (which fight `TASK_GO_STRAIGHT_TO_COORD` and
-/// increase error), small coordinate nudges inside the engine's `<= 20 m` non-clearing radius
-/// close locomotion and animation drift smoothly without interrupting walk, aim, jump, climb,
-/// or combat tasks. During jump/climb (`airborne_or_climbing == true`), only XY is nudged so
-/// native vertical arcs remain 100% untouched.
-pub fn soft_converge_pos(here: Vec3, target: Vec3, airborne_or_climbing: bool, dt_s: f32) -> Option<Vec3> {
-    if !here.iter().chain(target.iter()).all(|c| c.is_finite()) || !dt_s.is_finite() || dt_s <= 0.0 {
-        return None;
-    }
-    let dx = target[0] - here[0];
-    let dy = target[1] - here[1];
-    let dz = target[2] - here[2];
-    let err_xy = dx.hypot(dy);
-    let err_3d = err_xy.hypot(dz);
-    if err_3d > SOFT_CONVERGE_MAX_GAP_M {
-        return None;
-    }
-    let fix_z = !airborne_or_climbing && dz.abs() >= 0.12 && dz.abs() <= 1.25;
-    if err_xy < SOFT_CONVERGE_MIN_XY_M && !fix_z {
-        return None;
-    }
-    let scale60 = (dt_s * 60.0).clamp(0.25, 2.5);
-    let max_step = (SOFT_CONVERGE_MAX_STEP_60HZ_M * scale60).clamp(0.015, 0.14);
-    let (nx, ny) = if err_xy >= SOFT_CONVERGE_MIN_XY_M {
-        let step_xy = (err_xy * 0.10 * scale60).min(max_step).min(err_xy);
-        (here[0] + (dx / err_xy) * step_xy, here[1] + (dy / err_xy) * step_xy)
-    } else {
-        (here[0], here[1])
-    };
-    let nz = if fix_z {
-        let step_z = (dz.abs() * 0.12 * scale60).min(max_step).min(dz.abs());
-        here[2] + dz.signum() * step_z
-    } else {
-        here[2]
-    };
-    Some([nx, ny, nz])
-}
 
 /// Gentle horizontal velocity assist for a walking/running stand-in on foot:
 /// trims locomotion inertia lag down toward centimeters while preserving live
@@ -522,21 +478,6 @@ pub fn choose_model(
         return (local.0, local.1, ModelFrom::Local);
     }
     (0, 0, ModelFrom::None)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeathAction {
-    None,
-    Kill,
-    Respawn,
-}
-
-pub fn death_transition(was_dead: bool, is_dead: bool) -> DeathAction {
-    match (was_dead, is_dead) {
-        (false, true) => DeathAction::Kill,
-        (true, false) => DeathAction::Respawn,
-        _ => DeathAction::None,
-    }
 }
 
 /// Whether a remote player is currently downed, being revived, or bled out (`DEAD` flag or `revive` in `1..=3`).
@@ -723,6 +664,24 @@ impl StanceController {
     /// Whether the post-climb settle watcher needs live stand-in ground speed this tick.
     pub fn needs_speed_probe(&self) -> bool {
         self.settle_due_ms.is_some()
+    }
+
+    /// Keeps `was_climbing` and the grounded pre-climb takeoff spot fresh on non-climb
+    /// ticks so consecutive vaults/climbs always detect their rising edge and takeoff spot.
+    pub fn observe_approach(&mut self, flags: u16, target: Vec3) {
+        if flags & pflag::CLIMBING != 0 {
+            return;
+        }
+        self.was_climbing = false;
+        if target.iter().all(|c| c.is_finite()) {
+            if flags & pflag::JUMPING == 0 {
+                self.pre_climb_pos = Some(target);
+            } else if let Some(prev) = self.pre_climb_pos
+                && target[2] <= prev[2] + CLIMB_PRE_JUMP_MAX_DZ_M
+            {
+                self.pre_climb_pos = Some([target[0], target[1], prev[2].min(target[2])]);
+            }
+        }
     }
 
     /// Climb playback for one tick: records the last grounded takeoff spot while neither
@@ -1314,170 +1273,6 @@ pub fn swim_plan(slot: &RemotePlayerSlot, here: Vec3, facing: f32, tune: &Tune) 
     act
 }
 
-// ---- Cover sync (IS_PED_IN_COVER + TASK_SEEK_COVER_FROM_POS) ----
-
-/// Maximum distance (m) from the remote cover spot to enter cover (farther walks up first).
-pub const COVER_MAX_GAP_M: f32 = 3.5;
-/// Horizontal alignment window (m) when snapping beside the remote wall before seeking cover.
-pub const COVER_ALIGN_MIN_M: f32 = 0.65;
-pub const COVER_ALIGN_MAX_M: f32 = 2.40;
-/// Delay (ms) before retrying `TASK_SEEK_COVER_FROM_POS` once if the ped has not latched into cover yet.
-pub const COVER_RETRY_MS: f64 = 1_100.0;
-/// Distance (m) remote may slide along a cover wall before re-seeking cover at the new spot.
-pub const COVER_RELOCATE_GAP_M: f32 = 1.90;
-/// Retask interval (ms) for crouch fallback when no engine cover node resolved after 2 attempts.
-pub const COVER_FALLBACK_DUCK_MS: f64 = 900.0;
-/// Distance (m) ahead of the cover spot used to synthesize `vThreatPos` when not aiming.
-pub const COVER_THREAT_DIST_M: f32 = 12.0;
-
-/// Computes the threat coordinate passed to `TASK_SEEK_COVER_FROM_POS` so the stand-in puts
-/// the barrier between itself and the direction its player is aiming or facing.
-pub fn cover_threat_pos(spot: Vec3, heading: f32, aim_at: Vec3, aiming: bool) -> Vec3 {
-    if aiming && aim_at != [0.0; 3] && aim_at.iter().all(|c| c.is_finite()) && far(spot, aim_at) >= 1.5 {
-        return aim_at;
-    }
-    let h = if heading.is_finite() { heading } else { 0.0 };
-    [spot[0] - h.sin() * COVER_THREAT_DIST_M, spot[1] + h.cos() * COVER_THREAT_DIST_M, spot[2]]
-}
-
-/// Live observations for one tick of [`CoverController::step`].
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct CoverObs {
-    pub want_cover: bool,
-    pub ped_in_cover: bool,
-    pub able: bool,
-    pub here: Vec3,
-    pub spot: Vec3,
-    pub heading: f32,
-    pub aim_at: Vec3,
-    pub aiming: bool,
-}
-
-/// Action returned by [`CoverController::step`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CoverStep {
-    /// Not in cover; let normal on-foot movement run.
-    None,
-    /// Remote is in cover but stand-in is farther than [`COVER_MAX_GAP_M`]; walk closer first.
-    Approach,
-    /// Issue `TASK_SEEK_COVER_FROM_POS` (with optional pre-alignment beside the cover wall).
-    Enter {
-        align_to: Option<Vec3>,
-        threat_pos: Vec3,
-    },
-    /// Stand-in is in cover (or latching onto cover); hold walk/stand-still orders.
-    Hold,
-    /// Engine found no cover edge after 2 attempts; crouch behind the obstacle as a clean fallback.
-    FallbackCrouch {
-        retask_duck: bool,
-    },
-    /// Remote left cover (or became unable); clear the cover task once cleanly.
-    Exit,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-enum CoverPhase {
-    #[default]
-    Idle,
-    Seeking {
-        last_try_ms: f64,
-        attempts: u8,
-        anchor: Vec3,
-    },
-    InCover {
-        anchor: Vec3,
-    },
-    FallbackDuck {
-        last_duck_ms: f64,
-    },
-}
-
-/// Pure state machine driving safe `TASK_SEEK_COVER_FROM_POS` entry, relocation, crouch fallback,
-/// and clean exit for one remote stand-in.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct CoverController {
-    phase: CoverPhase,
-}
-
-impl CoverController {
-    pub fn reset(&mut self) {
-        self.phase = CoverPhase::Idle;
-    }
-
-    pub fn is_active(&self) -> bool {
-        !matches!(self.phase, CoverPhase::Idle)
-    }
-
-    pub fn step(&mut self, obs: CoverObs, now: f64) -> CoverStep {
-        if !obs.want_cover || !obs.able {
-            let was = self.is_active() || obs.ped_in_cover;
-            self.phase = CoverPhase::Idle;
-            return if was && obs.able { CoverStep::Exit } else { CoverStep::None };
-        }
-
-        let gap = far(obs.here, obs.spot);
-        if !gap.is_finite() {
-            return CoverStep::None;
-        }
-        if gap > COVER_MAX_GAP_M && !matches!(self.phase, CoverPhase::InCover { .. }) {
-            self.phase = CoverPhase::Idle;
-            return CoverStep::Approach;
-        }
-
-        if obs.ped_in_cover {
-            let relocated = match self.phase {
-                CoverPhase::InCover { anchor } => far(anchor, obs.spot) > COVER_RELOCATE_GAP_M,
-                _ => false,
-            };
-            if relocated {
-                let threat_pos = cover_threat_pos(obs.spot, obs.heading, obs.aim_at, obs.aiming);
-                let align_to = ((COVER_ALIGN_MIN_M..=COVER_ALIGN_MAX_M).contains(&gap)).then_some(obs.spot);
-                self.phase = CoverPhase::Seeking { last_try_ms: now, attempts: 1, anchor: obs.spot };
-                return CoverStep::Enter { align_to, threat_pos };
-            }
-            if !matches!(self.phase, CoverPhase::InCover { .. }) {
-                self.phase = CoverPhase::InCover { anchor: obs.spot };
-            }
-            return CoverStep::Hold;
-        }
-
-        let threat_pos = cover_threat_pos(obs.spot, obs.heading, obs.aim_at, obs.aiming);
-        match self.phase {
-            CoverPhase::Idle | CoverPhase::InCover { .. } => {
-                let align_to = ((COVER_ALIGN_MIN_M..=COVER_ALIGN_MAX_M).contains(&gap)).then_some(obs.spot);
-                self.phase = CoverPhase::Seeking { last_try_ms: now, attempts: 1, anchor: obs.spot };
-                CoverStep::Enter { align_to, threat_pos }
-            }
-            CoverPhase::Seeking { last_try_ms, attempts, anchor } => {
-                if now - last_try_ms < COVER_RETRY_MS {
-                    return CoverStep::Hold;
-                }
-                if attempts < 2 {
-                    let align_to = ((COVER_ALIGN_MIN_M..=COVER_ALIGN_MAX_M).contains(&gap)).then_some(obs.spot);
-                    self.phase = CoverPhase::Seeking { last_try_ms: now, attempts: attempts + 1, anchor: obs.spot };
-                    CoverStep::Enter { align_to, threat_pos }
-                } else {
-                    let _ = anchor;
-                    self.phase = CoverPhase::FallbackDuck { last_duck_ms: now };
-                    CoverStep::FallbackCrouch { retask_duck: true }
-                }
-            }
-            CoverPhase::FallbackDuck { last_duck_ms } => {
-                if gap > COVER_RELOCATE_GAP_M {
-                    let align_to = ((COVER_ALIGN_MIN_M..=COVER_ALIGN_MAX_M).contains(&gap)).then_some(obs.spot);
-                    self.phase = CoverPhase::Seeking { last_try_ms: now, attempts: 1, anchor: obs.spot };
-                    return CoverStep::Enter { align_to, threat_pos };
-                }
-                let retask_duck = now - last_duck_ms >= COVER_FALLBACK_DUCK_MS;
-                if retask_duck {
-                    self.phase = CoverPhase::FallbackDuck { last_duck_ms: now };
-                }
-                CoverStep::FallbackCrouch { retask_duck }
-            }
-        }
-    }
-}
-
 /// Whether a stand-in at `here` walking toward `target` could be stopped by a curb or a
 /// low wall (near horizontally, its player standing a step to a wall higher).
 pub fn curb_candidate(here: Vec3, target: Vec3) -> bool {
@@ -1540,19 +1335,6 @@ pub fn deck_local_to_world_3d(veh_pos: Vec3, veh_rot: Vec3, local_off: Vec3) -> 
         veh_pos[1] + x2 * sy + y2 * cy,
         veh_pos[2] + z2,
     ]
-}
-
-/// Resolves a deck-locked world target from the local vehicle's current-frame transform
-/// and the remote vehicle's reported transform (`local_veh_pos + rotate(remote_pos - remote_veh_pos, dh)`).
-pub fn deck_world_target(
-    local_veh_pos: Vec3,
-    local_veh_heading: f32,
-    remote_veh_pos: Vec3,
-    remote_veh_heading: f32,
-    remote_pos: Vec3,
-) -> Vec3 {
-    let local_offset = world_to_deck_local(remote_pos, remote_veh_pos, remote_veh_heading);
-    deck_local_to_world(local_veh_pos, local_veh_heading, local_offset)
 }
 
 /// Detects whether an on-foot player (not swimming or ragdolled) is standing on top
@@ -2367,10 +2149,8 @@ mod tests {
         let boat_p1 = [90.0, 230.0, 1.2];
         let boat_h1 = std::f32::consts::FRAC_PI_2;
         let locked_from_local = deck_local_to_world(boat_p1, boat_h1, local_off);
-        let locked_from_delta = deck_world_target(boat_p1, boat_h1, boat_p0, boat_h0, ped_p0);
         let expected = [90.0 - 2.5, 230.0 + 0.4, 1.2 + 0.9];
         assert!(far(locked_from_local, expected) < 1e-3, "local->world glued to turning boat: {locked_from_local:?}");
-        assert!(far(locked_from_delta, expected) < 1e-3, "delta->world glued to turning boat: {locked_from_delta:?}");
     }
     #[test]
     fn a_fast_boat_seats_its_passenger_directly_and_never_walks_it_through_the_water() {
@@ -2836,56 +2616,6 @@ mod tests {
     }
 
     #[test]
-    fn cover_controller_enters_holds_relocates_falls_back_to_crouch_and_exits() {
-        let mut cc = CoverController::default();
-        let spot = [10.0, 20.0, 1.0];
-        let base = CoverObs {
-            want_cover: true,
-            ped_in_cover: false,
-            able: true,
-            here: [10.0, 14.0, 1.0],
-            spot,
-            heading: 0.0,
-            aim_at: [0.0; 3],
-            aiming: false,
-        };
-        // Farther than COVER_MAX_GAP_M: walk up first.
-        assert_eq!(cc.step(base, 0.0), CoverStep::Approach);
-
-        // Within range (1.2 m away): enters cover with pre-alignment and synthetic forward threat point.
-        let near = CoverObs { here: [10.0, 18.8, 1.0], ..base };
-        match cc.step(near, 100.0) {
-            CoverStep::Enter { align_to, threat_pos } => {
-                assert_eq!(align_to, Some(spot));
-                assert!((threat_pos[1] - (20.0 + COVER_THREAT_DIST_M)).abs() < 1e-4);
-            }
-            other => panic!("expected Enter, got {other:?}"),
-        }
-        // Inside retry window: holds walk.
-        assert_eq!(cc.step(near, 500.0), CoverStep::Hold);
-        // Once latched into engine cover: holds cleanly.
-        assert_eq!(cc.step(CoverObs { ped_in_cover: true, ..near }, 600.0), CoverStep::Hold);
-        // Remote slides > COVER_RELOCATE_GAP_M along wall: re-seeks at new spot.
-        let slid = CoverObs { ped_in_cover: true, spot: [13.0, 20.0, 1.0], here: [11.5, 20.0, 1.0], ..near };
-        assert!(matches!(cc.step(slid, 800.0), CoverStep::Enter { .. }));
-        // Remote leaves cover: exits once cleanly.
-        assert_eq!(cc.step(CoverObs { want_cover: false, ped_in_cover: true, ..near }, 900.0), CoverStep::Exit);
-        assert_eq!(cc.step(CoverObs { want_cover: false, ped_in_cover: false, ..near }, 950.0), CoverStep::None);
-
-        // If engine finds no cover point after 2 attempts: falls back to crouching behind the obstacle.
-        let mut cc2 = CoverController::default();
-        assert!(matches!(cc2.step(near, 0.0), CoverStep::Enter { .. }));
-        assert!(matches!(cc2.step(near, COVER_RETRY_MS), CoverStep::Enter { .. }));
-        assert_eq!(cc2.step(near, 2.0 * COVER_RETRY_MS), CoverStep::FallbackCrouch { retask_duck: true });
-        assert_eq!(cc2.step(near, 2.0 * COVER_RETRY_MS + 200.0), CoverStep::FallbackCrouch { retask_duck: false });
-        assert_eq!(
-            cc2.step(near, 2.0 * COVER_RETRY_MS + COVER_FALLBACK_DUCK_MS),
-            CoverStep::FallbackCrouch { retask_duck: true }
-        );
-        assert_eq!(cc2.step(CoverObs { want_cover: false, ..near }, 5_000.0), CoverStep::Exit);
-    }
-
-    #[test]
     fn elastic_on_foot_assist_floor_stuck_and_melee_reach_behave_cleanly() {
         let s = RemotePlayerSlot {
             pos: [10.0, 12.0, 1.0],
@@ -3026,21 +2756,5 @@ mod tests {
         assert_eq!(r.step(277.0, 3_200.0), LargeGapAction::Hold);
         assert_eq!(r.step(277.0, 3_500.0), LargeGapAction::Recreate);
         assert_eq!(r.attempts(), 0);
-    }
-
-    #[test]
-    fn soft_converge_pos_nudges_smoothly_and_preserves_airborne_z() {
-        // Inside deadband: no nudge.
-        assert_eq!(soft_converge_pos([0.0, 0.0, 1.0], [0.05, 0.04, 1.05], false, 1.0 / 60.0), None);
-        // Beyond task-preserving 20 m radius: returns None so caller uses full teleport.
-        assert_eq!(soft_converge_pos([0.0, 0.0, 1.0], [22.0, 0.0, 1.0], false, 1.0 / 60.0), None);
-        // Grounded 2 m drift: nudges <= SOFT_CONVERGE_MAX_STEP_60HZ_M toward target in XY and Z.
-        let p = soft_converge_pos([0.0, 0.0, 1.0], [2.0, 0.0, 1.4], false, 1.0 / 60.0).expect("nudges");
-        assert!((p[0] - SOFT_CONVERGE_MAX_STEP_60HZ_M).abs() < 1e-5, "clamped step: {p:?}");
-        assert!(p[2] > 1.0 && p[2] <= 1.0 + SOFT_CONVERGE_MAX_STEP_60HZ_M + 1e-5);
-        // Airborne / climbing: nudges XY only, leaving vertical jump/climb arc 100% untouched.
-        let air = soft_converge_pos([0.0, 0.0, 1.0], [2.0, 0.0, 1.8], true, 1.0 / 60.0).expect("xy nudge");
-        assert!(air[0] > 0.0);
-        assert!((air[2] - 1.0).abs() < 1e-6, "airborne Z untouched: {air:?}");
     }
 }
