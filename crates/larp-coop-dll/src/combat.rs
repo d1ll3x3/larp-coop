@@ -517,7 +517,10 @@ impl MeleeSwingWatch {
             return MeleeSwingStep::default();
         }
 
-        if performing_melee || in_melee_combat {
+        // Confirm only when an actual melee strike action (`0x08b` / `IsPedPerformingMeleeAction`)
+        // is playing — bare `in_melee_combat` (`0x089` boxing guard) means the ped entered stance
+        // without throwing a punch, so the untargeted fallback retry must stay enabled.
+        if performing_melee {
             self.confirmed = true;
         }
 
@@ -706,6 +709,27 @@ pub const DRAW_ANIM_GRACE_MS: f64 = 1_150.0;
 pub const STAND_IN_SHOOT_RATE: i32 = 100;
 /// The firing pattern passed with an aim order (it never fires by itself).
 pub const FIRING_PATTERN_BURST: u32 = 0xd6ff_6d61;
+/// Single-shot firing pattern (`joaat("FIRING_PATTERN_SINGLE_SHOT")`) for `TASK_SHOOT_WITH_WEAPON`.
+pub const FIRING_PATTERN_SINGLE_SHOT: u32 = 0x5d60_e4e0;
+/// Muzzle bone JOAAT hash (`joaat("gun_muzzle")`) on weapon entities.
+pub const GUN_MUZZLE_BONE: u32 = 0x614c_6a44;
+/// `TASK_SHOOT_WITH_WEAPON` mode constants (build `1.0.2.1`, verified in `0x44dbe60`).
+pub const SHOOT_MODE_AIM: u32 = 0;
+pub const SHOOT_MODE_FIRE: u32 = 1;
+/// Duration (ms) of a single native recoil shot via `TASK_SHOOT_WITH_WEAPON(MODE_FIRE)`.
+pub const SHOOT_FIRE_TASK_MS: i32 = 300;
+/// Hold window (ms) after a native shot before re-asserting continuous aim so recoil finishes cleanly.
+pub const SHOOT_FIRE_HOLD_MS: f64 = 400.0;
+/// Minimum settle interval (ms) before re-issuing an aim task (never restarts aim-raise intro).
+pub const AIM_RETASK_MIN_MS: f64 = 320.0;
+/// Keepalive refresh interval (ms) for steady aim tasks.
+pub const AIM_RETASK_KEEPALIVE_MS: f64 = 3_000.0;
+/// Angular shift (rad, ~4.5 deg) required to retask a stationary `TASK_SHOOT_WITH_WEAPON` aim.
+pub const AIM_TURN_RAD_STILL: f32 = 0.08;
+/// Angular shift (rad, ~11.5 deg) required to retask a moving `TaskGoToCoordWhileAimingAtCoord`.
+pub const AIM_TURN_RAD_MOVING: f32 = 0.20;
+/// Destination shift (m) required to retask a moving aim order.
+pub const AIM_GO_MOVED_M: f32 = 1.25;
 /// The collection and loadout a clone is given to hold the remote player's weapon.
 pub const LOADOUT_COLLECTION: u32 = joaat("loadout_cheat_basic_weapons");
 pub const LOADOUT: u32 = joaat("loadout");
@@ -1061,6 +1085,68 @@ pub fn aim_order(pos: Vec3, vel: Vec3, aim_at: Vec3, here: Vec3) -> Option<AimOr
     // As the walk does: to a little ahead of them, walking or jogging (nobody sprints aiming).
     let go_to = [pos[0] + vel[0] * 0.5, pos[1] + vel[1] * 0.5, pos[2]];
     Some(AimOrder { go_to, aim_at, blend: if speed > 2.2 { 2.0 } else { 1.0 }, still })
+}
+
+/// Builds the verified `0x68`-byte parameter block (`14` 8-byte cells) for build `1.0.2.1`
+/// `TASK_SHOOT_WITH_WEAPON(ped, &params)` (`0xD675188DF7556A17`, handler `0x44c8cf0`).
+///
+/// `duration_ms` MUST be `-1` (hold indefinitely) or `>= 1` (handler returns silently on `0`).
+pub fn shoot_weapon_params(mode: u32, at: Vec3, duration_ms: i32, pattern: u32) -> [u64; 14] {
+    let mut b = [0u8; 0x70];
+    let put32 = |buf: &mut [u8; 0x70], off: usize, v: u32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    put32(&mut b, 0x00, mode);
+    let xy = u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32);
+    b[0x30..0x38].copy_from_slice(&xy.to_le_bytes());
+    put32(&mut b, 0x38, at[2].to_bits());
+    put32(&mut b, 0x40, duration_ms as u32);
+    put32(&mut b, 0x44, pattern);
+    if mode == SHOOT_MODE_FIRE {
+        b[0x4C] = 1;
+        b[0x4D] = 1;
+    }
+    put32(&mut b, 0x50, 1.0f32.to_bits());
+    put32(&mut b, 0x5C, 1);
+    let mut cells = [0u64; 14];
+    for (i, c) in cells.iter_mut().enumerate() {
+        *c = u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    cells
+}
+
+/// Angle (radians) between two 3D aim rays starting from `from`.
+pub fn aim_angle_delta(from: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let da = [a[0] - from[0], a[1] - from[1], a[2] - from[2]];
+    let db = [b[0] - from[0], b[1] - from[1], b[2] - from[2]];
+    let la = (da[0] * da[0] + da[1] * da[1] + da[2] * da[2]).sqrt();
+    let lb = (db[0] * db[0] + db[1] * db[1] + db[2] * db[2]).sqrt();
+    if !la.is_finite() || !lb.is_finite() || la < 0.05 || lb < 0.05 {
+        return std::f32::consts::PI;
+    }
+    let cos = ((da[0] * db[0] + da[1] * db[1] + da[2] * db[2]) / (la * lb)).clamp(-1.0, 1.0);
+    cos.acos()
+}
+
+/// Angular, anti-twitch retask rule for aiming:
+/// - Immediate on first aim or standing <-> moving transition.
+/// - Never re-issues faster than [`AIM_RETASK_MIN_MS`] so the aim-raise intro finishes cleanly.
+/// - Refreshes on angular turn (`> 4.5 deg` still / `> 11.5 deg` moving), large walk destination
+///   shift (`> 1.25 m`), or [`AIM_RETASK_KEEPALIVE_MS`] (3 s) keepalive.
+pub fn aim_retask_angular(last: Option<&AimOrder>, next: &AimOrder, here: Vec3, since_ms: f64) -> bool {
+    let Some(l) = last else { return true };
+    if l.still != next.still {
+        return true;
+    }
+    if since_ms < AIM_RETASK_MIN_MS {
+        return false;
+    }
+    if since_ms >= AIM_RETASK_KEEPALIVE_MS {
+        return true;
+    }
+    let turn_limit = if next.still { AIM_TURN_RAD_STILL } else { AIM_TURN_RAD_MOVING };
+    if aim_angle_delta(here, l.aim_at, next.aim_at) > turn_limit {
+        return true;
+    }
+    !next.still && far(l.go_to, next.go_to) > AIM_GO_MOVED_M
 }
 
 /// Whether `next` is worth ordering after `last` was ordered `since_ms` ago.
@@ -2115,6 +2201,49 @@ mod tests {
         assert!(sends_aim(false, true, false, 399.0));
         assert!(!sends_aim(false, true, false, HIP_FIRE_AIM_HOLD_MS));
         assert!(!sends_aim(false, false, true, 0.0), "no gun in hand: nothing to aim");
+    }
+
+    #[test]
+    fn shoot_weapon_params_angular_retask_and_melee_confirm_behave_cleanly() {
+        // 1. TASK_SHOOT_WITH_WEAPON param block layout matches build 1.0.2.1 (`0x44dbe60`).
+        let aim = shoot_weapon_params(SHOOT_MODE_AIM, [1.5, -2.0, 3.25], -1, 0);
+        assert_eq!(aim[0] as u32, SHOOT_MODE_AIM);
+        assert_eq!(aim[6], u64::from(1.5f32.to_bits()) | (u64::from((-2.0f32).to_bits()) << 32));
+        assert_eq!(f32::from_bits(aim[7] as u32), 3.25);
+        assert_eq!(aim[8] as i32, -1);
+        assert_eq!((aim[8] >> 32) as u32, 0);
+        assert_eq!(aim[9] & 0xFFFF_0000_0000, 0, "+0x4C/+0x4D clear on aim");
+        assert_eq!(f32::from_bits(aim[10] as u32), 1.0);
+        assert_eq!((aim[11] >> 32) as u32, 1);
+
+        let fire = shoot_weapon_params(SHOOT_MODE_FIRE, [0.0, 50.0, 2.0], SHOOT_FIRE_TASK_MS, FIRING_PATTERN_SINGLE_SHOT);
+        assert_eq!(fire[0] as u32, SHOOT_MODE_FIRE);
+        assert_eq!(fire[8] as i32, SHOOT_FIRE_TASK_MS);
+        assert_eq!((fire[8] >> 32) as u32, FIRING_PATTERN_SINGLE_SHOT);
+        assert_eq!((fire[9] >> 32) as u16, 0x0101, "+0x4C and +0x4D set on fire");
+
+        // 2. Angular retask ignores micro-shifts at 50 m (0.5 m = 0.57 deg) instead of restarting aim.
+        let here = [0.0, 0.0, 1.0];
+        let o1 = AimOrder { go_to: [0.0, 0.55, 1.0], aim_at: [0.0, 50.0, 1.5], blend: 0.0, still: true };
+        let o_micro = AimOrder { aim_at: [0.5, 50.0, 1.5], ..o1 };
+        let o_turn = AimOrder { aim_at: [6.0, 50.0, 1.5], ..o1 };
+        assert!(aim_retask_angular(None, &o1, here, 0.0));
+        assert!(!aim_retask_angular(Some(&o1), &o_micro, here, 500.0), "0.57 deg shift must not restart aim");
+        assert!(!aim_retask_angular(Some(&o1), &o_turn, here, 200.0), "respects min settle cooldown");
+        assert!(aim_retask_angular(Some(&o1), &o_turn, here, 350.0), "~6.8 deg turn retasks cleanly");
+        assert!(aim_retask_angular(Some(&o1), &o_micro, here, AIM_RETASK_KEEPALIVE_MS), "3 s keepalive refreshes");
+
+        // 3. Bare `in_melee_combat` (`0x089` guard) never falsely confirms a swing without `performing_melee`.
+        let mut mw = MeleeSwingWatch::default();
+        let s1 = mw.step_swing_with_motion(true, 0, true, false, false, false, false, 1_000.0);
+        assert!(s1.issue_task && !mw.is_confirmed());
+        let s2 = mw.step_swing_with_motion(true, 0, true, false, true, true, false, 1_100.0);
+        assert!(!mw.is_confirmed(), "idle 0x089 boxing guard must not confirm swing");
+        assert!(!s2.issue_task);
+        let s3 = mw.step_swing_with_motion(true, 0, true, false, true, true, false, 1_300.0);
+        assert!(s3.issue_task && s3.use_fallback_untargeted, "fallback untargeted retry fires when 0x08b never started");
+        let _ = mw.step_swing_with_motion(true, 0, true, true, true, true, false, 1_350.0);
+        assert!(mw.is_confirmed(), "real performing_melee confirms swing");
     }
 
     #[test]

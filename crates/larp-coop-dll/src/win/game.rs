@@ -540,6 +540,10 @@ struct Avatar {
     aim: Option<AimOrder>,
     last_valid_aim: Option<Vec3>,
     aim_ms: f64,
+    /// Hold window after a native `TASK_SHOOT_WITH_WEAPON(MODE_FIRE)` shot so recoil finishes cleanly.
+    fire_hold_until_ms: f64,
+    /// Tracks whether native on-foot crouch stance (`TASK_SET_CROUCH_MOVEMENT`) is currently active.
+    crouch_stance_active: bool,
     shot_said: bool,
     /// When the obedience lock was last applied, the last flee/fight check, and the last clear (ms).
     obedience_ms: f64,
@@ -670,6 +674,8 @@ impl Avatar {
             aim: None,
             last_valid_aim: None,
             aim_ms: f64::MIN,
+            fire_hold_until_ms: f64::MIN,
+            crouch_stance_active: false,
             shot_said: false,
             obedience_ms: f64::MIN,
             obedience_check_ms: f64::MIN,
@@ -759,6 +765,8 @@ impl Avatar {
         self.anim.reset();
         self.clipset.reset();
         self.action_mode = false;
+        self.fire_hold_until_ms = f64::MIN;
+        self.crouch_stance_active = false;
         self.was_dead = false;
         self.dressing.reset();
         self.appearance_next_ms = f64::MIN;
@@ -1593,6 +1601,9 @@ impl Avatar {
                     call(Native::SetPedDesiredHeading, Args::new().entity(id).float(slot.heading));
                     self.stuck.reset();
                     self.forget_orders();
+                    if ctx.combat_on && !self.was_dead && !walk::remote_is_downed(slot.flags, slot.revive) {
+                        let _ = self.melee_swing(id, slot, now, ctx);
+                    }
                     return;
                 }
                 if self.impact_hold.holding(now, slot.flags & pflag::RAGDOLL != 0) || asks(Native::IsPedGettingUp, id) {
@@ -1601,7 +1612,12 @@ impl Avatar {
                 let mut deck_slot = *slot;
                 deck_slot.pos = deck_pos;
                 self.sync_clipset(id, &deck_slot, !self.was_dead);
-                if let Some(here) = coords(id) {
+                let holding_melee = if ctx.combat_on && !self.was_dead && !walk::remote_is_downed(deck_slot.flags, deck_slot.revive) {
+                    self.melee_swing(id, &deck_slot, now, ctx)
+                } else {
+                    false
+                };
+                if !holding_melee && let Some(here) = coords(id) {
                     let guard = walk::MoveGuard {
                         dead: asks(Native::IsEntityDead, id),
                         in_vehicle: false,
@@ -1639,6 +1655,18 @@ impl Avatar {
             if want_action_mode != self.action_mode {
                 call(Native::SetPedUsingActionMode, Args::new().entity(id).flag(want_action_mode).int(-1));
                 self.action_mode = want_action_mode;
+            }
+            // Native on-foot crouch stance (`TASK_SET_CROUCH_MOVEMENT`, build 1.0.2.1 `0x44c_8120`):
+            // works while standing, walking, and aiming without cancelling locomotion tasks.
+            let want_crouch_stance = !want_in
+                && !self.was_dead
+                && !walk::remote_is_downed(slot.flags, slot.revive)
+                && ((slot.flags & pflag::CROUCH != 0) || ctx.reviving_target.is_some());
+            if want_crouch_stance != self.crouch_stance_active {
+                let stance_id = if want_crouch_stance { 1 } else { 0 };
+                if call(Native::TaskSetCrouchMovement, Args::new().entity(id).int(stance_id).flag(false)).is_some() {
+                    self.crouch_stance_active = want_crouch_stance;
+                }
             }
 
             // Unified Layer-1 single-owner on-foot state machine: exactly one mode owns
@@ -1684,12 +1712,19 @@ impl Avatar {
             }
             let warp_m = if self.stuck.paused(now) { tune.warp_m.max(walk::MELEE_WARP_M) } else { tune.warp_m };
             if gap > warp_m {
-                teleport_ped(id, slot.pos, slot.heading);
+                if gap <= walk::SOFT_CONVERGE_MAX_GAP_M && !self.was_dead {
+                    // Inside build 1.0.2.1's <= 20 m task-preserving radius: relocate without
+                    // clearing active animations, aim, climb, or melee tasks.
+                    put(id, slot.pos);
+                    call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                } else {
+                    teleport_ped(id, slot.pos, slot.heading);
+                    self.forget_orders();
+                    self.stance.reset();
+                    self.anim.reset();
+                }
                 self.health_delta.ped_warps = self.health_delta.ped_warps.saturating_add(1);
                 self.health_delta.note_gap(gap);
-                self.forget_orders();
-                self.stance.reset();
-                self.anim.reset();
                 return;
             }
 
@@ -1975,11 +2010,12 @@ impl Avatar {
                 WeaponStep::Equip(w) => {
                     // Only force straight into hand when shots are already queued (or on a retry);
                     // normal draws (including raising to aim) use `bForceInHand = false` so the
-                    // real native holster-to-hand draw animation plays out cleanly.
+                    // real native holster-to-hand draw animation plays out cleanly. Cell 7 = 4
+                    // matches the title's own script weapon-equip mode.
                     let force = combat::equip_force_in_hand(urgent, self.weapons.equip_attempt());
                     call(
                         Native::SetCurrentPedWeapon,
-                        Args::new().entity(id).cell(u64::from(w)).flag(force).int(0).flag(false).flag(false).int(0),
+                        Args::new().entity(id).cell(u64::from(w)).flag(force).int(0).flag(false).flag(false).int(4),
                     );
                     call(Native::SetPedCurrentWeaponVisible, Args::new().entity(id).flag(true).flag(false).flag(false));
                     call(Native::SetPedInfiniteAmmoClip, Args::new().entity(id).flag(true));
@@ -1992,11 +2028,14 @@ impl Avatar {
                     } else {
                         combat::UNARMED
                     };
-                    // `bForceInHand = false` plays the real weapon holster animation.
+                    // `SetCurrentPedWeapon(UNARMED)` alone leaves pistols visually stuck in hand
+                    // on build 1.0.2.1: pair it with `HidePedWeapons` + visibility clear.
                     call(
                         Native::SetCurrentPedWeapon,
-                        Args::new().entity(id).cell(u64::from(unarmed)).flag(false).int(0).flag(false).flag(false).int(0),
+                        Args::new().entity(id).cell(u64::from(unarmed)).flag(false).int(0).flag(false).flag(false).int(4),
                     );
+                    call(Native::HidePedWeapons, Args::new().entity(id).int(2).flag(true));
+                    call(Native::SetPedCurrentWeaponVisible, Args::new().entity(id).flag(false).flag(true).flag(false));
                     self.held = held_weapon(id);
                 }
                 WeaponStep::GiveDirect { .. } | WeaponStep::Collection | WeaponStep::Nothing => {}
@@ -2090,13 +2129,13 @@ impl Avatar {
             if !was_confirmed && self.melee_swing.is_confirmed() && self.swings <= 5 {
                 log!("{}: swing #{} confirmed playing natively (live_action={live_action}, performing={performing})", self.name, self.swings);
             }
-            // Hands off: once the stand-in runs native melee combat, never clear it before the
-            // next swing and never stack retries on top of an order the engine already took
-            // (live: clear + retry every swing kept it from ever reaching the swing action).
-            let native_melee = hands_off(HANDS_OFF_MELEE) && self.standin_sig.contains(task_mirror::TASK_MELEE_COMBAT);
-            let retry_over_native = step.issue_task && !step.clear_first && native_melee;
+            // Hands off ONLY while an actual melee swing action (`0x08b`) is actively playing —
+            // never block on bare boxing stance (`0x089`), which prevented both swing retries and
+            // clearing stale guard before the next punch.
+            let native_swing = hands_off(HANDS_OFF_MELEE) && self.standin_sig.contains(task_mirror::TASK_MELEE_ACTION);
+            let retry_over_native = step.issue_task && !step.clear_first && native_swing;
             if retry_over_native {
-                self.said_hands_off(HANDS_OFF_MELEE, "no swing retry over native melee combat");
+                self.said_hands_off(HANDS_OFF_MELEE, "no swing retry over active melee action");
             }
             if step.issue_task
                 && !retry_over_native
@@ -2120,42 +2159,43 @@ impl Avatar {
                     }
                 }
                 if step.clear_first {
-                    if native_melee {
-                        self.said_hands_off(HANDS_OFF_MELEE, "no task clear before a swing in native melee combat");
+                    if native_swing {
+                        self.said_hands_off(HANDS_OFF_MELEE, "no task clear before a swing while melee action is playing");
                     } else {
                         call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
                     }
                 }
                 let raw_target = self.melee_target.filter(|t| *t == [0, 0] || exists(*t)).unwrap_or([0, 0]);
-                // A person close by: the title's own homing melee (facing, reach) connects best.
-                // The air or a world object (a hanging punching bag): without an explicit action
-                // result the task ends on its first tick, and bag-bound paired hashes can fail
-                // on a stand-in — if unconfirmed after initial attempts, fall back cleanly to an
-                // untargeted verified human punch (`DEFAULT_HUMAN_MELEE_ACTIONS`) cycling per combo.
+                // Only use bare homing (`action = 0`) when the stand-in is actually in the hostile
+                // melee rel group against a close person; against a friendly ped homing stalls in
+                // idle `0x089` for 275 ms before fallback. Otherwise fire a verified human strike
+                // immediately on attempt #1.
                 let person = raw_target != [0, 0] && matches!(self.last_pick, Some(MeleePick::Player | MeleePick::Ped(_)));
-                let prop = raw_target != [0, 0] && matches!(self.last_pick, Some(MeleePick::Prop(_)));
-                let (target, action) = if step.use_fallback_untargeted && prop {
-                    // Prop/punching bag found, but explicit recorded action did not confirm: keep
-                    // the real prop entity and retry with a verified human strike hash (`action = 0`
-                    // only homes on peds and does not fire on props).
+                let hostile_ready = self.rel_group == Some(combat::STAND_IN_REL_GROUP_CRIMINAL);
+                let default_strike = crate::layout::DEFAULT_HUMAN_MELEE_ACTIONS
+                    [usize::from(step.combo_index) % crate::layout::DEFAULT_HUMAN_MELEE_ACTIONS.len()];
+                let (target, action) = if step.use_fallback_untargeted {
                     call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
-                    let idx = usize::from(step.combo_index) % crate::layout::DEFAULT_HUMAN_MELEE_ACTIONS.len();
-                    (raw_target, crate::layout::DEFAULT_HUMAN_MELEE_ACTIONS[idx])
-                } else if step.use_fallback_untargeted && !person {
-                    call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
-                    let idx = usize::from(step.combo_index) % crate::layout::DEFAULT_HUMAN_MELEE_ACTIONS.len();
-                    ([0, 0], crate::layout::DEFAULT_HUMAN_MELEE_ACTIONS[idx])
+                    (raw_target, default_strike)
                 } else if person {
                     let d = coords(raw_target).map_or(f32::INFINITY, |p| walk::far(here, p));
-                    let a = if combat::melee_homes_on_person(d) || slot.scenario_hash == 0 {
+                    let a = if hostile_ready && combat::melee_homes_on_person(d) {
                         0
                     } else {
-                        rt::resolve_melee_action_hash(slot.scenario_hash)
+                        let resolved = rt::resolve_melee_action_hash(slot.scenario_hash);
+                        if resolved != 0 { resolved } else { default_strike }
                     };
+                    if a != 0 {
+                        call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                    }
                     (raw_target, a)
+                } else if raw_target == [0, 0] {
+                    call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                    ([0, 0], default_strike)
                 } else {
                     call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
-                    (raw_target, rt::resolve_melee_action_hash(slot.scenario_hash))
+                    let resolved = rt::resolve_melee_action_hash(slot.scenario_hash);
+                    (raw_target, if resolved != 0 { resolved } else { default_strike })
                 };
                 if self.swings <= 5 && (step.clear_first || step.use_fallback_untargeted) {
                     log!(
@@ -2165,8 +2205,17 @@ impl Avatar {
                         if step.use_fallback_untargeted { ", fallback untargeted retry" } else { "" }
                     );
                 }
-                let mut settings = MeleeSettings::with_action(id, target, action);
-                call(Native::TaskMelee, Args::new().cell(settings.bytes.as_mut_ptr() as u64));
+                // If already inside `CTaskMelee` (`0x089`) with an explicit strike hash, chain
+                // directly via `_SET_PED_MELEE_ACTION` without restarting the melee task.
+                let chained = in_melee_combat
+                    && !step.clear_first
+                    && action != 0
+                    && call(Native::SetPedMeleeAction, Args::new().entity(id).cell(u64::from(action)))
+                        .is_some_and(|r| r[0] as u8 != 0);
+                if !chained {
+                    let mut settings = MeleeSettings::with_action(id, target, action);
+                    call(Native::TaskMelee, Args::new().cell(settings.bytes.as_mut_ptr() as u64));
+                }
                 self.forget_orders();
                 self.aim = None;
             }
@@ -2229,39 +2278,66 @@ impl Avatar {
             }
             let Some(here) = here_opt else { return };
             let to = combat::resolve_aim_target(slot.aim_at, self.last_valid_aim, slot.pos, slot.heading, here);
-            let muzzle = call(Native::GetCurrentPedWeaponEntityIndex, Args::new().entity(id).int(0))
-                .and_then(entity_of)
-                .and_then(|w| coords(w));
-            let (raw_from, push) = match muzzle {
-                Some(m) => (m, combat::MUZZLE_PUSH_WEAPON_M),
-                None => (combat::muzzle_fallback(here), combat::MUZZLE_PUSH_BODY_M),
+            let weapon_ent = call(Native::GetCurrentPedWeaponEntityIndex, Args::new().entity(id).int(0)).and_then(entity_of);
+            // Resolve exact `gun_muzzle` bone world coordinates on the weapon entity when available
+            // so tracers and muzzle origins align strictly with the barrel tip.
+            let muzzle_bone = weapon_ent.and_then(|w| {
+                let bone_idx = call(
+                    Native::GetEntityBoneIndexByName,
+                    Args::new().entity(w).cell(u64::from(combat::GUN_MUZZLE_BONE)),
+                )
+                .map_or(-1, |r| r[0] as i32);
+                if bone_idx >= 0 {
+                    call(Native::GetWorldPositionOfEntityBone, Args::new().entity(w).int(bone_idx))
+                        .map(vector_of)
+                        .filter(|p| p.iter().all(|c| c.is_finite()) && walk::far(*p, here) < 4.0)
+                } else {
+                    None
+                }
+            });
+            let (raw_from, push) = match (muzzle_bone, weapon_ent.and_then(|w| coords(w))) {
+                (Some(mb), _) => (mb, 0.06),
+                (None, Some(m)) => (m, combat::MUZZLE_PUSH_WEAPON_M),
+                (None, None) => (combat::muzzle_fallback(here), combat::MUZZLE_PUSH_BODY_M),
             };
             let from = combat::offset_muzzle_toward(raw_from, to, push);
             let in_hand = weapon == self.held
-                && combat::can_run_gun_task(is_gun(self.held), muzzle.is_some(), asks(Native::IsPedCurrentWeaponHolstered, id));
+                && combat::can_run_gun_task(is_gun(self.held), weapon_ent.is_some(), asks(Native::IsPedCurrentWeaponHolstered, id));
             let real = in_hand && {
                 let group = call(Native::GetWeaponTypeGroup, Args::new().cell(u64::from(weapon))).map_or(0, |r| r[0] as u32);
                 let others: Vec<Vec3> = ctx.protected.iter().filter(|e| **e != id && **e != ctx.me).filter_map(|e| coords(*e)).collect();
                 group != combat::HEAVY_WEAPON_GROUP && combat::real_shot_allowed(raw_from, to, ctx.local_pos, &others)
             };
-            let fired_real = real && call(Native::SetPedShootsAtCoord, Args::new().entity(id).vector(to)).is_some();
-            if fired_real {
-                // `SetPedShootsAtCoord` supersedes the active aiming task for one shot; clear
-                // cached `self.aim` so `aiming()` re-asserts `TaskGoToCoordWhileAimingAtCoord`
-                // on this same tick and the stand-in's arms stay continuously raised.
-                self.aim = None;
-            }
+            let fired_real = if real {
+                let mut params = combat::shoot_weapon_params(
+                    combat::SHOOT_MODE_FIRE,
+                    to,
+                    combat::SHOOT_FIRE_TASK_MS,
+                    combat::FIRING_PATTERN_SINGLE_SHOT,
+                );
+                let ok = call(Native::TaskShootWithWeapon, Args::new().entity(id).cell(params.as_mut_ptr() as u64)).is_some()
+                    || call(Native::SetPedShootsAtCoord, Args::new().entity(id).vector(to)).is_some();
+                if ok {
+                    // Hold off re-issuing aim for 400 ms so the full native recoil & muzzle flash plays
+                    // smoothly instead of snapping arms back into aim-raise intro on the next frame.
+                    self.fire_hold_until_ms = now + combat::SHOOT_FIRE_HOLD_MS;
+                    self.aim_ms = now;
+                }
+                ok
+            } else {
+                false
+            };
             if !fired_real
-                && call(Native::ShootSingleBulletBetweenCoordsIgnoreEntity, combat::shot_ignore_args(from, to, weapon, id, id)).is_none()
+                && call(Native::ShootSingleBulletBetweenCoordsIgnoreEntity, combat::shot_ignore_args(from, to, weapon, [0, 0], id)).is_none()
             {
-                call(Native::ShootSingleBulletBetweenCoords, combat::shot_args(from, to, weapon, id));
+                call(Native::ShootSingleBulletBetweenCoords, combat::shot_args(from, to, weapon, [0, 0]));
             }
             if !self.shot_said {
                 self.shot_said = true;
                 log!(
                     "{}: shows its player's shots (weapon {weapon:#x}): {}",
                     self.name,
-                    if fired_real { "its own gun fires (muzzle flash, recoil, tracer)" } else { "zero-damage tracer clear of the shooter" }
+                    if fired_real { "its own gun fires (native recoil + muzzle flash)" } else { "exact muzzle-bone zero-damage tracer" }
                 );
             }
         }
@@ -2326,12 +2402,32 @@ impl Avatar {
                 }
                 return false;
             };
-            if combat::aim_retask(self.aim.as_ref(), &order, now - self.aim_ms) {
+            // While a native `TASK_SHOOT_WITH_WEAPON(MODE_FIRE)` recoil shot is playing out,
+            // keep the aiming mode active without overwriting the recoil animation.
+            if now < self.fire_hold_until_ms {
+                self.walk = None;
+                self.standing = false;
+                return true;
+            }
+            let expired_fire = self.fire_hold_until_ms != f64::MIN;
+            if expired_fire {
+                self.fire_hold_until_ms = f64::MIN;
+            }
+            if expired_fire || combat::aim_retask_angular(self.aim.as_ref(), &order, here, now - self.aim_ms) {
                 call(Native::SetPedShootRate, Args::new().entity(id).int(combat::STAND_IN_SHOOT_RATE));
-                // Always use `TaskGoToCoordWhileAimingAtCoord` (`+0x44c_5f80`): build `1.0.2.1`'s
-                // `TaskAimGunAtCoord` (`+0x44c_5010`) initializes `CTaskGun` weapon slot `[+0x2cc]`
-                // to `-1`, causing `0x14041e0a4` to read `[CPedWeaponManager + 0x80]` (NULL) and crash.
-                call(Native::TaskGoToCoordWhileAimingAtCoord, combat::aim_args(id, &order));
+                let issued = if order.still {
+                    // Dedicated `TASK_SHOOT_WITH_WEAPON(MODE_AIM, duration=-1)` creates a rock-steady
+                    // `CTaskGun` (`0x152` / cmd `199`) with zero arrival-cancel weapon drop.
+                    let mut params = combat::shoot_weapon_params(combat::SHOOT_MODE_AIM, order.aim_at, -1, 0);
+                    call(Native::TaskShootWithWeapon, Args::new().entity(id).cell(params.as_mut_ptr() as u64)).is_some()
+                } else {
+                    false
+                };
+                if !issued {
+                    // Moving/strafing aim (or fallback): `TaskGoToCoordWhileAimingAtCoord` (`+0x44c_5f80`)
+                    // with angular retask so the arms never restart mid-aim on micro-turns.
+                    call(Native::TaskGoToCoordWhileAimingAtCoord, combat::aim_args(id, &order));
+                }
                 self.aim = Some(order);
                 self.aim_ms = now;
                 self.walk = None;
@@ -2672,7 +2768,7 @@ impl Avatar {
             if reviving_target.is_some() {
                 stance_flags |= pflag::CROUCH;
             }
-            let has_crouch_clipset = (stance_flags & pflag::CROUCH != 0) && self.clipset.has_active();
+            let has_crouch_clipset = (stance_flags & pflag::CROUCH != 0) && (self.crouch_stance_active || self.clipset.has_active());
             // If catching up (> 1.40 m away while actively walking without a crouch clipset), settle before kneeling.
             if stance_flags & pflag::CROUCH != 0 && !has_crouch_clipset && gap > walk::CROUCH_SETTLE_M && self.walk.is_some() {
                 stance_flags &= !pflag::CROUCH;
@@ -2738,6 +2834,12 @@ impl Avatar {
                 {
                     call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(blend));
                 }
+                if !self.on_deck
+                    && !guard.ragdoll
+                    && let Some(nudged) = walk::soft_converge_pos(here, slot.pos, true, 1.0 / 60.0)
+                {
+                    put(id, nudged);
+                }
                 return;
             }
 
@@ -2747,12 +2849,17 @@ impl Avatar {
                 self.stuck.reset();
             } else if self.stuck.step(here, slot.pos, self.walk.is_some(), now) {
                 let stuck_gap = walk::far(here, slot.pos);
-                teleport_ped(id, slot.pos, slot.heading);
+                if stuck_gap <= walk::SOFT_CONVERGE_MAX_GAP_M {
+                    put(id, slot.pos);
+                    call(Native::SetEntityHeading, Args::new().entity(id).float(slot.heading));
+                } else {
+                    teleport_ped(id, slot.pos, slot.heading);
+                    self.forget_orders();
+                }
                 self.health_delta.stuck_warps = self.health_delta.stuck_warps.saturating_add(1);
                 self.health_delta.note_gap(stuck_gap);
-                self.forget_orders();
                 if let Some(n) = self.stuck.log_due(now) {
-                    log!("{}: stuck recovery warp ({n}x, gap {stuck_gap:.1} m)", self.name);
+                    log!("{}: stuck recovery relocate ({n}x, gap {stuck_gap:.1} m)", self.name);
                 }
                 return;
             }
@@ -2770,21 +2877,23 @@ impl Avatar {
                 Foot::Turn(w) => (w, true),
             };
 
-            // Feed smooth continuous move blend every tick so pace changes never wait for task refresh.
+            // Feed smooth continuous move blend every tick and apply bounded task-preserving
+            // soft coordinate convergence (`SET_ENTITY_COORDS_NO_OFFSET`, clear_tasks=0) instead
+            // of external `SetEntityVelocity` writes that fight `TASK_GO_STRAIGHT_TO_COORD`.
             let desired_blend = live_blend.unwrap_or(next.pace).clamp(1.0, 3.0);
             if self.walk.is_some() {
                 call(Native::SetPedDesiredMoveBlendRatio, Args::new().entity(id).float(desired_blend));
-                if !guard.jumping
-                    && !guard.falling
-                    && !guard.climbing
-                    && !guard.vaulting
-                    && !guard.swimming
+                if !guard.swimming
                     && !guard.ragdoll
                     && !self.on_deck
-                    && let Some(cur_vel) = velocity_of(id)
-                    && let Some(assist_vel) = walk::on_foot_vel_assist(here, cur_vel, slot)
+                    && let Some(nudged) = walk::soft_converge_pos(
+                        here,
+                        slot.pos,
+                        guard.jumping || guard.falling || guard.climbing || guard.vaulting,
+                        1.0 / 60.0,
+                    )
                 {
-                    call(Native::SetEntityVelocity, Args::new().entity(id).vector(assist_vel));
+                    put(id, nudged);
                 }
             }
 
@@ -3202,7 +3311,17 @@ unsafe fn sample_scenario(local: &mut LocalScenario, me: Entity, able: bool, now
 
 unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Option<LocalSnapshot> {
     unsafe {
-        let pos = coords(me)?;
+        let raw_pos = coords(me)?;
+        // Never publish transient sky-park coordinates (`z >= 1000 m`) during custom
+        // character swaps when the original story ped is briefly restored from `PARK_Z`.
+        let pos = if protagonist::is_playable_pos(raw_pos) {
+            g.last_playable_pos = Some(raw_pos);
+            raw_pos
+        } else if let Some(last) = g.last_playable_pos {
+            last
+        } else {
+            raw_pos
+        };
         let heading = heading(me)?;
         let gone = compute_speed(&mut g.was_pos, now, pos);
         let vel = physics_velocity_of(me).or_else(|| velocity_of(me)).unwrap_or(gone);
@@ -3224,7 +3343,8 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
         let mut move_sub = 0u8;
         let in_any_veh = call(Native::IsPedInAnyVehicle, Args::new().entity(me).flag(false).flag(false).flag(false))
             .is_some_and(|r| r[0] as u8 != 0);
-        if asks(Native::IsPedDucking, me) {
+        let loco_crouched = !in_any_veh && rt::ped_loco_stance(me).is_some_and(|st| matches!(st, 1 | 2 | 4));
+        if loco_crouched || asks(Native::IsPedDucking, me) {
             flags |= pflag::CROUCH;
         }
         if asks(Native::IsPedSprinting, me) {
@@ -3526,6 +3646,7 @@ struct Game {
     dedup_ms: f64,
     waypoint_ms: f64,
     was_pos: Option<(f64, Vec3)>,
+    last_playable_pos: Option<Vec3>,
     world_ready_since: Option<f64>,
     world_settled_logged: bool,
     client_live: Liveness,
@@ -3624,6 +3745,7 @@ impl Default for Game {
             dedup_ms: f64::MIN,
             waypoint_ms: f64::MIN,
             was_pos: None,
+            last_playable_pos: None,
             world_ready_since: None,
             world_settled_logged: false,
             client_live: Liveness::new(),

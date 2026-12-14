@@ -49,9 +49,8 @@ pub fn finish_model_load(model: u64) {
     MODEL_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).finish(model);
 }
 /// Room for every command of [`NATIVES`] and the ones later phases add.
-/// (256: every value of the `u8` discriminant of [`Native`].)
-static HANDLERS: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
-const _: () = assert!(NATIVES.len() <= 256);
+static HANDLERS: [AtomicUsize; 512] = [const { AtomicUsize::new(0) }; 512];
+const _: () = assert!(NATIVES.len() <= 512);
 static SECONDARY: AtomicUsize = AtomicUsize::new(0);
 static SET_VISIBLE: AtomicUsize = AtomicUsize::new(0);
 static IS_VISIBLE: AtomicUsize = AtomicUsize::new(0);
@@ -991,6 +990,39 @@ static LAST_OBSERVED_MELEE_ACTION: AtomicU32 = AtomicU32::new(0);
 
 fn melee_action_sites() -> bool {
     layout::MELEE_ACTIONS.iter().all(|s| site(*s))
+}
+
+/// Reads a ped's native on-foot locomotion stance (`0=stand, 1=crouch, 2=stealth, 3=alert, 4=prone`)
+/// from the verified ped locomotion component (`0x4d9_f7c0`, `+0x14` current / `+0x18` target).
+/// Strictly read-only and bounds-checked; returns `None` if the site or component is unavailable.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn ped_loco_stance(ped: Entity) -> Option<u32> {
+    if !site(Site::PedLocoFromNumber) {
+        return None;
+    }
+    unsafe {
+        locked(|| {
+            let ped_ptr = ped_of(ped)?;
+            let number = read::<u32>(ped_ptr + ENTITY_NUMBER)?;
+            let loco = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedLocoFromNumber)(number);
+            if loco < 0x1_0000 || !readable(loco, 0x20) {
+                return None;
+            }
+            let cur = read::<u32>(loco + 0x14)?;
+            let tgt = read::<u32>(loco + 0x18)?;
+            if cur <= 4 {
+                if cur == 0 && (1..=4).contains(&tgt) {
+                    Some(tgt)
+                } else {
+                    Some(cur)
+                }
+            } else {
+                None
+            }
+        })
+    }
 }
 
 /// The action-result hash `ped` is performing right now (0: none, or unreadable),

@@ -15,7 +15,7 @@ use crate::{PlayerState, VehicleState, pflag};
 /// Samples kept per remote player.
 pub const SAMPLES: usize = 32;
 /// Initial adaptive playback delay (ms), settling down quickly on clean links.
-pub const DEFAULT_DELAY_MS: f64 = 35.0;
+pub const DEFAULT_DELAY_MS: f64 = 24.0;
 /// Longest dead-reckoning past the newest state (ms).
 pub const COAST_MS: f64 = 250.0;
 /// Jump distance threshold above which we snap instead of sliding (m).
@@ -23,11 +23,11 @@ pub const SNAP_M: f32 = 25.0;
 /// Silence threshold after which a track is considered stale (ms).
 pub const STALE_MS: f64 = 4500.0;
 
-pub const ADAPTIVE_MIN_MS: f64 = 20.0;
+pub const ADAPTIVE_MIN_MS: f64 = 14.0;
 pub const ADAPTIVE_MAX_MS: f64 = 180.0;
-pub const SEND_INTERVAL_MS: f64 = 33.3;
-pub const LOSS_MARGIN_MS: f64 = 6.0;
-pub const TAIL_FACTOR: f64 = 1.1;
+pub const SEND_INTERVAL_MS: f64 = 20.0;
+pub const LOSS_MARGIN_MS: f64 = 4.0;
+pub const TAIL_FACTOR: f64 = 0.85;
 pub const LATENESS_SAMPLES: usize = 40;
 pub const FASTEST_WINDOW_MS: f64 = 2500.0;
 pub const FAST_PERCENTILE: f64 = 0.1;
@@ -37,7 +37,7 @@ pub const ADAPT_AFTER: usize = 10;
 /// Maximum horizontal velocity lead applied on adaptive on-foot streams (ms).
 pub const MAX_LEAD_MS: f64 = 90.0;
 /// Speed below which velocity lead is disabled so stops stay crisp (m/s).
-pub const LEAD_STOP_SPEED_MS: f32 = 0.35;
+pub const LEAD_STOP_SPEED_MS: f32 = 0.20;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DelayMode {
@@ -87,7 +87,7 @@ pub fn apply_bounded_lead(a: &PlayerState, b: &PlayerState, s: &mut PlayerState,
     if a.vel[0] * b.vel[0] + a.vel[1] * b.vel[1] < 0.0 {
         return;
     }
-    let lead_s = ((delay_ms * 0.55).clamp(0.0, MAX_LEAD_MS) / 1000.0) as f32;
+    let lead_s = ((delay_ms * 0.72).clamp(0.0, MAX_LEAD_MS) / 1000.0) as f32;
     s.pos[0] += s.vel[0] * lead_s;
     s.pos[1] += s.vel[1] * lead_s;
 }
@@ -292,7 +292,7 @@ impl Track {
                 {
                     let prev = self.samples.get(self.samples.len().saturating_sub(2)).unwrap_or(&newest);
                     if prev.vel[0] * newest.vel[0] + prev.vel[1] * newest.vel[1] >= 0.0 {
-                        (self.delay_ms * 0.55).clamp(0.0, MAX_LEAD_MS)
+                        (self.delay_ms * 0.72).clamp(0.0, MAX_LEAD_MS)
                     } else {
                         0.0
                     }
@@ -340,15 +340,15 @@ pub const VEHICLE_COAST_MS: f64 = 180.0;
 /// Alias for the maximum vehicle extrapolation window past the newest packet (ms).
 pub const MAX_EXTRAPOLATE_MS: f64 = VEHICLE_COAST_MS;
 /// Default adaptive playback delay for shared vehicles (ms).
-pub const VEHICLE_DELAY_MS: f64 = 55.0;
+pub const VEHICLE_DELAY_MS: f64 = 36.0;
 /// Low-latency floor for adaptive shared vehicle interpolation (ms).
-pub const VEHICLE_ADAPTIVE_MIN_MS: f64 = 50.0;
+pub const VEHICLE_ADAPTIVE_MIN_MS: f64 = 28.0;
 /// Upper ceiling for adaptive shared vehicle interpolation (ms).
 pub const VEHICLE_ADAPTIVE_MAX_MS: f64 = 180.0;
 /// Maximum bounded arc/velocity lead applied on adaptive vehicle streams (ms).
 pub const VEHICLE_MAX_LEAD_MS: f64 = 45.0;
 /// Minimum planar speed (m/s) before applying bounded lead on adaptive vehicle streams.
-pub const VEHICLE_LEAD_MIN_SPEED_MS: f32 = 1.5;
+pub const VEHICLE_LEAD_MIN_SPEED_MS: f32 = 0.8;
 /// Samples kept per shared vehicle.
 pub const VEHICLE_SAMPLES: usize = 24;
 /// Gentle exponential angular-rate damping (1/s) during short vehicle extrapolation.
@@ -475,7 +475,7 @@ pub fn extrapolate_vehicle_arc(s: &mut VehicleState, dt: f32) {
 
 pub fn vehicle_adaptive_target(p90_lateness_ms: f64) -> f64 {
     let p90 = p90_lateness_ms.max(0.0);
-    (p90 * (1.0 + TAIL_FACTOR) + SEND_INTERVAL_MS + 12.0).clamp(VEHICLE_ADAPTIVE_MIN_MS, VEHICLE_ADAPTIVE_MAX_MS)
+    (p90 * (1.0 + TAIL_FACTOR) + SEND_INTERVAL_MS * 0.9 + 6.0).clamp(VEHICLE_ADAPTIVE_MIN_MS, VEHICLE_ADAPTIVE_MAX_MS)
 }
 
 /// Applies a gentle bounded forward arc lead (`<= VEHICLE_MAX_LEAD_MS`) on
@@ -491,7 +491,7 @@ pub fn apply_vehicle_bounded_lead(a: &VehicleState, b: &VehicleState, s: &mut Ve
     if a.vel[0] * b.vel[0] + a.vel[1] * b.vel[1] <= 0.0 || end_speed < speed * 0.55 {
         return;
     }
-    let lead_s = ((delay_ms * 0.50).clamp(0.0, VEHICLE_MAX_LEAD_MS) / 1000.0) as f32;
+    let lead_s = ((delay_ms * 0.65).clamp(0.0, VEHICLE_MAX_LEAD_MS) / 1000.0) as f32;
     let saved_z = s.pos[2];
     let saved_vz = s.vel[2];
     extrapolate_vehicle_arc(s, lead_s);
@@ -652,7 +652,7 @@ impl VehicleTrack {
                     && prev.vel[0] * newest.vel[0] + prev.vel[1] * newest.vel[1] > 0.0
                     && speed >= prev_speed * 0.55
                 {
-                    (self.delay_ms * 0.50).clamp(0.0, VEHICLE_MAX_LEAD_MS)
+                    (self.delay_ms * 0.65).clamp(0.0, VEHICLE_MAX_LEAD_MS)
                 } else {
                     0.0
                 }
@@ -958,8 +958,8 @@ mod tests {
         };
         let mut s = a;
         apply_vehicle_bounded_lead(&a, &b, &mut s, 60.0);
-        // 60 ms * 0.50 = 30 ms -> +0.60 m along +Y, Z untouched.
-        assert!((s.pos[1] - 0.60).abs() < 0.05, "expected ~0.60 m lead, got {:?}", s.pos);
+        // 60 ms * 0.65 = 39 ms -> +0.78 m along +Y, Z untouched.
+        assert!((s.pos[1] - 0.78).abs() < 0.05, "expected ~0.78 m lead, got {:?}", s.pos);
         assert!((s.pos[2] - 7.5).abs() < 1e-6, "Z height preserved: {:?}", s.pos);
 
         // Parked / sharp braking disables vehicle lead.

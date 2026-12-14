@@ -16,7 +16,7 @@ pub const TURN: f32 = 0.2;
 pub const STAND_WITHIN_M: f32 = 0.28;
 pub const STAND_SPEED: f32 = 0.25;
 pub const STAND_TURN: f32 = 0.28;
-pub const LEAD_MAX_M: f32 = 5.5;
+pub const LEAD_MAX_M: f32 = 8.0;
 pub const STUCK_GAP_M: f32 = 1.5;
 pub const STUCK_MOVED_M: f32 = 0.3;
 pub const STUCK_MS: f64 = 1500.0;
@@ -27,14 +27,14 @@ pub const STUCK_LOG_MS: f64 = 5000.0;
 /// Maximum distance (m) at which melee playback may hold on-foot catch-up (farther walks/warps first).
 pub const MELEE_CATCHUP_MAX_GAP_M: f32 = 3.0;
 /// Elastic on-foot horizontal velocity assist window (m) for tight tracking without cutting leg anims.
-pub const FOOT_ASSIST_MIN_GAP_M: f32 = 0.22;
+pub const FOOT_ASSIST_MIN_GAP_M: f32 = 0.14;
 pub const FOOT_ASSIST_MAX_GAP_M: f32 = 8.0;
 pub const FOOT_ASSIST_MAX_DZ_M: f32 = 2.1;
-pub const FOOT_ASSIST_KP: f32 = 3.2;
-pub const FOOT_ASSIST_BLEND: f32 = 0.55;
+pub const FOOT_ASSIST_KP: f32 = 4.5;
+pub const FOOT_ASSIST_BLEND: f32 = 0.72;
 pub const FOOT_ASSIST_MAX_SPEED_MS: f32 = 9.5;
 /// Gap (m) above which horizontal velocity assist still gently closes residual stopping lag.
-pub const FOOT_ASSIST_STOP_GAP_M: f32 = 0.45;
+pub const FOOT_ASSIST_STOP_GAP_M: f32 = 0.25;
 /// After a melee swing, an aim, a burst or a boarding ends, stuck recovery
 /// waits this long (ms) so the stand-in walks back from its footwork instead
 /// of being warped mid-punch (the `stuck recovery warp (2x, gap 2.7 m)` bug).
@@ -138,15 +138,15 @@ pub struct Tune {
 
 impl Tune {
     pub const DEFAULT: Tune = Tune {
-        lead_s: 0.60,
-        lead_min_m: 1.0,
+        lead_s: 0.85,
+        lead_min_m: 1.6,
         every_ms: 50.0,
         retell_m: 0.22,
         walk_ms: 1.75,
         run_ms: 4.2,
         sprint_ms: 7.0,
         catch_up: 0.95,
-        warp_m: 15.0,
+        warp_m: 20.0,
     };
 
     pub fn with(mut self, text: &str) -> Tune {
@@ -363,6 +363,54 @@ pub fn melee_too_far(here: Vec3, target: Vec3) -> bool {
     g.is_finite() && g > MELEE_CATCHUP_MAX_GAP_M
 }
 
+/// Maximum distance (m) for build `1.0.2.1` `PedSetCoordsNoOffset_Inner` (`0x59bf440`)
+/// to update position + physics capsule WITHOUT cancelling active tasks or animations.
+pub const SOFT_CONVERGE_MAX_GAP_M: f32 = 19.5;
+/// Horizontal deadband (m) below which soft position convergence does nothing.
+pub const SOFT_CONVERGE_MIN_XY_M: f32 = 0.10;
+/// Base maximum step (m) per 60 Hz frame (~3.3 m/s invisible drift correction).
+pub const SOFT_CONVERGE_MAX_STEP_60HZ_M: f32 = 0.055;
+
+/// Computes a bounded, task-preserving position nudge for `SET_ENTITY_COORDS_NO_OFFSET(..., false, false, false, 0.0)`.
+///
+/// Unlike external `SetEntityVelocity` writes (which fight `TASK_GO_STRAIGHT_TO_COORD` and
+/// increase error), small coordinate nudges inside the engine's `<= 20 m` non-clearing radius
+/// close locomotion and animation drift smoothly without interrupting walk, aim, jump, climb,
+/// or combat tasks. During jump/climb (`airborne_or_climbing == true`), only XY is nudged so
+/// native vertical arcs remain 100% untouched.
+pub fn soft_converge_pos(here: Vec3, target: Vec3, airborne_or_climbing: bool, dt_s: f32) -> Option<Vec3> {
+    if !here.iter().chain(target.iter()).all(|c| c.is_finite()) || !dt_s.is_finite() || dt_s <= 0.0 {
+        return None;
+    }
+    let dx = target[0] - here[0];
+    let dy = target[1] - here[1];
+    let dz = target[2] - here[2];
+    let err_xy = dx.hypot(dy);
+    let err_3d = err_xy.hypot(dz);
+    if err_3d > SOFT_CONVERGE_MAX_GAP_M {
+        return None;
+    }
+    let fix_z = !airborne_or_climbing && dz.abs() >= 0.12 && dz.abs() <= 1.25;
+    if err_xy < SOFT_CONVERGE_MIN_XY_M && !fix_z {
+        return None;
+    }
+    let scale60 = (dt_s * 60.0).clamp(0.25, 2.5);
+    let max_step = (SOFT_CONVERGE_MAX_STEP_60HZ_M * scale60).clamp(0.015, 0.14);
+    let (nx, ny) = if err_xy >= SOFT_CONVERGE_MIN_XY_M {
+        let step_xy = (err_xy * 0.10 * scale60).min(max_step).min(err_xy);
+        (here[0] + (dx / err_xy) * step_xy, here[1] + (dy / err_xy) * step_xy)
+    } else {
+        (here[0], here[1])
+    };
+    let nz = if fix_z {
+        let step_z = (dz.abs() * 0.12 * scale60).min(max_step).min(dz.abs());
+        here[2] + dz.signum() * step_z
+    } else {
+        here[2]
+    };
+    Some([nx, ny, nz])
+}
+
 /// Gentle horizontal velocity assist for a walking/running stand-in on foot:
 /// trims locomotion inertia lag down toward centimeters while preserving live
 /// vertical velocity `current_vel[2]` and full leg animations.
@@ -378,7 +426,7 @@ pub fn on_foot_vel_assist(here: Vec3, current_vel: Vec3, slot: &RemotePlayerSlot
     let dz = (slot.pos[2] - here[2]).abs();
     let gap_xy = dx.hypot(dy);
     let remote_speed = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed);
-    if remote_speed < 0.45 && slot.flags & pflag::SPRINT == 0 && gap_xy < FOOT_ASSIST_STOP_GAP_M {
+    if remote_speed < 0.25 && slot.flags & pflag::SPRINT == 0 && gap_xy < FOOT_ASSIST_STOP_GAP_M {
         return None;
     }
     if !(FOOT_ASSIST_MIN_GAP_M..=FOOT_ASSIST_MAX_GAP_M).contains(&gap_xy) || dz > FOOT_ASSIST_MAX_DZ_M {
@@ -2851,8 +2899,8 @@ mod tests {
         assert!((v[2] - (-0.4)).abs() < 1e-6, "live vz preserved");
         // Stairs (|dz| = 1.4 m <= 2.1 m) keep velocity assist active; true different floor (|dz| = 2.5 m) disables it.
         assert!(on_foot_vel_assist([10.0, 10.5, 2.4], [0.0, 2.0, 0.5], &s).is_some());
-        // Within deadband (< 0.22 m) or different floor (|dz| > 2.1 m): no assist.
-        assert_eq!(on_foot_vel_assist([10.0, 11.8, 1.0], [0.0, 3.0, 0.0], &s), None);
+        // Within deadband (< 0.14 m) or different floor (|dz| > 2.1 m): no assist.
+        assert_eq!(on_foot_vel_assist([10.0, 11.9, 1.0], [0.0, 3.0, 0.0], &s), None);
         assert_eq!(on_foot_vel_assist([10.0, 10.5, 3.5], [0.0, 2.0, 0.0], &s), None);
         // 3D slope-aware lead climbs upward along vel[2] on stairs instead of targeting flat Z into steps.
         let stairs_slot = RemotePlayerSlot {
@@ -2978,5 +3026,21 @@ mod tests {
         assert_eq!(r.step(277.0, 3_200.0), LargeGapAction::Hold);
         assert_eq!(r.step(277.0, 3_500.0), LargeGapAction::Recreate);
         assert_eq!(r.attempts(), 0);
+    }
+
+    #[test]
+    fn soft_converge_pos_nudges_smoothly_and_preserves_airborne_z() {
+        // Inside deadband: no nudge.
+        assert_eq!(soft_converge_pos([0.0, 0.0, 1.0], [0.05, 0.04, 1.05], false, 1.0 / 60.0), None);
+        // Beyond task-preserving 20 m radius: returns None so caller uses full teleport.
+        assert_eq!(soft_converge_pos([0.0, 0.0, 1.0], [22.0, 0.0, 1.0], false, 1.0 / 60.0), None);
+        // Grounded 2 m drift: nudges <= SOFT_CONVERGE_MAX_STEP_60HZ_M toward target in XY and Z.
+        let p = soft_converge_pos([0.0, 0.0, 1.0], [2.0, 0.0, 1.4], false, 1.0 / 60.0).expect("nudges");
+        assert!((p[0] - SOFT_CONVERGE_MAX_STEP_60HZ_M).abs() < 1e-5, "clamped step: {p:?}");
+        assert!(p[2] > 1.0 && p[2] <= 1.0 + SOFT_CONVERGE_MAX_STEP_60HZ_M + 1e-5);
+        // Airborne / climbing: nudges XY only, leaving vertical jump/climb arc 100% untouched.
+        let air = soft_converge_pos([0.0, 0.0, 1.0], [2.0, 0.0, 1.8], true, 1.0 / 60.0).expect("xy nudge");
+        assert!(air[0] > 0.0);
+        assert!((air[2] - 1.0).abs() < 1e-6, "airborne Z untouched: {air:?}");
     }
 }

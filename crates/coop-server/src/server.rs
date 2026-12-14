@@ -16,7 +16,7 @@
 //!   Mission Wingman friendly-NPC guard), and server-authoritative co-op
 //!   activities ([`ActivityEngine`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
@@ -56,10 +56,10 @@ pub const TICK_DURATION: Duration = Duration::from_micros(33_333);
 pub const MIGRATE_EVERY_MS: u64 = 500;
 /// How often OneSync cell authority & migration run (ms).
 pub const ZONE_TICK_MS: u64 = 200;
-/// How often paced world population batches are planned & sent (ms).
-pub const POP_SYNC_MS: u64 = 100;
+/// How often paced world population batches are planned & sent (ms, 15 Hz).
+pub const POP_SYNC_MS: u64 = 66;
 /// World entity stale timeout if its owner stops refreshing it (ms).
-pub const POP_ENTITY_STALE_MS: u64 = 6_000;
+pub const POP_ENTITY_STALE_MS: u64 = 4_500;
 /// Periodic keyframe interval carrying full `model_hash` on unreliable batches (ms).
 pub const POP_KEYFRAME_MS: u64 = 1_000;
 /// Maximum `PopEntityImpact` reports accepted per attacker per second.
@@ -195,6 +195,9 @@ pub struct Server {
     owner_to_canon: HashMap<(u8, bool, u16), WorldEntityId>,
     /// canonical `WorldEntityId` -> `(owner_id, is_vehicle, owner_local_net_id)`.
     canon_to_owner: HashMap<WorldEntityId, (u8, bool, u16)>,
+    /// Remembers canonical vehicle IDs even after removal so `WorldWireOp::Despawn`
+    /// always routes vehicle despawns into `ReliableMsg::PopDespawn.vehicles`.
+    canon_is_veh: HashSet<WorldEntityId>,
     pop_ped_meta: HashMap<WorldEntityId, PopPedState>,
     pop_veh_meta: HashMap<WorldEntityId, PopVehState>,
     activities: ActivityEngine,
@@ -257,6 +260,7 @@ impl Server {
             pop_batch_seq: 1,
             owner_to_canon: HashMap::new(),
             canon_to_owner: HashMap::new(),
+            canon_is_veh: HashSet::new(),
             pop_ped_meta: HashMap::new(),
             pop_veh_meta: HashMap::new(),
             activities: ActivityEngine::default(),
@@ -369,13 +373,22 @@ impl Server {
             {
                 break;
             }
-            // Drain all available incoming datagrams.
+            // Drain all available incoming datagrams and immediately flush any
+            // reliable responses/relays queued by them (sub-2 ms relay latency).
+            let mut got_datagram = false;
             loop {
                 match self.socket.recv_from(&mut buf) {
-                    Ok((len, addr)) => self.handle_datagram(addr, &buf[..len]),
+                    Ok((len, addr)) => {
+                        got_datagram = true;
+                        self.handle_datagram(addr, &buf[..len]);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
                 }
+            }
+            if got_datagram {
+                let now_ms = self.now_ms();
+                self.flush_reliable(now_ms);
             }
             let now = Instant::now();
             if now.duration_since(last_tick) >= TICK_DURATION {
@@ -383,7 +396,7 @@ impl Server {
                 last_tick = now;
                 self.tick(dt_ms);
             } else {
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         self.shutdown();
@@ -885,6 +898,13 @@ impl Server {
         }
 
         // 4. Pump reliable outbound queues and standalone ACK flushes for every peer.
+        self.flush_reliable(now_ms);
+        if let Some(line) = self.health.poll_periodic(now_ms, self.peers.len(), self.vehicles.len()) {
+            self.logger.log(&line);
+        }
+    }
+
+    fn flush_reliable(&mut self, now_ms: u64) {
         let ids: Vec<u8> = self.peers.keys().copied().collect();
         for id in ids {
             let (addr, frames, ack) = match self.peers.get_mut(&id) {
@@ -903,9 +923,6 @@ impl Server {
             if let Some((ack, ack_bits)) = ack {
                 self.send_unreliable_to(addr, &UnreliableMsg::RelAck { ack, ack_bits });
             }
-        }
-        if let Some(line) = self.health.poll_periodic(now_ms, self.peers.len(), self.vehicles.len()) {
-            self.logger.log(&line);
         }
     }
 
@@ -1013,6 +1030,17 @@ impl Server {
                 PopVehKind::MissionLocked => WorldEntityKind::MissionVehicle,
             };
             let key = (owner_id, true, v.net_id);
+            // If an owner local ID was reused for a different vehicle model, retire the
+            // old canonical entity first so mirrors cleanly despawn and spawn the exact model.
+            if let Some(&old_id) = self.owner_to_canon.get(&key)
+                && v.model_hash != 0
+                && self.pop_veh_meta.get(&old_id).is_some_and(|p| p.model_hash != 0 && p.model_hash != v.model_hash)
+            {
+                self.owner_to_canon.remove(&key);
+                self.zones.remove_entity(owner_id, old_id);
+                self.canon_to_owner.remove(&old_id);
+                self.pop_veh_meta.remove(&old_id);
+            }
             let canon = if let Some(&id) = self.owner_to_canon.get(&key) {
                 if self.zones.update_entity(owner_id, id, v.pos, v.vel, v.rot[2], None, 0, false, now_ms) {
                     Some(id)
@@ -1033,6 +1061,11 @@ impl Server {
                 self.zones.register_entity(owner_id, spec, now_ms).inspect(|&id| {
                     self.owner_to_canon.insert(key, id);
                     self.canon_to_owner.insert(id, key);
+                    if self.canon_is_veh.len() > 8_192 {
+                        let cutoff = id.saturating_sub(4_096);
+                        self.canon_is_veh.retain(|&eid| eid >= cutoff || self.pop_veh_meta.contains_key(&eid));
+                    }
+                    self.canon_is_veh.insert(id);
                 })
             };
             if let Some(id) = canon {
@@ -1069,6 +1102,15 @@ impl Server {
                 .then(|| self.owner_to_canon.get(&(owner_id, true, p.veh_net_id)).copied())
                 .flatten();
             let key = (owner_id, false, p.net_id);
+            if let Some(&old_id) = self.owner_to_canon.get(&key)
+                && p.model_hash != 0
+                && self.pop_ped_meta.get(&old_id).is_some_and(|prev| prev.model_hash != 0 && prev.model_hash != p.model_hash)
+            {
+                self.owner_to_canon.remove(&key);
+                self.zones.remove_entity(owner_id, old_id);
+                self.canon_to_owner.remove(&old_id);
+                self.pop_ped_meta.remove(&old_id);
+            }
             let canon = if let Some(&id) = self.owner_to_canon.get(&key) {
                 if self.zones.update_entity(owner_id, id, p.pos, p.vel, p.heading, linked_veh, p.seat, in_combat, now_ms) {
                     Some(id)
@@ -1205,7 +1247,8 @@ impl Server {
                         }
                     }
                     WorldWireOp::Despawn { id } => {
-                        let is_veh = self.pop_veh_meta.contains_key(&id)
+                        let is_veh = self.canon_is_veh.contains(&id)
+                            || self.pop_veh_meta.contains_key(&id)
                             || self.canon_to_owner.get(&id).is_some_and(|&(_, iv, _)| iv);
                         if is_veh {
                             despawn_vehs.push(id as u16);

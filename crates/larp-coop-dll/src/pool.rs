@@ -139,32 +139,34 @@ impl AmbientSuppressionGate {
         *self = Self::default();
     }
 
-    /// Evaluates the debounced suppression state for this tick.
+    /// Evaluates the suppression state for this tick (asymmetric hysteresis):
     ///
     /// - When `!server_connected`, resets immediately and returns `false` (instant native restore).
-    /// - On the first connected tick, adopts `want_suppress` immediately (frame-0 suppression).
-    /// - Subsequent flips must hold continuously for [`AMBIENT_TRANSITION_HOLD_MS`] before switching.
+    /// - Entering suppression (`want_suppress == true`, e.g. Mirror in a shared cell) applies
+    ///   IMMEDIATELY (0 ms delay) so no extra un-synced local cars/peds can spawn on Mirror.
+    /// - Leaving suppression (`true -> false`) must hold continuously for
+    ///   [`AMBIENT_TRANSITION_HOLD_MS`] so rapid cell-seam crossings never flash ambient traffic.
     pub fn step(&mut self, server_connected: bool, want_suppress: bool, now_ms: f64) -> bool {
         if !server_connected {
             self.reset();
             return false;
         }
-        if !self.initialized {
+        if !self.initialized || want_suppress {
             self.initialized = true;
             self.active = want_suppress;
             self.pending_since_ms = None;
             return self.active;
         }
-        if want_suppress == self.active {
+        if !self.active {
             self.pending_since_ms = None;
-            return self.active;
+            return false;
         }
         match self.pending_since_ms {
             None => {
                 self.pending_since_ms = Some(now_ms);
             }
             Some(since) if now_ms - since >= AMBIENT_TRANSITION_HOLD_MS => {
-                self.active = want_suppress;
+                self.active = false;
                 self.pending_since_ms = None;
             }
             Some(_) => {}
@@ -186,14 +188,40 @@ pub fn is_ambient_population(pop_type: u32) -> bool {
 }
 
 /// The ambient sweeper runs at most this often (ms) while suppression holds.
-pub const AMBIENT_SWEEP_EVERY_MS: f64 = 400.0;
+pub const AMBIENT_SWEEP_EVERY_MS: f64 = 200.0;
 /// Radius (m) around the local player the ambient sweeper clears.
 pub const AMBIENT_SWEEP_RANGE_M: f32 = 280.0;
 /// The most entities (occupants included) one sweep pass removes.
-pub const AMBIENT_SWEEP_MAX_PER_PASS: usize = 8;
+pub const AMBIENT_SWEEP_MAX_PER_PASS: usize = 12;
 /// A vehicle within this distance (m) of a pending vehicle request of its model
 /// is never swept (it may be the answer to that request, not yet adopted).
 pub const AMBIENT_SWEEP_ASK_GUARD_M: f32 = 15.0;
+
+/// Interval (ms) between Owner-side surplus ambient sweeps inside a shared cell.
+pub const OWNER_SURPLUS_SWEEP_EVERY_MS: f64 = 350.0;
+/// Maximum surplus ambient entities (occupants included) retired per Owner sweep pass.
+pub const OWNER_SURPLUS_MAX_PER_PASS: usize = 6;
+/// Minimum distance (m) from any player anchor before a surplus entity may be retired
+/// on Owner so cars/peds never visibly vanish right beside a player.
+pub const OWNER_SURPLUS_MIN_DIST_M: f32 = 15.0;
+
+/// Per-frame native ambient density multiplier applied on the Cell Owner inside a shared
+/// cell so the title stops spawning extra vehicles/peds once the synced `PopProfile` budget
+/// is reached, keeping Owner and Mirror strictly 1:1.
+pub fn owner_density_multiplier(active_count: usize, cap: usize) -> f32 {
+    if cap == 0 || active_count >= cap {
+        0.0
+    } else if active_count.saturating_mul(4) >= cap.saturating_mul(3) {
+        0.35
+    } else {
+        0.60
+    }
+}
+
+/// Whether an Owner-side surplus ambient sweep pass is due.
+pub fn owner_surplus_sweep_due(last_ms: f64, now: f64) -> bool {
+    now - last_ms >= OWNER_SURPLUS_SWEEP_EVERY_MS
+}
 
 /// Whether an ambient sweep pass runs now (`last_ms` is `f64::MIN` for the
 /// immediate first pass on the first suppressed frame).
@@ -1105,18 +1133,30 @@ mod tests {
         assert_eq!(holding_anchor([10.0, 20.0, 30.0]), [10.0, 20.0, -35.0]);
         assert_eq!(holding_anchor([10.0, 20.0, -180.0]), [10.0, 20.0, -200.0]);
 
-        // AmbientSuppressionGate adopts frame-0 state immediately, absorbs rapid cell-seam
-        // ping-pong under 3.5 s, commits sustained transitions, and restores instantly on disconnect.
+        // AmbientSuppressionGate engages suppression immediately (0 ms delay so Mirror never
+        // leaks local ambient cars), debounces release across 3.5 s to absorb cell-seam bounces,
+        // and restores instantly on disconnect.
         let mut gate = AmbientSuppressionGate::default();
         assert!(gate.step(true, true, 1_000.0), "frame-0 suppression applies immediately");
         assert!(gate.step(true, false, 2_000.0), "brief cell-seam flip absorbed");
-        assert!(gate.step(true, false, 4_000.0), "still inside 3.5 s dwell");
+        assert!(gate.step(true, false, 4_000.0), "still inside 3.5 s release dwell");
         assert!(gate.step(true, true, 4_200.0), "bouncing back resets pending dwell");
-        assert!(gate.step(true, false, 5_000.0), "new dwell starts fresh");
-        assert!(!gate.step(true, false, 8_500.0), "sustained >= 3.5 s flip commits");
-        assert!(!gate.step(true, true, 12_100.0), "flip back also starts dwell");
-        assert!(gate.step(true, true, 15_600.0), "sustained >= 3.5 s re-suppress commits");
-        assert!(!gate.step(false, true, 15_700.0), "disconnect restores immediately");
+        assert!(gate.step(true, false, 5_000.0), "new release dwell starts fresh");
+        assert!(!gate.step(true, false, 8_500.0), "sustained >= 3.5 s release commits");
+        assert!(gate.step(true, true, 12_100.0), "re-entering Mirror suppresses immediately");
+        assert!(!gate.step(false, true, 12_200.0), "disconnect restores immediately");
+
+        // Owner 1:1 density cap stops native spawns once the synced profile cap is met.
+        assert_eq!(owner_density_multiplier(0, 0), 0.0);
+        assert_eq!(owner_density_multiplier(0, 12), 0.60);
+        assert_eq!(owner_density_multiplier(8, 12), 0.60);
+        assert_eq!(owner_density_multiplier(9, 12), 0.35);
+        assert_eq!(owner_density_multiplier(11, 12), 0.35);
+        assert_eq!(owner_density_multiplier(12, 12), 0.0);
+        assert_eq!(owner_density_multiplier(20, 12), 0.0);
+        assert!(owner_surplus_sweep_due(f64::MIN, 0.0));
+        assert!(!owner_surplus_sweep_due(1_000.0, 1_000.0 + OWNER_SURPLUS_SWEEP_EVERY_MS - 1.0));
+        assert!(owner_surplus_sweep_due(1_000.0, 1_000.0 + OWNER_SURPLUS_SWEEP_EVERY_MS));
     }
 
     #[test]

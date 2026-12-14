@@ -51,7 +51,7 @@ struct Cli {
     weather: String,
 
     /// Phase 4 open-world population profile (off, light, medium, heavy).
-    #[arg(long, default_value = "light")]
+    #[arg(long, default_value = "medium")]
     pop_profile: String,
 
     /// Optional log file path (appended and flushed on every event).

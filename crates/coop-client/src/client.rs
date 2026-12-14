@@ -35,12 +35,12 @@ use coop_proto::{
 const HELLO_EVERY_MS: u64 = 500;
 const PING_EVERY_MS: u64 = 1_000;
 const HEALTH_EVERY_MS: u64 = 1_000;
-const POP_SEND_MS: u64 = 100;
+const POP_SEND_MS: u64 = 66;
 const POP_STALE_MS: u64 = 4_500;
-/// Playback delay (ms) behind newest 10 Hz population batch arrival so 50 Hz IPC
-/// snapshots interpolate continuously instead of stepping every 100 ms: 1.5x the
-/// batch interval, so ordinary jitter never starves the buffer into dead-reckoning.
-const POP_INTERP_DELAY_MS: f64 = 150.0;
+/// Playback delay (ms) behind newest 15 Hz population batch arrival so high-rate IPC
+/// snapshots interpolate continuously instead of stepping every 66 ms (~1.5x batch interval,
+/// absorbing +/-15 ms network jitter without starving into dead-reckoning).
+const POP_INTERP_DELAY_MS: f64 = 100.0;
 /// Below this mean speed (m/s) a vehicle segment is a straight chord (parked jitter);
 /// above it, cubic Hermite kinematics (C1-continuous curves through each batch).
 const POP_HERMITE_MIN_SPEED_MS: f32 = 0.2;
@@ -53,11 +53,11 @@ const POP_VEL_PREV_WEIGHT: f32 = 0.35;
 /// (teleport / pool recycle) instead of interpolating across the map.
 const POP_SNAP_DIST_M: f32 = 25.0;
 const SERVER_TIMEOUT_MS: u64 = 8_000;
-const STATE_MIN_SEND_MS: u64 = 30;
-const STATE_SEND_MS: u64 = 33;
+const STATE_MIN_SEND_MS: u64 = 18;
+const STATE_SEND_MS: u64 = 20;
 const VEH_KEEPALIVE_SEND_MS: u64 = 200;
 const PAUSED_SEND_MS: u64 = 333;
-const IPC_WRITE_MS: u64 = 10;
+const IPC_WRITE_MS: u64 = 6;
 const GAME_LIVE_MS: u64 = 2_500;
 
 fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
@@ -1206,6 +1206,8 @@ impl Client {
     fn pump_game_outbound(&mut self, now_ms: u64) {
         // Drain discrete reliable events pushed by the DLL (`game_to_client`).
         // SAFETY: `coop-client` is the sole consumer of `game_to_client`.
+        let mut despawn_peds: Vec<u16> = Vec::new();
+        let mut despawn_vehs: Vec<u16> = Vec::new();
         while let Some(ev) = unsafe { self.ipc.game_to_client().pop() } {
             match ev.event_kind() {
                 EventKind::Waypoint => {
@@ -1264,6 +1266,16 @@ impl Client {
                         self.last_sent_outfit_hash = loc.outfit.hash;
                     }
                 }
+                EventKind::PopDespawn => {
+                    let net_id = ev.u32_a as u16;
+                    if net_id != 0 {
+                        if ev.flags != 0 {
+                            despawn_vehs.push(net_id);
+                        } else {
+                            despawn_peds.push(net_id);
+                        }
+                    }
+                }
                 EventKind::PopEntityImpact => {
                     let (net_id, damage) = ev.pop_impact_net_id_and_damage();
                     if net_id != 0
@@ -1289,6 +1301,9 @@ impl Client {
                 }
                 _ => {}
             }
+        }
+        if !despawn_peds.is_empty() || !despawn_vehs.is_empty() {
+            self.queue_reliable(&ReliableMsg::PopDespawn { peds: despawn_peds, vehicles: despawn_vehs });
         }
 
         let g_hb = self.ipc.header_raw().game_heartbeat.load(Ordering::Acquire);
@@ -1864,12 +1879,12 @@ mod tests {
     }
 
     #[test]
-    fn pop_veh_interp_is_cubic_hermite_at_150_ms_and_never_starves_under_jitter() {
-        assert_eq!(POP_INTERP_DELAY_MS, 150.0);
-        // A car on a 20 m radius curve at 10 m/s, 10 Hz batches arriving with +/-25 ms jitter.
+    fn pop_veh_interp_is_cubic_hermite_at_100_ms_and_never_starves_under_jitter() {
+        assert_eq!(POP_INTERP_DELAY_MS, 100.0);
+        // A car on a 20 m radius curve at 10 m/s, 15 Hz batches (66 ms) arriving with +/-15 ms jitter.
         let (r, speed) = (20.0f32, 10.0f32);
         let on_curve = |k: u32| {
-            let th = k as f32 * 0.05;
+            let th = k as f32 * 0.033;
             PopVehState {
                 pos: [r * th.cos(), r * th.sin(), 5.0],
                 vel: [-speed * th.sin(), speed * th.cos(), 0.0],
@@ -1877,13 +1892,13 @@ mod tests {
                 ..mk_veh(0.0, 0.0, 0.0, 0)
             }
         };
-        // 1. Batches arriving with +/-25 ms jitter: the playback point always lies inside
+        // 1. Batches arriving with +/-15 ms jitter: the playback point always lies inside
         // the buffer (never dead-reckoning).
-        let jittered = |k: u32| 1_000 + u64::from(k) * 100 + if k % 2 == 1 { 25 } else { 0 } - if k % 4 == 2 { 25 } else { 0 };
+        let jittered = |k: u32| 1_000 + u64::from(k) * 66 + if k % 2 == 1 { 15 } else { 0 } - if k % 4 == 2 { 15 } else { 0 };
         let mut tr = PopVehInterp::new(on_curve(0), jittered(0));
         let mut k = 1u32;
         for now in (1_000u64..=2_000).step_by(2) {
-            while k <= 12 && jittered(k) <= now {
+            while k <= 18 && jittered(k) <= now {
                 tr.push(on_curve(k), jittered(k));
                 k += 1;
             }
@@ -1892,13 +1907,13 @@ mod tests {
                 assert!(now as f64 - POP_INTERP_DELAY_MS <= newest_t + 1e-9, "starved at {now}");
             }
         }
-        // 2. Steady 10 Hz: C1 kinematics along the arc.
+        // 2. Steady 15 Hz: C1 kinematics along the arc.
         let mut tr = PopVehInterp::new(on_curve(0), 1_000);
         let mut k = 1u32;
         let mut samples = Vec::new();
         for now in (1_000u64..=2_000).step_by(2) {
-            while k <= 12 && 1_000 + u64::from(k) * 100 <= now {
-                tr.push(on_curve(k), 1_000 + u64::from(k) * 100);
+            while k <= 18 && 1_000 + u64::from(k) * 66 <= now {
+                tr.push(on_curve(k), 1_000 + u64::from(k) * 66);
                 k += 1;
             }
             if now >= 1_000 + 2 * POP_INTERP_DELAY_MS as u64 {

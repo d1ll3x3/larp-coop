@@ -115,7 +115,7 @@ pub type Handler = unsafe extern "system" fn(*mut Context);
 macro_rules! natives {
     ($($name:ident = $id:literal @ $rva:literal;)*) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        #[repr(u8)]
+        #[repr(u16)]
         pub enum Native { $($name,)* }
 
         /// Each command's id and handler image offset, in the order of [`Native`].
@@ -596,6 +596,19 @@ natives! {
     TaskReloadWeapon = 0xa946_32d2_9d2d_6e90 @ 0x44c_7f90;
     // (ped: Entity [2]) -> bool: two cells.
     IsPedReloading = 0x739b_a6ae_db4e_ff39 @ 0x4bd_1550;
+    // Stage 1 native animation & weapon overhaul (build 1.0.2.1; handler-verified via decompilation).
+    // (ped: Entity [2], params_ptr: u64 [1]): three cells; 0x68-byte CTaskGun param block (mode 0=aim, 1=fire).
+    TaskShootWithWeapon = 0xd675_188d_f755_6a17 @ 0x44c_8cf0;
+    // (ped: Entity [2], unused: i32 [1], immediately: bool [1]): four cells; hides held weapons cleanly on holster.
+    HidePedWeapons = 0x21c3_9c13_0333_7791 @ 0x4a8_85a0;
+    // (ped: Entity [2], stance: u32 [1], instant: bool [1]): four cells; native on-foot crouch/stealth/prone stance (0..=4).
+    TaskSetCrouchMovement = 0x1979_0927_da74_ab5d @ 0x44c_8120;
+    // (ped: Entity [2], action_hash: u32 [1]) -> bool: three cells; chains melee action on active CTaskMelee.
+    SetPedMeleeAction = 0xc8e3_8bf8_3b75_0bdf @ 0x4bd_9c20;
+    // (entity: Entity [2], bone_hash: u32 [1]) -> i32: three cells; resolves bone index by JOAAT hash (-1 if absent).
+    GetEntityBoneIndexByName = 0x3893_edb1_4535_7016 @ 0x3c0_9b00;
+    // (entity: Entity [2], bone_index: i32 [1]) -> Vector3: three cells; world position of entity bone.
+    GetWorldPositionOfEntityBone = 0xcb97_e35a_7d30_5af1 @ 0x3c0_ccf0;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -740,7 +753,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 256);
+        assert_eq!(NATIVES.len(), 262);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

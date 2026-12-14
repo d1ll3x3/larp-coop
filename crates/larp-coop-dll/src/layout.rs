@@ -90,6 +90,8 @@ sites! {
     GetPedMotionData = 0x4dd_79f0, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a];
     // `(entity_ptr: usize) -> usize` (0: none): resolves an entity's live `crSkeleton*` (build 1.0.2.1 `0x144e258a0`).
     GetEntitySkeleton = 0x4e2_58a0, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0xe8, 0x43, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc0];
+    // `(entity_num: u32) -> usize` (0: none): resolves ped locomotion stance component (`+0x14` current, `+0x18` target, 0..=4).
+    PedLocoFromNumber = 0x4d9_f7c0, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00];
 }
 
 /// Verified `crSkeleton` & `crSkeletonData` offsets (build 1.0.2.1: `0x4da_4db0`, `0x4da_5740`, `0x4da_5a50`, `0x502_6220`, `0x04_7dc0`).
@@ -711,7 +713,7 @@ mod tests {
 
     #[test]
     fn every_site_is_listed_once_and_in_order() {
-        assert_eq!(SITES.len(), 47);
+        assert_eq!(SITES.len(), 48);
         assert_eq!(USER_PAUSE_HEAD.len(), 7);
         assert_eq!(SKELETON_POSE_HEAD.len(), 8);
         assert_eq!((EXPR_JOB_AT, EXPR_JOB_HEAD.len()), (0x48b_3530, 8));

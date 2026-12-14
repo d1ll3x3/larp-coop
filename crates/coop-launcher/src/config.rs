@@ -254,7 +254,7 @@ impl Default for LauncherConfig {
             max_players: 4,
             clock_start: "12:00".into(),
             weather: "clear".into(),
-            pop_profile: PopProfile::Light,
+            pop_profile: PopProfile::Medium,
             larp_folder: String::new(),
             ipc_path: String::new(),
             auto_sync_save: true,
@@ -806,7 +806,7 @@ mod tests {
         assert!(!p.toggles.clock_weather);
         assert!(!p.toggles.role_switch);
         assert!(p.toggles.players);
-        assert_eq!(p.pop_profile, PopProfile::Light);
+        assert_eq!(p.pop_profile, PopProfile::Medium);
         // A Phase 1 config file gets the alpha.3 defaults.
         assert!(p.toggles.vehicles && p.toggles.combat && p.toggles.revive && p.toggles.shared_wanted);
         assert!(p.toggles.open_world && p.toggles.police_ai && p.toggles.mission_wingman);
@@ -842,7 +842,7 @@ mod tests {
         assert!(srv.contains(&"0.0.0.0:27060".into()));
         assert!(srv.contains(&"--clock-start".into()));
         assert!(srv.contains(&"--pop-profile".into()));
-        assert!(srv.contains(&"light".into()));
+        assert!(srv.contains(&"medium".into()));
         assert!(srv.contains(&"/tmp/server.log".into()));
 
         let cli = build_client_args(&cfg, Path::new("/tmp/v2.ipc"), Some("127.0.0.1:27060"), Some(Path::new("/tmp/client.log"))).unwrap();

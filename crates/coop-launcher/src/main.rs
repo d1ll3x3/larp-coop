@@ -2258,7 +2258,7 @@ impl LauncherApp {
                     }
                     if ui.button("Reset Defaults").clicked() {
                         self.cfg.toggles = FeatureToggles::default();
-                        self.cfg.pop_profile = coop_proto::PopProfile::Light;
+                        self.cfg.pop_profile = coop_proto::PopProfile::Medium;
                         self.cfg.ipc_path.clear();
                         changed = true;
                     }

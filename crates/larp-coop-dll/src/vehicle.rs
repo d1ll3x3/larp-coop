@@ -88,11 +88,11 @@ pub const ELASTIC_SPAN_M: f32 = 14.0;
 /// Horizontal error below this (m) applies zero position pull so micro-jitter never oscillates.
 pub const CAR_POS_DEADBAND_M: f32 = 0.25;
 /// Planar error window (m) where grounded moving wheeled proxies roll organically on native physics.
-pub const WHEELED_ORGANIC_ERR_M: f32 = 0.70;
-/// Planar error threshold (m) where full horizontal spring and damping authority is reached (`0.70..2.60 m` ramp).
+pub const WHEELED_ORGANIC_ERR_M: f32 = 0.28;
+/// Planar error threshold (m) where full horizontal spring and damping authority is reached (`0.28..2.60 m` ramp).
 pub const WHEELED_AUTHORITY_ERR_M: f32 = 2.60;
 /// Gentle continuous-time horizontal velocity blend rate (1/s) inside [`WHEELED_ORGANIC_ERR_M`].
-pub const WHEELED_ORGANIC_VEL_RATE: f32 = 4.5;
+pub const WHEELED_ORGANIC_VEL_RATE: f32 = 8.5;
 /// Exponential smoothing share for horizontal velocity transitions at 60 Hz (`0..=1`).
 pub const VEL_DAMP_ALPHA: f32 = 0.38;
 /// Continuous-time rate (1/s) corresponding to [`VEL_DAMP_ALPHA`] at 60 Hz (`1 - exp(-k/60) ≈ 0.38`).
@@ -475,7 +475,7 @@ pub fn steer_with_dt(
             let t_auth = ((gap - WHEELED_ORGANIC_ERR_M) / (WHEELED_AUTHORITY_ERR_M - WHEELED_ORGANIC_ERR_M)).clamp(0.0, 1.0);
             let authority = t_auth * t_auth * (3.0 - 2.0 * t_auth);
             let organic_alpha = (1.0 - (-WHEELED_ORGANIC_VEL_RATE * dt).exp()).clamp(0.02, 1.0);
-            (pull_raw * authority, organic_alpha + (damp_alpha - organic_alpha) * authority)
+            (pull_raw * (0.20 + 0.80 * authority), organic_alpha + (damp_alpha - organic_alpha) * authority)
         } else if !kind.on_wheels() && want_speed > 1.0 {
             let t_auth = ((gap - WHEELED_ORGANIC_ERR_M) / (WHEELED_AUTHORITY_ERR_M - WHEELED_ORGANIC_ERR_M)).clamp(0.0, 1.0);
             let authority = t_auth * t_auth * (3.0 - 2.0 * t_auth);
