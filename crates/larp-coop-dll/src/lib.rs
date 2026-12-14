@@ -19,6 +19,7 @@ pub mod beside;
 pub mod bot_cam;
 pub mod combat;
 pub mod crash;
+pub mod health;
 pub mod hud;
 pub mod layout;
 pub mod map;
@@ -89,6 +90,9 @@ pub mod env {
     /// `0` turns off mirrored reloads (stand-in reloads when its player's reload task starts).
     pub const MIRROR_RELOAD: &str = "LARP_COOP_MIRROR_RELOAD";
     pub const MIRROR_RELOAD_ALT: &str = "COOP_MIRROR_RELOAD";
+    /// Periodic session health report interval in ms (`5_000..=3_600_000`, default `120_000`).
+    pub const HEALTH_EVERY_MS: &str = "LARP_COOP_HEALTH_EVERY_MS";
+    pub const HEALTH_EVERY_MS_ALT: &str = "COOP_HEALTH_EVERY_MS";
     pub const TUNE: &str = "LARP_COOP_TUNE";
     pub const TUNE_ALT: &str = "COOP_TUNE_PATH";
     pub const DEFAULT_ATTACH_DELAY_MS: u64 = 20_000;

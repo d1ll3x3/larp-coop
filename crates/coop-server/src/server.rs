@@ -43,7 +43,7 @@ use crate::vehicles::{PlayerAt, Registered, RegistryEvent, VehicleEntry, Vehicle
 use crate::wanted::WantedBook;
 use crate::zones::{
     CellId, POOL_PCT_UNKNOWN, PlayerZoneInput, PopulationProfile, WorldEntityId, WorldEntityKind, WorldEntitySpec, WorldWireOp, ZoneAuthority,
-    ZoneEvent,
+    ZoneEvent, ZoneHealthStats,
 };
 
 /// Heartbeat / packet silence timeout before evicting a peer (ms).
@@ -200,6 +200,7 @@ pub struct Server {
     activities: ActivityEngine,
     activity_waypoint: [f32; 3],
     last_activity_broadcast_ms: u64,
+    health: ZoneHealthStats,
 }
 
 fn spawned_msg(e: &VehicleEntry, tag: u32) -> ReliableMsg {
@@ -261,6 +262,7 @@ impl Server {
             activities: ActivityEngine::default(),
             activity_waypoint: [0.0; 3],
             last_activity_broadcast_ms: 0,
+            health: ZoneHealthStats::default(),
         })
     }
 
@@ -273,9 +275,11 @@ impl Server {
     }
 
     fn apply_registry_events(&mut self, events: Vec<RegistryEvent>) {
+        let now_ms = self.now_ms();
         for ev in events {
             match ev {
                 RegistryEvent::OwnerChanged { net_id, new_owner_id } => {
+                    self.health.record_veh_owner_change(now_ms);
                     self.logger.log(&format!("vehicle #{net_id}: ownership -> player #{new_owner_id}"));
                     self.broadcast_reliable(&ReliableMsg::VehicleOwnerChanged { net_id, new_owner_id });
                 }
@@ -517,6 +521,7 @@ impl Server {
             ReliableMsg::VehicleRequestControl { net_id, seat } => {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
                 if let Some(new_owner_id) = self.vehicles.request_control(id, net_id, seat) {
+                    self.health.record_veh_owner_change(now_ms);
                     self.logger.log(&format!("vehicle #{net_id}: control handed to player #{id} (seat {seat})"));
                     self.broadcast_reliable(&ReliableMsg::VehicleOwnerChanged { net_id, new_owner_id });
                 } else if let Some(e) = self.vehicles.get(net_id) {
@@ -899,9 +904,16 @@ impl Server {
                 self.send_unreliable_to(addr, &UnreliableMsg::RelAck { ack, ack_bits });
             }
         }
+        if let Some(line) = self.health.poll_periodic(now_ms, self.peers.len(), self.vehicles.len()) {
+            self.logger.log(&line);
+        }
     }
 
     fn shutdown(&mut self) {
+        let now_ms = self.now_ms();
+        if let Some(line) = self.health.finish(now_ms, self.peers.len(), self.vehicles.len()) {
+            self.logger.log(&line);
+        }
         if !self.peers.is_empty() {
             self.logger.log(&format!("shutting down; notifying {} connected client(s)", self.peers.len()));
             let addrs: Vec<SocketAddr> = self.peers.values().map(|p| p.addr).collect();
@@ -958,6 +970,7 @@ impl Server {
         let events = self.zones.update_players(&inputs, now_ms);
         for ev in events {
             if let ZoneEvent::OwnerChanged { cell, old_owner, new_owner, reason } = ev {
+                self.health.record_zone_change(old_owner, reason, now_ms);
                 self.logger.log(&format!(
                     "zone ({},{}) owner {:?} -> #{} ({:?})",
                     cell.cx, cell.cy, old_owner, new_owner, reason

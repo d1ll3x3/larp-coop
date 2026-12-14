@@ -150,6 +150,15 @@ pub struct Published {
     pub seat: i8,
 }
 
+/// Per-tick health deltas drained into `SessionHealth`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VehHealthDelta {
+    pub warps: u32,
+    pub max_warp_gap_m: f32,
+    pub col_holds: u32,
+    pub col_timeouts: u32,
+}
+
 #[derive(Default)]
 pub struct Vehicles {
     registrar: Registrar,
@@ -163,6 +172,7 @@ pub struct Vehicles {
     pub entering: Option<Entity>,
     local_pos: Option<Vec3>,
     active: bool,
+    health_delta: VehHealthDelta,
 }
 
 /// The title as [`Car`] sees it.
@@ -233,12 +243,37 @@ impl CarWorld for LiveCars<'_> {
         }
     }
     fn let_go(&mut self, id: Entity) {
-        unsafe { let_go(id) };
-    }
-    fn destroy(&mut self, record: usize, _id: Entity) {
-        if record >= 0x1_0000 {
-            unsafe { rt::destroy(record) };
+        unsafe {
+            let_go(id);
+            release_mission_entity(id);
         }
+    }
+    fn destroy(&mut self, record: usize, id: Entity) {
+        unsafe {
+            if id != [0, 0] {
+                release_mission_entity(id);
+            }
+            if record >= 0x1_0000 {
+                rt::destroy(record);
+            }
+        }
+    }
+}
+
+/// Releases mission/script-entity ownership so the engine decrements its
+/// 100-slot script vehicle counter (`VEHICLE_SCRIPT_COUNT`) on the same tick.
+/// Re-claiming script ownership right before `SetEntityAsNoLongerNeeded` on the
+/// same tick guarantees the engine's current-script handler check succeeds.
+///
+/// # Safety
+/// On the script thread.
+pub(super) unsafe fn release_mission_entity(mut id: Entity) {
+    unsafe {
+        if !exists(id) {
+            return;
+        }
+        call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
+        call(Native::SetEntityAsNoLongerNeeded, Args::new().cell(&raw mut id as u64));
     }
 }
 
@@ -368,6 +403,35 @@ impl Vehicles {
 
     pub fn shared_count(&self) -> usize {
         self.owned.len() + self.proxies.iter().filter(|p| p.car.here().is_some()).count()
+    }
+
+    /// Drains per-tick warp and collision-gate deltas for the session health meter.
+    pub fn take_health_delta(&mut self) -> VehHealthDelta {
+        std::mem::take(&mut self.health_delta)
+    }
+
+    /// Live 3D position errors (metres) for active shared vehicle proxies (sampled at 2 Hz).
+    ///
+    /// # Safety
+    /// On the script thread.
+    pub unsafe fn proxy_pos_errors(&self, slots: &[VehicleSlot]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.proxies.len());
+        for p in &self.proxies {
+            let Some(vid) = p.car.here() else { continue };
+            let Some(slot) = slots.iter().find(|s| s.active != 0 && s.net_id == p.net_id && s.age_ms != u32::MAX) else {
+                continue;
+            };
+            // SAFETY: script thread.
+            if unsafe { exists(vid) }
+                && let Some(here) = unsafe { coords(vid) }
+            {
+                let d = far(here, slot.pos);
+                if d.is_finite() {
+                    out.push(d);
+                }
+            }
+        }
+        out
     }
 
     /// Vehicles asked of the title for proxies and not yet taken (model, where).
@@ -558,7 +622,17 @@ impl Vehicles {
             }
             coop_ipc::EventKind::VehicleDespawn => {
                 let net_id = ev.u32_a;
-                self.owned.retain(|o| o.net_id != net_id);
+                let mut i = 0;
+                while i < self.owned.len() {
+                    if self.owned[i].net_id == net_id {
+                        let o = self.owned.remove(i);
+                        if o.coop_persisted {
+                            unsafe { release_mission_entity(o.id) };
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
                 if let Some(i) = self.proxies.iter().position(|p| p.net_id == net_id) {
                     let mut p = self.proxies.remove(i);
                     // SAFETY: as this function's.
@@ -596,7 +670,11 @@ impl Vehicles {
         if !proxies.is_empty() || !self.owned.is_empty() {
             log!("vehicles: {} proxies and {} owned vehicles let go", proxies.len(), self.owned.len());
         }
-        self.owned.clear();
+        for o in self.owned.drain(..) {
+            if o.coop_persisted {
+                unsafe { release_mission_entity(o.id) };
+            }
+        }
         self.registrar.clear();
         self.control = ControlAsk::default();
         let models = std::mem::take(&mut self.asked_models);
@@ -637,7 +715,7 @@ impl Vehicles {
     ///
     /// # Safety
     /// On the script thread.
-    pub unsafe fn tick(&mut self, c: &Ctx) -> Published {
+    pub unsafe fn tick(&mut self, c: &Ctx, col_req: &mut vehicle::CollisionRequestScheduler) -> Published {
         // SAFETY (whole body): script commands and records of the title on its script thread.
         unsafe {
             self.local_pos = c.local_pos;
@@ -654,7 +732,7 @@ impl Vehicles {
             }
             self.drive_handoff(c);
             self.keep_owned(c);
-            self.run_proxies(c);
+            self.run_proxies(c, col_req);
             self.published(c)
         }
     }
@@ -799,7 +877,7 @@ impl Vehicles {
     }
 
     /// Every shared vehicle not simulated here: realized near, steered, let go far.
-    unsafe fn run_proxies(&mut self, c: &Ctx) {
+    unsafe fn run_proxies(&mut self, c: &Ctx, col_req: &mut vehicle::CollisionRequestScheduler) {
         // Forget proxies the registry no longer lists.
         let mut i = 0;
         while i < self.proxies.len() {
@@ -879,7 +957,7 @@ impl Vehicles {
             };
             crash::push(c.now as u32, phase::VEHICLE_PROXY, u64::from(slot.net_id), slot.model);
             // SAFETY: as `tick`.
-            unsafe { self.step_proxy(idx, slot, c) };
+            unsafe { self.step_proxy(idx, slot, c, col_req) };
         }
         // A proxy the registry says is ours now (migration) and is here: owned.
         // Skip stale same-tick slot echoes right after `VehicleOwnerChanged` handed it away.
@@ -910,7 +988,7 @@ impl Vehicles {
         }
     }
 
-    unsafe fn step_proxy(&mut self, idx: usize, slot: &VehicleSlot, c: &Ctx) {
+    unsafe fn step_proxy(&mut self, idx: usize, slot: &VehicleSlot, c: &Ctx, col_req: &mut vehicle::CollisionRequestScheduler) {
         // SAFETY (whole body): as `tick`.
         unsafe {
             let bound: Vec<Entity> = self.owned.iter().map(|o| o.id).chain(self.proxies.iter().filter_map(|p| p.car.here())).collect();
@@ -1064,11 +1142,17 @@ impl Vehicles {
 
             // 1. The zero-clipping collision gate (never frozen under the local player).
             let gate = p.gate.step(vid, collision_loaded(vid), !(local_inside || entering), c.now);
+            if gate.set_frozen == Some(true) {
+                self.health_delta.col_holds = self.health_delta.col_holds.saturating_add(1);
+            }
+            if gate.timed_out {
+                self.health_delta.col_timeouts = self.health_delta.col_timeouts.saturating_add(1);
+            }
             if gate.set_load_flag {
                 call(Native::SetEntityLoadCollisionFlag, Args::new().entity(vid).flag(true));
             }
             if gate.request_collision {
-                call(Native::RequestCollisionAtCoord, Args::new().vector(slot.pos));
+                col_req.consider(u64::from(slot.net_id), slot.pos);
             }
             if let Some(f) = gate.set_frozen {
                 freeze(vid, f);
@@ -1144,6 +1228,10 @@ impl Vehicles {
                     no_collision_this_frame(c.me, vid);
                 }
                 p.warps += 1;
+                self.health_delta.warps = self.health_delta.warps.saturating_add(1);
+                if warp_gap.is_finite() && warp_gap > self.health_delta.max_warp_gap_m {
+                    self.health_delta.max_warp_gap_m = warp_gap;
+                }
                 if p.warps <= 3 || p.warps.is_multiple_of(50) {
                     log!("vehicle #{}: proxy {:.1} m off; put in place ({}x)", p.net_id, warp_gap, p.warps);
                 }

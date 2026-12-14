@@ -1913,6 +1913,73 @@ impl VehicleBoarding {
     }
 }
 
+/// Gap (m) above which a stand-in performs a full in-place teleport with task
+/// and obedience reset instead of a normal catch-up warp (never destroying and
+/// recreating the ped unless repeated teleports fail to move it).
+pub const LARGE_GAP_M: f32 = 25.0;
+/// Minimum interval (ms) between consecutive large-gap teleport attempts while
+/// waiting for the engine to apply the new coordinates.
+pub const LARGE_GAP_RETRY_MS: f64 = 500.0;
+/// Number of failed large-gap in-place teleport attempts before falling back to
+/// stand-in recreation.
+pub const LARGE_GAP_FAIL_LIMIT: u8 = 3;
+
+/// Decision returned by [`LargeGapRecovery::step`] for an on-foot stand-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargeGapAction {
+    /// Gap is within [`LARGE_GAP_M`] (recovery state cleared).
+    None,
+    /// Teleport the existing stand-in in place with task/visibility reset.
+    Teleport,
+    /// A large-gap teleport was just issued; wait briefly for coords to settle.
+    Hold,
+    /// Repeated in-place teleports failed to move the stand-in; recreate it.
+    Recreate,
+}
+
+/// Tracks in-place large-gap teleport attempts so a stand-in is never destroyed
+/// and recreated on transient teleports or lag spikes unless teleporting genuinely
+/// fails [`LARGE_GAP_FAIL_LIMIT`] times in a row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LargeGapRecovery {
+    attempts: u8,
+    last_tp_ms: f64,
+}
+
+impl Default for LargeGapRecovery {
+    fn default() -> Self {
+        Self { attempts: 0, last_tp_ms: f64::MIN }
+    }
+}
+
+impl LargeGapRecovery {
+    pub fn reset(&mut self) {
+        self.attempts = 0;
+        self.last_tp_ms = f64::MIN;
+    }
+
+    pub fn attempts(&self) -> u8 {
+        self.attempts
+    }
+
+    pub fn step(&mut self, gap: f32, now: f64) -> LargeGapAction {
+        if !gap.is_finite() || gap <= LARGE_GAP_M {
+            self.reset();
+            return LargeGapAction::None;
+        }
+        if self.attempts > 0 && now - self.last_tp_ms < LARGE_GAP_RETRY_MS {
+            return LargeGapAction::Hold;
+        }
+        if self.attempts >= LARGE_GAP_FAIL_LIMIT {
+            self.reset();
+            return LargeGapAction::Recreate;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_tp_ms = now;
+        LargeGapAction::Teleport
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2886,5 +2953,30 @@ mod tests {
             1_000.0,
         );
         assert!(!far_step.climb && !far_step.hold_walk && far_step.ladder_track.is_none());
+    }
+
+    #[test]
+    fn large_gap_recovery_teleports_in_place_and_only_recreates_after_retries() {
+        let mut r = LargeGapRecovery::default();
+        assert_eq!(r.step(20.0, 100.0), LargeGapAction::None);
+        assert_eq!(r.attempts(), 0);
+
+        // First large gap: teleport in place, then hold during settle window.
+        assert_eq!(r.step(80.0, 1_000.0), LargeGapAction::Teleport);
+        assert_eq!(r.attempts(), 1);
+        assert_eq!(r.step(80.0, 1_100.0), LargeGapAction::Hold);
+
+        // Once ped arrives at destination, counter resets cleanly.
+        assert_eq!(r.step(1.2, 1_200.0), LargeGapAction::None);
+        assert_eq!(r.attempts(), 0);
+
+        // If teleport genuinely fails to move the ped across LARGE_GAP_FAIL_LIMIT
+        // spaced attempts, fall back to Recreate.
+        assert_eq!(r.step(277.0, 2_000.0), LargeGapAction::Teleport);
+        assert_eq!(r.step(277.0, 2_500.0), LargeGapAction::Teleport);
+        assert_eq!(r.step(277.0, 3_000.0), LargeGapAction::Teleport);
+        assert_eq!(r.step(277.0, 3_200.0), LargeGapAction::Hold);
+        assert_eq!(r.step(277.0, 3_500.0), LargeGapAction::Recreate);
+        assert_eq!(r.attempts(), 0);
     }
 }

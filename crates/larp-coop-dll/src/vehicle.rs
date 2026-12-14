@@ -1267,6 +1267,8 @@ pub struct CollisionStep {
     pub set_frozen: Option<bool>,
     /// The spawn wait just ended: put a wheeled proxy on its wheels once.
     pub ground_now: bool,
+    /// `true` on the tick a spawn wait released because [`COLLISION_TIMEOUT_MS`] elapsed before ground loaded.
+    pub timed_out: bool,
     pub mode: CollisionMode,
 }
 
@@ -1309,33 +1311,115 @@ impl CollisionGate {
             self.wait_since = None;
             let set_frozen = self.frozen.then_some(false);
             self.frozen = false;
-            return CollisionStep { set_load_flag, request_collision: set_load_flag || !loaded, set_frozen, ground_now: false, mode: CollisionMode::Drive };
+            return CollisionStep { set_load_flag, request_collision: set_load_flag || !loaded, set_frozen, ground_now: false, timed_out: false, mode: CollisionMode::Drive };
         }
         if !self.ready {
             let since = *self.wait_since.get_or_insert(now);
-            if loaded || now - since >= COLLISION_TIMEOUT_MS {
+            let expired = now - since >= COLLISION_TIMEOUT_MS;
+            if loaded || expired {
                 self.ready = true;
                 self.wait_since = None;
                 let set_frozen = self.frozen.then_some(false);
                 self.frozen = false;
-                return CollisionStep { set_load_flag, request_collision: set_load_flag || !loaded, set_frozen, ground_now: true, mode: CollisionMode::Drive };
+                return CollisionStep {
+                    set_load_flag,
+                    request_collision: set_load_flag || !loaded,
+                    set_frozen,
+                    ground_now: true,
+                    timed_out: !loaded && expired,
+                    mode: CollisionMode::Drive,
+                };
             }
             let set_frozen = (!self.frozen).then_some(true);
             self.frozen = true;
-            return CollisionStep { set_load_flag, request_collision: true, set_frozen, ground_now: false, mode: CollisionMode::SpawnHold };
+            return CollisionStep { set_load_flag, request_collision: true, set_frozen, ground_now: false, timed_out: false, mode: CollisionMode::SpawnHold };
         }
         if !loaded {
             let set_frozen = (!self.frozen).then_some(true);
             self.frozen = true;
-            return CollisionStep { set_load_flag, request_collision: true, set_frozen, ground_now: false, mode: CollisionMode::RuntimeHold };
+            return CollisionStep { set_load_flag, request_collision: true, set_frozen, ground_now: false, timed_out: false, mode: CollisionMode::RuntimeHold };
         }
         let set_frozen = self.frozen.then_some(false);
         self.frozen = false;
-        CollisionStep { set_load_flag, request_collision: false, set_frozen, ground_now: false, mode: CollisionMode::Drive }
+        CollisionStep { set_load_flag, request_collision: false, set_frozen, ground_now: false, timed_out: false, mode: CollisionMode::Drive }
     }
 
     pub fn is_frozen(&self) -> bool {
         self.frozen
+    }
+}
+
+/// Uninterrupted focus slice (ms) given to one waiting vehicle's ground-collision
+/// request before rotating to another waiting vehicle. Because build 1.0.2.1's
+/// `RequestCollisionAtCoord` writes to a single global engine slot, issuing more
+/// than one request per tick overwrites earlier vehicles and starves them until
+/// the 3 s collision-gate timeout.
+pub const COLLISION_SLICE_MS: f64 = 150.0;
+
+/// Single-slot per-tick scheduler for `RequestCollisionAtCoord` shared across
+/// Phase 2 proxies and Phase 4 mirrored vehicles (zero allocations).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CollisionRequestScheduler {
+    active_key: Option<u64>,
+    active_since_ms: f64,
+    local_pos: Option<Vec3>,
+    now_ms: f64,
+    active_pos: Option<Vec3>,
+    nearest: Option<(u64, Vec3, f32)>,
+    other_nearest: Option<(u64, Vec3, f32)>,
+}
+
+impl CollisionRequestScheduler {
+    pub fn begin_tick(&mut self, local_pos: Option<Vec3>, now_ms: f64) {
+        self.local_pos = local_pos;
+        self.now_ms = now_ms;
+        self.active_pos = None;
+        self.nearest = None;
+        self.other_nearest = None;
+    }
+
+    pub fn consider(&mut self, key: u64, pos: Vec3) {
+        if !pos.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let d2 = match self.local_pos {
+            Some(lp) => {
+                let dx = pos[0] - lp[0];
+                let dy = pos[1] - lp[1];
+                let dz = pos[2] - lp[2];
+                dx * dx + dy * dy + dz * dz
+            }
+            None => 0.0,
+        };
+        if self.active_key == Some(key) {
+            self.active_pos = Some(pos);
+        } else if self.other_nearest.is_none_or(|(_, _, best)| d2 < best) {
+            self.other_nearest = Some((key, pos, d2));
+        }
+        if self.nearest.is_none_or(|(_, _, best)| d2 < best) {
+            self.nearest = Some((key, pos, d2));
+        }
+    }
+
+    /// Selects at most ONE coordinate to pass to `RequestCollisionAtCoord` this tick.
+    pub fn finish_tick(&mut self) -> Option<Vec3> {
+        if let Some(pos) = self.active_pos
+            && (self.now_ms - self.active_since_ms < COLLISION_SLICE_MS || self.other_nearest.is_none())
+        {
+            return Some(pos);
+        }
+        if let Some((k, pos, _)) = self.other_nearest {
+            self.active_key = Some(k);
+            self.active_since_ms = self.now_ms;
+            return Some(pos);
+        }
+        if let Some((k, pos, _)) = self.nearest {
+            self.active_key = Some(k);
+            self.active_since_ms = self.now_ms;
+            return Some(pos);
+        }
+        self.active_key = None;
+        None
     }
 }
 
@@ -2696,6 +2780,7 @@ mod tests {
                 request_collision: false,
                 set_frozen: None,
                 ground_now: false,
+                timed_out: false,
                 mode: CollisionMode::Drive,
             }
         );
@@ -3178,5 +3263,53 @@ mod tests {
             linear_impulse_delta(VehicleKind::Ground, true, true, [0.0; 3], [0.0; 3], 10.0, 10.0, 0.0),
             None
         );
+    }
+
+    #[test]
+    fn collision_gate_flags_timeout_only_when_unloaded_at_deadline() {
+        let vid = [0x1234, 1];
+        let mut g = CollisionGate::default();
+        let s1 = g.step(vid, false, true, 1_000.0);
+        assert_eq!(s1.mode, CollisionMode::SpawnHold);
+        assert!(!s1.timed_out);
+        let s2 = g.step(vid, false, true, 1_000.0 + COLLISION_TIMEOUT_MS);
+        assert_eq!(s2.mode, CollisionMode::Drive);
+        assert!(s2.timed_out);
+
+        let mut g2 = CollisionGate::default();
+        let _ = g2.step(vid, false, true, 1_000.0);
+        let ok = g2.step(vid, true, true, 1_500.0);
+        assert_eq!(ok.mode, CollisionMode::Drive);
+        assert!(!ok.timed_out);
+    }
+
+    #[test]
+    fn collision_request_scheduler_focuses_nearest_then_rotates_without_starving() {
+        let mut sched = CollisionRequestScheduler::default();
+        let me = Some([0.0, 0.0, 0.0]);
+        let near = [10.0, 0.0, 5.0];
+        let far = [90.0, 0.0, 5.0];
+
+        // First tick picks the closest waiting vehicle.
+        sched.begin_tick(me, 1_000.0);
+        sched.consider(2, far);
+        sched.consider(1, near);
+        assert_eq!(sched.finish_tick(), Some(near));
+
+        // Within COLLISION_SLICE_MS (150 ms), keeps uninterrupted focus on key 1.
+        sched.begin_tick(me, 1_060.0);
+        sched.consider(2, far);
+        sched.consider(1, near);
+        assert_eq!(sched.finish_tick(), Some(near));
+
+        // Once slice elapses, rotates to key 2 so distant/other vehicles never starve.
+        sched.begin_tick(me, 1_000.0 + COLLISION_SLICE_MS);
+        sched.consider(2, far);
+        sched.consider(1, near);
+        assert_eq!(sched.finish_tick(), Some(far));
+
+        // When no vehicles wait, clears active key and returns None.
+        sched.begin_tick(me, 1_300.0);
+        assert_eq!(sched.finish_tick(), None);
     }
 }

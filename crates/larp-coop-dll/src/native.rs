@@ -144,6 +144,8 @@ natives! {
     SetEntityVelocity = 0x9169_2e90_e366_4484 @ 0x3c1_4f10;
     SetEntityInvincible = 0x3bd9_0347_5a3c_78c9 @ 0x3c1_4370;
     SetEntityAsMissionEntity = 0xf7d1_a791_23e6_3d77 @ 0x3c1_2f00;
+    // (*mut Entity): one cell (pointer to 16-byte entity handle); zeroes handle on success.
+    SetEntityAsNoLongerNeeded = 0xc9ab_631c_da6a_22bd @ 0x3c1_2f70;
     SetEntityNoCollisionEntity = 0x7ddc_3c72_1fc8_40f9 @ 0x3c1_4850;
     FreezeEntityPosition = 0x294e_68ab_8261_0485 @ 0x3c0_8a00;
     GetVehiclePedIsUsing = 0xe5d1_5782_9f6b_52fe @ 0x4bf_5050;
@@ -738,7 +740,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 255);  // three unused commands dropped for the reload mirror
+        assert_eq!(NATIVES.len(), 256);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

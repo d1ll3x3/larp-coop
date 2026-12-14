@@ -146,6 +146,9 @@ pub struct WorldTelemetry {
     pub peds_live: u8,
     pub vehs_live: u8,
     pub pool_hits: u16,
+    pub mirror_veh_warps: u32,
+    pub mirror_col_holds: u32,
+    pub mirror_col_timeouts: u32,
 }
 
 #[derive(Default)]
@@ -180,6 +183,10 @@ pub struct WorldPop {
     last_status_log_ms: f64,
     /// Debounces `Disable/EnableAmbientRoadPopulation` transitions across 128 m cell seams.
     ambient_gate: AmbientSuppressionGate,
+    /// Per-tick mirrored-vehicle warp and collision-gate deltas drained in `tick()`.
+    tick_veh_warps: u32,
+    tick_col_holds: u32,
+    tick_col_timeouts: u32,
 }
 
 /// Collects `c.local_pos` plus live positions of every stand-in / protected ped so nearby
@@ -285,6 +292,7 @@ impl WorldPop {
                     MirrorVehStage::Here { record, id, .. } => {
                         // Shared, ridden or being entered: left in the world untouched.
                         if exists(*id) && *record >= 0x1_0000 && !self.hands_off.contains(id) {
+                            super::vehicles::release_mission_entity(*id);
                             rt::destroy(*record);
                         }
                     }
@@ -302,6 +310,7 @@ impl WorldPop {
             }
             for d in self.pool.drain_all() {
                 if exists(d.id) && d.record >= 0x1_0000 {
+                    super::vehicles::release_mission_entity(d.id);
                     rt::destroy(d.record);
                 }
             }
@@ -605,7 +614,7 @@ impl WorldPop {
     ///
     /// # Safety
     /// On the script thread.
-    pub unsafe fn tick(&mut self, c: &WorldCtx) -> (Option<LocalPopSnapshot>, WorldTelemetry) {
+    pub unsafe fn tick(&mut self, c: &WorldCtx, col_req: &mut vehicle::CollisionRequestScheduler) -> (Option<LocalPopSnapshot>, WorldTelemetry) {
         // 0. What is never this module's to pool or destroy, mirrors promoted in place,
         // and the hard ambient suppression (with its sweeper).
         if c.local_veh.is_some() {
@@ -632,6 +641,7 @@ impl WorldPop {
         if let Some(evict) = self.pool.poll_next_destroy(c.health, c.now) {
             unsafe {
                 if exists(evict.id) && evict.record >= 0x1_0000 {
+                    super::vehicles::release_mission_entity(evict.id);
                     rt::destroy(evict.record);
                 }
             }
@@ -644,7 +654,7 @@ impl WorldPop {
             let snap = unsafe { self.maybe_scan_nearby_unbound_vehicles(c) };
             return (
                 snap,
-                WorldTelemetry { peds_live: 0, vehs_live: 0, pool_hits: self.pool.reuse_hits() },
+                WorldTelemetry { peds_live: 0, vehs_live: 0, pool_hits: self.pool.reuse_hits(), ..WorldTelemetry::default() },
             );
         };
 
@@ -674,7 +684,7 @@ impl WorldPop {
                 let snap = unsafe { self.maybe_scan_nearby_unbound_vehicles(c) };
                 return (
                     snap,
-                    WorldTelemetry { peds_live: 0, vehs_live: 0, pool_hits: self.pool.reuse_hits() },
+                    WorldTelemetry { peds_live: 0, vehs_live: 0, pool_hits: self.pool.reuse_hits(), ..WorldTelemetry::default() },
                 );
             }
             let snap = if is_owner && c.now - self.last_scan_ms >= SCAN_EVERY_MS {
@@ -701,7 +711,7 @@ impl WorldPop {
                     z.profile
                 );
             }
-            return (snap, WorldTelemetry { peds_live, vehs_live, pool_hits: self.pool.reuse_hits() });
+            return (snap, WorldTelemetry { peds_live, vehs_live, pool_hits: self.pool.reuse_hits(), ..WorldTelemetry::default() });
         }
 
         // 3. Non-Owner inside an active shared cell: mirror owner's population + progressive suppression!
@@ -722,8 +732,11 @@ impl WorldPop {
         unsafe { self.sync_cop_suppression(c.me, suppress_cops) };
 
         // Step mirrored vehicles FIRST so linked drivers/passengers find their vehicle immediately!
+        self.tick_veh_warps = 0;
+        self.tick_col_holds = 0;
+        self.tick_col_timeouts = 0;
         unsafe {
-            self.step_mirror_vehicles(c, &remote.vehs);
+            self.step_mirror_vehicles(c, &remote.vehs, col_req);
             self.step_mirror_peds(c, &remote.peds);
         }
 
@@ -740,7 +753,17 @@ impl WorldPop {
                 self.pool.reuse_hits()
             );
         }
-        (snap, WorldTelemetry { peds_live, vehs_live, pool_hits: self.pool.reuse_hits() })
+        (
+            snap,
+            WorldTelemetry {
+                peds_live,
+                vehs_live,
+                pool_hits: self.pool.reuse_hits(),
+                mirror_veh_warps: std::mem::take(&mut self.tick_veh_warps),
+                mirror_col_holds: std::mem::take(&mut self.tick_col_holds),
+                mirror_col_timeouts: std::mem::take(&mut self.tick_col_timeouts),
+            },
+        )
     }
 
     // ---- 4 Hz Local Nearby Unbound Street Vehicle Scanner (Solo / Non-Owner / Bot Visibility) ----
@@ -1087,7 +1110,7 @@ impl WorldPop {
 
     // ---- Non-Owner Vehicle Mirroring (with Entity Object Pool) ----
 
-    unsafe fn step_mirror_vehicles(&mut self, c: &WorldCtx, slots: &[PopVehSlot; MAX_POP_VEHS]) {
+    unsafe fn step_mirror_vehicles(&mut self, c: &WorldCtx, slots: &[PopVehSlot; MAX_POP_VEHS], col_req: &mut vehicle::CollisionRequestScheduler) {
         // 1. Release mirrors no longer present in `slots` or far beyond despawn range.
         let active_ids: Vec<u16> = slots.iter().filter(|s| s.active != 0 && s.net_id != 0).map(|s| s.net_id).collect();
         let gone: Vec<u16> = self
@@ -1256,7 +1279,10 @@ impl WorldPop {
                             if !exists(vid) {
                                 remove_this = true;
                             } else {
-                                steer_mirror_vehicle(vid, mv, slot, c.me, c.now);
+                                let (w, h, to) = steer_mirror_vehicle(vid, mv, slot, c.me, c.now, col_req);
+                                self.tick_veh_warps = self.tick_veh_warps.saturating_add(w);
+                                self.tick_col_holds = self.tick_col_holds.saturating_add(h);
+                                self.tick_col_timeouts = self.tick_col_timeouts.saturating_add(to);
                             }
                         }
                     }
@@ -1505,9 +1531,16 @@ unsafe fn calm_ambient_mirror(id: Entity) {
     }
 }
 
-unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlot, me: Entity, now: f64) {
+unsafe fn steer_mirror_vehicle(
+    vid: Entity,
+    mv: &mut MirrorVeh,
+    slot: &PopVehSlot,
+    me: Entity,
+    now: f64,
+    col_req: &mut vehicle::CollisionRequestScheduler,
+) -> (u32, u32, u32) {
     unsafe {
-        let Some(here) = coords(vid) else { return };
+        let Some(here) = coords(vid) else { return (0, 0, 0) };
         if mv.veh_kind == VehicleKind::Boat && !mv.unanchored {
             unanchor_boat(vid);
             mv.unanchored = true;
@@ -1515,11 +1548,13 @@ unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlo
         let target_heading = slot.rot[2].rem_euclid(std::f32::consts::TAU);
 
         let gate = mv.gate.step(vid, collision_loaded(vid), true, now);
+        let col_hold = u32::from(gate.set_frozen == Some(true));
+        let col_to = u32::from(gate.timed_out);
         if gate.set_load_flag {
             call(Native::SetEntityLoadCollisionFlag, Args::new().entity(vid).flag(true));
         }
         if gate.request_collision {
-            call(Native::RequestCollisionAtCoord, Args::new().vector(slot.pos));
+            col_req.consider((1u64 << 32) | u64::from(slot.net_id), slot.pos);
         }
         if let Some(f) = gate.set_frozen {
             freeze(vid, f);
@@ -1532,7 +1567,7 @@ unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlo
             call(Native::SetEntityHeading, Args::new().entity(vid).float(target_heading));
             mv.smoother.reset();
             mv.seeded_motion = false;
-            return;
+            return (0, col_hold, col_to);
         }
 
         // Report local player hits on mirrored vehicles back to the owner.
@@ -1582,6 +1617,7 @@ unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlo
         let cur_vel = world_velocity_of(vid).unwrap_or([f32::NAN; 3]);
         let cur_rot = call(Native::GetEntityRotation, Args::new().entity(vid).int(2)).map_or([f32::NAN; 3], vector_of);
 
+        let mut warps = 0u32;
         match mv.smoother.step(PopVehInput {
             kind: mv.veh_kind,
             slot_pos: slot.pos,
@@ -1595,6 +1631,7 @@ unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlo
             now_ms: now,
         }) {
             PopVehPlan::Warp { mut pos, heading: h, vel } => {
+                warps = 1;
                 if mv.veh_kind.on_wheels() {
                     let mut gz = 0.0f32;
                     let mut norm = [0.0f32; 4];
@@ -1654,6 +1691,7 @@ unsafe fn steer_mirror_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlo
                 }
             }
         }
+        (warps, col_hold, col_to)
     }
 }
 

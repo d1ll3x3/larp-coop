@@ -367,6 +367,20 @@ pub const ENTITY_ID: (usize, &[u8]) = (0x2a_6520, &[0x41, 0x56, 0x56, 0x57, 0x53
 pub const SCRIPT_LOCK: usize = 0xaad_44e0;
 pub const VEHICLE_POOL: usize = 0xabb_e8c8;
 pub const PED_POOL: usize = 0xabb_6918;
+/// Read-only live script/mission vehicle counter (`vehicleCountByPopType[7]`, hard-capped at `< 0x65` = `100`
+/// in build `1.0.2.1` `0x164_2a80`) and vehicle request manager (`+0x64` = pending requests, `0x4ab_8720`).
+pub const VEHICLE_SCRIPT_COUNT: usize = 0xa4a_ca50;
+pub const VEHICLE_REQ_MGR: usize = 0xa92_2f10;
+pub const VEHICLE_REQ_PENDING_OFF: usize = 0x64;
+/// Read-only world entity manager global pointer (`+0x3290` pending vehicle creation set:
+/// `u32 cap = 100, u32 count, u32 ids[100]`, overflow past 100 corrupts the object lock at `+0x3428`).
+pub const WORLD_ENTITY_MGR: usize = 0x99a_ad30;
+pub const PENDING_VEH_SET_OFF: usize = 0x3290;
+pub const PENDING_VEH_CAP: u32 = 100;
+/// Refuse new vehicle creation requests while the pending vehicle table holds at least this many entries.
+pub const PENDING_VEH_GUARD: u32 = 60;
+/// Read-only global script entity reference pool header pointer (`+0x0c` cap u32, `+0x10` in-use u32).
+pub const SCRIPT_REF_POOL: usize = 0x98f_84a0;
 /// Verified build `1.0.2.1` world object pool (`0x5ad_8f2c`, `0x1d3_2e49`, stride `0x110`).
 pub const OBJECT_POOL: usize = 0xabb_e2e8;
 pub const OBJECT_STRIDE: u32 = 0x110;

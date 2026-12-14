@@ -44,6 +44,10 @@ pub const OWNER_HYSTERESIS_M: f32 = 20.0;
 pub const OWNER_MIN_DWELL_MS: u64 = 5_000;
 /// Pool pressure threshold (%) above which a cell owner migrates away.
 pub const OWNER_POOL_PRESSURE_PCT: u8 = 75;
+/// Pool pressure threshold (%) at or below which a previously pool-pressured
+/// player becomes eligible to own cells again (10-point hysteresis deadband
+/// preventing 75%/76% ownership ping-pong).
+pub const OWNER_POOL_RECOVER_PCT: u8 = 65;
 /// Pool pressure threshold (%) at which a recipient's target cap scales down.
 pub const RECIPIENT_SCALE_POOL_PCT: u8 = 60;
 /// Pool pressure threshold (%) at which new spawns to a recipient halt.
@@ -522,6 +526,8 @@ pub struct ZoneAuthority {
     recipients: BTreeMap<u8, RecipientSyncState>,
     /// Players with priority ownership lock (active story mission host or Test Bot sim-owner).
     priority_owners: BTreeSet<u8>,
+    /// Players currently latched in pool-pressure cooldown until `max_known_pool_pct <= OWNER_POOL_RECOVER_PCT`.
+    pool_pressured: BTreeSet<u8>,
 }
 
 impl ZoneAuthority {
@@ -536,7 +542,14 @@ impl ZoneAuthority {
             entities: BTreeMap::new(),
             recipients: BTreeMap::new(),
             priority_owners: BTreeSet::new(),
+            pool_pressured: BTreeSet::new(),
         }
+    }
+
+    fn is_healthy_candidate(&self, player_id: u8) -> bool {
+        self.players
+            .get(&player_id)
+            .is_some_and(|p| p.is_healthy_owner() && !self.pool_pressured.contains(&player_id))
     }
 
     pub fn set_priority_owner(&mut self, player_id: u8, active: bool) {
@@ -612,7 +625,18 @@ impl ZoneAuthority {
         self.presence.retain(|id, _| active_ids.contains(id));
         self.recipients.retain(|id, _| active_ids.contains(id));
         self.priority_owners.retain(|id| active_ids.contains(id));
+        self.pool_pressured.retain(|id| active_ids.contains(id));
         self.entities.retain(|_, e| active_ids.contains(&e.owner_id));
+
+        // Update Schmitt-trigger pool-pressure latch (> 75% enters, <= 65% exits).
+        for (&id, p) in &next_players {
+            let pct = p.max_known_pool_pct();
+            if pct > OWNER_POOL_PRESSURE_PCT {
+                self.pool_pressured.insert(id);
+            } else if pct <= OWNER_POOL_RECOVER_PCT {
+                self.pool_pressured.remove(&id);
+            }
+        }
 
         // Track when each player entered their current cell (first-in-cell priority).
         for (&id, p) in &next_players {
@@ -718,7 +742,7 @@ impl ZoneAuthority {
         // client only ever holds it through its sim-owner claim (then it is not headless here).
         if let Some(prio) = members.iter().copied().find(|id| {
             let p = &self.players[id];
-            self.priority_owners.contains(id) && !p.is_headless_bot && p.is_healthy_owner()
+            self.priority_owners.contains(id) && !p.is_headless_bot && self.is_healthy_candidate(*id)
         }) {
             return (prio, MigrationReason::Initial);
         }
@@ -767,7 +791,7 @@ impl ZoneAuthority {
                     // cell, migrate immediately; otherwise require 20 m closer to center AND dwell.
                     let healthy_inside = members.iter().copied().any(|id| {
                         id != curr
-                            && self.players[&id].is_healthy_owner()
+                            && self.is_healthy_candidate(id)
                             && self.players[&id].cell() == cell
                     });
                     if healthy_inside {
@@ -778,7 +802,7 @@ impl ZoneAuthority {
                         let curr_d = dist_to_center(curr);
                         let clearly_closer = members.iter().copied().any(|id| {
                             id != curr
-                                && self.players[&id].is_healthy_owner()
+                                && self.is_healthy_candidate(id)
                                 && dist_to_center(id) + OWNER_HYSTERESIS_M < curr_d
                         });
                         if clearly_closer {
@@ -808,7 +832,7 @@ impl ZoneAuthority {
         let healthy_inside: Vec<u8> = members
             .iter()
             .copied()
-            .filter(|&id| self.players[&id].is_healthy_owner() && self.players[&id].cell() == cell)
+            .filter(|&id| self.is_healthy_candidate(id) && self.players[&id].cell() == cell)
             .collect();
         if let Some(winner) = pick_best(&healthy_inside) {
             return (winner, migrate_reason);
@@ -817,8 +841,28 @@ impl ZoneAuthority {
         let healthy_scope: Vec<u8> = members
             .iter()
             .copied()
-            .filter(|&id| self.players[&id].is_healthy_owner())
+            .filter(|&id| self.is_healthy_candidate(id))
             .collect();
+        // On initial activation of an unoccupied border cell, prefer a healthy
+        // member who already owns cells in this coupled cluster so crossing a
+        // 128 m cell seam does not flip ownership back and forth between peers.
+        if old_owner.is_none()
+            && let Some(winner) = healthy_scope
+                .iter()
+                .copied()
+                .filter_map(|id| {
+                    let owned = self.cells.values().filter(|r| r.owner_id == id).count();
+                    (owned > 0).then_some((id, owned))
+                })
+                .max_by(|&(a_id, a_n), &(b_id, b_n)| {
+                    a_n.cmp(&b_n)
+                        .then_with(|| dist_to_center(b_id).total_cmp(&dist_to_center(a_id)))
+                        .then_with(|| b_id.cmp(&a_id))
+                })
+                .map(|(id, _)| id)
+        {
+            return (winner, migrate_reason);
+        }
         if let Some(winner) = healthy_scope.into_iter().min_by(|&a, &b| {
             dist_to_center(a)
                 .total_cmp(&dist_to_center(b))
@@ -1264,6 +1308,107 @@ pub fn encode_world_chunks(ops: &[WorldWireOp], max_bytes: usize) -> Vec<Vec<u8>
     }
     flush(&mut chunks, &mut buf, &mut count);
     chunks
+}
+
+/// Default cadence (ms) for server-side zone ownership health summaries (2 minutes).
+pub const ZONE_HEALTH_EVERY_MS: u64 = 120_000;
+
+/// Session-wide zone ownership and vehicle-migration scorecard for `coop-server`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZoneHealthStats {
+    started_ms: Option<u64>,
+    last_report_ms: u64,
+    pub initial: u32,
+    pub left_cell: u32,
+    pub closer: u32,
+    pub cutscene: u32,
+    pub pool_pressure: u32,
+    pub paused: u32,
+    pub low_fps: u32,
+    pub disconnected: u32,
+    pub real_priority: u32,
+    pub veh_owner_changes: u32,
+}
+
+impl ZoneHealthStats {
+    pub fn ensure_started(&mut self, now_ms: u64) {
+        if self.started_ms.is_none() {
+            self.started_ms = Some(now_ms);
+            self.last_report_ms = now_ms;
+        }
+    }
+
+    pub fn record_zone_change(&mut self, old_owner: Option<u8>, reason: MigrationReason, now_ms: u64) {
+        self.ensure_started(now_ms);
+        if old_owner.is_none() && reason == MigrationReason::Initial {
+            self.initial = self.initial.saturating_add(1);
+            return;
+        }
+        match reason {
+            MigrationReason::Initial => self.initial = self.initial.saturating_add(1),
+            MigrationReason::OwnerLeftCell => self.left_cell = self.left_cell.saturating_add(1),
+            MigrationReason::CloserCandidate => self.closer = self.closer.saturating_add(1),
+            MigrationReason::OwnerCutscene => self.cutscene = self.cutscene.saturating_add(1),
+            MigrationReason::OwnerPoolPressure => self.pool_pressure = self.pool_pressure.saturating_add(1),
+            MigrationReason::OwnerPaused => self.paused = self.paused.saturating_add(1),
+            MigrationReason::OwnerLowFps => self.low_fps = self.low_fps.saturating_add(1),
+            MigrationReason::OwnerDisconnected => self.disconnected = self.disconnected.saturating_add(1),
+            MigrationReason::RealPlayerPriority => self.real_priority = self.real_priority.saturating_add(1),
+        }
+    }
+
+    pub fn record_veh_owner_change(&mut self, now_ms: u64) {
+        self.ensure_started(now_ms);
+        self.veh_owner_changes = self.veh_owner_changes.saturating_add(1);
+    }
+
+    /// Total non-initial zone ownership migrations across the session.
+    pub fn total_migrations(&self) -> u32 {
+        self.left_cell
+            .saturating_add(self.closer)
+            .saturating_add(self.cutscene)
+            .saturating_add(self.pool_pressure)
+            .saturating_add(self.paused)
+            .saturating_add(self.low_fps)
+            .saturating_add(self.disconnected)
+            .saturating_add(self.real_priority)
+    }
+
+    pub fn format_report(&self, kind: &str, now_ms: u64, players: usize, shared_vehs: usize) -> String {
+        let elapsed_ms = self.started_ms.map_or(0, |s| now_ms.saturating_sub(s));
+        let elapsed_min = elapsed_ms as f64 / 60_000.0;
+        let rate_min = f64::from(self.total_migrations()) / (elapsed_ms.max(1_000) as f64 / 60_000.0);
+        format!(
+            "health [{kind} {elapsed_min:.1}m]: players={players} shared_vehs={shared_vehs} | \
+             zone_migrations={} ({rate_min:.2}/min; left={} closer={} cutscene={} pool={} paused={} fps={} disc={} prio={}) \
+             init={} | veh_handoffs={}",
+            self.total_migrations(),
+            self.left_cell,
+            self.closer,
+            self.cutscene,
+            self.pool_pressure,
+            self.paused,
+            self.low_fps,
+            self.disconnected,
+            self.real_priority,
+            self.initial,
+            self.veh_owner_changes,
+        )
+    }
+
+    pub fn poll_periodic(&mut self, now_ms: u64, players: usize, shared_vehs: usize) -> Option<String> {
+        let started = self.started_ms?;
+        if players == 0 || now_ms.saturating_sub(self.last_report_ms.max(started)) < ZONE_HEALTH_EVERY_MS {
+            return None;
+        }
+        self.last_report_ms = now_ms;
+        Some(self.format_report("periodic", now_ms, players, shared_vehs))
+    }
+
+    pub fn finish(&self, now_ms: u64, players: usize, shared_vehs: usize) -> Option<String> {
+        self.started_ms?;
+        Some(self.format_report("final", now_ms, players, shared_vehs))
+    }
 }
 
 #[cfg(test)]
@@ -2111,5 +2256,73 @@ mod tests {
             e,
             ZoneEvent::OwnerChanged { cell: CellId { cx: 0, cy: 0 }, new_owner: 2, reason: MigrationReason::CloserCandidate, .. }
         )));
+    }
+
+    #[test]
+    fn zone_health_stats_counts_reasons_and_periodic_reports() {
+        let mut stats = ZoneHealthStats::default();
+        assert!(stats.finish(10_000, 0, 0).is_none());
+        stats.record_zone_change(None, MigrationReason::Initial, 1_000);
+        stats.record_zone_change(Some(1), MigrationReason::OwnerCutscene, 2_000);
+        stats.record_zone_change(Some(2), MigrationReason::CloserCandidate, 3_000);
+        stats.record_zone_change(Some(1), MigrationReason::OwnerPoolPressure, 4_000);
+        stats.record_veh_owner_change(5_000);
+        assert_eq!(stats.initial, 1);
+        assert_eq!(stats.total_migrations(), 3);
+        assert!(stats.poll_periodic(60_000, 3, 2).is_none());
+        let rep = stats.poll_periodic(121_000, 3, 2).expect("periodic summary due");
+        assert!(rep.contains("zone_migrations=3"));
+        assert!(rep.contains("cutscene=1"));
+        assert!(rep.contains("closer=1"));
+        assert!(rep.contains("pool=1"));
+        assert!(rep.contains("veh_handoffs=1"));
+        let fin = stats.finish(181_000, 3, 2).expect("final summary");
+        assert!(fin.contains("health [final 3.0m]"));
+    }
+
+    #[test]
+    fn pool_pressure_hysteresis_requires_recovery_below_65_percent() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Medium);
+        let mut p1 = PlayerZoneInput::healthy(1, [30.0, 30.0, 0.0]);
+        let mut p2 = PlayerZoneInput::healthy(2, [45.0, 30.0, 0.0]);
+        z.update_players(&[p1, p2], 1_000);
+        assert_eq!(z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, 1);
+
+        // Player 1 exceeds 75% -> migrates to Player 2 and latches pool pressure.
+        p1.ped_pool_pct = 76;
+        z.update_players(&[p1, p2], 2_000);
+        assert_eq!(z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, 2);
+
+        // Player 1 drops to 72% (still > 65%) and Player 2 briefly moves out -> Player 1
+        // is STILL latched pressured until <= 65%.
+        p1.ped_pool_pct = 72;
+        p2.pos = [160.0, 30.0, 0.0];
+        z.update_players(&[p1, p2], 3_000);
+        assert_eq!(z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, 2, "must not bounce back at 72%");
+
+        // Once Player 1 recovers to <= 65%, eligibility returns cleanly.
+        p1.ped_pool_pct = OWNER_POOL_RECOVER_PCT;
+        z.update_players(&[p1, p2], 9_000);
+        assert_eq!(z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, 1);
+    }
+
+    #[test]
+    fn coupled_cluster_keeps_consistent_owner_across_newly_activated_adjacent_cells() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Light);
+        // Player 1 owns cell (0,0) and its neighborhood while coupled with Player 2.
+        let mut p1 = PlayerZoneInput::healthy(1, [60.0, 64.0, 0.0]);
+        let mut p2 = PlayerZoneInput::healthy(2, [80.0, 64.0, 0.0]);
+        z.update_players(&[p1, p2], 1_000);
+        assert_eq!(z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, 1);
+        assert_eq!(z.assignment(CellId { cx: 1, cy: 0 }).unwrap().owner_id, 1);
+
+        // Both advance east together so Player 2 is slightly closer to the newly
+        // activated cell (2,0) than Player 1: cluster preference keeps Player 1
+        // as owner of (2,0) too instead of splitting ownership across the seam.
+        p1.pos = [130.0, 64.0, 0.0];
+        p2.pos = [155.0, 64.0, 0.0];
+        z.update_players(&[p1, p2], 2_000);
+        assert_eq!(z.assignment(CellId { cx: 1, cy: 0 }).unwrap().owner_id, 1);
+        assert_eq!(z.assignment(CellId { cx: 2, cy: 0 }).unwrap().owner_id, 1);
     }
 }

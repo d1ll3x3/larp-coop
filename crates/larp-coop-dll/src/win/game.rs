@@ -55,6 +55,7 @@ use crate::combat::{
     self, AimOrder, GunfirePacer, HitWatch, ImpactHold, MeleePick, MeleeSettings, MeleeSwingWatch, WeaponClass, WeaponObs, WeaponStep, WeaponSync,
 };
 use crate::crash::{self, phase};
+use crate::health::{self, PoolSample, RecreateReason, SessionHealth};
 use crate::map::{BLIP_STYLES, BLIPS_EVERY_MS, Keeper, OnKeeper, STYLES_AGAIN_MS, WaypointBlip, blip_at, plan_waypoint_blips, waypoint_styles};
 use crate::mission::{self, RoleGate, Signals, Story, StoryWatch};
 use crate::native::{Args, Entity, Native, entity_of, float_of, vector_of};
@@ -88,6 +89,14 @@ const AIM_SELF_M: f32 = 1.5;
 
 static SPAWN_FORCED: AtomicU8 = AtomicU8::new(0);
 static DEDUP_OFF: AtomicU8 = AtomicU8::new(0);
+
+fn health_report_every_ms() -> f64 {
+    static INTERVAL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let raw = crate::env::var_any(crate::env::HEALTH_EVERY_MS, crate::env::HEALTH_EVERY_MS_ALT);
+        health::parse_report_interval_ms(raw.as_deref())
+    })
+}
 static EXACT_REMOTE_MODEL: AtomicU8 = AtomicU8::new(0);
 static AUTO_ROLE_SWITCH_OFF: AtomicU8 = AtomicU8::new(0);
 static STAND_INS: AtomicU32 = AtomicU32::new(0);
@@ -351,6 +360,13 @@ impl PedWorld for Live {
     fn place(&mut self, id: Entity, at: Vec3) {
         unsafe { put(id, at) }
     }
+    fn set_parked_protection(&mut self, id: Entity, parked: bool) {
+        unsafe {
+            rt::set_visible(id, !parked);
+            call(Native::SetEntityInvincible, Args::new().entity(id).flag(parked));
+            call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(parked));
+        }
+    }
 }
 
 impl SwitchWorld for Live {
@@ -554,6 +570,27 @@ struct Avatar {
     /// Hands-off log lines already written `[activity, melee, swim, reload]`.
     hands_off_said: [u32; 4],
     reload: task_mirror::ReloadMirror,
+    /// In-place teleport retry state for gaps > 25 m before falling back to recreate.
+    large_gap: walk::LargeGapRecovery,
+    /// Per-tick warp and recreation deltas drained into `SessionHealth`.
+    health_delta: AvatarHealthDelta,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AvatarHealthDelta {
+    ped_warps: u32,
+    stuck_warps: u32,
+    recreate_tp: u32,
+    recreate_other: u32,
+    max_gap_m: f32,
+}
+
+impl AvatarHealthDelta {
+    fn note_gap(&mut self, gap: f32) {
+        if gap.is_finite() && gap > self.max_gap_m {
+            self.max_gap_m = gap;
+        }
+    }
 }
 
 /// What a stand-in needs to know of the local game this tick.
@@ -650,7 +687,9 @@ impl Avatar {
             standin_sig: coop_proto::TaskSig::default(),
             hands_off_said: [0; 4],
             reload: task_mirror::ReloadMirror::default(),
+            large_gap: walk::LargeGapRecovery::default(),
             activity_held: false,
+            health_delta: AvatarHealthDelta::default(),
         }
     }
 
@@ -709,6 +748,7 @@ impl Avatar {
             self.hold.release();
         }
         self.stage = Stage::None;
+        self.large_gap.reset();
         self.forget_orders();
         self.stance.reset();
         self.anim.reset();
@@ -765,6 +805,7 @@ impl Avatar {
             if wanted.0 != 0 && wanted.0 != self.model {
                 if self.model != 0 {
                     log!("{}: character changed ({:#x} -> {:#x}, {:?}); recreating stand-in", self.name, self.model, wanted.0, wanted.2);
+                    self.health_delta.recreate_other = self.health_delta.recreate_other.saturating_add(1);
                 }
                 self.remove();
                 self.model = wanted.0;
@@ -869,6 +910,7 @@ impl Avatar {
                 Stage::Here { ped, id } => {
                     if !exists(id) {
                         log!("{}: stand-in removed by game; recreating", self.name);
+                        self.health_delta.recreate_other = self.health_delta.recreate_other.saturating_add(1);
                         self.release_driver_door_lock(ctx.other_driver_locked);
                         self.hold.release();
                         self.stage = Stage::None;
@@ -959,6 +1001,7 @@ impl Avatar {
                         }
                         walk::DownedAction::RecreateFar => {
                             log!("{}: remote player respawned far away; recreating stand-in", self.name);
+                            self.health_delta.recreate_other = self.health_delta.recreate_other.saturating_add(1);
                             self.remove();
                             return;
                         }
@@ -1596,16 +1639,49 @@ impl Avatar {
             // Unified Layer-1 single-owner on-foot state machine: exactly one mode owns
             // primary ped tasks this tick so aim, ladder, climb, swim, melee, scenario,
             // jump, crouch, and walk never fight or cancel each other.
+            if !protagonist::is_playable_pos(slot.pos) {
+                // Remote player is briefly in an off-map holding area or underground
+                // during a character switch/load: hold the stand-in in place instead of
+                // dragging it 277 m under the map.
+                self.large_gap.reset();
+                return;
+            }
             let Some(here) = coords(id) else { return };
             let gap = walk::far(here, slot.pos);
-            if gap > 25.0 {
-                log!("{}: teleported {gap:.1} m; recreating stand-in at destination", self.name);
-                self.remove();
-                return;
+            match self.large_gap.step(gap, now) {
+                walk::LargeGapAction::None => {}
+                walk::LargeGapAction::Teleport => {
+                    log!("{}: teleported {gap:.1} m in place (attempt {})", self.name, self.large_gap.attempts());
+                    call(Native::ClearPedTasks, Args::new().entity(id).flag(false));
+                    teleport_ped(id, slot.pos, slot.heading);
+                    call(Native::SetEntityVelocity, Args::new().entity(id).vector([0.0, 0.0, 0.0]));
+                    lock_stand_in_obedience(id);
+                    self.obedience_ms = now;
+                    self.health_delta.ped_warps = self.health_delta.ped_warps.saturating_add(1);
+                    self.health_delta.note_gap(gap);
+                    self.forget_orders();
+                    self.stuck.reset();
+                    self.stance.reset();
+                    self.anim.reset();
+                    self.scenario.reset();
+                    self.aim = None;
+                    self.melee_swing.reset();
+                    return;
+                }
+                walk::LargeGapAction::Hold => return,
+                walk::LargeGapAction::Recreate => {
+                    log!("{}: in-place teleport stuck at {gap:.1} m after retries; recreating stand-in", self.name);
+                    self.health_delta.recreate_tp = self.health_delta.recreate_tp.saturating_add(1);
+                    self.health_delta.note_gap(gap);
+                    self.remove();
+                    return;
+                }
             }
             let warp_m = if self.stuck.paused(now) { tune.warp_m.max(walk::MELEE_WARP_M) } else { tune.warp_m };
             if gap > warp_m {
                 teleport_ped(id, slot.pos, slot.heading);
+                self.health_delta.ped_warps = self.health_delta.ped_warps.saturating_add(1);
+                self.health_delta.note_gap(gap);
                 self.forget_orders();
                 self.stance.reset();
                 self.anim.reset();
@@ -1805,6 +1881,7 @@ impl Avatar {
                     return true;
                 }
                 log!("{}: died here while its player lives; a new stand-in comes", self.name);
+                self.health_delta.recreate_other = self.health_delta.recreate_other.saturating_add(1);
                 self.remove();
                 return false;
             }
@@ -2394,6 +2471,8 @@ impl Avatar {
             );
             if climb.settle {
                 place(id, slot.pos, slot.heading);
+                self.health_delta.ped_warps = self.health_delta.ped_warps.saturating_add(1);
+                self.health_delta.note_gap(gap);
                 self.forget_orders();
                 log!("{}: left behind the obstacle after a climb (gap {gap:.1} m); put beside its player", self.name);
                 return true;
@@ -2662,10 +2741,13 @@ impl Avatar {
             if now < self.post_veh_grace_until_ms {
                 self.stuck.reset();
             } else if self.stuck.step(here, slot.pos, self.walk.is_some(), now) {
+                let stuck_gap = walk::far(here, slot.pos);
                 teleport_ped(id, slot.pos, slot.heading);
+                self.health_delta.stuck_warps = self.health_delta.stuck_warps.saturating_add(1);
+                self.health_delta.note_gap(stuck_gap);
                 self.forget_orders();
                 if let Some(n) = self.stuck.log_due(now) {
-                    log!("{}: stuck recovery warp ({n}x, gap {:.1} m)", self.name, walk::far(here, slot.pos));
+                    log!("{}: stuck recovery warp ({n}x, gap {stuck_gap:.1} m)", self.name);
                 }
                 return;
             }
@@ -3523,6 +3605,10 @@ struct Game {
     last_pop_remote: Option<coop_ipc::RemotePopSnapshot>,
     /// In-game `F7` Co-op / Trainer overlay menu state.
     coop_menu: crate::menu::CoopMenu,
+    /// Session-wide stability & entity-cap health meter (periodic + final log report).
+    session_health: SessionHealth,
+    /// Single-slot per-tick scheduler for `RequestCollisionAtCoord` across proxies & mirrors.
+    col_scheduler: crate::vehicle::CollisionRequestScheduler,
 }
 
 impl Default for Game {
@@ -3596,6 +3682,8 @@ impl Default for Game {
             last_client_state: None,
             last_pop_remote: None,
             coop_menu: crate::menu::CoopMenu::default(),
+            session_health: SessionHealth::default(),
+            col_scheduler: crate::vehicle::CollisionRequestScheduler::default(),
         }
     }
 }
@@ -3925,6 +4013,9 @@ pub fn clear_mute_state_on_stop() {
                 });
             }));
         }
+        if let Some(report) = g.session_health.finish(clock_ms()) {
+            log!("{report}");
+        }
         g.bot_cam.reset_local();
         g.bot_cam_logged = false;
         g.input_mute.reset();
@@ -4136,8 +4227,15 @@ unsafe fn tick_inner() {
         unsafe {
             freeze(me, false);
             rt::set_visible(me, true);
-            if g.dedup.forget_if_parked(me) {
-                log!("dedup: the player switched into the parked character; let go in place");
+            if let Some(saved) = g.dedup.take_parked_if(me) {
+                call(Native::SetEntityInvincible, Args::new().entity(me).flag(false));
+                call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(me).flag(false));
+                if local_pos.is_some_and(|p| !protagonist::is_playable_pos(p)) {
+                    put(me, saved);
+                    log!("dedup: the player switched into the parked character off-map; restored on ground");
+                } else {
+                    log!("dedup: the player switched into the parked character; let go in place");
+                }
             }
         }
         if let Some(prev) = g.last_me {
@@ -4288,6 +4386,7 @@ unsafe fn tick_inner() {
         crash::push(now as u32, phase::POOL_READ, 0, 0);
         let ped_fill = unsafe { rt::ped_pool_fill() };
         let veh_fill = unsafe { rt::vehicle_pool_fill() };
+        let script_vehs = rt::script_vehicle_count();
         g.ped_pool_ok = shield::pool_allows_spawn(ped_fill);
         g.veh_pool_ok = shield::pool_allows_spawn(veh_fill);
         let ped_pct = shield::pool_pct_byte(ped_fill);
@@ -4302,6 +4401,17 @@ unsafe fn tick_inner() {
             g.health_gate.alloc_frag_pct = frag_pct;
             g.health_gate.alloc_list_ok = list_ok;
         }
+        let pending_veh_set = rt::pending_vehicle_count().map(|(c, _)| c);
+        let ref_pool = rt::script_ref_pool_usage();
+        g.session_health.observe_pools(PoolSample {
+            script_vehs: script_vehs.map(|(s, _)| s),
+            pending_veh_reqs: script_vehs.map(|(_, p)| p),
+            pending_veh_set,
+            ref_pool,
+            veh_pool: veh_fill,
+            ped_pool: ped_fill,
+            alloc_frag_pct: g.health_gate.alloc_frag_pct,
+        });
 
         g.secondary = unsafe { secondary_info(me) }.map(|(_, m, o)| (m, o));
         g.local_sky = unsafe { read_local_sky() };
@@ -4381,6 +4491,13 @@ unsafe fn tick_inner() {
     }
 
     // 8. Remote stand-ins (up to 3 active remote players, on-foot + outfits + seats + combat).
+    if world_settled && server_connected {
+        g.session_health.begin(now);
+    } else if !server_connected
+        && let Some(report) = g.session_health.finish(now)
+    {
+        log!("{report}");
+    }
     let allow_spawn = world_settled && server_connected && crate::spawn_enabled(spawn_forced(), client_alive, feature_flags);
     let outfits_on = feature_flags & feature::OUTFITS != 0;
     let mut active_slots: Vec<RemotePlayerSlot> = Vec::with_capacity(MAX_REMOTES);
@@ -4404,6 +4521,7 @@ unsafe fn tick_inner() {
         || (story.in_mission && story.in_cutscene);
 
     // 8a. Phase 2 shared vehicles (owner publishes; everyone else steers a proxy).
+    g.col_scheduler.begin_tick(local_pos, now);
     let vehicle_slots: Vec<VehicleSlot> = client_state.as_ref().map(|cs| cs.vehicles.iter().filter(|v| v.active != 0).copied().collect()).unwrap_or_default();
     let mut on_foot: Vec<Vec3> = active_slots.iter().filter(|s| s.flags & pflag::IN_VEHICLE == 0).map(|s| s.pos).collect();
     if !in_veh && let Some(p) = local_pos {
@@ -4428,9 +4546,21 @@ unsafe fn tick_inner() {
             boarding_veh: g.passenger_board.boarding_veh(),
             now,
         };
-        unsafe { g.vehicles.tick(&ctx) }
+        unsafe { g.vehicles.tick(&ctx, &mut g.col_scheduler) }
     };
     SHARED_VEHICLES.store(g.vehicles.shared_count() as u32, Ordering::Relaxed);
+    {
+        let vd = g.vehicles.take_health_delta();
+        for _ in 0..vd.warps {
+            g.session_health.record_veh_warp(vd.max_warp_gap_m);
+        }
+        for _ in 0..vd.col_holds {
+            g.session_health.record_veh_col_hold();
+        }
+        for _ in 0..vd.col_timeouts {
+            g.session_health.record_veh_col_timeout();
+        }
+    }
 
     if !allow_spawn {
         for mut av in g.avatars.drain(..) {
@@ -4529,7 +4659,37 @@ unsafe fn tick_inner() {
                 unsafe {
                     av.update(slot, wanted, fallback_outfit, outfits_on, local_pos, &mut g.spawn_gate, g.ped_pool_ok, now, &g.tune, &ctx);
                 }
+                let ad = std::mem::take(&mut av.health_delta);
+                for _ in 0..ad.ped_warps {
+                    g.session_health.record_ped_warp(ad.max_gap_m);
+                }
+                for _ in 0..ad.stuck_warps {
+                    g.session_health.record_stuck_warp(ad.max_gap_m);
+                }
+                for _ in 0..ad.recreate_tp {
+                    g.session_health.record_stand_in_recreate(RecreateReason::TeleportGap, Some(ad.max_gap_m));
+                }
+                for _ in 0..ad.recreate_other {
+                    g.session_health.record_stand_in_recreate(RecreateReason::Other, None);
+                }
             }
+        }
+    }
+    if g.session_health.pos_sample_due(now) {
+        for slot in &active_slots {
+            if slot.flags & (pflag::IN_VEHICLE | pflag::DEAD) != 0 {
+                continue;
+            }
+            if let Some(av) = g.avatars.iter().find(|a| a.player_id == slot.player_id)
+                && let Some(id) = av.id()
+                && unsafe { exists(id) }
+                && let Some(here) = unsafe { coords(id) }
+            {
+                g.session_health.record_ped_error(walk::far(here, slot.pos));
+            }
+        }
+        for err in unsafe { g.vehicles.proxy_pos_errors(&vehicle_slots) } {
+            g.session_health.record_veh_error(err);
         }
     }
     let live_stand_ins = g.avatars.iter().filter(|a| a.is_here()).count() as u32;
@@ -4917,7 +5077,23 @@ unsafe fn tick_inner() {
         remote_pop: remote_pop.as_ref(),
         now,
     };
-    let (pop_local_opt, pop_tel) = unsafe { g.world_pop.tick(&wctx) };
+    let (pop_local_opt, pop_tel) = unsafe { g.world_pop.tick(&wctx, &mut g.col_scheduler) };
+    if let Some(col_pos) = g.col_scheduler.finish_tick() {
+        unsafe { call(Native::RequestCollisionAtCoord, Args::new().vector(col_pos)) };
+    }
+    if let Some(rp) = remote_pop.as_ref() {
+        let z = rp.zone;
+        g.session_health.observe_zone(z.cell_x, z.cell_y, z.owner_id, z.is_owner != 0, z.solo != 0);
+    }
+    for _ in 0..pop_tel.mirror_veh_warps {
+        g.session_health.record_veh_warp(0.0);
+    }
+    for _ in 0..pop_tel.mirror_col_holds {
+        g.session_health.record_veh_col_hold();
+    }
+    for _ in 0..pop_tel.mirror_col_timeouts {
+        g.session_health.record_veh_col_timeout();
+    }
     if let (Some(pop_local), Some(ipc)) = (pop_local_opt, IPC.get()) {
         ipc.write_pop_local(&pop_local);
     }
@@ -4941,7 +5117,14 @@ unsafe fn tick_inner() {
             story,
         );
         let owned = g.role_switch.parked_orig();
-        let ev = g.dedup.step(&mut Live, want_dedup, me, local_pos, owned, now);
+        let urgent_release = !dedup_flag || story.in_mission;
+        let ev = g.dedup.step_with_grace(&mut Live, want_dedup, urgent_release, me, local_pos, owned, now);
+        match ev {
+            DedupEvent::Parked { .. } => g.session_health.record_secondary_park(),
+            DedupEvent::Reclaimed { .. } => g.session_health.record_secondary_reclaim(),
+            DedupEvent::Restored { .. } => g.session_health.record_secondary_restore(),
+            DedupEvent::Nothing | DedupEvent::Vanished { .. } => {}
+        }
         log_dedup(ev);
     }
 
@@ -5265,7 +5448,8 @@ unsafe fn tick_inner() {
     if now - g.sample_ms >= SAMPLE_EVERY_MS {
         g.sample_ms = now;
         crash::push(now as u32, phase::READ_LOCAL, 0, 0);
-        if world_settled && let Some(mut snap) = unsafe { sample_local(g, me, story, now) } {
+        let wire_story = Story { in_mission: story.in_mission, in_cutscene: hard_cutscene };
+        if world_settled && let Some(mut snap) = unsafe { sample_local(g, me, wire_story, now) } {
             if std::mem::take(&mut g.local_jump_latched) {
                 snap.flags |= pflag::JUMPING;
             }
@@ -5321,5 +5505,9 @@ unsafe fn tick_inner() {
                 SAMPLED_MS.store(now as u64, Ordering::Relaxed);
             }
         }
+    }
+
+    if let Some(report) = g.session_health.poll_periodic(now, health_report_every_ms()) {
+        log!("{report}");
     }
 }

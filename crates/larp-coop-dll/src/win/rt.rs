@@ -1473,6 +1473,15 @@ pub unsafe fn ask_vehicle(model: u64, pos: [f32; 3], heading: f32) -> bool {
     if !can_vehicles() {
         return false;
     }
+    if let Some((pend, cap)) = pending_vehicle_count()
+        && pend >= layout::PENDING_VEH_GUARD
+    {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            log!("vehicles: holding new vehicle requests (pending creation table {pend}/{cap} >= guard {})", layout::PENDING_VEH_GUARD);
+        }
+        return false;
+    }
     let mut ask: VehicleAsk = layout::vehicle_ask(model, pos, heading);
     ask.parts = ask.parts_inline.as_ptr();
     let callbacks = [0u8; 0x60];
@@ -1725,6 +1734,55 @@ pub unsafe fn vehicle_pool_fill() -> Option<(u32, u32)> {
     let ptr = read::<usize>(base + VEHICLE_POOL)?;
     let pool = read::<Pool>(ptr)?;
     pool.sane_for_vehicles().then_some((pool.used, pool.capacity))
+}
+
+/// Strictly read-only `(script_vehicles, pending_vehicle_requests)` tracked against
+/// build `1.0.2.1`'s hard 100-script-vehicle cap (`VEHICLE_SCRIPT_COUNT` + `VEHICLE_REQ_MGR + 0x64`).
+pub fn script_vehicle_count() -> Option<(u32, u32)> {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if base == 0 || layout::VEHICLE_SCRIPT_COUNT + 4 > size {
+        return None;
+    }
+    let script_vehs = read::<u32>(base + layout::VEHICLE_SCRIPT_COUNT).filter(|&n| n <= 4096)?;
+    let pending = if layout::VEHICLE_REQ_MGR + 8 <= size {
+        read::<usize>(base + layout::VEHICLE_REQ_MGR)
+            .filter(|&p| p >= 0x1_0000)
+            .and_then(|mgr| read::<u32>(mgr + layout::VEHICLE_REQ_PENDING_OFF))
+            .filter(|&n| n <= 4096)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Some((script_vehs, pending))
+}
+
+/// Strictly read-only `(count, capacity)` of the world entity manager's pending
+/// vehicle creation table (`WORLD_ENTITY_MGR + 0x3290`, capacity `100` in build 1.0.2.1).
+pub fn pending_vehicle_count() -> Option<(u32, u32)> {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if base == 0 || layout::WORLD_ENTITY_MGR + 8 > size {
+        return None;
+    }
+    let mgr = read::<usize>(base + layout::WORLD_ENTITY_MGR).filter(|&p| p >= 0x1_0000)?;
+    let cap = read::<u32>(mgr + layout::PENDING_VEH_SET_OFF)?;
+    if cap != layout::PENDING_VEH_CAP {
+        return None;
+    }
+    let count = read::<u32>(mgr + layout::PENDING_VEH_SET_OFF + 4)?;
+    Some((count, cap))
+}
+
+/// Strictly read-only `(used, capacity)` of the global script entity reference pool
+/// (`SCRIPT_REF_POOL`, `+0x0c` cap, `+0x10` in-use in build 1.0.2.1).
+pub fn script_ref_pool_usage() -> Option<(u32, u32)> {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if base == 0 || layout::SCRIPT_REF_POOL + 8 > size {
+        return None;
+    }
+    let pool = read::<usize>(base + layout::SCRIPT_REF_POOL).filter(|&p| p >= 0x1_0000)?;
+    let cap = read::<u32>(pool + 0x0c)?;
+    let used = read::<u32>(pool + 0x10)?;
+    (cap > 0 && cap <= 1_000_000 && used <= cap).then_some((used, cap))
 }
 
 /// Live `(used, capacity)` of the title's person pool (`PED_POOL`).

@@ -22,6 +22,9 @@ larp-coop is distributed under the GNU General Public License v3.0 or later (see
   the paused clock set to the server's every second) and the argument layouts of `APPLY_DAMAGE_TO_PED`,
   `PAUSE_CLOCK` and `NETWORK_RESURRECT_LOCAL_PLAYER` follow the `sixm` mod for `larp`, published under
   GPL-3.0-or-later. The Rust code here is this project's own port; it does not depend on that project's crates.
+- The read-only pending-vehicle creation table guard and script reference pool health check (`crates/larp-coop-dll/src/layout.rs`,
+  `crates/larp-coop-dll/src/win/rt.rs`) follow engine-table findings documented by the `ReVIved-MP` and `vimp` projects for build 1.0.2.1,
+  published under GPL-3.0-or-later, independently verified against build 1.0.2.1.
 - The script command names, ids and argument layouts in `crates/larp-coop-dll/src/native.rs` come from a
   community-maintained native database for build 1.0.2.1, published under CC BY 4.0.
 - `test-chaos.sh` drives an external, MIT-licensed network chaos relay (`coop-anything/tools/chaos`); it is not

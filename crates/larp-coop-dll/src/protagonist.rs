@@ -32,8 +32,11 @@
 use crate::native::Entity;
 use crate::walk::{Vec3, far, secondary_in_play};
 
-/// Where a parked NPC is put (below any ground of the map).
-pub const PARK_Z: f32 = -250.0;
+/// Where a parked NPC is put: safely high above the map (never below water or
+/// the engine's out-of-world void kill plane, which kills peds at negative Z).
+/// Above [`PLAY_MAX_Z`] so `is_playable_pos` / `eligible_to_park` still distinguish
+/// a parked protagonist from one in live play.
+pub const PARK_Z: f32 = 1_800.0;
 /// A saved place farther than this from the player is not used on restore:
 /// the NPC is put beside the player instead.
 pub const RESTORE_NEAR_M: f32 = 300.0;
@@ -42,6 +45,10 @@ pub const RESTORE_BESIDE_M: f32 = 2.5;
 /// After the game reclaims a parked NPC, no parking for this long (ms):
 /// the first time, the second, and from the third on.
 pub const RECLAIM_BACKOFF_MS: [f64; 3] = [20_000.0, 60_000.0, 180_000.0];
+/// Grace window (ms) before restoring a parked secondary NPC on a non-urgent
+/// `!want` blip (e.g. brief stand-in reload or free-roam camera transition),
+/// preventing `+277 m / -277 m` restore/re-park tug-of-war.
+pub const DEDUP_RELEASE_GRACE_MS: f64 = 3_000.0;
 /// Only an NPC within this distance of the player is parked (m).
 pub const DEDUP_NEAR_M: f32 = 250.0;
 /// Above this height an NPC is not where a player could be (m).
@@ -66,18 +73,25 @@ pub fn is_playable_model(model: u64) -> bool {
     model != 0 && model != MODEL_PLACEHOLDER
 }
 
-/// Whether the local player appears to be in the live playable world (and not
-/// on the loading screen / title menu or parked in the off-map holding area).
-pub fn local_in_world(model: u64, pos: Vec3, collision_loaded: bool) -> bool {
-    if !is_playable_model(model) || !pos.iter().all(|c| c.is_finite()) {
+/// Whether `pos` lies inside the live playable world (finite, not the origin,
+/// not the engine's off-map holding area, and at a playable elevation above
+/// [`PLAY_MIN_Z`] and below [`PLAY_MAX_Z`]).
+pub fn is_playable_pos(pos: Vec3) -> bool {
+    if !pos.iter().all(|c| c.is_finite()) {
         return false;
     }
     let at_origin = pos[0] == 0.0 && pos[1] == 0.0 && pos[2] == 0.0;
     let in_holding = (pos[0] - HOLDING_AREA[0]).hypot(pos[1] - HOLDING_AREA[1]) < HOLDING_AREA_M;
-    !at_origin
-        && !in_holding
-        && (PLAY_MIN_Z..=PLAY_MAX_Z).contains(&pos[2])
-        && (collision_loaded || known_role_for_model(model).is_some())
+    !at_origin && !in_holding && (PLAY_MIN_Z..=PLAY_MAX_Z).contains(&pos[2])
+}
+
+/// Whether the local player appears to be in the live playable world (and not
+/// on the loading screen / title menu or parked in the off-map holding area).
+pub fn local_in_world(model: u64, pos: Vec3, collision_loaded: bool) -> bool {
+    if !is_playable_model(model) || !is_playable_pos(pos) {
+        return false;
+    }
+    collision_loaded || known_role_for_model(model).is_some()
 }
 
 /// The known model of a role (0 for `Any` or an unknown byte).
@@ -142,6 +156,9 @@ pub trait PedWorld {
     fn coords(&mut self, id: Entity) -> Option<Vec3>;
     fn freeze(&mut self, id: Entity, frozen: bool);
     fn place(&mut self, id: Entity, at: Vec3);
+    /// Applies/clears visibility, invincibility, and non-temporary event lock
+    /// while parked so the parked protagonist can never die or interfere.
+    fn set_parked_protection(&mut self, _id: Entity, _parked: bool) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -167,12 +184,14 @@ pub struct SecondaryDedup {
     cooldown_until: f64,
     /// How many times in a row the game took the NPC back (backoff step).
     reclaims: usize,
+    /// When a non-urgent `!want` condition started (for [`DEDUP_RELEASE_GRACE_MS`]).
+    unwanted_since: Option<f64>,
 }
 
-/// Where a parked NPC goes back to.
+/// Where a parked NPC goes back to (never restoring beside an off-map/parked `me` position).
 pub fn restore_to(saved: Vec3, me: Option<Vec3>) -> Vec3 {
     match me {
-        Some(p) if far(saved, p) > RESTORE_NEAR_M => [p[0] + RESTORE_BESIDE_M, p[1], p[2]],
+        Some(p) if is_playable_pos(p) && far(saved, p) > RESTORE_NEAR_M => [p[0] + RESTORE_BESIDE_M, p[1], p[2]],
         _ => saved,
     }
 }
@@ -195,6 +214,7 @@ impl SecondaryDedup {
     }
 
     fn restore(&mut self, w: &mut impl PedWorld, me_pos: Option<Vec3>) -> DedupEvent {
+        self.unwanted_since = None;
         let Some(p) = self.parked.take() else { return DedupEvent::Nothing };
         if !w.exists(p.id) {
             return DedupEvent::Vanished { id: p.id };
@@ -202,18 +222,30 @@ impl SecondaryDedup {
         let to = restore_to(p.saved, me_pos);
         w.place(p.id, to);
         w.freeze(p.id, false);
+        w.set_parked_protection(p.id, false);
         DedupEvent::Restored { id: p.id, to }
+    }
+
+    /// The player now controls `id` (a character switch): if it is the parked
+    /// NPC it is let go and its saved playable position is returned so the
+    /// caller can place it back above ground if the game switched into it while
+    /// it was still at [`PARK_Z`].
+    pub fn take_parked_if(&mut self, id: Entity) -> Option<Vec3> {
+        if let Some(p) = self.parked
+            && p.id == id
+        {
+            self.parked = None;
+            self.unwanted_since = None;
+            return Some(p.saved);
+        }
+        None
     }
 
     /// The player now controls `id` (a character switch): if it is the parked
     /// NPC it is let go at once where it stands (never moved, never re-parked
     /// while it is the player); the caller unfreezes it. Whether it was parked.
     pub fn forget_if_parked(&mut self, id: Entity) -> bool {
-        if self.parked.is_some_and(|p| p.id == id) {
-            self.parked = None;
-            return true;
-        }
-        false
+        self.take_parked_if(id).is_some()
     }
 
     /// Puts everything back now (the DLL's session ends).
@@ -221,43 +253,86 @@ impl SecondaryDedup {
         self.restore(w, me_pos)
     }
 
-    /// One step. `want`: a remote player plays the other protagonist now
-    /// (and dedup is on); `me`: the local player; `owned`: a ped the local
-    /// role switch already parked ([`LocalRoleSwitch::parked_orig`]), never
-    /// touched here.
+    /// One step with immediate restore when `!want`.
     pub fn step(&mut self, w: &mut impl PedWorld, want: bool, me: Entity, me_pos: Option<Vec3>, owned: Option<Entity>, now: f64) -> DedupEvent {
+        self.step_with_grace(w, want, true, me, me_pos, owned, now)
+    }
+
+    /// One step. `want`: a remote player plays the other protagonist now
+    /// (and dedup is on); `urgent_release`: when `!want`, restore immediately
+    /// (disconnect, dedup disabled, or active story mission) instead of waiting
+    /// [`DEDUP_RELEASE_GRACE_MS`] for transient stand-in or camera blips;
+    /// `me`: the local player; `owned`: a ped the local role switch already
+    /// parked ([`LocalRoleSwitch::parked_orig`]), never touched here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_grace(
+        &mut self,
+        w: &mut impl PedWorld,
+        want: bool,
+        urgent_release: bool,
+        me: Entity,
+        me_pos: Option<Vec3>,
+        owned: Option<Entity>,
+        now: f64,
+    ) -> DedupEvent {
         if let Some(p) = self.parked {
             if owned == Some(p.id) {
                 // The role switch took this ped over: it is its to park and put back.
                 self.parked = None;
+                self.unwanted_since = None;
                 return DedupEvent::Nothing;
             }
             if !w.exists(p.id) {
                 self.parked = None;
+                self.unwanted_since = None;
                 return DedupEvent::Vanished { id: p.id };
             }
-            // The player switched into the parked character, the reason
-            // ended, or the game has another secondary now: put it back.
-            if p.id == me || !want || w.secondary().is_some_and(|s| s != p.id) {
+            // The player switched into the parked character or the game has
+            // another secondary now: put it back immediately.
+            if p.id == me || w.secondary().is_some_and(|s| s != p.id) {
                 return self.restore(w, me_pos);
             }
-            // The game moved it back into play itself: it wins.
-            if w.coords(p.id).is_some_and(|c| c[2] > PARK_Z + 50.0) {
+            // The game moved it back into play itself: it wins immediately,
+            // even while a non-urgent release grace timer is running.
+            if w.coords(p.id).is_some_and(|c| (c[2] - PARK_Z).abs() > 50.0) {
                 self.parked = None;
+                self.unwanted_since = None;
                 w.freeze(p.id, false);
+                w.set_parked_protection(p.id, false);
                 self.reclaims += 1;
                 self.cooldown_until = now + self.backoff_ms();
                 return DedupEvent::Reclaimed { id: p.id };
             }
+            if !want {
+                if urgent_release {
+                    return self.restore(w, me_pos);
+                }
+                let since = *self.unwanted_since.get_or_insert(now);
+                if now - since >= DEDUP_RELEASE_GRACE_MS {
+                    return self.restore(w, me_pos);
+                }
+                return DedupEvent::Nothing;
+            }
+            self.unwanted_since = None;
             return DedupEvent::Nothing;
         }
         if !want {
-            // The reason is gone (the remote player left, dedup was turned
-            // off): the next time starts from the shortest pause again.
-            self.reclaims = 0;
-            self.cooldown_until = 0.0;
+            if urgent_release {
+                // The reason is truly gone (disconnect, dedup off, mission):
+                // reset reclaim backoff so next session starts fresh.
+                self.reclaims = 0;
+                self.cooldown_until = 0.0;
+                self.unwanted_since = None;
+            } else {
+                let since = *self.unwanted_since.get_or_insert(now);
+                if now - since >= DEDUP_RELEASE_GRACE_MS {
+                    self.reclaims = 0;
+                    self.cooldown_until = 0.0;
+                }
+            }
             return DedupEvent::Nothing;
         }
+        self.unwanted_since = None;
         if now < self.cooldown_until {
             return DedupEvent::Nothing;
         }
@@ -272,6 +347,7 @@ impl SecondaryDedup {
         let Some(saved) = w.coords(other).filter(|c| eligible_to_park(*c, me_pos)) else {
             return DedupEvent::Nothing;
         };
+        w.set_parked_protection(other, true);
         w.freeze(other, true);
         w.place(other, [saved[0], saved[1], PARK_Z]);
         self.parked = Some(Parked { id: other, saved });
@@ -496,7 +572,7 @@ impl LocalRoleSwitch {
             SwitchState::Active { target_model, orig_id, orig_saved, borrowed_ped, borrowed_id, asked, .. } => {
                 let restore_pos = current_pos
                     .or_else(|| w.coords(borrowed_id))
-                    .filter(|c| c.iter().all(|v| v.is_finite()) && (PLAY_MIN_Z..=PLAY_MAX_Z).contains(&c[2]))
+                    .filter(|c| is_playable_pos(*c))
                     .unwrap_or(orig_saved);
                 if w.exists(orig_id) {
                     w.unpark_original(orig_id, restore_pos);
@@ -543,9 +619,11 @@ impl LocalRoleSwitch {
                 }
                 if me != borrowed_id {
                     // The game or character wheel switched player control elsewhere:
-                    // make sure the original story ped is unparked and yield cleanly.
+                    // make sure the original story ped is unparked at a playable
+                    // elevation (never leaving the player underground at `PARK_Z`)
+                    // and yield cleanly.
                     if w.exists(orig_id) {
-                        let at = if me == orig_id { pos } else { orig_saved };
+                        let at = if me == orig_id && is_playable_pos(pos) { pos } else { orig_saved };
                         w.unpark_original(orig_id, at);
                     }
                     if borrowed_ped != 0 {
@@ -1510,5 +1588,113 @@ mod tests {
             SwitchEvent::Restored { reason: "session paused or ended", orig_id: orig }
         );
         assert!(w.destroyed.is_empty(), "real story protagonist ped must never be destroyed");
+    }
+
+    #[test]
+    fn dedup_grace_absorbs_transient_blips_without_277m_tug_of_war() {
+        let near = Some([0.0f32; 3]);
+        let mut w = World::with_other_at([12.0, 8.0, 27.0]);
+        let mut d = SecondaryDedup::default();
+
+        // Park once.
+        assert!(matches!(d.step_with_grace(&mut w, true, false, ME, near, None, 0.0), DedupEvent::Parked { .. }));
+        assert_eq!(w.pos(OTHER), [12.0, 8.0, PARK_Z]);
+
+        // Brief !want blip (e.g. stand-in reload or 1 s free-roam camera blip) must NOT restore.
+        assert_eq!(d.step_with_grace(&mut w, false, false, ME, near, None, 500.0), DedupEvent::Nothing);
+        assert_eq!(d.step_with_grace(&mut w, false, false, ME, near, None, 2_000.0), DedupEvent::Nothing);
+        assert!(d.is_parked());
+        assert_eq!(w.pos(OTHER), [12.0, 8.0, PARK_Z]);
+
+        // Want returns before grace expires: grace resets cleanly with zero restores.
+        assert_eq!(d.step_with_grace(&mut w, true, false, ME, near, None, 2_500.0), DedupEvent::Nothing);
+        assert!(d.is_parked());
+
+        // Sustained !want beyond DEDUP_RELEASE_GRACE_MS restores once cleanly.
+        assert_eq!(d.step_with_grace(&mut w, false, false, ME, near, None, 4_000.0), DedupEvent::Nothing);
+        assert_eq!(
+            d.step_with_grace(&mut w, false, false, ME, near, None, 4_000.0 + DEDUP_RELEASE_GRACE_MS),
+            DedupEvent::Restored { id: OTHER, to: [12.0, 8.0, 27.0] }
+        );
+        assert!(!d.is_parked());
+
+        // Urgent release (e.g. mission start or disconnect) still restores immediately.
+        assert!(matches!(d.step_with_grace(&mut w, true, false, ME, near, None, 10_000.0), DedupEvent::Parked { .. }));
+        assert_eq!(
+            d.step_with_grace(&mut w, false, true, ME, near, None, 10_250.0),
+            DedupEvent::Restored { id: OTHER, to: [12.0, 8.0, 27.0] }
+        );
+    }
+
+    #[test]
+    fn dedup_yields_immediately_if_game_reclaims_during_grace_and_preserves_backoff() {
+        let near = Some([0.0f32; 3]);
+        let mut w = World::with_other_at([12.0, 8.0, 27.0]);
+        let mut d = SecondaryDedup::default();
+
+        assert!(matches!(d.step_with_grace(&mut w, true, false, ME, near, None, 0.0), DedupEvent::Parked { .. }));
+        // Non-urgent !want starts, then game pulls NPC back to street: Reclaimed wins immediately.
+        assert_eq!(d.step_with_grace(&mut w, false, false, ME, near, None, 250.0), DedupEvent::Nothing);
+        w.place(OTHER, [12.0, 8.0, 27.0]);
+        assert_eq!(d.step_with_grace(&mut w, false, false, ME, near, None, 500.0), DedupEvent::Reclaimed { id: OTHER });
+        assert_eq!(d.backoff_ms(), RECLAIM_BACKOFF_MS[0]);
+
+        // Brief !want while unparked does NOT reset reclaim backoff.
+        assert_eq!(d.step_with_grace(&mut w, false, false, ME, near, None, 1_000.0), DedupEvent::Nothing);
+        assert_eq!(d.backoff_ms(), RECLAIM_BACKOFF_MS[0]);
+        assert_eq!(d.step_with_grace(&mut w, true, false, ME, near, None, 1_500.0), DedupEvent::Nothing, "cooldown still respected");
+    }
+
+    #[test]
+    fn role_switch_game_takeover_never_unparks_original_underground() {
+        #[derive(Default)]
+        struct Mock {
+            unparked: Vec<(Entity, Vec3)>,
+        }
+        impl SwitchWorld for Mock {
+            fn can_switch(&self) -> bool { true }
+            fn model_number(&mut self, _: u64) -> Option<u32> { Some(1) }
+            fn request_model(&mut self, _: u64) -> bool { true }
+            fn model_loaded(&mut self, _: u64) -> bool { true }
+            fn release_model(&mut self, _: u64, _: bool) {}
+            fn spawn_ped(&mut self, _: u32, _: Vec3, _: f32, _: u32) -> Option<(usize, Entity)> { Some((0, [5, 0])) }
+            fn change_player_ped(&mut self, _: Entity) -> bool { true }
+            fn player_ped(&mut self) -> Option<Entity> { Some(ME) }
+            fn exists(&mut self, _: Entity) -> bool { true }
+            fn dead(&mut self, _: Entity) -> bool { false }
+            fn coords(&mut self, _: Entity) -> Option<Vec3> { Some([10.0, 20.0, PARK_Z]) }
+            fn park_original(&mut self, _: Entity, _: Vec3) {}
+            fn unpark_original(&mut self, id: Entity, at: Vec3) { self.unparked.push((id, at)); }
+            fn destroy_ped(&mut self, _: usize, _: Entity) {}
+        }
+
+        let mut sw = LocalRoleSwitch {
+            state: SwitchState::Active {
+                target_role: ROLE_SECONDARY,
+                target_model: MODEL_SECONDARY,
+                orig_id: ME,
+                orig_saved: [10.0, 20.0, 27.0],
+                borrowed_ped: 0,
+                borrowed_id: [77, 0],
+                asked: false,
+            },
+            ..LocalRoleSwitch::default()
+        };
+        let mut w = Mock::default();
+        // Game switched `me` back to `orig_id` while `orig_id` was still at PARK_Z (-250 m).
+        let ev = sw.step(&mut w, true, ROLE_SECONDARY, MODEL_PRIMARY, ME, [10.0, 20.0, PARK_Z], 0.0, false, 0, 500.0);
+        assert_eq!(ev, SwitchEvent::Restored { reason: "game took player control", orig_id: ME });
+        assert_eq!(w.unparked, vec![(ME, [10.0, 20.0, 27.0])], "must restore to orig_saved above ground, not PARK_Z");
+    }
+
+    #[test]
+    fn playable_pos_rejects_underground_origin_and_holding_area() {
+        assert!(is_playable_pos([100.0, 200.0, 27.0]));
+        assert!(is_playable_pos([100.0, 200.0, -15.0]), "tunnels/basements are playable");
+        assert!(!is_playable_pos([0.0, 0.0, 0.0]), "origin");
+        assert!(!is_playable_pos([100.0, 200.0, PARK_Z]), "parked underground");
+        assert!(!is_playable_pos([4000.0, 4000.0, 20.0]), "holding area");
+        assert!(!is_playable_pos([100.0, 200.0, 2500.0]), "above playable ceiling");
+        assert!(!is_playable_pos([f32::NAN, 0.0, 10.0]));
     }
 }

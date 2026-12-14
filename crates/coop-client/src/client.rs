@@ -438,6 +438,100 @@ fn resolve_server(addr: &str) -> Result<SocketAddr> {
     addrs.into_iter().next().with_context(|| format!("no address resolved for '{addr}'"))
 }
 
+/// Default periodic client health summary cadence (ms, 2 minutes).
+const CLIENT_HEALTH_REPORT_MS: u64 = 120_000;
+/// Window (ms) inside which two opposite shared-zone role flips (`me=true <-> me=false`) count as rapid churn.
+const RAPID_ZONE_FLIP_MS: u64 = 10_000;
+
+/// Session-wide zone-role churn, vehicle handoff, and RTT scorecard for `coop-client`.
+#[derive(Debug, Clone, Default)]
+struct ClientHealthStats {
+    started_ms: Option<u64>,
+    last_report_ms: u64,
+    last_zone_me: Option<(bool, bool, u64)>,
+    pub zone_updates: u32,
+    pub zone_role_flips: u32,
+    pub rapid_role_flips: u32,
+    pub veh_owner_changes: u32,
+    pub rtt_samples: u32,
+    pub rtt_sum_ms: f64,
+    pub rtt_max_ms: f64,
+}
+
+impl ClientHealthStats {
+    fn begin(&mut self, now_ms: u64) {
+        if self.started_ms.is_none() {
+            self.started_ms = Some(now_ms);
+            self.last_report_ms = now_ms;
+        }
+    }
+
+    fn record_zone(&mut self, is_owner: bool, solo: bool, now_ms: u64) {
+        self.begin(now_ms);
+        self.zone_updates = self.zone_updates.saturating_add(1);
+        if let Some((prev_me, prev_solo, prev_ms)) = self.last_zone_me
+            && !prev_solo
+            && !solo
+            && prev_me != is_owner
+        {
+            self.zone_role_flips = self.zone_role_flips.saturating_add(1);
+            if now_ms.saturating_sub(prev_ms) <= RAPID_ZONE_FLIP_MS {
+                self.rapid_role_flips = self.rapid_role_flips.saturating_add(1);
+            }
+        }
+        self.last_zone_me = Some((is_owner, solo, now_ms));
+    }
+
+    fn record_veh_owner_change(&mut self, now_ms: u64) {
+        self.begin(now_ms);
+        self.veh_owner_changes = self.veh_owner_changes.saturating_add(1);
+    }
+
+    fn record_rtt(&mut self, rtt_ms: f64, now_ms: u64) {
+        if !rtt_ms.is_finite() || rtt_ms < 0.0 {
+            return;
+        }
+        self.begin(now_ms);
+        self.rtt_samples = self.rtt_samples.saturating_add(1);
+        self.rtt_sum_ms += rtt_ms;
+        if rtt_ms > self.rtt_max_ms {
+            self.rtt_max_ms = rtt_ms;
+        }
+    }
+
+    fn format_report(&self, kind: &str, now_ms: u64) -> String {
+        let elapsed_ms = self.started_ms.map_or(0, |s| now_ms.saturating_sub(s));
+        let elapsed_min = elapsed_ms as f64 / 60_000.0;
+        let flips_min = f64::from(self.zone_role_flips) / (elapsed_ms.max(1_000) as f64 / 60_000.0);
+        let rtt_txt = if self.rtt_samples > 0 {
+            format!("avg={:.0}ms/max={:.0}ms", self.rtt_sum_ms / f64::from(self.rtt_samples), self.rtt_max_ms)
+        } else {
+            "-".into()
+        };
+        format!(
+            "health [{kind} {elapsed_min:.1}m]: zone_updates={} role_flips={} ({flips_min:.2}/min, rapid<=10s={}) | veh_handoffs={} | rtt {rtt_txt}",
+            self.zone_updates, self.zone_role_flips, self.rapid_role_flips, self.veh_owner_changes,
+        )
+    }
+
+    fn poll_periodic(&mut self, now_ms: u64, connected: bool) -> Option<String> {
+        if !connected {
+            return None;
+        }
+        let started = self.started_ms?;
+        if now_ms.saturating_sub(self.last_report_ms.max(started)) < CLIENT_HEALTH_REPORT_MS {
+            return None;
+        }
+        self.last_report_ms = now_ms;
+        Some(self.format_report("periodic", now_ms))
+    }
+
+    fn finish(&self, now_ms: u64) -> Option<String> {
+        self.started_ms?;
+        Some(self.format_report("final", now_ms))
+    }
+}
+
 pub struct Client {
     cfg: ClientConfig,
     ipc: Ipc,
@@ -484,6 +578,7 @@ pub struct Client {
     last_activity_cmd_seq: u32,
     last_sandbox_cmd_seq: u32,
     last_world_cmd_seq: u32,
+    health: ClientHealthStats,
 }
 
 impl Client {
@@ -564,6 +659,7 @@ impl Client {
             last_activity_cmd_seq,
             last_sandbox_cmd_seq,
             last_world_cmd_seq,
+            health: ClientHealthStats::default(),
         })
     }
 
@@ -678,6 +774,9 @@ impl Client {
                         });
                     }
                     self.pump_game_outbound(now_ms);
+                    if let Some(line) = self.health.poll_periodic(now_ms, true) {
+                        self.logger.log(&line);
+                    }
                 }
             }
 
@@ -953,6 +1052,7 @@ impl Client {
             ReliableMsg::Pong { sent_ms, .. } => {
                 let sample = now_ms.saturating_sub(sent_ms) as f64;
                 self.rtt_ms = if self.rtt_ms <= 0.0 { sample } else { self.rtt_ms * 0.7 + sample * 0.3 };
+                self.health.record_rtt(sample, now_ms);
             }
             ReliableMsg::Goodbye { player_id: 0 } => {
                 self.logger.log("server announced shutdown; will reconnect when back online");
@@ -960,18 +1060,25 @@ impl Client {
             }
             ReliableMsg::VehicleSpawned { net_id, owner_id, tag, model, kind, pos, heading } => {
                 let vmode = self.vehicle_delay_mode();
-                let entry = self.vehicles.entry(net_id).or_insert_with(|| SharedVehicle {
-                    net_id,
-                    owner_id,
-                    tag,
-                    model,
-                    kind,
-                    pos,
-                    heading,
-                    last_sent_time_ms: 0,
-                    last_sent_at_ms: 0,
-                    track: VehicleTrack::with_mode(vmode),
+                let mut log_change = false;
+                let entry = self.vehicles.entry(net_id).or_insert_with(|| {
+                    log_change = true;
+                    SharedVehicle {
+                        net_id,
+                        owner_id,
+                        tag,
+                        model,
+                        kind,
+                        pos,
+                        heading,
+                        last_sent_time_ms: 0,
+                        last_sent_at_ms: 0,
+                        track: VehicleTrack::with_mode(vmode),
+                    }
                 });
+                if entry.owner_id != owner_id || entry.model != model || entry.kind != kind {
+                    log_change = true;
+                }
                 if entry.owner_id != owner_id {
                     entry.track.clear();
                     entry.last_sent_time_ms = 0;
@@ -984,7 +1091,9 @@ impl Client {
                 if owner_id == self.local_id || entry.tag == 0 {
                     entry.tag = tag;
                 }
-                self.logger.log(&format!("vehicle #{net_id} shared (owner #{owner_id}, model {model:#x}, {})", kind.name()));
+                if log_change {
+                    self.logger.log(&format!("vehicle #{net_id} shared (owner #{owner_id}, model {model:#x}, {})", kind.name()));
+                }
                 self.push_event_to_game(IpcEvent::vehicle_spawned(net_id, owner_id, tag, model, kind as u8, pos, heading));
             }
             ReliableMsg::VehicleOwnerChanged { net_id, new_owner_id } => {
@@ -993,6 +1102,7 @@ impl Client {
                 {
                     v.owner_id = new_owner_id;
                     v.track.clear();
+                    self.health.record_veh_owner_change(now_ms);
                     self.logger.log(&format!("vehicle #{net_id}: owner is now player #{new_owner_id}"));
                 }
                 self.push_event_to_game(IpcEvent::vehicle_owner_changed(net_id, new_owner_id));
@@ -1055,6 +1165,7 @@ impl Client {
                     self.pop_vehs.clear();
                 }
                 self.push_event_to_game(IpcEvent::zone_assignment(cell_x, cell_y, owner_id, profile as u8, solo));
+                self.health.record_zone(is_owner, solo, now_ms);
                 self.logger.log(&format!(
                     "zone ({cell_x},{cell_y}) owner=#{owner_id} (me={}, solo={solo}, profile={})",
                     is_owner,
@@ -1605,6 +1716,10 @@ impl Client {
     }
 
     fn shutdown(&mut self) {
+        let now_ms = self.now_ms();
+        if let Some(line) = self.health.finish(now_ms) {
+            self.logger.log(&line);
+        }
         if self.connected {
             let bye = ReliableMsg::Goodbye { player_id: self.local_id };
             let (ack, ack_bits) = self.reliable.ack_pair();
@@ -1834,6 +1949,27 @@ mod tests {
         assert!(near_end.vel[0] > 0.0 && near_end.vel[0] < 1.0, "smooth velocity taper near horizon: {}", near_end.vel[0]);
         assert_eq!(at_end.vel[0], 0.0);
         assert!((at_end.pos[0] - near_end.pos[0]).abs() < 0.01, "C1 tangent landing at horizon ceiling");
+    }
+
+    #[test]
+    fn client_health_stats_tracks_rapid_zone_flips_and_rtt() {
+        let mut h = ClientHealthStats::default();
+        assert!(h.finish(10_000).is_none());
+        h.record_zone(true, false, 1_000);
+        h.record_zone(false, false, 3_000); // rapid flip (2 s <= 10 s)
+        h.record_zone(true, false, 20_000); // slow flip (17 s > 10 s)
+        h.record_veh_owner_change(25_000);
+        h.record_rtt(40.0, 30_000);
+        h.record_rtt(160.0, 35_000);
+        assert_eq!(h.zone_updates, 3);
+        assert_eq!(h.zone_role_flips, 2);
+        assert_eq!(h.rapid_role_flips, 1);
+        assert_eq!(h.veh_owner_changes, 1);
+        let rep = h.poll_periodic(125_000, true).expect("periodic report due");
+        assert!(rep.contains("role_flips=2"));
+        assert!(rep.contains("rapid<=10s=1"));
+        assert!(rep.contains("avg=100ms/max=160ms"));
+        assert!(h.finish(130_000).unwrap().contains("health [final"));
     }
 }
 
