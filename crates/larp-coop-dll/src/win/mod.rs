@@ -277,6 +277,7 @@ fn worker_main() {
     }
 
     let forced = crate::spawn_override(env::var_any(env::SPAWN, env::SPAWN_ALT).as_deref());
+    let _ = std::hint::black_box(crate::DLL_VERSION_TAG);
     game::set_spawn_override(forced);
     log!(
         "stand-ins: {}",

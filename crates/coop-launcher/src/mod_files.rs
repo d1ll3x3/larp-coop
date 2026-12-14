@@ -15,15 +15,19 @@ pub enum DllStatus {
     NotInstalled {
         target: PathBuf,
         bundled_hash: String,
+        bundled_version: Option<String>,
     },
     InstalledUpToDate {
         target: PathBuf,
         hash: String,
+        version: Option<String>,
     },
     UpdateAvailable {
         target: PathBuf,
         installed_hash: String,
+        installed_version: Option<String>,
         bundled_hash: String,
+        bundled_version: Option<String>,
     },
 }
 
@@ -91,13 +95,24 @@ pub fn looks_like_larp_folder(folder: &Path) -> bool {
     if !folder.is_dir() {
         return false;
     }
-    let markers = ["larp.exe", "bin/larp.exe", "amd/bin/larp.exe", "play.sh", "series-x.cmd", "series-s.cmd"];
+    let markers = [
+        "larp.exe",
+        "bin/larp.exe",
+        "amd/bin/larp.exe",
+        "vodka.exe",
+        "vodka-launcher.exe",
+        "vodka/vodka.exe",
+        "vodka/vodka-launcher.exe",
+        "play.sh",
+        "series-x.cmd",
+        "series-s.cmd",
+    ];
     markers.iter().any(|m| folder.join(m).is_file()) || dev_release_dir(folder).join("larp.exe").is_file()
 }
 
 /// The release output of a `larp` source-tree build
 /// (`<larp_folder>/src/target/x86_64-pc-windows-msvc/release`), which is the
-/// build `play.sh` starts unless `LARP_BUILD=amd`.
+/// build `play.sh` starts unless `LARP_BUILD=amd` or `LARP_BUILD=vodka`.
 pub fn dev_release_dir(larp_folder: &Path) -> PathBuf {
     larp_folder.join("src").join("target").join("x86_64-pc-windows-msvc").join("release")
 }
@@ -107,19 +122,27 @@ fn amd_build_selected() -> bool {
     std::env::var("LARP_BUILD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("amd"))
 }
 
-/// Resolves the target `mods/` directory inside a `larp` folder.
-///
-/// A source-tree build (`src/target/x86_64-pc-windows-msvc/release/larp.exe`)
-/// wins unless `LARP_BUILD=amd`: that is the executable `play.sh` starts by
-/// default, so the DLL is installed to (and scanned in) the `mods/` folder the
-/// running game actually loads.
-pub fn resolve_mods_dir(larp_folder: &Path) -> PathBuf {
-    resolve_mods_dir_for(larp_folder, amd_build_selected())
+/// Whether `LARP_BUILD` selects the `vodka/` build (as `play.sh` reads it).
+fn vodka_build_selected() -> bool {
+    std::env::var("LARP_BUILD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("vodka"))
 }
 
-fn resolve_mods_dir_for(larp_folder: &Path, amd_selected: bool) -> PathBuf {
+/// Resolves the target `mods/` directory inside a `larp` or `vodka` folder.
+pub fn resolve_mods_dir(larp_folder: &Path) -> PathBuf {
+    resolve_mods_dir_for(larp_folder, amd_build_selected(), vodka_build_selected())
+}
+
+fn resolve_mods_dir_for(larp_folder: &Path, amd_selected: bool, vodka_selected: bool) -> PathBuf {
+    let vodka_sub = larp_folder.join("vodka");
+    if vodka_selected && vodka_sub.is_dir() {
+        return vodka_sub.join("mods");
+    }
+    // Standalone vodka folder (contains `vodka.exe` or `vodka-launcher.exe` directly).
+    if larp_folder.join("vodka.exe").is_file() || larp_folder.join("vodka-launcher.exe").is_file() {
+        return larp_folder.join("mods");
+    }
     let dev = dev_release_dir(larp_folder);
-    if !amd_selected && dev.join("larp.exe").is_file() {
+    if !amd_selected && !vodka_selected && dev.join("larp.exe").is_file() {
         return dev.join("mods");
     }
     let amd_bin = larp_folder.join("amd").join("bin");
@@ -129,6 +152,9 @@ fn resolve_mods_dir_for(larp_folder: &Path, amd_selected: bool) -> PathBuf {
     let bin = larp_folder.join("bin");
     if bin.is_dir() && (bin.join("larp.exe").is_file() || bin.join("mods").is_dir()) {
         return bin.join("mods");
+    }
+    if vodka_sub.is_dir() && (vodka_sub.join("vodka.exe").is_file() || vodka_sub.join("vodka-launcher.exe").is_file()) {
+        return vodka_sub.join("mods");
     }
     larp_folder.join("mods")
 }
@@ -163,14 +189,21 @@ pub fn resolve_game_log(larp_folder: &Path) -> PathBuf {
     }
 }
 
-/// Resolves the `data/7952987A/saves` directory inside a `larp` installation.
+/// Resolves the `data/7952987A/saves` directory inside a `larp` or `vodka` installation.
 pub fn resolve_saves_dir(larp_folder: &Path) -> Option<PathBuf> {
     if larp_folder.as_os_str().is_empty() || !larp_folder.is_dir() {
         return None;
     }
+    let vodka_data = larp_folder.join("vodka").join("data").join("7952987A");
+    if vodka_build_selected() && vodka_data.is_dir() {
+        return Some(vodka_data.join("saves"));
+    }
     let primary = larp_folder.join("data").join("7952987A");
     if primary.is_dir() {
         return Some(primary.join("saves"));
+    }
+    if vodka_data.is_dir() {
+        return Some(vodka_data.join("saves"));
     }
     let amd = larp_folder.join("amd").join("data").join("7952987A");
     if amd.is_dir() {
@@ -179,7 +212,7 @@ pub fn resolve_saves_dir(larp_folder: &Path) -> Option<PathBuf> {
     Some(primary.join("saves"))
 }
 
-/// All directories scanned by `larp`'s built-in `mods\` loader.
+/// All directories scanned by `larp` / `vodka` built-in `mods\` loaders.
 pub fn all_mod_scan_dirs(larp_folder: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if !larp_folder.as_os_str().is_empty() && larp_folder.is_dir() {
@@ -187,6 +220,7 @@ pub fn all_mod_scan_dirs(larp_folder: &Path) -> Vec<PathBuf> {
             larp_folder.join("mods"),
             larp_folder.join("bin").join("mods"),
             larp_folder.join("amd").join("bin").join("mods"),
+            larp_folder.join("vodka").join("mods"),
             dev_release_dir(larp_folder).join("mods"),
         ] {
             if !dirs.contains(&cand) {
@@ -303,6 +337,22 @@ pub fn blake3_file(path: &Path) -> io::Result<String> {
     Ok(blake3::hash(&data).to_hex().to_string())
 }
 
+/// Reads the embedded `LARP_COOP_VER=<semver>` version tag from a `larp_coop.dll` binary
+/// without loading or executing it.
+pub fn read_dll_version(path: &Path) -> Option<String> {
+    let data = fs::read(path).ok()?;
+    const PREFIX: &[u8] = b"LARP_COOP_VER=";
+    let pos = data.windows(PREFIX.len()).position(|w| w == PREFIX)?;
+    let rest = &data[pos + PREFIX.len()..];
+    let end = rest
+        .iter()
+        .take(48)
+        .position(|&b| b == 0 || !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')))
+        .unwrap_or(rest.len().min(48));
+    let ver = std::str::from_utf8(&rest[..end]).ok()?.trim();
+    (!ver.is_empty()).then(|| ver.to_owned())
+}
+
 /// Checks whether `larp_coop.dll` is installed and up to date in `larp_folder`.
 pub fn check_dll_status(larp_folder: &Path, bundled_dll: Option<&Path>) -> DllStatus {
     if larp_folder.as_os_str().is_empty() || !larp_folder.is_dir() {
@@ -314,24 +364,115 @@ pub fn check_dll_status(larp_folder: &Path, bundled_dll: Option<&Path>) -> DllSt
     let Ok(bundled_hash) = blake3_file(bundled) else {
         return DllStatus::BundledMissing;
     };
+    let bundled_version = read_dll_version(bundled);
     let target = resolve_mods_dir(larp_folder).join(DLL_NAME);
     if !target.is_file() {
-        return DllStatus::NotInstalled { target, bundled_hash };
+        return DllStatus::NotInstalled { target, bundled_hash, bundled_version };
     }
     match blake3_file(&target) {
-        Ok(installed_hash) if installed_hash == bundled_hash => DllStatus::InstalledUpToDate { target, hash: installed_hash },
-        Ok(installed_hash) => DllStatus::UpdateAvailable { target, installed_hash, bundled_hash },
-        Err(_) => DllStatus::NotInstalled { target, bundled_hash },
+        Ok(installed_hash) if installed_hash == bundled_hash => {
+            DllStatus::InstalledUpToDate { target, hash: installed_hash, version: bundled_version }
+        }
+        Ok(installed_hash) => DllStatus::UpdateAvailable {
+            target: target.clone(),
+            installed_hash,
+            installed_version: read_dll_version(&target),
+            bundled_hash,
+            bundled_version,
+        },
+        Err(_) => DllStatus::NotInstalled { target, bundled_hash, bundled_version },
     }
 }
 
-/// Copies the bundled DLL into `<mods_dir>/larp_coop.dll` (creating `mods/` if needed).
+/// Copies the bundled DLL into `<mods_dir>/larp_coop.dll` (creating `mods/` if needed)
+/// and verifies the written file's BLAKE3 digest immediately to catch silent antivirus
+/// quarantine or partial writes.
 pub fn install_dll(bundled: &Path, target: &Path) -> io::Result<()> {
+    let expected_hash = blake3_file(bundled)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(bundled, target)?;
-    Ok(())
+    let tmp = target.with_file_name(format!(".{DLL_NAME}.tmp"));
+    if fs::copy(bundled, &tmp).is_ok() {
+        if fs::rename(&tmp, target).is_err() {
+            let _ = fs::remove_file(target);
+            if fs::rename(&tmp, target).is_err() {
+                let _ = fs::remove_file(&tmp);
+                fs::copy(bundled, target)?;
+            }
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+        fs::copy(bundled, target)?;
+    }
+    match blake3_file(target) {
+        Ok(actual) if actual == expected_hash => Ok(()),
+        Ok(_) => Err(io::Error::other(
+            "Copied larp_coop.dll failed integrity verification (retry or check antivirus exclusions).",
+        )),
+        Err(e) => Err(io::Error::other(format!(
+            "larp_coop.dll was blocked or quarantined immediately after copy ({e}) — add the mods folder to Windows Defender exclusions."
+        ))),
+    }
+}
+
+/// Disables any duplicate/stale `larp_coop.dll` copies sitting in secondary mod scan folders
+/// (other than the active `resolve_mods_dir(larp_folder)`) so the game can never load two copies
+/// at once and trigger a self-hook conflict.
+pub fn cleanup_duplicate_coop_dlls(larp_folder: &Path) -> io::Result<Vec<PathBuf>> {
+    if larp_folder.as_os_str().is_empty() || !larp_folder.is_dir() {
+        return Ok(Vec::new());
+    }
+    let canonical_target = resolve_mods_dir(larp_folder).join(DLL_NAME);
+    let canon_resolved = fs::canonicalize(&canonical_target).ok();
+    let mut cleaned = Vec::new();
+    for dir in all_mod_scan_dirs(larp_folder) {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if !name.eq_ignore_ascii_case(DLL_NAME) {
+                continue;
+            }
+            if path == canonical_target {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (&canon_resolved, fs::canonicalize(&path).ok())
+                && *a == b
+            {
+                continue;
+            }
+            let disabled = path.with_file_name(format!("{name}.disabled"));
+            if disabled.exists() {
+                let _ = fs::remove_file(&disabled);
+            }
+            fs::rename(&path, &disabled)?;
+            cleaned.push(path);
+        }
+    }
+    Ok(cleaned)
+}
+
+/// Updates `larp_coop.dll` inside `larp_folder` when installed anywhere across its mod scan
+/// directories, verifying integrity and disabling any stale duplicates in secondary folders.
+pub fn sync_installed_dlls(bundled: &Path, larp_folder: &Path) -> io::Result<(bool, usize)> {
+    if larp_folder.as_os_str().is_empty() || !larp_folder.is_dir() || !bundled.is_file() {
+        return Ok((false, 0));
+    }
+    let target = resolve_mods_dir(larp_folder).join(DLL_NAME);
+    let installed_anywhere = target.is_file()
+        || all_mod_scan_dirs(larp_folder)
+            .iter()
+            .any(|d| d.join(DLL_NAME).is_file());
+    if !installed_anywhere {
+        return Ok((false, 0));
+    }
+    install_dll(bundled, &target)?;
+    let dupes = cleanup_duplicate_coop_dlls(larp_folder)?;
+    Ok((true, dupes.len()))
 }
 
 /// Removes `<mods_dir>/larp_coop.dll` (no error if already absent).
@@ -349,9 +490,28 @@ pub fn find_game_entrypoint(larp_folder: &Path) -> Option<PathBuf> {
         return None;
     }
     #[cfg(windows)]
-    let candidates = ["series-x.cmd", "series-s.cmd", "larp.exe", "bin/larp.exe"];
+    let candidates = [
+        "series-x.cmd",
+        "series-s.cmd",
+        "vodka-launcher.exe",
+        "vodka.exe",
+        "vodka/vodka-launcher.exe",
+        "vodka/vodka.exe",
+        "larp.exe",
+        "bin/larp.exe",
+        "amd/bin/larp.exe",
+    ];
     #[cfg(not(windows))]
-    let candidates = ["play.sh", "coop.sh", "larp.sh", "larp.exe", "bin/larp.exe", "amd/bin/larp.exe"];
+    let candidates = [
+        "play.sh",
+        "coop.sh",
+        "larp.sh",
+        "vodka.exe",
+        "vodka/vodka.exe",
+        "larp.exe",
+        "bin/larp.exe",
+        "amd/bin/larp.exe",
+    ];
 
     candidates
         .iter()
@@ -448,15 +608,15 @@ mod tests {
         assert!(looks_like_larp_folder(&larp));
         assert_eq!(find_game_entrypoint(&larp), Some(release.join("larp.exe")));
 
-        // The source-tree build wins over `amd/bin` unless `LARP_BUILD=amd`.
-        assert_eq!(resolve_mods_dir_for(&larp, false), release.join("mods"));
-        assert_eq!(resolve_mods_dir_for(&larp, true), larp.join("amd").join("bin").join("mods"));
+        // The source-tree build wins over `amd/bin` unless `LARP_BUILD=amd` or `LARP_BUILD=vodka`.
+        assert_eq!(resolve_mods_dir_for(&larp, false, false), release.join("mods"));
+        assert_eq!(resolve_mods_dir_for(&larp, true, false), larp.join("amd").join("bin").join("mods"));
         assert!(all_mod_scan_dirs(&larp).contains(&release.join("mods")));
 
         // A leftover third-party mod in the source-tree `mods/` is found.
         let leftover = release.join("mods").join("leftover_trainer.dll");
         fs::write(&leftover, b"trainer").unwrap();
-        if !amd_build_selected() {
+        if !amd_build_selected() && !vodka_build_selected() {
             fs::write(release.join("mods").join(DLL_NAME), b"coop").unwrap();
             assert_eq!(find_conflicting_mods(&larp), vec![leftover.clone()]);
         } else {
@@ -465,7 +625,40 @@ mod tests {
 
         // Without the executable, the folder layout falls back as before.
         fs::remove_file(release.join("larp.exe")).unwrap();
-        assert_eq!(resolve_mods_dir_for(&larp, false), larp.join("amd").join("bin").join("mods"));
+        assert_eq!(resolve_mods_dir_for(&larp, false, false), larp.join("amd").join("bin").join("mods"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vodka_folder_layout_version_tag_and_duplicate_cleanup_work_cleanly() {
+        let root = temp_dir("vodka");
+        let vodka = root.join("vodka");
+        fs::create_dir_all(vodka.join("mods")).unwrap();
+        fs::create_dir_all(vodka.join("bin").join("mods")).unwrap();
+        fs::write(vodka.join("vodka.exe"), b"stub").unwrap();
+        fs::write(vodka.join("vodka-launcher.exe"), b"stub").unwrap();
+
+        assert!(looks_like_larp_folder(&vodka));
+        assert_eq!(resolve_mods_dir_for(&vodka, false, false), vodka.join("mods"));
+        assert!(find_game_entrypoint(&vodka).is_some());
+
+        let bundled = root.join("new_larp_coop.dll");
+        fs::write(&bundled, b"PE\0\0LARP_COOP_VER=2.0.0-alpha.49\0tail").unwrap();
+        assert_eq!(read_dll_version(&bundled).as_deref(), Some("2.0.0-alpha.49"));
+
+        // Stale copy placed only in secondary `bin/mods/` gets migrated to canonical `vodka/mods/` and disabled.
+        let stale = vodka.join("bin").join("mods").join(DLL_NAME);
+        fs::write(&stale, b"old-dll-bytes").unwrap();
+        let (updated, cleaned) = sync_installed_dlls(&bundled, &vodka).unwrap();
+        assert!(updated);
+        assert_eq!(cleaned, 1);
+        assert!(!stale.exists());
+        assert!(vodka.join("bin").join("mods").join("larp_coop.dll.disabled").is_file());
+        match check_dll_status(&vodka, Some(&bundled)) {
+            DllStatus::InstalledUpToDate { version, .. } => assert_eq!(version.as_deref(), Some("2.0.0-alpha.49")),
+            other => panic!("expected InstalledUpToDate, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

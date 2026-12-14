@@ -351,19 +351,23 @@ pub fn is_preserved_user_file(name: &str) -> bool {
     name.eq_ignore_ascii_case(CONFIG_FILE_NAME) || name.eq_ignore_ascii_case("larp-coop-tune.txt")
 }
 
-/// Returns `true` if `larp.exe` appears to be running (either detected via live
-/// IPC heartbeat or via OS process listing).
+/// Returns `true` if `larp.exe` or `vodka.exe` appears to be running (either
+/// detected via live IPC heartbeat or via OS process listing).
 pub fn is_larp_running(ipc_game_live: bool) -> bool {
     if ipc_game_live {
         return true;
     }
     #[cfg(windows)]
     {
-        let mut cmd = hidden_command("tasklist");
-        cmd.args(["/FI", "IMAGENAME eq larp.exe", "/NH"]);
-        if let Ok(out) = cmd.output() {
-            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            return text.contains("larp.exe");
+        for image in ["larp.exe", "vodka.exe"] {
+            let mut cmd = hidden_command("tasklist");
+            cmd.args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"]);
+            if let Ok(out) = cmd.output() {
+                let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                if text.contains(image) {
+                    return true;
+                }
+            }
         }
         false
     }
@@ -378,7 +382,7 @@ pub fn is_larp_running(ipc_game_live: bool) -> bool {
             }
             if let Ok(bytes) = fs::read(entry.path().join("cmdline")) {
                 let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                if text.contains("larp.exe") {
+                if text.contains("larp.exe") || text.contains("vodka.exe") {
                     return true;
                 }
             }
@@ -441,15 +445,21 @@ fn apply_update_blocking(
     };
     copy_package_files(&pkg_root, launcher_dir, skip_now).map_err(|e| format!("Failed copying update files: {e}"))?;
 
-    // If the user already installed mods/larp_coop.dll into their larp folder, update it automatically.
+    // Verify bundled mods/larp_coop.dll survived copy (catches Windows Defender quarantine immediately).
     let new_dll = pkg_root.join("mods").join(mod_files::DLL_NAME);
-    if new_dll.is_file()
-        && let Some(larp) = larp_folder.filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-    {
-        let installed_target = mod_files::resolve_mods_dir(larp).join(mod_files::DLL_NAME);
-        if installed_target.is_file() {
-            mod_files::install_dll(&new_dll, &installed_target)
-                .map_err(|e| format!("Updated launcher files, but could not update {}: {e}", installed_target.display()))?;
+    if new_dll.is_file() {
+        let bundled_dst = launcher_dir.join("mods").join(mod_files::DLL_NAME);
+        if !bundled_dst.is_file() {
+            return Err(
+                "Updated launcher files, but mods/larp_coop.dll was removed immediately (add the launcher & mods folders to Windows Defender exclusions)."
+                    .to_owned(),
+            );
+        }
+        // Automatically update the game folder's installed DLL (across larp / amd / vodka layouts)
+        // and clean up any stale duplicate copies in secondary mod scan folders.
+        if let Some(larp) = larp_folder.filter(|p| !p.as_os_str().is_empty() && p.is_dir()) {
+            mod_files::sync_installed_dlls(&new_dll, larp)
+                .map_err(|e| format!("Updated launcher files, but could not update game DLL: {e}"))?;
         }
     }
 

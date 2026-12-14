@@ -48,6 +48,10 @@ pub mod walk;
 #[cfg(windows)]
 mod win;
 
+/// Embedded ASCII version marker scanned by `coop-launcher` to display the
+/// exact installed DLL version without loading or executing the binary.
+pub const DLL_VERSION_TAG: &[u8] = concat!("LARP_COOP_VER=", env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
 /// Environment switches read by the worker thread.
 ///
 /// Every `LARP_COOP_*` variable also has a `COOP_*` alias without the `LARP_`

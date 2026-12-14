@@ -998,9 +998,15 @@ impl LauncherApp {
         self.refresh_dll_status();
         let larp_dir = PathBuf::from(self.cfg.larp_folder.trim());
         let Some(entry) = mod_files::find_game_entrypoint(&larp_dir) else {
-            self.set_toast("No launch script or larp.exe found in larp Folder.", ACCENT_AMBER);
+            self.set_toast("No launch script, larp.exe, or vodka.exe found in Game Folder.", ACCENT_AMBER);
             return;
         };
+        if matches!(self.dll_status, DllStatus::NotInstalled { .. } | DllStatus::UpdateAvailable { .. })
+            && !updater::is_larp_running(self.ipc.status().game_live)
+            && !self.install_mod()
+        {
+            return;
+        }
         if !self.conflicting_mods.is_empty() {
             let names: Vec<String> = self
                 .conflicting_mods
@@ -1040,24 +1046,42 @@ impl LauncherApp {
         }
     }
 
-    fn install_mod(&mut self) {
+    fn install_mod(&mut self) -> bool {
+        if updater::is_larp_running(self.ipc.status().game_live) {
+            self.set_toast("Close larp.exe / vodka.exe before installing or updating the mod DLL.", ACCENT_AMBER);
+            return false;
+        }
         let Some(bundled) = self.bundled_dll.clone() else {
-            self.set_toast("Bundled mods/larp_coop.dll not found.", ACCENT_RED);
-            return;
+            self.set_toast("Bundled mods/larp_coop.dll not found (check Windows Defender exclusions).", ACCENT_RED);
+            return false;
         };
         let larp_dir = PathBuf::from(self.cfg.larp_folder.trim());
         if !larp_dir.is_dir() {
-            self.set_toast("Select a valid larp folder first.", ACCENT_AMBER);
-            return;
+            self.set_toast("Select a valid game folder first.", ACCENT_AMBER);
+            return false;
         }
         let target = mod_files::resolve_mods_dir(&larp_dir).join(mod_files::DLL_NAME);
         match mod_files::install_dll(&bundled, &target) {
             Ok(()) => {
+                let cleaned = mod_files::cleanup_duplicate_coop_dlls(&larp_dir).unwrap_or_default();
                 self.procs.append_info(&format!("installed {}", target.display()));
+                if !cleaned.is_empty() {
+                    self.procs.append_info(&format!("disabled {} stale duplicate larp_coop.dll copy(s)", cleaned.len()));
+                }
                 self.refresh_dll_status();
-                self.set_toast("Mod installed & verified.", ACCENT_GREEN);
+                let msg = if cleaned.is_empty() {
+                    "Mod DLL installed & verified.".to_owned()
+                } else {
+                    format!("Mod DLL installed & verified (disabled {} stale duplicate copy).", cleaned.len())
+                };
+                self.set_toast(msg, ACCENT_GREEN);
+                true
             }
-            Err(e) => self.set_toast(format!("Install failed: {e}"), ACCENT_RED),
+            Err(e) => {
+                self.procs.append_info(&format!("mod DLL install failed: {e}"));
+                self.set_toast(format!("Install failed: {e}"), ACCENT_RED);
+                false
+            }
         }
     }
 
@@ -1588,11 +1612,14 @@ impl LauncherApp {
             ui.horizontal_wrapped(|ui| {
                 if self.cfg.mode != Mode::DedicatedServer {
                     match &self.dll_status {
-                        DllStatus::InstalledUpToDate { hash, .. } => {
-                            theme::status_pill(ui, &format!("Mod DLL Ready ({})", &hash[..8]), ACCENT_GREEN, true);
+                        DllStatus::InstalledUpToDate { hash, version, .. } => {
+                            let tag = version.as_deref().map_or_else(|| hash[..8].to_owned(), |v| format!("v{v}"));
+                            theme::status_pill(ui, &format!("Mod DLL Ready ({tag})"), ACCENT_GREEN, true);
                         }
-                        DllStatus::UpdateAvailable { .. } => {
-                            theme::status_pill(ui, "Mod DLL Update Needed", ACCENT_AMBER, true);
+                        DllStatus::UpdateAvailable { installed_version, bundled_version, .. } => {
+                            let from = installed_version.as_deref().map_or_else(|| "older".to_owned(), |v| format!("v{v}"));
+                            let to = bundled_version.as_deref().map_or_else(|| "latest".to_owned(), |v| format!("v{v}"));
+                            theme::status_pill(ui, &format!("Mod DLL Outdated ({from} → {to})"), ACCENT_AMBER, true);
                             if theme::tinted_button(ui, "Update DLL Now", ACCENT_AMBER, Vec2::ZERO).clicked() {
                                 self.install_mod();
                             }
@@ -1604,7 +1631,7 @@ impl LauncherApp {
                             }
                         }
                         DllStatus::BundledMissing => {
-                            theme::status_pill(ui, "Bundled DLL Missing", ACCENT_AMBER, false);
+                            theme::status_pill(ui, "Bundled DLL Missing (Check Defender)", ACCENT_AMBER, false);
                         }
                         DllStatus::NoLarpFolder => {
                             theme::status_pill(ui, "Select Game Folder", ACCENT_AMBER, false);
@@ -1993,11 +2020,18 @@ impl LauncherApp {
                 theme::section_header(ui, "Game Folder & Mod DLL", None);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (badge_text, badge_col) = match &self.dll_status {
-                        DllStatus::InstalledUpToDate { hash, .. } => (format!("Installed & Up to date ({})", &hash[..10]), ACCENT_GREEN),
-                        DllStatus::UpdateAvailable { .. } => ("Update available".into(), ACCENT_AMBER),
+                        DllStatus::InstalledUpToDate { hash, version, .. } => {
+                            let tag = version.as_deref().map_or_else(|| hash[..10].to_owned(), |v| format!("v{v}"));
+                            (format!("Installed & Up to date ({tag})"), ACCENT_GREEN)
+                        }
+                        DllStatus::UpdateAvailable { installed_version, bundled_version, .. } => {
+                            let from = installed_version.as_deref().map_or_else(|| "older".to_owned(), |v| format!("v{v}"));
+                            let to = bundled_version.as_deref().map_or_else(|| "latest".to_owned(), |v| format!("v{v}"));
+                            (format!("Update available ({from} → {to})"), ACCENT_AMBER)
+                        }
                         DllStatus::NotInstalled { .. } => ("Not installed".into(), ACCENT_RED),
-                        DllStatus::BundledMissing => ("Bundled DLL missing".into(), ACCENT_AMBER),
-                        DllStatus::NoLarpFolder => ("Select larp folder".into(), STATUS_GRAY),
+                        DllStatus::BundledMissing => ("Bundled DLL missing (check antivirus)".into(), ACCENT_AMBER),
+                        DllStatus::NoLarpFolder => ("Select game folder".into(), STATUS_GRAY),
                     };
                     theme::status_pill(ui, &badge_text, badge_col, true);
                 });
@@ -2008,7 +2042,7 @@ impl LauncherApp {
                 let changed = ui
                     .add(
                         egui::TextEdit::singleline(&mut self.cfg.larp_folder)
-                            .hint_text("Path to folder containing larp.exe / play.sh")
+                            .hint_text("Path to folder containing larp.exe / vodka.exe / play.sh")
                             .desired_width((ui.available_width() - 185.0).max(160.0)),
                     )
                     .changed();
