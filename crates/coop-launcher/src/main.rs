@@ -2102,7 +2102,7 @@ impl LauncherApp {
                 theme::section_header(
                     ui,
                     "Character & NPC Browser",
-                    Some("Step backward/forward, jump +/-10, roll random, filter, or click any character directly from the scrollable list (camera stays locked on switch; also in-game via F7)."),
+                    Some("Step backward/forward, jump +/-10, roll random, filter, or click any character directly from the scrollable list (camera stays locked on switch; also in-game via F1)."),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Refresh").on_hover_text("Reload the discovered engine ped list from disk").clicked() {
@@ -3065,7 +3065,7 @@ impl LauncherApp {
                 theme::section_header(
                     ui,
                     "Co-op Trainer & World Controls",
-                    Some("Authoritative time & weather sync to all players; spawned vehicles register as shared vehicles. Press F7 in-game for the overlay."),
+                    Some("Authoritative time & weather sync to all players; spawned vehicles register as shared vehicles. Press F1 in-game for the overlay."),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if can_sandbox {

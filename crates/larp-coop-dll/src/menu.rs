@@ -197,6 +197,14 @@ impl CoopMenu {
         self.open
     }
 
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+    }
+
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+    }
+
     pub fn close(&mut self) {
         self.open = false;
     }

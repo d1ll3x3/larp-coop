@@ -253,3 +253,72 @@ fn two_clients_and_one_dedicated_server_full_lifecycle() {
     let _ = std::fs::remove_file(ipc2_path);
     let _ = std::fs::remove_file(ipc3_path);
 }
+
+#[test]
+fn duplicate_ipc_client_is_blocked_and_same_name_reconnect_evicts_old_peer() {
+    let port = free_port();
+    let secret = "dedup-secret-v2";
+    let _srv = spawn_server(port, secret);
+    std::thread::sleep(Duration::from_millis(120));
+
+    let ipc_a = temp_ipc("dedup-a");
+    let ipc_b1 = temp_ipc("dedup-b1");
+    let ipc_b2 = temp_ipc("dedup-b2");
+    let _ca = spawn_client(port, secret, "HostPlayer", &ipc_a);
+    let _cb1 = spawn_client(port, secret, "Friend", &ipc_b1);
+
+    let a = open_ipc_wait(&ipc_a, 5_000);
+    let b1 = open_ipc_wait(&ipc_b1, 5_000);
+    wait_until(5_000, "both HostPlayer and Friend connect", || {
+        a.header().server_connected && b1.header().server_connected && a.header().remote_count == 1
+    });
+
+    // 1. A second `coop-client` targeting the SAME IPC file must fail fast via exclusive OS lock.
+    let dup_ipc = Command::new(env!("CARGO_BIN_EXE_coop-client"))
+        .args([
+            "--server",
+            &format!("127.0.0.1:{port}"),
+            "--secret",
+            secret,
+            "--name",
+            "Friend",
+            "--ipc",
+            ipc_b1.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn duplicate ipc client");
+    assert!(!dup_ipc.status.success(), "duplicate client on same IPC must be rejected");
+    let err_txt = String::from_utf8_lossy(&dup_ipc.stderr);
+    assert!(err_txt.contains("already active"), "unexpected stderr: {err_txt}");
+
+    // 2. A second `Friend` connecting from the same IP on a fresh IPC must evict the old `Friend`
+    //    so HostPlayer NEVER sees two `Friend` stand-ins simultaneously.
+    let _cb2 = spawn_client(port, secret, "Friend", &ipc_b2);
+    let b2 = open_ipc_wait(&ipc_b2, 5_000);
+    wait_until(5_000, "new Friend connects and replaces old Friend without duplicating", || {
+        let h_a = a.header();
+        let h_b2 = b2.header();
+        let friends = a
+            .read_client()
+            .map(|c| c.remotes.iter().filter(|r| r.active != 0 && get_str(&r.name) == "Friend").count())
+            .unwrap_or(0);
+        h_b2.server_connected && h_a.remote_count == 1 && friends == 1
+    });
+
+    // 3. `coop-client bridge` submits sandbox commands cleanly over live IPC.
+    let seq_before = a.header_raw().sandbox_cmd_seq.load(std::sync::atomic::Ordering::Acquire);
+    let bridge_out = Command::new(env!("CARGO_BIN_EXE_coop-client"))
+        .args(["bridge", "--ipc", ipc_a.to_str().unwrap(), "heal"])
+        .output()
+        .expect("bridge heal runs");
+    assert!(bridge_out.status.success(), "bridge failed: {}", String::from_utf8_lossy(&bridge_out.stderr));
+    let seq_after = a.header_raw().sandbox_cmd_seq.load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!(seq_after, seq_before + 1);
+
+    let _ = std::fs::remove_file(&ipc_a);
+    let _ = std::fs::remove_file(coop_ipc::ipc_lock_path(&ipc_a));
+    let _ = std::fs::remove_file(&ipc_b1);
+    let _ = std::fs::remove_file(coop_ipc::ipc_lock_path(&ipc_b1));
+    let _ = std::fs::remove_file(&ipc_b2);
+    let _ = std::fs::remove_file(coop_ipc::ipc_lock_path(&ipc_b2));
+}

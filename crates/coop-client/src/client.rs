@@ -543,6 +543,8 @@ struct VehLookAssembly {
 
 pub struct Client {
     cfg: ClientConfig,
+    /// Exclusive OS file lock preventing two `coop-client` processes from sharing one IPC file.
+    _ipc_lock: File,
     ipc: Ipc,
     socket: UdpSocket,
     server_addr: SocketAddr,
@@ -598,12 +600,47 @@ impl Client {
             bail!("--secret must not be empty");
         }
         let server_addr = resolve_server(&cfg.server)?;
+        let lock_path = coop_ipc::ipc_lock_path(&cfg.ipc_path);
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut ipc_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("opening single-instance lock {}", lock_path.display()))?;
+        #[allow(clippy::incompatible_msrv)]
+        ipc_lock.try_lock().map_err(|e| {
+            anyhow::anyhow!(
+                "another coop-client instance is already active for {} (lock {}: {e}); stop the existing instance first",
+                cfg.ipc_path.display(),
+                lock_path.display()
+            )
+        })?;
+        let _ = ipc_lock.set_len(0);
+        let _ = writeln!(ipc_lock, "{}", std::process::id());
         let ipc = Ipc::open(&cfg.ipc_path).with_context(|| format!("opening IPC {}", cfg.ipc_path.display()))?;
         let bind_addr = if server_addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
         let socket = UdpSocket::bind(bind_addr).context("binding local UDP socket")?;
         socket.set_nonblocking(true).context("setting non-blocking UDP socket")?;
 
         let hdr = ipc.header_raw();
+        // If no game process is actively ticking against this IPC file (heartbeat unchanged
+        // across 30 ms), flush any stale SPSC queue events left over from a previous session
+        // so the next game launch never replays yesterday's join/wanted events.
+        let hb_before = hdr.game_heartbeat.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(30));
+        if hdr.game_heartbeat.load(Ordering::Acquire) == hb_before {
+            // SAFETY: no game consumer/producer is active while heartbeat is stationary.
+            unsafe {
+                ipc.client_to_game().clear();
+                ipc.game_to_client().clear();
+            }
+        }
         hdr.client_pid.store(std::process::id(), Ordering::Relaxed);
         hdr.feature_flags.store(cfg.feature_flags, Ordering::Release);
         hdr.server_connected.store(0, Ordering::Release);
@@ -628,6 +665,7 @@ impl Client {
         Ok(Client {
             key: Key::from_secret(&cfg.secret),
             cfg,
+            _ipc_lock: ipc_lock,
             ipc,
             socket,
             server_addr,
@@ -896,12 +934,11 @@ impl Client {
                 if !self.connected || st.player_id == 0 || st.player_id == self.local_id {
                     return;
                 }
-                let mode = self.delay_mode();
-                let peer = self
-                    .peers
-                    .entry(st.player_id)
-                    .or_insert_with(|| RemotePeer::new(st.player_id, Protagonist::Any, format!("Player{}", st.player_id), mode));
-                peer.track.push(st, now_ms as f64);
+                // Only update peers registered by reliable `PlayerJoined` so stale out-of-order
+                // UDP packets from an evicted/left player can never resurrect a ghost stand-in.
+                if let Some(peer) = self.peers.get_mut(&st.player_id) {
+                    peer.track.push(st, now_ms as f64);
+                }
             }
             UnreliableMsg::WorldTick(wt) => {
                 self.world = AuthoritativeWorld {
@@ -1027,11 +1064,9 @@ impl Client {
                 if player_id == 0 || player_id == self.local_id {
                     return;
                 }
-                let mode = self.delay_mode();
-                let peer = self
-                    .peers
-                    .entry(player_id)
-                    .or_insert_with(|| RemotePeer::new(player_id, Protagonist::Any, format!("Player{player_id}"), mode));
+                let Some(peer) = self.peers.get_mut(&player_id) else {
+                    return;
+                };
                 if chunk_idx == 0 {
                     peer.pending_items.clear();
                     peer.pending_hash = outfit_hash;
@@ -1162,6 +1197,24 @@ impl Client {
                     // SAFETY: `coop-client` is the sole producer for `veh_look_c2g`.
                     let _ = unsafe { self.ipc.push_veh_look_to_game(&slot) };
                 }
+            }
+            ReliableMsg::VehicleDamage { is_pop, net_id, damage } => {
+                if net_id == 0 {
+                    return;
+                }
+                self.push_event_to_game(IpcEvent::vehicle_damage(
+                    is_pop,
+                    net_id,
+                    damage.engine_hp,
+                    damage.body_hp,
+                    damage.petrol_hp,
+                    damage.entity_hp,
+                    damage.tyre_burst_mask,
+                    damage.window_broken_mask,
+                    damage.door_broken_mask,
+                    damage.dirt_tenths,
+                    damage.fixed_epoch,
+                ));
             }
             ReliableMsg::Impact(i) => {
                 if i.target_id == self.local_id {
@@ -1349,6 +1402,38 @@ impl Client {
                         kind: ev.role,
                         param: ev.u32_a as u16,
                     });
+                }
+                EventKind::VehicleDamage => {
+                    let (
+                        is_pop,
+                        net_id,
+                        engine_hp,
+                        body_hp,
+                        petrol_hp,
+                        entity_hp,
+                        tyre_burst_mask,
+                        window_broken_mask,
+                        door_broken_mask,
+                        dirt_tenths,
+                        fixed_epoch,
+                    ) = ev.decode_vehicle_damage();
+                    if net_id != 0 {
+                        self.queue_reliable(&ReliableMsg::VehicleDamage {
+                            is_pop,
+                            net_id,
+                            damage: coop_proto::VehicleDamageState {
+                                engine_hp,
+                                body_hp,
+                                petrol_hp,
+                                entity_hp,
+                                tyre_burst_mask,
+                                window_broken_mask,
+                                door_broken_mask,
+                                dirt_tenths,
+                                fixed_epoch,
+                            },
+                        });
+                    }
                 }
                 _ => {}
             }

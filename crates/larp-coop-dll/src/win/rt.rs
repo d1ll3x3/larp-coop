@@ -2488,3 +2488,31 @@ pub fn alloc_frag_probe() -> (u8, bool) {
     let pct = ((free_range_used * 100) / free_range_cap).min(100) as u8;
     (pct, list_ok)
 }
+
+/// Reads the title's live render-frame counter (`GET_FRAME_COUNT`, `DAT_14abbef44`).
+/// Advances once per engine render frame even when paused or under frame generation.
+pub fn engine_frame_count() -> u32 {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    read::<u32>(base + layout::ENGINE_FRAME_COUNT).unwrap_or(0)
+}
+
+/// Reads how many entries are currently queued in the active `DrawRectRt` write buffer
+/// (hard engine cap: `layout::DRAW_RECT_ENGINE_CAP == 400`).
+pub fn hud_rect_slots_used() -> u32 {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    let idx = read::<i32>(base + layout::DRAW_RECT_WRITE_IDX).unwrap_or(0);
+    if !(0..=1).contains(&idx) {
+        return 0;
+    }
+    let count_addr = base
+        + layout::DRAW_RECT_BUF_BASE
+        + (idx as usize) * layout::DRAW_RECT_BUF_STRIDE
+        + layout::DRAW_RECT_COUNT_OFF;
+    read::<u32>(count_addr).unwrap_or(0)
+}

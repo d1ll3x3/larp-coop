@@ -1,5 +1,6 @@
 //! `coop-client` — Symmetric co-op client bridge CLI (`larp_coop.dll` <-> `coop-server`).
 
+mod bridge;
 mod client;
 mod inspect;
 
@@ -68,7 +69,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Inspect a live `coop-ipc` v21 shared-memory file.
+    /// Inspect a live `coop-ipc` shared-memory file.
     Inspect {
         #[arg(long)]
         ipc: Option<PathBuf>,
@@ -76,6 +77,13 @@ enum Cmd {
         once: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Send live automation/QA commands to a running game over `coop-ipc`.
+    Bridge {
+        #[arg(long)]
+        ipc: Option<PathBuf>,
+        #[command(subcommand)]
+        action: bridge::BridgeAction,
     },
 }
 
@@ -114,9 +122,16 @@ fn install_signal_handler() {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(Cmd::Inspect { ipc, once, json }) = cli.cmd {
-        let path = ipc.unwrap_or_else(coop_ipc::default_path);
-        return inspect::inspect(&path, once, json);
+    match cli.cmd {
+        Some(Cmd::Inspect { ipc, once, json }) => {
+            let path = ipc.unwrap_or_else(coop_ipc::default_path);
+            return inspect::inspect(&path, once, json);
+        }
+        Some(Cmd::Bridge { ipc, action }) => {
+            let path = ipc.unwrap_or_else(coop_ipc::default_path);
+            return bridge::run(&path, action);
+        }
+        None => {}
     }
 
     let Some(server) = cli.server else {

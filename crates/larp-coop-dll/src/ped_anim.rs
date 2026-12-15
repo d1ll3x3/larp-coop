@@ -25,6 +25,8 @@ pub enum OnFootMode {
     Scenario,
     /// Upper-body firearm aim: stationary `TASK_AIM_GUN_AT_COORD` or moving aim-walk.
     Aim,
+    /// Native weapon reload hold (`MAKE_PED_RELOAD` / `TASK_RELOAD_WEAPON`), never cancelled mid-reload.
+    Reload,
     /// Hand-to-hand melee swing combo and follow-through.
     Melee,
     /// Surface, underwater, or diving 3D swimming.
@@ -50,6 +52,7 @@ impl OnFootMode {
                 | OnFootMode::Parkour
                 | OnFootMode::Swim
                 | OnFootMode::Melee
+                | OnFootMode::Reload
                 | OnFootMode::Aim
                 | OnFootMode::Scenario
         )
@@ -73,6 +76,7 @@ pub struct OnFootInput {
     pub aim_posture_hold: bool,
     pub aim_armed_ready: bool,
     pub aim_in_range: bool,
+    pub reloading: bool,
     pub scenario_active: bool,
     pub guard: MoveGuard,
     pub climb_holding: bool,
@@ -131,6 +135,14 @@ impl PedAnimArbiter {
             OnFootMode::Swim
         } else if i.combat_on && !i.want_in_vehicle && (i.melee_active || ((i.flags & pflag::MELEE != 0) && i.melee_in_range)) {
             OnFootMode::Melee
+        } else if i.combat_on && !i.want_in_vehicle && i.reloading {
+            OnFootMode::Reload
+        } else if i.crouch_transition
+            && (i.flags & pflag::JUMPING == 0)
+            && !i.jump_holding
+            && !i.guard.jumping
+        {
+            OnFootMode::CrouchTransition
         } else if i.combat_on
             && !i.want_in_vehicle
             && (((i.flags & pflag::AIM != 0) || i.aim_posture_hold) && i.aim_armed_ready && i.aim_in_range)
@@ -140,8 +152,6 @@ impl PedAnimArbiter {
             OnFootMode::Scenario
         } else if (i.flags & pflag::JUMPING != 0) || i.jump_holding || i.guard.jumping {
             OnFootMode::Jump
-        } else if i.crouch_transition {
-            OnFootMode::CrouchTransition
         } else {
             OnFootMode::Locomotion
         };
@@ -351,5 +361,21 @@ mod tests {
         // Once committed, yields back to Locomotion.
         let back = arb.step(&base_input());
         assert_eq!(back.mode, OnFootMode::Locomotion);
+    }
+
+    #[test]
+    fn reload_and_crouch_transition_preempt_aim_cleanly() {
+        let mut arb = PedAnimArbiter::default();
+        // Aiming -> Reloading must hold Reload instead of being cancelled by Aim.
+        assert_eq!(arb.step(&OnFootInput { flags: pflag::AIM, ..base_input() }).mode, OnFootMode::Aim);
+        let rel = arb.step(&OnFootInput { flags: pflag::AIM, reloading: true, ..base_input() });
+        assert_eq!(rel.mode, OnFootMode::Reload);
+        assert!(rel.pause_stuck);
+
+        // Aiming -> Crouch transition pulses CrouchTransition before returning to Aim.
+        let cr = arb.step(&OnFootInput { flags: pflag::AIM, crouch_transition: true, ..base_input() });
+        assert_eq!(cr.mode, OnFootMode::CrouchTransition);
+        let back = arb.step(&OnFootInput { flags: pflag::AIM, ..base_input() });
+        assert_eq!(back.mode, OnFootMode::Aim);
     }
 }

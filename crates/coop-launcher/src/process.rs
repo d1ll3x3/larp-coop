@@ -26,11 +26,117 @@ pub struct ProcessManager {
     children: Vec<ManagedChild>,
     logs: Arc<Mutex<VecDeque<String>>>,
     last_error: Option<String>,
+    #[cfg(windows)]
+    job: Option<WinJobObject>,
+}
+
+#[cfg(windows)]
+struct WinJobObject(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl WinJobObject {
+    fn create() -> Option<WinJobObject> {
+        #[repr(C)]
+        struct JobObjectBasicLimitInfo {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        struct IoCounters {
+            read_op: u64,
+            write_op: u64,
+            other_op: u64,
+            read_xfer: u64,
+            write_xfer: u64,
+            other_xfer: u64,
+        }
+        #[repr(C)]
+        struct JobObjectExtendedLimitInfo {
+            basic: JobObjectBasicLimitInfo,
+            io: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        unsafe extern "system" {
+            fn CreateJobObjectW(attrs: *const std::ffi::c_void, name: *const u16) -> *mut std::ffi::c_void;
+            fn SetInformationJobObject(
+                job: *mut std::ffi::c_void,
+                class: u32,
+                info: *const std::ffi::c_void,
+                len: u32,
+            ) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: creating an anonymous Windows Job Object and configuring KILL_ON_JOB_CLOSE.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JobObjectExtendedLimitInfo = std::mem::zeroed();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&raw const info).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInfo>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(WinJobObject(job))
+        }
+    }
+
+    fn assign(&self, child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        unsafe extern "system" {
+            fn AssignProcessToJobObject(job: *mut std::ffi::c_void, proc: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: `self.0` is a valid job handle and `child.as_raw_handle()` is a live process handle.
+        unsafe {
+            let _ = AssignProcessToJobObject(self.0, child.as_raw_handle().cast());
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobObject {
+    fn drop(&mut self) {
+        unsafe extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            // SAFETY: valid handle created by `CreateJobObjectW`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
 }
 
 impl Default for ProcessManager {
     fn default() -> ProcessManager {
-        ProcessManager { children: Vec::new(), logs: Arc::new(Mutex::new(VecDeque::with_capacity(256))), last_error: None }
+        ProcessManager {
+            children: Vec::new(),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
+            last_error: None,
+            #[cfg(windows)]
+            job: WinJobObject::create(),
+        }
     }
 }
 
@@ -144,6 +250,10 @@ impl ProcessManager {
                 self.last_error = Some(msg.clone());
                 msg
             })?;
+            #[cfg(windows)]
+            if let Some(ref job) = self.job {
+                job.assign(&child);
+            }
             push_line(&self.logs, format!("[launcher] started {}: {} {}", spec.label, spec.bin.display(), redact_secret(&spec.args)));
             if let Some(out) = child.stdout.take() {
                 spawn_pipe_reader(out, spec.label.clone(), Arc::clone(&self.logs));

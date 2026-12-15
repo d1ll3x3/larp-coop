@@ -16,9 +16,12 @@ use core::fmt::{self, Write};
 use coop_ipc::{ActivityState, PartyState, RemotePlayerSlot, get_str};
 use coop_proto::{activity, pflag};
 
-/// Hard per-frame cap on `DrawRectRt` primitives (`< 0.15 ms` on the script thread,
-/// roomy enough for activities, 3D teammate nameplates, and the in-game `F7` overlay menu).
-pub const MAX_RECTS_PER_FRAME: usize = 1_600;
+/// Hard per-frame cap on `DrawRectRt` primitives.
+///
+/// Build `1.0.2.1`'s script-GFX ring buffer holds at most `400` entries per frame
+/// (shared with the title's own 2D draw calls), so capping our HUD strictly at `350`
+/// prevents buffer overflow and dropped-quad flicker.
+pub const MAX_RECTS_PER_FRAME: usize = 350;
 /// Maximum distance (m) at which floating 3D nameplates render above alive teammates.
 pub const NAMEPLATE_MAX_DIST_M: f32 = 150.0;
 /// Maximum 3D `DrawLightWithRange` point-light beacons emitted per frame.
@@ -483,7 +486,16 @@ impl HudEngine {
             }
         }
 
-        // 7. Priority 5: Floating 3D Teammate Nameplates (name + HP bar + PAUSED / distance).
+        // 7. Priority 5: In-Game `F1` Co-op / Trainer Overlay Menu (top-left glass panel).
+        // Placed ahead of world nameplates so opening F1 never disappears with 2-3 teammates on screen.
+        if let Some(mv) = menu
+            && mv.open
+            && plan.remaining_rects() >= 80
+        {
+            emit_coop_menu(mv, plan);
+        }
+
+        // 8. Priority 6: Floating 3D Teammate Nameplates (name + HP bar + PAUSED / distance).
         if nameplates_enabled {
             for r in input.remotes.iter() {
                 if plan.remaining_rects() < 40 {
@@ -501,20 +513,18 @@ impl HudEngine {
                 if dist_opt.is_some_and(|d| d > NAMEPLATE_MAX_DIST_M) {
                     continue;
                 }
-                let z_off = if r.flags & pflag::IN_VEHICLE != 0 { 1.45 } else { 1.12 };
+                let z_off = if r.flags & pflag::IN_VEHICLE != 0 {
+                    1.45
+                } else if r.flags & pflag::CROUCH != 0 {
+                    0.72
+                } else {
+                    1.12
+                };
                 let anchor = [r.pos[0], r.pos[1], r.pos[2] + z_off];
                 if let Some(screen) = project(anchor) {
                     emit_teammate_nameplate(r, dist_opt, screen, plan);
                 }
             }
-        }
-
-        // 8. Priority 6: In-Game `F7` Co-op / Trainer Overlay Menu (top-left glass panel).
-        if let Some(mv) = menu
-            && mv.open
-            && plan.remaining_rects() >= 80
-        {
-            emit_coop_menu(mv, plan);
         }
     }
 
@@ -981,14 +991,27 @@ fn emit_teammate_nameplate(r: &RemotePlayerSlot, dist_opt: Option<f32>, screen: 
 }
 
 fn emit_coop_menu(mv: &crate::menu::MenuView, plan: &mut HudPlan) {
+    // Render a compact 4-row scrollable window so the full menu + nameplates always fit
+    // safely inside the title's 400-entry `DrawRectRt` frame buffer with zero overflow.
+    const VISIBLE_ROWS: usize = 4;
+    let total = crate::menu::MENU_ROWS;
+    let sel = mv.selected.min(total.saturating_sub(1));
+    let win_start = if sel + 1 >= VISIBLE_ROWS {
+        (sel + 1 - VISIBLE_ROWS).min(total.saturating_sub(VISIBLE_ROWS))
+    } else {
+        0
+    };
+    let win_end = (win_start + VISIBLE_ROWS).min(total);
+    let shown = win_end - win_start;
+
     let left_x = 0.022;
     let top_y = 0.055;
-    let panel_w = 410.0 * PX_W;
+    let panel_w = 390.0 * PX_W;
     let header_h = 30.0 * PX_H;
-    let row_h = 25.0 * PX_H;
+    let row_h = 26.0 * PX_H;
     let footer_h = 26.0 * PX_H;
     let pad_y = 6.0 * PX_H;
-    let body_h = (crate::menu::MENU_ROWS as f32) * row_h + 2.0 * pad_y;
+    let body_h = (shown as f32) * row_h + 2.0 * pad_y;
     let total_h = header_h + body_h + footer_h;
     let cx = left_x + 0.5 * panel_w;
     let cy = top_y + 0.5 * total_h;
@@ -997,17 +1020,20 @@ fn emit_coop_menu(mv: &crate::menu::MenuView, plan: &mut HudPlan) {
     plan.push_rect(cx, cy, panel_w, total_h, COL_BG_DARK);
     plan.push_rect(cx, top_y + 0.5 * header_h, panel_w, header_h, Rgba::new(22, 34, 52, 238));
     plan.push_rect(cx, top_y + 1.5 * PX_H, panel_w, 3.0 * PX_H, COL_CYAN);
-    let header_text_y = top_y + 0.5 * (header_h - (GLYPH_H as f32) * 1.7 * PX_H) + 1.0 * PX_H;
-    draw_text_left(plan, b"CO-OP MENU [F7]", left_x + 14.0 * PX_W, header_text_y, 1.7, COL_TEXT);
+    let header_text_y = top_y + 0.5 * (header_h - (GLYPH_H as f32) * 1.6 * PX_H) + 1.0 * PX_H;
+    let mut title = HudText::<24>::new();
+    let _ = write!(title, "F1 MENU {}/{}", sel + 1, total);
+    draw_text_left(plan, title.as_bytes(), left_x + 14.0 * PX_W, header_text_y, 1.6, COL_TEXT);
 
     let rows_top = top_y + header_h + pad_y;
     let row_scale = 1.45;
     let glyph_h_px = (GLYPH_H as f32) * row_scale * PX_H;
-    for (idx, row) in mv.rows.iter().enumerate() {
-        let ry = rows_top + (idx as f32 + 0.5) * row_h;
-        let selected = idx == mv.selected;
+    for (slot, idx) in (win_start..win_end).enumerate() {
+        let row = &mv.rows[idx];
+        let ry = rows_top + (slot as f32 + 0.5) * row_h;
+        let selected = idx == sel;
         if selected {
-            plan.push_rect(cx, ry, panel_w - 8.0 * PX_W, row_h - 2.0 * PX_H, Rgba::new(56, 189, 248, 72));
+            plan.push_rect(cx - 4.0 * PX_W, ry, panel_w - 18.0 * PX_W, row_h - 2.0 * PX_H, Rgba::new(56, 189, 248, 72));
             plan.push_rect(left_x + 5.5 * PX_W, ry, 3.5 * PX_W, row_h - 2.0 * PX_H, COL_CYAN);
         }
         let col = if selected { COL_TEXT } else { COL_TEXT_SUB };
@@ -1015,7 +1041,20 @@ fn emit_coop_menu(mv: &crate::menu::MenuView, plan: &mut HudPlan) {
         draw_text_left(plan, row.as_bytes(), left_x + 16.0 * PX_W, ty, row_scale, col);
     }
 
-    // Footer separator + either active toast or control hint.
+    // Compact right-edge scrollbar track + thumb showing window position inside all 12 rows.
+    if total > shown {
+        let track_x = left_x + panel_w - 7.0 * PX_W;
+        let track_h = (shown as f32) * row_h;
+        let track_cy = rows_top + 0.5 * track_h;
+        plan.push_rect(track_x, track_cy, 3.0 * PX_W, track_h, COL_TRACK);
+        let thumb_h = (track_h * (shown as f32 / total as f32)).max(12.0 * PX_H);
+        let max_off = (total - shown).max(1) as f32;
+        let frac = win_start as f32 / max_off;
+        let thumb_cy = rows_top + 0.5 * thumb_h + frac * (track_h - thumb_h);
+        plan.push_rect(track_x, thumb_cy, 3.0 * PX_W, thumb_h, COL_CYAN);
+    }
+
+    // Footer separator + either active toast or concise control hint.
     let footer_top = top_y + header_h + body_h;
     plan.push_rect(cx, footer_top, panel_w - 16.0 * PX_W, 1.5 * PX_H, Rgba::new(56, 189, 248, 100));
     let footer_scale = 1.25;
@@ -1023,7 +1062,7 @@ fn emit_coop_menu(mv: &crate::menu::MenuView, plan: &mut HudPlan) {
     if !mv.toast.is_empty() {
         draw_text_left(plan, mv.toast.as_bytes(), left_x + 14.0 * PX_W, footer_ty, footer_scale, COL_EMERALD);
     } else {
-        draw_text_left(plan, b"ARROWS/NUM  ENTER  F7:CLOSE", left_x + 14.0 * PX_W, footer_ty, footer_scale, COL_AMBER);
+        draw_text_left(plan, b"ARROWS ENTER F1:OFF", left_x + 14.0 * PX_W, footer_ty, footer_scale, COL_AMBER);
     }
 }
 

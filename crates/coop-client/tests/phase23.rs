@@ -106,6 +106,12 @@ impl Game {
     }
 
     fn client(&self) -> ClientState {
+        for _ in 0..8 {
+            if let Some(c) = self.ipc.read_client() {
+                return c;
+            }
+            std::thread::yield_now();
+        }
         self.ipc.read_client().expect("client state")
     }
 

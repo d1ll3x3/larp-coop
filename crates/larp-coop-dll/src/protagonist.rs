@@ -898,10 +898,11 @@ impl LocalRoleSwitch {
                     }
                     return SwitchEvent::Failed { reason: "role model not in this build" };
                 };
-                let already_there = target_model == MODEL_SECONDARY
+                let is_story_target = known_role_for_model(target_model).is_some();
+                let already_there = is_story_target
                     && w.story_protagonist_ped(target_model)
                         .is_some_and(|id| id != me && w.exists(id) && !w.dead(id));
-                let story_ok = target_model == MODEL_SECONDARY && (already_there || w.request_story_protagonist(target_model));
+                let story_ok = is_story_target && (already_there || w.request_story_protagonist(target_model));
                 let asked = w.request_model(target_model);
                 self.story_requested = story_ok;
                 self.story_ready_since = already_there.then_some(now);

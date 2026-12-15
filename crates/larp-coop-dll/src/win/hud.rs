@@ -109,23 +109,29 @@ impl Hud {
         unsafe {
             self.sync_pausemap(self.plan.radar);
             self.sync_objective_blip(self.plan.radar, keeper_state, ctx.now);
-            let frame_timer = call(Native::GetGameTimer, Args::new()).map(|r| r[0] as u32).filter(|&t| t != 0);
-            self.draw_cached_for_frame(frame_timer);
+            let fc = rt::engine_frame_count();
+            let frame_id = if fc != 0 {
+                Some(fc)
+            } else {
+                call(Native::GetFrameCount, Args::new()).map(|r| r[0] as u32).filter(|&t| t != 0)
+            };
+            self.draw_cached_for_frame(frame_id);
         }
     }
 
     /// Submits the cached 3D beacons and 2D screen quads at most once per distinct engine
-    /// `GET_GAME_TIMER()` render frame (eliminates double-alpha blending below 100 FPS and
-    /// skipped-frame flicker above 100 FPS).
+    /// `GET_FRAME_COUNT()` render frame (eliminates double-alpha blending, pause stalls, and
+    /// skipped-frame flicker at any FPS or under frame generation), while clamping strictly
+    /// inside the engine's 400-quad shared `DrawRectRt` buffer.
     ///
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn draw_cached_for_frame(&mut self, frame_timer: Option<u32>) {
-        if let Some(ft) = frame_timer {
-            if self.drawn_frame_timer == Some(ft) {
+    pub unsafe fn draw_cached_for_frame(&mut self, frame_count: Option<u32>) {
+        if let Some(fc) = frame_count {
+            if self.drawn_frame_timer == Some(fc) {
                 return;
             }
-            self.drawn_frame_timer = Some(ft);
+            self.drawn_frame_timer = Some(fc);
         }
 
         // 2. Render pulsing 3D world beacons (`DrawLightWithRange`).
@@ -147,11 +153,17 @@ impl Hud {
 
         // 3. Render 2D screen quads (`SetScriptGfxDrawOrder(7)` + `DrawRectRt(-1, ...)`).
         if !self.plan.rects.is_empty() {
+            let used = rt::hud_rect_slots_used();
+            let avail = crate::layout::DRAW_RECT_ENGINE_CAP.saturating_sub(used.saturating_add(4)) as usize;
+            let limit = self.plan.rects.len().min(avail);
+            if limit == 0 {
+                return;
+            }
             // SAFETY: script thread; verified 1-cell `SetScriptGfxDrawOrder` and 10-cell `DrawRectRt`.
             // `rt_slot = -1` targets the main screen (`0..=7` are offscreen render targets).
             unsafe {
                 call(Native::SetScriptGfxDrawOrder, Args::new().int(7));
-                for rect in &self.plan.rects {
+                for rect in &self.plan.rects[..limit] {
                     call(
                         Native::DrawRectRt,
                         Args::new()

@@ -224,6 +224,57 @@ fn try_open_ipc() {
     }
 }
 
+/// Returns `true` only when the opt-in automated QA environment variable
+/// `LARP_COOP_QA_AUTOBOOT=1` is explicitly set (never active for normal play).
+pub(crate) fn qa_autoboot_enabled() -> bool {
+    std::env::var("LARP_COOP_QA_AUTOBOOT").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Synthesizes a brief Win32 virtual-key press (`keybd_event` down -> 120 ms -> up)
+/// for unattended QA automation. Resolves `user32.dll` dynamically so there is no
+/// link-time `user32.lib` dependency. Strictly gated by [`qa_autoboot_enabled`].
+pub(crate) fn qa_tap_vk(vk: u8) {
+    if !qa_autoboot_enabled() || vk == 0 {
+        return;
+    }
+    type KeybdEventFn = unsafe extern "system" fn(u8, u8, u32, usize);
+    type MapVirtualKeyAFn = unsafe extern "system" fn(u32, u32) -> u32;
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    unsafe {
+        let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+            c"user32.dll".as_ptr().cast(),
+        );
+        if h.is_null() {
+            return;
+        }
+        let Some(p_kb) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            h,
+            c"keybd_event".as_ptr().cast(),
+        ) else {
+            return;
+        };
+        let keybd_event: KeybdEventFn = std::mem::transmute(p_kb);
+        let scan = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            h,
+            c"MapVirtualKeyA".as_ptr().cast(),
+        )
+        .map(|p| {
+            let map_vk: MapVirtualKeyAFn = std::mem::transmute(p);
+            map_vk(u32::from(vk), 0) as u8
+        })
+        .unwrap_or(0);
+        let ext = if matches!(vk, 0x25..=0x28 | 0x2D | 0x2E | 0x21..=0x24) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        };
+        keybd_event(vk, scan, ext, 0);
+        std::thread::sleep(Duration::from_millis(120));
+        keybd_event(vk, scan, ext | KEYEVENTF_KEYUP, 0);
+    }
+}
+
 /// Waits `ms`, publishing a heartbeat every 500 ms (and mapping the shared
 /// file if it was not yet).
 fn idle(ms: u64) {
@@ -383,6 +434,11 @@ fn worker_main() {
             log!("script thread counter at {counter:#x}; waiting for the scripts to start");
             let since = Instant::now();
             let mut said = 0;
+            let qa_boot = qa_autoboot_enabled();
+            let mut last_qa_tap_s = 0u64;
+            if qa_boot {
+                log!("qa-autoboot: enabled (will tap VK_RETURN on title screen until scripts start)");
+            }
             loop {
                 let n = mem::read_u32(counter).unwrap_or(0);
                 if (1..=title::MAX_SCRIPT_THREADS).contains(&n) {
@@ -390,6 +446,11 @@ fn worker_main() {
                     break;
                 }
                 let waited = since.elapsed().as_secs();
+                if qa_boot && waited >= 12 && waited.saturating_sub(last_qa_tap_s) >= 3 {
+                    last_qa_tap_s = waited;
+                    log!("qa-autoboot: tapping VK_RETURN ({waited} s)");
+                    qa_tap_vk(0x0D);
+                }
                 if waited / 30 > said {
                     said = waited / 30;
                     log!("still waiting for the scripts ({waited} s, counter {n})");

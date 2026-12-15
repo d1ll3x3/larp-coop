@@ -42,6 +42,7 @@ pub mod task_mirror;
 pub mod title;
 pub mod thread_gate;
 pub mod tune;
+pub mod veh_damage;
 pub mod veh_look;
 pub mod vehicle;
 pub mod walk;

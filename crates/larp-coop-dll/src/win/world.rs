@@ -38,17 +38,29 @@ use crate::pool::{
     AMBIENT_SWEEP_ASK_GUARD_M, AMBIENT_SWEEP_MAX_PER_PASS, AMBIENT_SWEEP_RANGE_M, AmbientSuppressionGate, DormantEntity,
     EntityRecyclePool, HealthGate, NEARBY_UNBOUND_VEH_RANGE_M, NEARBY_UNBOUND_VEH_SCAN_MS, OWNER_SURPLUS_MAX_PER_PASS,
     OWNER_SURPLUS_MIN_DIST_M, PopPedInput, PopPedPlan, PopPedSmoother, PopVehInput, PopVehPlan, PopVehSmoother, ambient_sweep_due,
-    holding_anchor, is_ambient_population, min_anchor_distance, owner_density_multiplier, owner_surplus_sweep_due,
-    should_suppress_local_ambient, should_suppress_local_cops, street_vehicle_flags,
+    holding_anchor, is_ambient_population, min_anchor_distance, owner_density_multiplier, owner_ped_density_multiplier,
+    owner_surplus_sweep_due, reserved_foot_ped_quota, should_suppress_local_ambient, should_suppress_local_cops,
+    street_vehicle_flags,
 };
 use crate::vehicle::{self, CollisionGate, CollisionMode, RotationPlan};
 use crate::walk::{self, Vec3, far};
 
 const SCAN_EVERY_MS: f64 = 66.0;
 const MODEL_WAIT_MS: f64 = 5_000.0;
-const OWNER_SCAN_RANGE_M: f32 = 120.0;
+/// Entry radius (m) for new vehicles/peds admitted on Owner.
+const OWNER_SCAN_RANGE_M: f32 = 110.0;
+/// Sticky exit radius (m) for already-published vehicles/peds on Owner (25 m hysteresis).
+const OWNER_EXIT_RANGE_M: f32 = 135.0;
+/// Distance bonus (m) given to already-published entities so borderline cars never ping-pong.
+const OWNER_STICKY_BONUS_M: f32 = 18.0;
 const MIRROR_DESPAWN_RANGE_M: f32 = 195.0;
 const VEH_ASK_POLL_MS: f64 = 4_000.0;
+/// How long (ms) to remember a cancelled async `VehicleAsk` so late spawns get reaped cleanly.
+const ORPHAN_ASK_TTL_MS: f64 = 6_000.0;
+/// Half-extent (m) of the vehicle-generator suppression AABB held around a Mirror player.
+const GEN_SUPPRESS_RADIUS_M: f32 = 300.0;
+/// Distance (m) the Mirror player moves before refreshing the generator suppression AABB.
+const GEN_SUPPRESS_RECENTER_M: f32 = 80.0;
 /// A mirror promoted to a shared vehicle is never mirrored again while its owner
 /// still lists it, for at most this long (ms).
 const PROMOTED_FORGET_MS: f64 = 15_000.0;
@@ -91,6 +103,8 @@ struct MirrorPed {
     hits: HitWatch,
     was_dead: bool,
     was_moving: bool,
+    was_aggressive: bool,
+    armed_weapon: u32,
     kind: u8,
 }
 
@@ -148,6 +162,7 @@ pub struct WorldCtx<'a> {
     pub pending_vehicle_asks: &'a [(u64, Vec3)],
     pub open_world_on: bool,
     pub police_ai_on: bool,
+    pub wanted_level: u8,
     pub mission_wingman_on: bool,
     pub in_mission: bool,
     pub in_cutscene: bool,
@@ -181,7 +196,10 @@ pub struct WorldPop {
     owner_id_to_ped: HashMap<u16, Entity>,
     owner_id_to_veh: HashMap<u16, Entity>,
     owner_id_to_veh_rec: HashMap<u16, usize>,
+    /// Separate local ID table for unbound nearby street-vehicle hints (never pollutes `owner_veh_ids`).
+    unbound_veh_ids: HashMap<Entity, u16>,
     next_local_id: u16,
+    next_unbound_id: u16,
     cop_rel_group: Option<u32>,
     last_scan_ms: f64,
     last_nearby_veh_scan_ms: f64,
@@ -189,6 +207,12 @@ pub struct WorldPop {
     last_zone: ZoneControlState,
     /// Road population and random boats disabled (hard ambient suppression).
     road_pop_disabled: bool,
+    /// Script thread handle that registered `DisableAmbientRoadPopulation` (re-applied if script rotates).
+    road_pop_script: Option<u32>,
+    /// Center of the active `SetAllVehicleGeneratorsActiveInArea(..., false)` suppression AABB on Mirror.
+    gen_suppress_center: Option<Vec3>,
+    /// Cancelled async `MirrorVehStage::Asking` requests `(model, at, cancelled_at_ms)` to reap late arrivals.
+    orphaned_asks: Vec<(u64, Vec3, f64)>,
     /// Last ambient sweep pass (`f64::MIN`: the first one runs at once).
     sweep_ms: f64,
     swept_total: u32,
@@ -211,6 +235,8 @@ pub struct WorldPop {
     /// Exact entities published in the latest Owner scan (protected from Owner surplus sweep).
     owner_published_vehs: Vec<Entity>,
     owner_published_peds: Vec<Entity>,
+    /// Count of on-foot sidewalk pedestrians published in the latest Owner scan.
+    owner_published_foot_peds: usize,
     /// Per-tick mirrored-vehicle warp and collision-gate deltas drained in `tick()`.
     tick_veh_warps: u32,
     tick_col_holds: u32,
@@ -240,6 +266,12 @@ impl WorldPop {
     fn alloc_local_id(&mut self) -> u16 {
         let id = self.next_local_id.clamp(1, 60_000);
         self.next_local_id = if id >= 60_000 { 1 } else { id + 1 };
+        id
+    }
+
+    fn alloc_unbound_id(&mut self) -> u16 {
+        let id = self.next_unbound_id.clamp(1, 60_000);
+        self.next_unbound_id = if id >= 60_000 { 1 } else { id + 1 };
         id
     }
 
@@ -276,8 +308,8 @@ impl WorldPop {
                     let cur = call(Native::GetVehicleEngineHealth, Args::new().entity(vid))
                         .map(float_of)
                         .filter(|v| v.is_finite())
-                        .unwrap_or(1000.0);
-                    let next = (cur - f32::from(damage) * 4.0).max(0.0);
+                        .unwrap_or(1.0);
+                    let next = (cur - f32::from(damage) / 1000.0).max(0.0);
                     call(Native::SetVehicleEngineHealth, Args::new().entity(vid).float(next));
                 }
             } else if let Some(&pid) = self.owner_id_to_ped.get(&net_id)
@@ -348,10 +380,13 @@ impl WorldPop {
         self.owner_id_to_ped.clear();
         self.owner_id_to_veh.clear();
         self.owner_id_to_veh_rec.clear();
+        self.unbound_veh_ids.clear();
         self.owner_published_vehs.clear();
         self.owner_published_peds.clear();
+        self.owner_published_foot_peds = 0;
         self.owner_density_cap = None;
         self.promoted.clear();
+        self.orphaned_asks.clear();
         self.ambient_gate.reset();
     }
 
@@ -360,12 +395,16 @@ impl WorldPop {
         self.road_pop_disabled
     }
 
-    /// Gives road population and random boats back to the title (idempotent).
+    /// Gives road population, vehicle generators, and random boats back to the title (idempotent).
     ///
     /// # Safety
     /// On the script thread.
     pub unsafe fn restore_road_population(&mut self) {
         self.owner_density_cap = None;
+        self.road_pop_script = None;
+        if self.gen_suppress_center.take().is_some() {
+            unsafe { call(Native::SetAllVehicleGeneratorsActive, Args::new()) };
+        }
         if !std::mem::take(&mut self.road_pop_disabled) {
             return;
         }
@@ -397,6 +436,7 @@ impl WorldPop {
             call(Native::SetAmbientPedDensityMultiplierThisFrame, Args::new().float(ped_m));
             call(Native::SetVehicleDensityMultiplierThisFrame, Args::new().float(veh_m));
             call(Native::SetRandomVehicleDensityMultiplierThisFrame, Args::new().float(veh_m));
+            call(Native::SetAmbientVehicleDensityMultiplierThisFrame, Args::new().float(veh_m));
             call(Native::SetParkedVehicleDensityMultiplierThisFrame, Args::new().float(veh_m));
         }
     }
@@ -408,8 +448,10 @@ impl WorldPop {
                 self.restore_road_population();
                 return;
             }
+            let cur_script = rt::script_now();
             if !self.road_pop_disabled {
                 self.road_pop_disabled = true;
+                self.road_pop_script = cur_script;
                 self.sweep_ms = f64::MIN;
                 call(Native::DisableAmbientRoadPopulation, Args::new().flag(true).flag(true));
                 call(Native::SetRandomBoats, Args::new().flag(false));
@@ -417,6 +459,23 @@ impl WorldPop {
                     "phase4: local ambient population off ({}); only shared and mirrored entities exist here",
                     if c.open_world_on { "non-owner in a shared cell" } else { "open world off while connected" }
                 );
+            } else if cur_script.is_some() && cur_script != self.road_pop_script {
+                // `DisableAmbientRoadPopulation` is keyed to the calling script thread ID in build 1.0.2.1;
+                // re-assert when the active ridden script rotates so local traffic can never leak back in.
+                self.road_pop_script = cur_script;
+                call(Native::DisableAmbientRoadPopulation, Args::new().flag(true).flag(true));
+            }
+            if let Some(pos) = c.local_pos
+                && self.gen_suppress_center.is_none_or(|prev| far(prev, pos) > GEN_SUPPRESS_RECENTER_M)
+            {
+                let min_p = [pos[0] - GEN_SUPPRESS_RADIUS_M, pos[1] - GEN_SUPPRESS_RADIUS_M, pos[2] - 120.0];
+                let max_p = [pos[0] + GEN_SUPPRESS_RADIUS_M, pos[1] + GEN_SUPPRESS_RADIUS_M, pos[2] + 120.0];
+                call(Native::SetAllVehicleGeneratorsActive, Args::new());
+                call(
+                    Native::SetAllVehicleGeneratorsActiveInArea,
+                    Args::new().vector(min_p).vector(max_p).flag(false),
+                );
+                self.gen_suppress_center = Some(pos);
             }
             self.hold_zero_density();
             if !c.in_cutscene && ambient_sweep_due(self.sweep_ms, c.now) {
@@ -435,6 +494,7 @@ impl WorldPop {
     /// whose population type is not random ambient (`1..=5`).
     unsafe fn sweep_ambient(&mut self, c: &WorldCtx) {
         let Some(center) = c.local_pos else { return };
+        self.orphaned_asks.retain(|&(_, _, at_ms)| c.now - at_ms < ORPHAN_ASK_TTL_MS);
         let mirror_vehs: Vec<Entity> = self
             .mirror_vehs
             .values()
@@ -464,12 +524,9 @@ impl WorldPop {
         let mut budget = AMBIENT_SWEEP_MAX_PER_PASS;
         let mut removed = 0u32;
         unsafe {
-            // 1. Vehicles (occupants first).
-            let mut cands: Vec<(usize, Entity)> = Vec::new();
+            // 1. Vehicles nearest-first (including late orphaned `VehicleAsk` arrivals).
+            let mut cands: Vec<(f32, usize, Entity, bool)> = Vec::new();
             rt::each_vehicle(|rec| {
-                if cands.len() >= AMBIENT_SWEEP_MAX_PER_PASS * 2 {
-                    return;
-                }
                 let Some(id) = rt::script_id(rec) else { return };
                 if self.hands_off.contains(&id)
                     || self.last_local_veh == Some(id)
@@ -480,23 +537,28 @@ impl WorldPop {
                     return;
                 }
                 let Some(pos) = coords(id) else { return };
-                if far(pos, center) > AMBIENT_SWEEP_RANGE_M {
+                let d = far(pos, center);
+                if d > AMBIENT_SWEEP_RANGE_M {
                     return;
                 }
                 let model = rt::model_key(rec);
                 if pending.iter().any(|(m, at)| Some(*m) == model && far(pos, *at) < AMBIENT_SWEEP_ASK_GUARD_M) {
                     return;
                 }
-                cands.push((rec, id));
+                let is_orphan_ask = model.is_some_and(|m| {
+                    self.orphaned_asks.iter().any(|&(om, oat, _)| om == m && far(pos, oat) < 18.0)
+                });
+                cands.push((d, rec, id, is_orphan_ask));
             });
-            for (rec, id) in cands {
+            cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, rec, id, is_orphan_ask) in cands {
                 if budget == 0 {
                     break;
                 }
-                if !exists(id) || !is_ambient_population(population_type(id)) {
+                if !exists(id) || (!is_orphan_ask && !is_ambient_population(population_type(id))) {
                     continue;
                 }
-                if c.in_mission && asks(Native::IsEntityAMissionEntity, id) {
+                if !is_orphan_ask && c.in_mission && asks(Native::IsEntityAMissionEntity, id) {
                     continue;
                 }
                 let max = call(Native::GetVehicleMaxNumberOfPassengers, Args::new().entity(id))
@@ -508,7 +570,10 @@ impl WorldPop {
                     let Some(occ) = call(Native::GetPedInVehicleSeat, Args::new().entity(id).int(seat)).and_then(entity_of) else {
                         continue;
                     };
-                    if protected_ped(occ) || asks(Native::IsPedAPlayer, occ) || !is_ambient_population(population_type(occ)) {
+                    if protected_ped(occ)
+                        || asks(Native::IsPedAPlayer, occ)
+                        || (!is_orphan_ask && !is_ambient_population(population_type(occ)))
+                    {
                         keep = true;
                         break;
                     }
@@ -532,23 +597,23 @@ impl WorldPop {
                 budget -= 1;
                 removed += 1;
             }
-            // 2. Peds on foot.
+            // 2. Peds on foot (nearest-first).
             if budget > 0 {
-                let mut peds: Vec<(usize, Entity)> = Vec::new();
+                let mut peds: Vec<(f32, usize, Entity)> = Vec::new();
                 rt::each_ped(|rec| {
-                    if peds.len() >= AMBIENT_SWEEP_MAX_PER_PASS * 2 {
-                        return;
-                    }
                     let Some(id) = rt::script_id(rec) else { return };
                     if protected_ped(id) || self.pool.is_dormant(id) || !exists(id) {
                         return;
                     }
-                    if coords(id).is_none_or(|p| far(p, center) > AMBIENT_SWEEP_RANGE_M) {
+                    let Some(pos) = coords(id) else { return };
+                    let d = far(pos, center);
+                    if d > AMBIENT_SWEEP_RANGE_M {
                         return;
                     }
-                    peds.push((rec, id));
+                    peds.push((d, rec, id));
                 });
-                for (rec, id) in peds {
+                peds.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (_, rec, id) in peds {
                     if budget == 0 {
                         break;
                     }
@@ -662,9 +727,11 @@ impl WorldPop {
         if suppress {
             self.cops_suppressed = true;
             unsafe {
+                // Suppress local duplicate cop waves & dispatch without calling `SetPoliceIgnorePlayer(true)`
+                // so mirrored police units and wanted LOS/evasion still engage the Mirror player properly.
                 call(Native::SetCreateRandomCops, Args::new().flag(false));
                 call(Native::EnableDispatchLaw2, Args::new().entity(me).flag(false));
-                call(Native::SetPoliceIgnorePlayer, Args::new().entity(me).flag(true));
+                call(Native::SetPoliceIgnorePlayer, Args::new().entity(me).flag(false));
             }
             log!("phase4: local duplicate random cops suppressed (mirroring cell owner police)");
         } else {
@@ -760,9 +827,10 @@ impl WorldPop {
             } else {
                 None
             };
+            let foot_quota = reserved_foot_ped_quota(cap_peds);
             self.owner_density_cap = Some((
                 owner_density_multiplier(self.owner_published_vehs.len(), cap_vehs),
-                owner_density_multiplier(self.owner_published_peds.len(), cap_peds),
+                owner_ped_density_multiplier(self.owner_published_foot_peds, foot_quota),
             ));
             unsafe { self.hold_zero_density() };
             if !c.in_cutscene && owner_surplus_sweep_due(self.owner_surplus_ms, c.now) {
@@ -780,9 +848,10 @@ impl WorldPop {
                     .filter(|v| v.active != 0 && v.vel[0].hypot(v.vel[1]) >= MOVING_TRAFFIC_SPEED_MPS)
                     .count();
                 log!(
-                    "phase4 (owner): sharing {}/{cap_vehs} vehicles ({moving_vehs} moving), {}/{cap_peds} peds in shared cell (profile {})",
+                    "phase4 (owner): sharing {}/{cap_vehs} vehicles ({moving_vehs} moving), {}/{cap_peds} peds ({} on foot) in shared cell (profile {})",
                     s.veh_count,
                     s.ped_count,
+                    self.owner_published_foot_peds,
                     z.profile
                 );
             }
@@ -901,14 +970,11 @@ impl WorldPop {
                     (PopVehKind::Ambient, 0u8)
                 };
 
-                let net_id = if let Some(&nid) = self.owner_veh_ids.get(&id) {
-                    self.owner_id_to_veh_rec.insert(nid, rec);
+                let net_id = if let Some(&nid) = self.unbound_veh_ids.get(&id) {
                     nid
                 } else {
-                    let nid = self.alloc_local_id();
-                    self.owner_veh_ids.insert(id, nid);
-                    self.owner_id_to_veh.insert(nid, id);
-                    self.owner_id_to_veh_rec.insert(nid, rec);
+                    let nid = self.alloc_unbound_id();
+                    self.unbound_veh_ids.insert(id, nid);
                     nid
                 };
                 seen_vehs.push(id);
@@ -944,13 +1010,7 @@ impl WorldPop {
             *slot = v;
             out.veh_count += 1;
         }
-        self.owner_veh_ids.retain(|id, nid| {
-            let keep = seen_vehs.contains(id);
-            if !keep {
-                self.owner_id_to_veh.remove(nid);
-            }
-            keep
-        });
+        self.unbound_veh_ids.retain(|id, _| seen_vehs.contains(id));
         out
     }
 
@@ -1040,46 +1100,12 @@ impl WorldPop {
                 rt::destroy(rec);
                 budget -= 1;
             }
-
-            // 2. Surplus ambient peds on foot (farthest-first, outside 15 m safe zone).
-            if budget > 0 {
-                let mut ped_cands: Vec<(f32, Entity)> = Vec::new();
-                rt::each_ped(|rec| {
-                    let Some(id) = rt::script_id(rec) else { return };
-                    if protected_ped(id) || self.pool.is_dormant(id) || !exists(id) {
-                        return;
-                    }
-                    let Some(pos) = coords(id) else { return };
-                    let Some(d) = min_anchor_distance(pos, &anchors) else { return };
-                    if d < OWNER_SURPLUS_MIN_DIST_M || d > OWNER_SCAN_RANGE_M {
-                        return;
-                    }
-                    ped_cands.push((d, id));
-                });
-                ped_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
-                for (_, id) in ped_cands {
-                    if budget == 0 {
-                        break;
-                    }
-                    if !exists(id)
-                        || asks(Native::IsPedAPlayer, id)
-                        || !is_ambient_population(population_type(id))
-                        || asks(Native::IsEntityAMissionEntity, id)
-                        || call(Native::IsPedInAnyVehicle, Args::new().entity(id).flag(false).flag(false).flag(false))
-                            .is_some_and(|r| r[0] as u8 != 0)
-                    {
-                        continue;
-                    }
-                    let Some(live_rec) = rt::ped_of(id) else { continue };
-                    call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
-                    rt::destroy(live_rec);
-                    budget -= 1;
-                }
-            }
+            // Note: never sweep on-foot sidewalk pedestrians on Owner so sidewalks stay lively
+            // and never turn into an empty street when vehicle drivers fill earlier ped slots.
         }
     }
 
-    // ---- Owner-side fast pool scanner (< 50 µs) ----
+    // ---- Owner-side fast pool scanner (< 50 µs) with sticky net_id hysteresis & reserved sidewalk quota ----
 
     unsafe fn scan_owner_world(&mut self, c: &WorldCtx, max_vehs: usize, max_peds: usize) -> LocalPopSnapshot {
         let mut out = LocalPopSnapshot::default();
@@ -1090,9 +1116,10 @@ impl WorldPop {
         let veh_limit = max_vehs.min(MAX_POP_VEHS);
         let ped_limit = max_peds.min(MAX_POP_PEDS);
 
-        // 1. Scan VEHICLE_POOL (skip shared player vehicles).
-        let mut veh_cands: Vec<(u8, f32, PopVehSlot, Entity)> = Vec::with_capacity(32);
+        // 1. Scan VEHICLE_POOL without allocating IDs up front (eliminates net_id churn).
+        let mut veh_cands: Vec<(u8, f32, PopVehSlot, Entity, usize)> = Vec::with_capacity(32);
         let mut veh_entity_to_id: HashMap<Entity, u16> = HashMap::new();
+        let cop_hash = combat::joaat("COP");
         unsafe {
             rt::each_vehicle(|rec| {
                 let Some(id) = rt::script_id(rec) else { return };
@@ -1101,7 +1128,9 @@ impl WorldPop {
                 }
                 let Some(pos) = coords(id) else { return };
                 let Some(d) = min_anchor_distance(pos, &anchors) else { return };
-                if d > OWNER_SCAN_RANGE_M {
+                let incumbent = self.owner_veh_ids.contains_key(&id);
+                let max_d = if incumbent { OWNER_EXIT_RANGE_M } else { OWNER_SCAN_RANGE_M };
+                if d > max_d {
                     return;
                 }
                 let Some(model) = rt::model_key(rec) else { return };
@@ -1109,11 +1138,11 @@ impl WorldPop {
                 let is_mission = asks(Native::IsEntityAMissionEntity, id);
                 let driver = call(Native::GetPedInVehicleSeat, Args::new().entity(id).int(i32::from(DRIVER_SEAT))).and_then(entity_of);
                 let has_driver = driver.is_some();
-                let cop_hash = combat::joaat("COP");
                 let driver_rel = driver
                     .and_then(|drv| call(Native::GetPedRelationshipGroupHash, Args::new().entity(drv)))
                     .map_or(0, |r| r[0] as u32);
-                let driver_is_cop = driver_rel != 0 && (driver_rel == cop_hash || self.cop_rel_group == Some(driver_rel));
+                let driver_is_cop = driver.is_some_and(|drv| asks(Native::IsPedLawEnforcement, drv))
+                    || (driver_rel != 0 && (driver_rel == cop_hash || self.cop_rel_group == Some(driver_rel)));
                 let vel = world_velocity_of(id).unwrap_or([0.0; 3]);
                 let speed_xy = vel[0].hypot(vel[1]);
                 let (kind, prio) = if is_mission && c.mission_wingman_on && c.in_mission {
@@ -1125,36 +1154,25 @@ impl WorldPop {
                 } else {
                     (PopVehKind::Ambient, 3u8)
                 };
-                // Learn cop relationship group automatically from driver of any siren vehicle.
                 if siren && self.cop_rel_group.is_none() && driver_rel != 0 {
                     self.cop_rel_group = Some(driver_rel);
                 }
-
-                let net_id = if let Some(&nid) = self.owner_veh_ids.get(&id) {
-                    self.owner_id_to_veh_rec.insert(nid, rec);
-                    nid
-                } else {
-                    let nid = self.alloc_local_id();
-                    self.owner_veh_ids.insert(id, nid);
-                    self.owner_id_to_veh.insert(nid, id);
-                    self.owner_id_to_veh_rec.insert(nid, rec);
-                    nid
-                };
 
                 let rot = call(Native::GetEntityRotation, Args::new().entity(id).int(2)).map_or([0.0; 3], vector_of);
                 let (steer_f, throttle_f, brake_f) = rt::vehicle_controls(rec);
                 let flags = street_vehicle_flags(has_driver, siren, brake_f, speed_xy, is_mission)
                     | vflag::pack_throttle(throttle_f);
                 let vk = rt::vehicle_type_of_record(rec).and_then(VehicleKind::from_vehicle_type).unwrap_or(VehicleKind::Ground);
+                let eff_d = (d - if incumbent { OWNER_STICKY_BONUS_M } else { 0.0 }).max(0.0);
                 veh_cands.push((
                     prio,
-                    d,
+                    eff_d,
                     PopVehSlot {
                         active: 1,
                         kind: kind as u8,
                         veh_kind: vk as u8,
                         steer_i8: vehicle::quantize_steer(steer_f),
-                        net_id,
+                        net_id: 0,
                         flags,
                         model_hash: model,
                         pos,
@@ -1164,16 +1182,28 @@ impl WorldPop {
                         _pad0: 0,
                     },
                     id,
+                    rec,
                 ));
             });
         }
         veh_cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         self.owner_published_vehs.clear();
-        for (slot, (_, _, v, id)) in out.vehs.iter_mut().zip(veh_cands.into_iter().take(veh_limit)) {
+        for (slot, (_, _, mut v, id, rec)) in out.vehs.iter_mut().zip(veh_cands.into_iter().take(veh_limit)) {
+            let net_id = if let Some(&nid) = self.owner_veh_ids.get(&id) {
+                self.owner_id_to_veh_rec.insert(nid, rec);
+                nid
+            } else {
+                let nid = self.alloc_local_id();
+                self.owner_veh_ids.insert(id, nid);
+                self.owner_id_to_veh.insert(nid, id);
+                self.owner_id_to_veh_rec.insert(nid, rec);
+                nid
+            };
+            v.net_id = net_id;
             *slot = v;
             out.veh_count += 1;
             self.owner_published_vehs.push(id);
-            veh_entity_to_id.insert(id, v.net_id);
+            veh_entity_to_id.insert(id, net_id);
         }
         self.owner_veh_ids.retain(|id, nid| {
             let keep = self.owner_published_vehs.contains(id);
@@ -1185,8 +1215,10 @@ impl WorldPop {
             keep
         });
 
-        // 2. Scan PED_POOL (skip local player, remote stand-ins, and non-human animals).
-        let mut ped_cands: Vec<(u8, f32, PopPedSlot, Entity)> = Vec::with_capacity(48);
+        // 2. Scan PED_POOL with reserved sidewalk-pedestrian quota and sticky net_id allocation.
+        let mut high_cands: Vec<(u8, f32, PopPedSlot, Entity, bool)> = Vec::with_capacity(16);
+        let mut foot_cands: Vec<(u8, f32, PopPedSlot, Entity, bool)> = Vec::with_capacity(32);
+        let mut occ_cands: Vec<(u8, f32, PopPedSlot, Entity, bool)> = Vec::with_capacity(16);
         unsafe {
             rt::each_ped(|rec| {
                 let Some(id) = rt::script_id(rec) else { return };
@@ -1200,7 +1232,9 @@ impl WorldPop {
                 }
                 let Some(pos) = coords(id) else { return };
                 let Some(d) = min_anchor_distance(pos, &anchors) else { return };
-                if d > OWNER_SCAN_RANGE_M {
+                let incumbent = self.owner_ped_ids.contains_key(&id);
+                let max_d = if incumbent { OWNER_EXIT_RANGE_M } else { OWNER_SCAN_RANGE_M };
+                if d > max_d {
                     return;
                 }
                 let Some(model) = rt::model_key(rec) else { return };
@@ -1215,19 +1249,34 @@ impl WorldPop {
                     .is_some_and(|r| r[0] as u8 != 0);
                 let mut veh_net_id = 0u16;
                 let mut seat = 0i8;
-                if in_veh
-                    && let Some(vid) = call(Native::GetVehiclePedIsUsing, Args::new().entity(id).flag(false)).and_then(entity_of)
-                    && let Some(&vnid) = veh_entity_to_id.get(&vid)
-                {
-                    veh_net_id = vnid;
-                    let is_drv = call(Native::GetPedInVehicleSeat, Args::new().entity(vid).int(i32::from(DRIVER_SEAT)))
-                        .and_then(entity_of)
-                        == Some(id);
-                    seat = if is_drv { DRIVER_SEAT } else { 0 };
+                if in_veh {
+                    if let Some(vid) = call(Native::GetVehiclePedIsUsing, Args::new().entity(id).flag(false)).and_then(entity_of)
+                        && let Some(&vnid) = veh_entity_to_id.get(&vid)
+                    {
+                        veh_net_id = vnid;
+                        // Scan driver (-1) and all passenger seats (0..max_passengers) so 4-seat
+                        // cruisers/SUVs never collapse every passenger onto seat 0.
+                        let max_pass = call(Native::GetVehicleMaxNumberOfPassengers, Args::new().entity(vid))
+                            .map_or(3, |r| (r[0] as i32).clamp(0, 7));
+                        seat = 0;
+                        for cand in i32::from(DRIVER_SEAT)..max_pass {
+                            if call(Native::GetPedInVehicleSeat, Args::new().entity(vid).int(cand))
+                                .and_then(entity_of)
+                                == Some(id)
+                            {
+                                seat = cand as i8;
+                                break;
+                            }
+                        }
+                    } else if !is_mission {
+                        // Occupant of an unpublished vehicle: never spend walking-pedestrian budget on them.
+                        return;
+                    }
                 }
 
-                let is_cop = rel_group != 0
-                    && (rel_group == combat::joaat("COP") || self.cop_rel_group.is_some_and(|cg| cg == rel_group));
+                let is_cop = asks(Native::IsPedLawEnforcement, id)
+                    || (rel_group != 0
+                        && (rel_group == cop_hash || self.cop_rel_group.is_some_and(|cg| cg == rel_group)));
                 let (kind, prio, mission_friendly) = if is_mission && c.mission_wingman_on && c.in_mission {
                     if in_combat || rel_to_me >= 4 || has_blip {
                         (PopPedKind::MissionHostile, 0u8, false)
@@ -1242,17 +1291,10 @@ impl WorldPop {
                     (PopPedKind::Combat, 2u8, false)
                 } else if veh_net_id != 0 && seat == DRIVER_SEAT {
                     (PopPedKind::Ambient, 3u8, false)
+                } else if veh_net_id != 0 {
+                    (PopPedKind::Ambient, 4u8, false)
                 } else {
-                    (PopPedKind::Ambient, 6u8, false)
-                };
-
-                let net_id = if let Some(&nid) = self.owner_ped_ids.get(&id) {
-                    nid
-                } else {
-                    let nid = self.alloc_local_id();
-                    self.owner_ped_ids.insert(id, nid);
-                    self.owner_id_to_ped.insert(nid, id);
-                    nid
+                    (PopPedKind::Ambient, 5u8, false)
                 };
 
                 let vel = world_velocity_of(id).unwrap_or([0.0; 3]);
@@ -1278,15 +1320,17 @@ impl WorldPop {
                 if mission_friendly {
                     flags |= pop_pflag::MISSION_FRIENDLY;
                 }
-                ped_cands.push((
+                let eff_d = (d - if incumbent { OWNER_STICKY_BONUS_M } else { 0.0 }).max(0.0);
+                let on_foot = !in_veh && veh_net_id == 0;
+                let item = (
                     prio,
-                    d,
+                    eff_d,
                     PopPedSlot {
                         active: 1,
                         kind: kind as u8,
                         seat,
                         _pad0: 0,
-                        net_id,
+                        net_id: 0,
                         veh_net_id,
                         flags,
                         health: hp,
@@ -1298,15 +1342,75 @@ impl WorldPop {
                         age_ms: 0,
                     },
                     id,
-                ));
+                    on_foot,
+                );
+                if prio <= 2 {
+                    high_cands.push(item);
+                } else if on_foot {
+                    foot_cands.push(item);
+                } else {
+                    occ_cands.push(item);
+                }
             });
         }
-        ped_cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+        let cmp_ped = |a: &(u8, f32, PopPedSlot, Entity, bool), b: &(u8, f32, PopPedSlot, Entity, bool)| {
+            a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+        };
+        high_cands.sort_by(cmp_ped);
+        foot_cands.sort_by(cmp_ped);
+        occ_cands.sort_by(cmp_ped);
+
+        // Admit: (1) high-priority (Mission/Police/Combat), (2) reserved sidewalk quota,
+        // (3) linked vehicle drivers/passengers, (4) remaining sidewalk pedestrians.
+        let mut chosen: Vec<(PopPedSlot, Entity, bool)> = Vec::with_capacity(ped_limit);
+        let foot_quota = reserved_foot_ped_quota(ped_limit);
+        for (_, _, p, id, on_foot) in high_cands {
+            if chosen.len() >= ped_limit {
+                break;
+            }
+            chosen.push((p, id, on_foot));
+        }
+        let mut foot_iter = foot_cands.into_iter();
+        let mut foot_taken = 0usize;
+        while chosen.len() < ped_limit && foot_taken < foot_quota {
+            let Some((_, _, p, id, on_foot)) = foot_iter.next() else {
+                break;
+            };
+            chosen.push((p, id, on_foot));
+            foot_taken += 1;
+        }
+        for (_, _, p, id, on_foot) in occ_cands {
+            if chosen.len() >= ped_limit {
+                break;
+            }
+            chosen.push((p, id, on_foot));
+        }
+        for (_, _, p, id, on_foot) in foot_iter {
+            if chosen.len() >= ped_limit {
+                break;
+            }
+            chosen.push((p, id, on_foot));
+        }
+
         self.owner_published_peds.clear();
-        for (slot, (_, _, p, id)) in out.peds.iter_mut().zip(ped_cands.into_iter().take(ped_limit)) {
+        self.owner_published_foot_peds = 0;
+        for (slot, (mut p, id, on_foot)) in out.peds.iter_mut().zip(chosen) {
+            let net_id = if let Some(&nid) = self.owner_ped_ids.get(&id) {
+                nid
+            } else {
+                let nid = self.alloc_local_id();
+                self.owner_ped_ids.insert(id, nid);
+                self.owner_id_to_ped.insert(nid, id);
+                nid
+            };
+            p.net_id = net_id;
             *slot = p;
             out.ped_count += 1;
             self.owner_published_peds.push(id);
+            if on_foot {
+                self.owner_published_foot_peds += 1;
+            }
         }
         self.owner_ped_ids.retain(|id, nid| {
             let keep = self.owner_published_peds.contains(id);
@@ -1511,7 +1615,14 @@ impl WorldPop {
     unsafe fn release_mirror_veh(&mut self, mut mv: MirrorVeh, local_pos: Option<Vec3>, now: f64) {
         unsafe {
             match &mut mv.stage {
-                MirrorVehStage::Loading { hold, .. } | MirrorVehStage::Asking { hold, .. } => hold.release(),
+                MirrorVehStage::Loading { hold, .. } => hold.release(),
+                MirrorVehStage::Asking { model, at, hold, .. } => {
+                    hold.release();
+                    if self.orphaned_asks.len() >= 32 {
+                        self.orphaned_asks.remove(0);
+                    }
+                    self.orphaned_asks.push((*model, *at, now));
+                }
                 MirrorVehStage::Here { id, .. } if self.hands_off.contains(id) => {
                     // Promoted (shared, ridden or being entered): only forgotten, the
                     // entity stays live where it is for shared vehicles and the player.
@@ -1595,6 +1706,9 @@ impl WorldPop {
                         call(Native::ClearPedTasksImmediately, Args::new().entity(d.id).flag(false).flag(true));
                         call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(d.id).flag(true));
                         call(Native::SetPedKeepTask, Args::new().entity(d.id).flag(true));
+                        // Reset role-specific traits before reusing a recycled ped across kinds.
+                        call(Native::SetPedLawBehaviour, Args::new().entity(d.id).int(0));
+                        call(Native::SetPedConfigFlag, Args::new().entity(d.id).int(294).flag(false));
                         if slot.kind == PopPedKind::Ambient as u8 {
                             calm_ambient_mirror(d.id);
                         }
@@ -1617,6 +1731,8 @@ impl WorldPop {
                             hits: HitWatch::default(),
                             was_dead: false,
                             was_moving: true,
+                            was_aggressive: false,
+                            armed_weapon: 0,
                             kind: slot.kind,
                         },
                     );
@@ -1641,6 +1757,8 @@ impl WorldPop {
                             hits: HitWatch::default(),
                             was_dead: false,
                             was_moving: true,
+                            was_aggressive: false,
+                            armed_weapon: 0,
                             kind: slot.kind,
                         },
                     );
@@ -1793,7 +1911,7 @@ unsafe fn steer_mirror_vehicle(
             let hp = call(Native::GetVehicleEngineHealth, Args::new().entity(vid))
                 .map(float_of)
                 .filter(|v| v.is_finite())
-                .unwrap_or(1000.0) as i32;
+                .map_or(1000, |v| (v * 1000.0).round().clamp(0.0, 1000.0) as i32);
             let seen = mv.hits.observe(1000, hp, true, false);
             if seen.damage > 0 {
                 push_game_event(IpcEvent::pop_entity_impact(true, mv.net_id, seen.damage, held_weapon(me), -1, here));
@@ -1821,7 +1939,7 @@ unsafe fn steer_mirror_vehicle(
             mv.seeded_motion = true;
             if speed > 0.8 {
                 if want_engine && mv.veh_kind.on_wheels() {
-                    call(Native::SetVehicleForwardSpeed, Args::new().entity(vid).float(speed));
+                    call(Native::SetVehicleForwardSpeed, Args::new().entity(vid).float(speed).flag(false));
                 }
                 call(Native::SetEntityVelocity, Args::new().entity(vid).vector(slot.vel));
             }
@@ -1868,7 +1986,7 @@ unsafe fn steer_mirror_vehicle(
                     call(Native::SetVehicleOnGroundProperly, Args::new().entity(vid).flag(false).int(0).flag(false));
                 }
                 if speed > 0.8 && want_engine && mv.veh_kind.on_wheels() {
-                    call(Native::SetVehicleForwardSpeed, Args::new().entity(vid).float(speed));
+                    call(Native::SetVehicleForwardSpeed, Args::new().entity(vid).float(speed).flag(false));
                 }
                 call(Native::SetEntityVelocity, Args::new().entity(vid).vector(vel));
             }
@@ -1984,11 +2102,51 @@ unsafe fn drive_mirror_ped(pid: Entity, mp: &mut MirrorPed, slot: &PopPedSlot, p
         }
 
         // 5. Frame-smooth on-foot locomotion & active Police / MissionHostile combat tasking.
+        // Arm armed world peds (e.g. patrolling police/guards) cleanly even outside active firefights.
+        if slot.weapon != 0 && slot.weapon != combat::UNARMED && mp.armed_weapon != slot.weapon {
+            let valid = call(Native::IsWeaponValid, Args::new().cell(u64::from(slot.weapon)))
+                .is_some_and(|r| r[0] as u8 != 0);
+            if valid {
+                let has = call(
+                    Native::HasPedGotWeapon,
+                    Args::new().entity(pid).cell(u64::from(slot.weapon)).int(0).flag(false),
+                )
+                .is_some_and(|r| r[0] as u8 != 0);
+                if !has {
+                    let _ = rt::acquire_weapon(pid, slot.weapon);
+                }
+                call(Native::SetPedInfiniteAmmoClip, Args::new().entity(pid).flag(true));
+                call(
+                    Native::SetCurrentPedWeapon,
+                    Args::new()
+                        .entity(pid)
+                        .cell(u64::from(slot.weapon))
+                        .flag(true)
+                        .int(0)
+                        .flag(false)
+                        .flag(false)
+                        .int(0),
+                );
+                call(
+                    Native::SetPedCurrentWeaponVisible,
+                    Args::new().entity(pid).flag(true).flag(false).flag(false).flag(false),
+                );
+                mp.armed_weapon = slot.weapon;
+            }
+        }
+
         let cur_h = heading(pid).unwrap_or(slot.heading);
-        let aggressive = (slot.kind == PopPedKind::Police as u8 && c.police_ai_on)
-            || (slot.kind == PopPedKind::MissionHostile as u8 && c.mission_wingman_on)
+        // Never force mirrored ambient police to open fire on a 0-star Mirror player.
+        let aggressive = (slot.flags & pop_pflag::COMBAT != 0)
             || slot.kind == PopPedKind::Combat as u8
-            || (slot.flags & pop_pflag::COMBAT != 0);
+            || (slot.kind == PopPedKind::MissionHostile as u8 && c.mission_wingman_on)
+            || (slot.kind == PopPedKind::Police as u8 && c.police_ai_on && c.wanted_level > 0);
+        if mp.was_aggressive && !aggressive {
+            call(Native::ClearPedTasks, Args::new().entity(pid).flag(false));
+            mp.was_moving = true;
+            mp.smoother.reset_on_foot();
+        }
+        mp.was_aggressive = aggressive;
         let fleeing = slot.flags & pop_pflag::FLEEING != 0;
 
         match mp.smoother.step(PopPedInput {
@@ -2020,37 +2178,6 @@ unsafe fn drive_mirror_ped(pid: Entity, mp: &mut MirrorPed, slot: &PopPedSlot, p
             PopPedPlan::Combat { issue_combat } => {
                 mp.was_moving = true;
                 if issue_combat {
-                    if slot.weapon != 0 && slot.weapon != combat::UNARMED {
-                        let valid = call(Native::IsWeaponValid, Args::new().cell(u64::from(slot.weapon)))
-                            .is_some_and(|r| r[0] as u8 != 0);
-                        if valid {
-                            let has = call(
-                                Native::HasPedGotWeapon,
-                                Args::new().entity(pid).cell(u64::from(slot.weapon)).int(0).flag(false),
-                            )
-                            .is_some_and(|r| r[0] as u8 != 0);
-                            if !has {
-                                call(
-                                    Native::GiveWeaponCollectionToPed,
-                                    Args::new()
-                                        .entity(pid)
-                                        .cell(u64::from(combat::LOADOUT_COLLECTION))
-                                        .cell(u64::from(combat::LOADOUT)),
-                                );
-                            }
-                            call(
-                                Native::SetCurrentPedWeapon,
-                                Args::new()
-                                    .entity(pid)
-                                    .cell(u64::from(slot.weapon))
-                                    .flag(true)
-                                    .int(0)
-                                    .flag(false)
-                                    .flag(false)
-                                    .int(0),
-                            );
-                        }
-                    }
                     // Verified 8-cell TASK_COMBAT_PED ABI: (ped, target, 0, 16, 0, 0).
                     call(
                         Native::TaskCombatPed,

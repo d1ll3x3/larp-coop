@@ -82,25 +82,13 @@ fn ride(which: usize, context: *mut Context) {
     if BUSY.swap(true, Ordering::Acquire) {
         return;
     }
-    // Extract `GET_GAME_TIMER()` output when riding slot 0 so immediate-mode draws
-    // stay locked 1:1 with engine render frames even above 100 FPS.
-    let frame_timer = if which == 0 && !context.is_null() {
-        // SAFETY: `context` was just validated and written by `GetGameTimer`.
-        unsafe {
-            let ctx = &*context;
-            if ctx.args_len >= 0 && ctx.results_len > 0 && !ctx.results.is_null() {
-                (*ctx.results) as u32
-            } else {
-                0
-            }
-        }
-    } else {
-        0
-    };
+    // Read the engine's authoritative render-frame counter (`DAT_14abbef44`, advances on every
+    // render frame across BOTH ride hooks even when paused, >100 FPS, or under frame generation).
+    let frame_count = rt::engine_frame_count();
     let now = STARTED.get_or_init(Instant::now).elapsed().as_micros() as u64;
     let work = WORK.load(Ordering::Relaxed);
     let due = now >= NEXT_US.load(Ordering::Relaxed);
-    let new_frame = frame_timer != 0 && work == 0 && !stopped() && LAST_FRAME_TIMER.load(Ordering::Relaxed) != frame_timer;
+    let new_frame = frame_count != 0 && work == 0 && !stopped() && LAST_FRAME_TIMER.load(Ordering::Relaxed) != frame_count;
     // Another mod's thread (or any thread without a script) may call these
     // commands too: the work's script commands read the running script from
     // thread-local storage and fault there, so only a script thread runs it.
@@ -111,8 +99,8 @@ fn ride(which: usize, context: *mut Context) {
     }
     if due {
         NEXT_US.store(now + PACE_US, Ordering::Relaxed);
-        if frame_timer != 0 {
-            LAST_FRAME_TIMER.store(frame_timer, Ordering::Relaxed);
+        if frame_count != 0 {
+            LAST_FRAME_TIMER.store(frame_count, Ordering::Relaxed);
         }
         // A panic must not cross into the title: it ends the work instead.
         let result = std::panic::catch_unwind(|| {
@@ -132,10 +120,10 @@ fn ride(which: usize, context: *mut Context) {
                 rt::locked(|| super::game::emergency_teardown_on_script_thread());
             });
         }
-    } else if new_frame && LAST_FRAME_TIMER.swap(frame_timer, Ordering::Relaxed) != frame_timer {
+    } else if new_frame && LAST_FRAME_TIMER.swap(frame_count, Ordering::Relaxed) != frame_count {
         let result = std::panic::catch_unwind(|| {
             // SAFETY: on the title's script thread, between two of its commands.
-            unsafe { super::game::on_new_render_frame(frame_timer) };
+            unsafe { super::game::on_new_render_frame(frame_count) };
         });
         if result.is_err() {
             NEXT_US.store(u64::MAX, Ordering::Relaxed);

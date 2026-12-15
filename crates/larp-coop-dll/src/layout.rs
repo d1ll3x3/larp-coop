@@ -99,6 +99,15 @@ pub const VEH_APP_FITTED_COUNT: usize = 0x304;
 pub const VEH_APP_FITTED_ITEMS: usize = 0x308;
 pub const VEH_APP_ITEM_RECIPE_HASH: usize = 0x20;
 
+/// Verified engine render-frame counter (`GET_FRAME_COUNT`, `DAT_14abbef44`) and
+/// `DrawRectRt` double-buffered 400-quad script-GFX pool offsets (build `1.0.2.1`, `FUN_1429e31f0`).
+pub const ENGINE_FRAME_COUNT: usize = 0x0abb_ef44;
+pub const DRAW_RECT_WRITE_IDX: usize = 0x0a21_0d10;
+pub const DRAW_RECT_BUF_BASE: usize = 0x092c_76f0;
+pub const DRAW_RECT_BUF_STRIDE: usize = 0x7d08;
+pub const DRAW_RECT_COUNT_OFF: usize = 0x7d00;
+pub const DRAW_RECT_ENGINE_CAP: u32 = 400;
+
 /// Verified `CPedMotionData` offsets (build 1.0.2.1: `0x3c9_70b0`, `0x3c9_71c0`, `0x3c9_72f0`):
 /// script override clipset hash (`+0x218`) and 8-slot active movement clipset stack (`+0x58`).
 pub const PED_MOTION_OVERRIDE_CLIPSET: usize = 0x218;

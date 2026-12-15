@@ -51,7 +51,7 @@ struct Proxy {
     rot_vel: Vec3,
     handbrake: Option<bool>,
     siren: Option<bool>,
-    engine_on: bool,
+    engine_on: Option<bool>,
     warps: u32,
     /// The title's boat anchor released on this proxy's current entity.
     unanchored: bool,
@@ -76,7 +76,7 @@ impl Proxy {
             rot_vel: [0.0; 3],
             handbrake: None,
             siren: None,
-            engine_on: false,
+            engine_on: None,
             warps: 0,
             unanchored: false,
             handed_away_ms: f64::MIN,
@@ -1035,7 +1035,7 @@ impl Vehicles {
                         p.rot_vel = [0.0; 3];
                         p.handbrake = None;
                         p.siren = None;
-                        p.engine_on = false;
+                        p.engine_on = None;
                         p.unanchored = false;
                         p.gate = if collision_loaded(id) { CollisionGate::adopted_settled(id) } else { CollisionGate::default() };
                         log!("vehicle #{}: promoted the open-world mirror {:#x} {d:.1} m away in place (no duplicate)", p.net_id, slot.model);
@@ -1072,7 +1072,7 @@ impl Vehicles {
                         p.rot_vel = [0.0; 3];
                         p.handbrake = None;
                         p.siren = None;
-                        p.engine_on = false;
+                        p.engine_on = None;
                         p.unanchored = false;
                         p.gate = if collision_loaded(n.id) {
                             CollisionGate::adopted_settled(n.id)
@@ -1140,10 +1140,15 @@ impl Vehicles {
             let local_inside = local_vid == Some(vid);
             let entering = self.entering == Some(vid) || c.boarding_veh == Some(vid);
             let local_driver = local_inside && self.local.is_some_and(|l| l.seat == DRIVER_SEAT);
-            if !p.engine_on {
-                p.engine_on = true;
+            let want_siren = slot.flags & vflag::SIRENS != 0;
+            let want_engine = (slot.flags & vflag::ENGINE_ON != 0) || want_siren;
+            if p.engine_on != Some(want_engine) {
+                p.engine_on = Some(want_engine);
                 // `disableAutoStart`: no hotwire / kick-start animation for a seated stand-in.
-                call(Native::SetVehicleEngineOn, Args::new().entity(vid).flag(true).flag(true).flag(true));
+                call(
+                    Native::SetVehicleEngineOn,
+                    Args::new().entity(vid).flag(want_engine).flag(true).flag(!want_engine),
+                );
             }
             if p.kind == VehicleKind::Boat && !p.unanchored {
                 unanchor_boat(vid);
@@ -1308,10 +1313,10 @@ impl Vehicles {
                 Native::SetVehicleBrakeLights,
                 Args::new().entity(vid).flag(slot.flags & vflag::BRAKE_LIGHTS != 0),
             );
-            let want_siren = slot.flags & vflag::SIRENS != 0;
             if p.siren != Some(want_siren) {
                 p.siren = Some(want_siren);
                 call(Native::SetVehicleSiren, Args::new().entity(vid).flag(want_siren));
+                call(Native::SetSirenWithNoDriver, Args::new().entity(vid).flag(want_siren));
             }
 
             // 6. Drive wheeled proxies natively: inject ECS controls (`steering`, `throttle`,

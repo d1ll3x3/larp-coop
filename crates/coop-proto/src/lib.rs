@@ -32,8 +32,8 @@ pub use pose::{MAX_POSE_BONES, PackedBone, PedPoseState, PoseBuffer, PoseEntityK
 pub use reliable::{ACK_FLUSH_MS, MAX_RETRIES, OutboundReliable, RELIABLE_HEADER_BYTES, RETRANSMIT_MS, ReliableChannel};
 pub use seal::{HEADER as SEAL_HEADER, Key, OpenError, ReplayGuard, TAG as SEAL_TAG, new_run};
 
-/// Wire protocol version (`v2.4` — exact vehicle recipe appearance sync).
-pub const VERSION: u8 = 24;
+/// Wire protocol version (`v2.5` — native vehicle damage sync).
+pub const VERSION: u8 = 25;
 /// Maximum sealed UDP datagram size (bytes) to avoid IP fragmentation.
 pub const MAX_DATAGRAM: usize = 1100;
 /// Maximum concurrent players supported by a `coop-server` instance.
@@ -963,6 +963,13 @@ pub enum ReliableMsg {
         chunk_count: u8,
         recipes: Vec<u32>,
     },
+    /// Mechanical and visual damage snapshot for a shared (`is_pop == false`) or
+    /// OneSync world/NPC vehicle (`is_pop == true`).
+    VehicleDamage {
+        is_pop: bool,
+        net_id: u32,
+        damage: VehicleDamageState,
+    },
     /// Attacker -> server -> the target's owner.
     Impact(Impact),
     /// Server -> everyone: the authoritative revive state of `player_id`.
@@ -1051,6 +1058,45 @@ pub enum Packet {
     Reliable { rel_seq: u32, ack: u32, ack_bits: u32, msg: ReliableMsg },
 }
 
+/// Compact visual & mechanical damage snapshot for one shared or world vehicle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VehicleDamageState {
+    /// Engine health (`-4000..=1000`, drives HUD engine status & smoke/fire).
+    pub engine_hp: i16,
+    /// Body/chassis health (`0..=1000`, drives HUD vehicle health indicator).
+    pub body_hp: i16,
+    /// Petrol tank health (`-1000..=1000`).
+    pub petrol_hp: i16,
+    /// Entity overall health (`0..=10000`).
+    pub entity_hp: u16,
+    /// Bitmask of burst tyres (bits `0..=7` -> wheels `0..=7`).
+    pub tyre_burst_mask: u8,
+    /// Bitmask of smashed windows (bits `0..=7` -> windows `0..=7`).
+    pub window_broken_mask: u8,
+    /// Bitmask of broken/detached doors (bits `0..=7` -> doors `0..=7`).
+    pub door_broken_mask: u8,
+    /// Quantized dirt level (`0..=150` -> `0.0..=15.0` in `0.1` steps).
+    pub dirt_tenths: u8,
+    /// Incremented whenever the owner fully repairs the vehicle (`SET_VEHICLE_FIXED`).
+    pub fixed_epoch: u8,
+}
+
+impl Default for VehicleDamageState {
+    fn default() -> VehicleDamageState {
+        VehicleDamageState {
+            engine_hp: 1000,
+            body_hp: 1000,
+            petrol_hp: 1000,
+            entity_hp: 1000,
+            tyre_burst_mask: 0,
+            window_broken_mask: 0,
+            door_broken_mask: 0,
+            dirt_tenths: 0,
+            fixed_epoch: 0,
+        }
+    }
+}
+
 /// Wire kind bytes (1..=15 unreliable, 16..=63 reliable).
 pub mod kind {
     pub const PLAYER_STATE: u8 = 1;
@@ -1078,6 +1124,7 @@ pub mod kind {
     pub const VEHICLE_OWNER_CHANGED: u8 = 35;
     pub const VEHICLE_DESPAWN: u8 = 36;
     pub const VEHICLE_APPEARANCE: u8 = 37;
+    pub const VEHICLE_DAMAGE: u8 = 38;
 
     pub const IMPACT: u8 = 40;
     pub const REVIVE_STATE: u8 = 41;
@@ -1131,6 +1178,7 @@ impl ReliableMsg {
             ReliableMsg::VehicleOwnerChanged { .. } => kind::VEHICLE_OWNER_CHANGED,
             ReliableMsg::VehicleDespawn { .. } => kind::VEHICLE_DESPAWN,
             ReliableMsg::VehicleAppearance { .. } => kind::VEHICLE_APPEARANCE,
+            ReliableMsg::VehicleDamage { .. } => kind::VEHICLE_DAMAGE,
             ReliableMsg::Impact(_) => kind::IMPACT,
             ReliableMsg::ReviveState { .. } => kind::REVIVE_STATE,
             ReliableMsg::WantedReport { .. } => kind::WANTED_REPORT,
@@ -1555,6 +1603,19 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
                 w.u32(recipe);
             }
         }
+        ReliableMsg::VehicleDamage { is_pop, net_id, damage } => {
+            w.u8(u8::from(*is_pop));
+            w.u32(*net_id);
+            w.i16(damage.engine_hp);
+            w.i16(damage.body_hp);
+            w.i16(damage.petrol_hp);
+            w.u16(damage.entity_hp);
+            w.u8(damage.tyre_burst_mask);
+            w.u8(damage.window_broken_mask);
+            w.u8(damage.door_broken_mask);
+            w.u8(damage.dirt_tenths.min(150));
+            w.u8(damage.fixed_epoch);
+        }
         ReliableMsg::Impact(i) => {
             w.u8(i.target_id);
             w.u8(i.attacker_id);
@@ -1797,6 +1858,37 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
                 chunk_idx,
                 chunk_count,
                 recipes,
+            }
+        }
+        kind::VEHICLE_DAMAGE => {
+            let is_pop_byte = r.u8()?;
+            let net_id = r.u32()?;
+            if is_pop_byte > 1 || net_id == 0 {
+                return Err(DecodeError::InvalidValue);
+            }
+            let engine_hp = r.i16()?;
+            let body_hp = r.i16()?;
+            let petrol_hp = r.i16()?;
+            let entity_hp = r.u16()?;
+            let tyre_burst_mask = r.u8()?;
+            let window_broken_mask = r.u8()?;
+            let door_broken_mask = r.u8()?;
+            let dirt_tenths = r.u8()?.min(150);
+            let fixed_epoch = r.u8()?;
+            ReliableMsg::VehicleDamage {
+                is_pop: is_pop_byte == 1,
+                net_id,
+                damage: VehicleDamageState {
+                    engine_hp,
+                    body_hp,
+                    petrol_hp,
+                    entity_hp,
+                    tyre_burst_mask,
+                    window_broken_mask,
+                    door_broken_mask,
+                    dirt_tenths,
+                    fixed_epoch,
+                },
             }
         }
         kind::IMPACT => {
@@ -2551,7 +2643,37 @@ mod tests {
     #[test]
     fn phase4_messages_roundtrip_and_worst_case_batches_stay_under_1050_bytes() {
         let key = Key::from_secret("phase4-mtu");
-        assert_eq!(VERSION, 24);
+        assert_eq!(VERSION, 25);
+
+        // VehicleDamage reliable message roundtrips losslessly well under MTU.
+        let dmg_msg = ReliableMsg::VehicleDamage {
+            is_pop: false,
+            net_id: 7,
+            damage: VehicleDamageState {
+                engine_hp: -250,
+                body_hp: 420,
+                petrol_hp: 650,
+                entity_hp: 512,
+                tyre_burst_mask: 0b0010_0101,
+                window_broken_mask: 0b0000_1111,
+                door_broken_mask: 0b0000_0011,
+                dirt_tenths: 125,
+                fixed_epoch: 3,
+            },
+        };
+        let dmg_frame = OutboundReliable {
+            rel_seq: 99,
+            ack: 0,
+            ack_bits: 0,
+            kind: dmg_msg.kind(),
+            payload: encode_reliable_payload(&dmg_msg),
+        };
+        let dmg_sealed = seal_reliable(&key, 1, 1, 99, &dmg_frame);
+        assert!(dmg_sealed.len() <= MAX_DATAGRAM);
+        assert_eq!(
+            open_packet(&key, &dmg_sealed).unwrap().1,
+            Packet::Reliable { rel_seq: 99, ack: 0, ack_bits: 0, msg: dmg_msg }
+        );
 
         // VehicleAppearance worst-case 192-recipe split stays well under MAX_DATAGRAM.
         let recipes: Vec<u32> = (1..=MAX_VEH_RECIPES as u32).map(|i| i.wrapping_mul(0x9e37_79b1)).collect();

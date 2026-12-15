@@ -163,6 +163,14 @@ pub mod sandbox {
     pub const CMD_SET_CHARACTER: u8 = 6;
     /// Restore the original story protagonist after a custom character switch.
     pub const CMD_RESTORE_CHARACTER: u8 = 7;
+    /// Automated QA bridge: apply test vehicle damage (`u64_a` bitmask: bit 0 tyres, bit 1 windows, bit 2 doors, bit 3 body/engine).
+    pub const CMD_DAMAGE_VEHICLE: u8 = 8;
+    /// Automated QA bridge: set local wanted level (`u64_a` = `0..=5`).
+    pub const CMD_SET_WANTED: u8 = 9;
+    /// Automated QA bridge: toggle or set the in-game co-op overlay menu (`0` toggle, `1` open, `2` close).
+    pub const CMD_TOGGLE_MENU: u8 = 10;
+    /// Automated QA bridge (opt-in `LARP_COOP_QA_AUTOBOOT=1` only): synthesize a short virtual-key tap (`u64_a` = Win32 VK code).
+    pub const CMD_QA_TAP_KEY: u8 = 11;
     /// Special `u64_a` sentinel for [`CMD_SET_CHARACTER`]: dynamically discover and cycle forward
     /// through verified playable ped models from the title's live model registry.
     pub const MODEL_ANY_CHARACTER: u64 = 1;
@@ -177,7 +185,7 @@ pub mod sandbox {
     pub const MODEL_RANDOM_CHARACTER: u64 = 4;
     /// Sidecar catalog file written beside the IPC file with discovered playable ped models.
     pub const PED_CATALOG_FILE: &str = "larp-coop-peds.txt";
-    /// Sidecar user-roster file written by the launcher beside the IPC file for in-game F7 browsing.
+    /// Sidecar user-roster file written by the launcher beside the IPC file for in-game F1 browsing.
     pub const PED_ROSTER_FILE: &str = "larp-coop-roster.txt";
 }
 
@@ -189,6 +197,13 @@ pub fn ped_catalog_path(ipc_path: &Path) -> PathBuf {
 /// Returns the sidecar user-roster path stored beside `ipc_path`.
 pub fn ped_roster_path(ipc_path: &Path) -> PathBuf {
     ipc_path.with_file_name(sandbox::PED_ROSTER_FILE)
+}
+
+/// Returns the exclusive OS single-instance lockfile path for `coop-client` beside `ipc_path`.
+pub fn ipc_lock_path(ipc_path: &Path) -> PathBuf {
+    let mut name = ipc_path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
 }
 
 /// Session option flag bits stored atomically in [`Header::session_flags`].
@@ -261,6 +276,8 @@ pub enum EventKind {
     ActivityStatus = 32,
     /// Co-op Trainer client -> game: local sandbox command (`flags` subcommand in [`sandbox`], `u64_a` arg).
     LocalSandboxCmd = 33,
+    /// Both ways: shared (`flags == 0`) or OneSync world (`flags == 1`) vehicle mechanical & visual damage.
+    VehicleDamage = 34,
 }
 
 impl EventKind {
@@ -287,6 +304,7 @@ impl EventKind {
             31 => EventKind::ActivityCmd,
             32 => EventKind::ActivityStatus,
             33 => EventKind::LocalSandboxCmd,
+            34 => EventKind::VehicleDamage,
             _ => EventKind::None,
         }
     }
@@ -523,6 +541,68 @@ impl IpcEvent {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn vehicle_damage(
+        is_pop: bool,
+        net_id: u32,
+        engine_hp: i16,
+        body_hp: i16,
+        petrol_hp: i16,
+        entity_hp: u16,
+        tyre_burst_mask: u8,
+        window_broken_mask: u8,
+        door_broken_mask: u8,
+        dirt_tenths: u8,
+        fixed_epoch: u8,
+    ) -> IpcEvent {
+        let u32_b = u32::from(engine_hp as u16) | (u32::from(body_hp as u16) << 16);
+        let pad0 = u32::from(petrol_hp as u16) | (u32::from(entity_hp) << 16);
+        let u64_a = u64::from(tyre_burst_mask)
+            | (u64::from(window_broken_mask) << 8)
+            | (u64::from(door_broken_mask) << 16)
+            | (u64::from(dirt_tenths.min(150)) << 24)
+            | (u64::from(fixed_epoch) << 32);
+        IpcEvent {
+            kind: EventKind::VehicleDamage as u8,
+            flags: u8::from(is_pop),
+            u32_a: net_id,
+            u32_b,
+            _pad0: pad0,
+            u64_a,
+            ..IpcEvent::default()
+        }
+    }
+
+    /// Unpacks an [`EventKind::VehicleDamage`] event into `(is_pop, net_id, engine_hp, body_hp,
+    /// petrol_hp, entity_hp, tyre_burst_mask, window_broken_mask, door_broken_mask, dirt_tenths, fixed_epoch)`.
+    #[allow(clippy::type_complexity)]
+    pub fn decode_vehicle_damage(&self) -> (bool, u32, i16, i16, i16, u16, u8, u8, u8, u8, u8) {
+        let is_pop = self.flags != 0;
+        let net_id = self.u32_a;
+        let engine_hp = (self.u32_b & 0xffff) as u16 as i16;
+        let body_hp = ((self.u32_b >> 16) & 0xffff) as u16 as i16;
+        let petrol_hp = (self._pad0 & 0xffff) as u16 as i16;
+        let entity_hp = ((self._pad0 >> 16) & 0xffff) as u16;
+        let tyre_burst_mask = (self.u64_a & 0xff) as u8;
+        let window_broken_mask = ((self.u64_a >> 8) & 0xff) as u8;
+        let door_broken_mask = ((self.u64_a >> 16) & 0xff) as u8;
+        let dirt_tenths = (((self.u64_a >> 24) & 0xff) as u8).min(150);
+        let fixed_epoch = ((self.u64_a >> 32) & 0xff) as u8;
+        (
+            is_pop,
+            net_id,
+            engine_hp,
+            body_hp,
+            petrol_hp,
+            entity_hp,
+            tyre_burst_mask,
+            window_broken_mask,
+            door_broken_mask,
+            dirt_tenths,
+            fixed_epoch,
+        )
+    }
+
     /// The type of an [`EventKind::Explosion`] event.
     pub fn exp_type(&self) -> i32 {
         self._pad0 as i32
@@ -551,6 +631,16 @@ pub struct SpscQueue {
 }
 
 impl SpscQueue {
+    /// Resets unread stale entries by advancing `tail` to `head`.
+    ///
+    /// # Safety
+    /// Must only be called when no concurrent consumer is popping from this queue
+    /// (for example, on fresh `coop-client` startup before a game attaches).
+    pub unsafe fn clear(&self) {
+        let head = self.head.load(Ordering::Acquire);
+        self.tail.store(head, Ordering::Release);
+    }
+
     /// Pushes one event (producer side only). Returns `false` and increments
     /// `dropped` if the queue is full (never blocks or allocates).
     ///

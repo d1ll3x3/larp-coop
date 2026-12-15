@@ -27,9 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use coop_proto::{
     DEFAULT_TICK_HZ, Impact, Key, LeaveReason, MAX_IMPACT_DAMAGE, MAX_PLAYERS, Packet, PlayerState, PopPedKind, PopPedState, PopProfile,
-    PopVehKind, PopVehState, Protagonist, RefuseReason, ReliableChannel, ReliableMsg, ReplayGuard, UnreliableMsg, VERSION, VehicleKind, activity,
-    assign_role, encode_reliable_payload, new_run, open_packet, pflag, pop_ped_batches, pop_pflag, pop_veh_batches, seal_reliable,
-    seal_unreliable,
+    PopVehKind, PopVehState, Protagonist, RefuseReason, ReliableChannel, ReliableMsg, ReplayGuard, UnreliableMsg, VERSION, VehicleDamageState,
+    VehicleKind, activity, assign_role, encode_reliable_payload, new_run, open_packet, pflag, pop_ped_batches, pop_pflag, pop_veh_batches,
+    seal_reliable, seal_unreliable,
 };
 
 use crate::activities::{
@@ -91,6 +91,7 @@ struct Peer {
     latest_waypoint: Option<(bool, f32, f32, f32)>,
     latest_state: Option<PlayerState>,
     last_state_ms: u64,
+    cutscene_since_ms: Option<u64>,
     ped_pool_pct: u8,
     veh_pool_pct: u8,
     alloc_frag_pct: u8,
@@ -207,6 +208,12 @@ pub struct Server {
     pop_veh_looks: HashMap<WorldEntityId, Vec<ReliableMsg>>,
     /// Pending world-vehicle appearance chunks received before `PopVehBatch` assigned a canonical id.
     pop_veh_looks_pending: HashMap<(u8, u16), Vec<ReliableMsg>>,
+    /// Latest mechanical & visual damage snapshots for live shared vehicles (`net_id` -> damage).
+    shared_veh_damage: HashMap<u32, VehicleDamageState>,
+    /// Latest mechanical & visual damage snapshots for live OneSync world vehicles (canonical id -> damage).
+    pop_veh_damage: HashMap<WorldEntityId, VehicleDamageState>,
+    /// Pending world-vehicle damage received before `PopVehBatch` assigned a canonical id.
+    pop_veh_damage_pending: HashMap<(u8, u16), VehicleDamageState>,
     activities: ActivityEngine,
     activity_waypoint: [f32; 3],
     last_activity_broadcast_ms: u64,
@@ -273,6 +280,9 @@ impl Server {
             shared_veh_looks: HashMap::new(),
             pop_veh_looks: HashMap::new(),
             pop_veh_looks_pending: HashMap::new(),
+            shared_veh_damage: HashMap::new(),
+            pop_veh_damage: HashMap::new(),
+            pop_veh_damage_pending: HashMap::new(),
             activities: ActivityEngine::default(),
             activity_waypoint: [0.0; 3],
             last_activity_broadcast_ms: 0,
@@ -299,6 +309,7 @@ impl Server {
                 }
                 RegistryEvent::Despawned { net_id } => {
                     self.shared_veh_looks.remove(&net_id);
+                    self.shared_veh_damage.remove(&net_id);
                     self.logger.log(&format!("vehicle #{net_id}: despawned (nobody streams it)"));
                     self.broadcast_reliable(&ReliableMsg::VehicleDespawn { net_id });
                 }
@@ -457,6 +468,11 @@ impl Server {
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
                     peer.latest_state = Some(st);
                     peer.last_state_ms = now_ms;
+                    if st.has(pflag::IN_CUTSCENE) {
+                        peer.cutscene_since_ms.get_or_insert(now_ms);
+                    } else {
+                        peer.cutscene_since_ms = None;
+                    }
                 }
                 let seat = (st.has(pflag::IN_VEHICLE) && st.vehicle_net_id != 0).then_some((st.vehicle_net_id, st.seat));
                 self.vehicles.set_occupancy(peer_id, seat);
@@ -559,6 +575,7 @@ impl Server {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
                 if self.vehicles.despawn(id, net_id) {
                     self.shared_veh_looks.remove(&net_id);
+                    self.shared_veh_damage.remove(&net_id);
                     self.logger.log(&format!("vehicle #{net_id}: despawned by its owner #{id}"));
                     self.broadcast_reliable_except(id, &ReliableMsg::VehicleDespawn { net_id });
                 }
@@ -566,6 +583,10 @@ impl Server {
             ReliableMsg::VehicleAppearance { is_pop, net_id, mode, look_hash, chunk_idx, chunk_count, recipes } => {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
                 self.handle_vehicle_appearance(id, is_pop, net_id, mode, look_hash, chunk_idx, chunk_count, recipes);
+            }
+            ReliableMsg::VehicleDamage { is_pop, net_id, damage } => {
+                let Some(&id) = self.addr_to_id.get(&addr) else { return };
+                self.handle_vehicle_damage(id, is_pop, net_id, damage);
             }
             ReliableMsg::Impact(impact) => {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
@@ -703,6 +724,26 @@ impl Server {
             return;
         }
 
+        // Evict any duplicate/stale session for the same player (same IP + case-insensitive name,
+        // or a silent named peer from a prior socket) so a single player can never hold two live slots.
+        let dup_ids: Vec<u8> = self
+            .peers
+            .values()
+            .filter(|p| {
+                let same_name = p.name.eq_ignore_ascii_case(&name);
+                let same_ip = p.addr.ip() == addr.ip();
+                (same_ip && same_name)
+                    || (same_name && !name.eq_ignore_ascii_case("Player") && now_ms.saturating_sub(p.last_heard_ms) >= 1_500)
+            })
+            .map(|p| p.id)
+            .collect();
+        for old_id in dup_ids {
+            self.logger.log(&format!(
+                "evicting duplicate/stale player #{old_id} '{name}' before admitting reconnect from {addr}"
+            ));
+            self.remove_peer(old_id, LeaveReason::Timeout);
+        }
+
         let Some(player_id) = self.allocate_player_id() else {
             self.logger.log(&format!("refused {addr} ({name}): server full ({}/{})", self.peers.len(), self.max_players));
             self.send_one_shot_reliable(addr, &ReliableMsg::Refuse { reason: RefuseReason::ServerFull });
@@ -757,6 +798,9 @@ impl Server {
                     existing_events.push(ch.clone());
                 }
             }
+            if let Some(&damage) = self.shared_veh_damage.get(&e.net_id) {
+                existing_events.push(ReliableMsg::VehicleDamage { is_pop: false, net_id: e.net_id, damage });
+            }
         }
         for u in self.revive.snapshot() {
             existing_events.push(revive_msg(u));
@@ -781,6 +825,7 @@ impl Server {
                 latest_waypoint: None,
                 latest_state: None,
                 last_state_ms: 0,
+                cutscene_since_ms: None,
                 ped_pool_pct: POOL_PCT_UNKNOWN,
                 veh_pool_pct: POOL_PCT_UNKNOWN,
                 alloc_frag_pct: POOL_PCT_UNKNOWN,
@@ -968,13 +1013,36 @@ impl Server {
     // ---- Phase 4: OneSync zones, world population, impacts & activities ----
 
     fn step_zones(&mut self, now_ms: u64) {
-        // Sync priority locks (active story mission host or Test Bot sim-owner).
+        // Option A — Host-Pinned World Authority + Bubbles:
+        // Prefer an explicit priority owner (Test Bot sim-owner or active story mission host);
+        // otherwise pin shared-bubble authority to the single designated Host (the live Primary
+        // player, or lowest live non-headless player ID) so co-op partners roaming together never
+        // flip cell ownership back and forth across 128 m cell borders. Unhealthy hosts (paused,
+        // cutscene, pool-pressured) yield automatically via `ZoneAuthority::is_healthy_candidate`,
+        // and far-apart players (> SOLO_DISJOINT_DIST_M) keep their own independent solo bubbles.
+        let has_explicit_prio = self.peers.values().any(|p| {
+            let live = p.latest_state.is_some() && now_ms.saturating_sub(p.last_state_ms) <= 5_000;
+            live && (p.sim_owner || p.latest_state.is_some_and(|s| s.has(pflag::IN_MISSION)))
+        });
+        let designated_host = if has_explicit_prio {
+            None
+        } else {
+            self.peers
+                .values()
+                .filter(|p| {
+                    p.latest_state.is_some_and(|s| s.model_key != 0)
+                        && now_ms.saturating_sub(p.last_state_ms) <= 5_000
+                })
+                .min_by_key(|p| (u8::from(p.role != Protagonist::Primary), p.id))
+                .map(|p| p.id)
+        };
         let prios: Vec<(u8, bool)> = self
             .peers
             .values()
             .map(|p| {
                 let in_mission = p.latest_state.is_some_and(|s| s.has(pflag::IN_MISSION));
-                (p.id, p.sim_owner || in_mission)
+                let is_host = designated_host == Some(p.id);
+                (p.id, p.sim_owner || in_mission || is_host)
             })
             .collect();
         for (id, prio) in prios {
@@ -999,6 +1067,11 @@ impl Server {
                 } else {
                     p.ped_pool_pct.max(p.alloc_frag_pct)
                 };
+                // Only migrate world ownership for sustained mission/story cutscenes (>= 4 s),
+                // preventing brief 1-2 s spawn camera blends or phone transitions from wiping
+                // the host's ambient world.
+                let sustained_cutscene = st.has(pflag::IN_CUTSCENE)
+                    && p.cutscene_since_ms.is_some_and(|since| now_ms.saturating_sub(since) >= 4_000);
                 Some(PlayerZoneInput {
                     player_id: p.id,
                     pos: st.pos,
@@ -1006,7 +1079,7 @@ impl Server {
                     veh_pool_pct: p.veh_pool_pct,
                     fps_ok: p.fps_ok,
                     paused: st.has(pflag::PAUSED),
-                    in_cutscene: st.has(pflag::IN_CUTSCENE),
+                    in_cutscene: sustained_cutscene,
                     is_headless_bot: is_headless_bot(&p.name, p.sim_owner),
                 })
             })
@@ -1123,6 +1196,73 @@ impl Server {
         }
     }
 
+    fn handle_vehicle_damage(&mut self, sender_id: u8, is_pop: bool, net_id: u32, damage: VehicleDamageState) {
+        if !is_pop {
+            let Some(owner_id) = self.vehicles.get(net_id).map(|e| e.owner_id) else {
+                return;
+            };
+            if owner_id == sender_id {
+                let prev = self.shared_veh_damage.insert(net_id, damage);
+                if prev != Some(damage) {
+                    self.logger.log(&format!(
+                        "vehicle #{net_id} damage from owner #{sender_id}: eng={} body={} ent={} tyres={:#x} win={:#x} door={:#x} ep={}",
+                        damage.engine_hp,
+                        damage.body_hp,
+                        damage.entity_hp,
+                        damage.tyre_burst_mask,
+                        damage.window_broken_mask,
+                        damage.door_broken_mask,
+                        damage.fixed_epoch
+                    ));
+                }
+                self.broadcast_reliable_except(sender_id, &ReliableMsg::VehicleDamage { is_pop: false, net_id, damage });
+                return;
+            }
+            // Guest -> Owner monotonic damage merge: a non-owner shooting or ramming a shared
+            // proxy vehicle may only add worse damage within the current `fixed_epoch` (never
+            // reverting an owner repair). Relayed to the owner and all other peers.
+            let prev = self.shared_veh_damage.get(&net_id).copied().unwrap_or_default();
+            if damage.fixed_epoch != prev.fixed_epoch {
+                return;
+            }
+            let merged = VehicleDamageState {
+                engine_hp: prev.engine_hp.min(damage.engine_hp),
+                body_hp: prev.body_hp.min(damage.body_hp),
+                petrol_hp: prev.petrol_hp.min(damage.petrol_hp),
+                entity_hp: prev.entity_hp.min(damage.entity_hp),
+                tyre_burst_mask: prev.tyre_burst_mask | damage.tyre_burst_mask,
+                window_broken_mask: prev.window_broken_mask | damage.window_broken_mask,
+                door_broken_mask: prev.door_broken_mask | damage.door_broken_mask,
+                dirt_tenths: prev.dirt_tenths.max(damage.dirt_tenths),
+                fixed_epoch: prev.fixed_epoch,
+            };
+            if merged != prev {
+                self.shared_veh_damage.insert(net_id, merged);
+                self.broadcast_reliable_except(
+                    sender_id,
+                    &ReliableMsg::VehicleDamage { is_pop: false, net_id, damage: merged },
+                );
+            }
+            return;
+        }
+        let local_id = net_id as u16;
+        if local_id == 0 {
+            return;
+        }
+        let key = (sender_id, true, local_id);
+        if let Some(&canon_id) = self.owner_to_canon.get(&key) {
+            self.pop_veh_damage.insert(canon_id, damage);
+            let relay = ReliableMsg::VehicleDamage {
+                is_pop: true,
+                net_id: u32::from(canon_id as u16),
+                damage,
+            };
+            self.broadcast_reliable_except(sender_id, &relay);
+        } else if self.pop_veh_damage_pending.len() < 128 || self.pop_veh_damage_pending.contains_key(&(sender_id, local_id)) {
+            self.pop_veh_damage_pending.insert((sender_id, local_id), damage);
+        }
+    }
+
     fn handle_pop_veh_batch(&mut self, owner_id: u8, entities: &[PopVehState], now_ms: u64) {
         if self.pop_profile == PopProfile::Off {
             return;
@@ -1148,6 +1288,7 @@ impl Server {
                 self.canon_to_owner.remove(&old_id);
                 self.pop_veh_meta.remove(&old_id);
                 self.pop_veh_looks.remove(&old_id);
+                self.pop_veh_damage.remove(&old_id);
             }
             let mut newly_registered: Option<WorldEntityId> = None;
             let canon = if let Some(&id) = self.owner_to_canon.get(&key) {
@@ -1201,6 +1342,17 @@ impl Server {
                     self.pop_veh_looks.insert(canon_id, promoted);
                 }
             }
+            if let Some(canon_id) = newly_registered
+                && let Some(damage) = self.pop_veh_damage_pending.remove(&(owner_id, v.net_id))
+            {
+                self.pop_veh_damage.insert(canon_id, damage);
+                let relay = ReliableMsg::VehicleDamage {
+                    is_pop: true,
+                    net_id: u32::from(canon_id as u16),
+                    damage,
+                };
+                self.broadcast_reliable_except(owner_id, &relay);
+            }
             if let Some(id) = canon {
                 let mut stored = v;
                 stored.net_id = id as u16;
@@ -1227,10 +1379,11 @@ impl Server {
                 PopPedKind::Police => WorldEntityKind::PoliceNpc,
                 PopPedKind::MissionHostile => WorldEntityKind::MissionNpc,
             };
+            let party_wanted = self.wanted.current().0;
             let in_combat = p.kind == PopPedKind::Combat
-                || p.kind == PopPedKind::Police
                 || p.kind == PopPedKind::MissionHostile
-                || (p.flags & pop_pflag::COMBAT != 0);
+                || (p.flags & pop_pflag::COMBAT != 0)
+                || (p.kind == PopPedKind::Police && party_wanted > 0);
             let linked_veh = (p.veh_net_id != 0)
                 .then(|| self.owner_to_canon.get(&(owner_id, true, p.veh_net_id)).copied())
                 .flatten();
@@ -1290,11 +1443,13 @@ impl Server {
         }
         for &local_id in vehicles {
             self.pop_veh_looks_pending.remove(&(owner_id, local_id));
+            self.pop_veh_damage_pending.remove(&(owner_id, local_id));
             if let Some(canon) = self.owner_to_canon.remove(&(owner_id, true, local_id)) {
                 self.zones.remove_entity(owner_id, canon);
                 self.canon_to_owner.remove(&canon);
                 self.pop_veh_meta.remove(&canon);
                 self.pop_veh_looks.remove(&canon);
+                self.pop_veh_damage.remove(&canon);
             }
         }
     }
@@ -1308,9 +1463,11 @@ impl Server {
             self.pop_ped_meta.remove(&id);
             self.pop_veh_meta.remove(&id);
             self.pop_veh_looks.remove(&id);
+            self.pop_veh_damage.remove(&id);
         }
         self.owner_to_canon.retain(|&(o, _, _), _| o != owner_id);
         self.pop_veh_looks_pending.retain(|&(o, _), _| o != owner_id);
+        self.pop_veh_damage_pending.retain(|&(o, _), _| o != owner_id);
     }
 
     fn pump_world_population(&mut self, now_ms: u64) {
@@ -1322,6 +1479,7 @@ impl Server {
             self.pop_ped_meta.remove(&stale_id);
             self.pop_veh_meta.remove(&stale_id);
             self.pop_veh_looks.remove(&stale_id);
+            self.pop_veh_damage.remove(&stale_id);
         }
 
         let keyframe = now_ms.saturating_sub(self.last_pop_keyframe_ms) >= POP_KEYFRAME_MS;
@@ -1357,6 +1515,13 @@ impl Server {
                             }
                             if let Some(chunks) = self.pop_veh_looks.get(&e.id) {
                                 spawn_veh_looks.extend(chunks.iter().cloned());
+                            }
+                            if let Some(&damage) = self.pop_veh_damage.get(&e.id) {
+                                spawn_veh_looks.push(ReliableMsg::VehicleDamage {
+                                    is_pop: true,
+                                    net_id: u32::from(e.id as u16),
+                                    damage,
+                                });
                             }
                         } else if let Some(&meta) = self.pop_ped_meta.get(&e.id) {
                             out_peds.push(meta);

@@ -82,9 +82,10 @@ impl HealthGate {
     }
 }
 
-/// Safe holding anchor away from players (below terrain floor, clamped above `-200 m`).
+/// Safe sky holding anchor away from players (`PARK_Z = 1800 m` above ground/sea level).
+/// Never parks entities at negative Z, avoiding water drowning and void kill planes near sea level.
 pub fn holding_anchor(local_pos: Vec3) -> Vec3 {
-    [local_pos[0], local_pos[1], (local_pos[2] - 65.0).max(-200.0)]
+    [local_pos[0], local_pos[1], local_pos[2].max(0.0) + 1800.0]
 }
 
 /// Progressive local ambient ped/vehicle density multiplier for non-owners in a shared cell.
@@ -175,10 +176,13 @@ impl AmbientSuppressionGate {
     }
 }
 
-/// Population types the title gives its own random ambient peds and vehicles
-/// (random permanent, parked, patrol, scenario, ambient); `6` permanent, `7`
-/// mission/script-created and `0` unknown are never ambient.
-pub const AMBIENT_POPULATION_TYPES: std::ops::RangeInclusive<u32> = 1..=5;
+/// Population types the title gives its own random ambient peds and vehicles.
+///
+/// Verified against build `1.0.2.1` (`GET_ENTITY_POPULATION_TYPE` -> `DAT_146536c64`
+/// skips `2`, mapping raw nibbles `1..=8` to `[1, 3, 4, 5, 6, 7, 8, 9]`):
+/// `1..=6` are random/ambient (`6` = `POPTYPE_RANDOM_AMBIENT`), `7` is permanent
+/// (story characters), `8` is mission/script-created, and `9` is replay.
+pub const AMBIENT_POPULATION_TYPES: std::ops::RangeInclusive<u32> = 1..=6;
 
 /// Whether `pop_type` (`GET_ENTITY_POPULATION_TYPE`) is the title's own random
 /// ambient population: the only entities the ambient sweeper may ever remove
@@ -188,33 +192,62 @@ pub fn is_ambient_population(pop_type: u32) -> bool {
 }
 
 /// The ambient sweeper runs at most this often (ms) while suppression holds.
-pub const AMBIENT_SWEEP_EVERY_MS: f64 = 200.0;
+pub const AMBIENT_SWEEP_EVERY_MS: f64 = 150.0;
 /// Radius (m) around the local player the ambient sweeper clears.
 pub const AMBIENT_SWEEP_RANGE_M: f32 = 280.0;
-/// The most entities (occupants included) one sweep pass removes.
-pub const AMBIENT_SWEEP_MAX_PER_PASS: usize = 12;
+/// The most entities (occupants included) one sweep pass removes (nearest-first).
+pub const AMBIENT_SWEEP_MAX_PER_PASS: usize = 24;
 /// A vehicle within this distance (m) of a pending vehicle request of its model
 /// is never swept (it may be the answer to that request, not yet adopted).
 pub const AMBIENT_SWEEP_ASK_GUARD_M: f32 = 15.0;
 
 /// Interval (ms) between Owner-side surplus ambient sweeps inside a shared cell.
-pub const OWNER_SURPLUS_SWEEP_EVERY_MS: f64 = 350.0;
-/// Maximum surplus ambient entities (occupants included) retired per Owner sweep pass.
-pub const OWNER_SURPLUS_MAX_PER_PASS: usize = 6;
-/// Minimum distance (m) from any player anchor before a surplus entity may be retired
-/// on Owner so cars/peds never visibly vanish right beside a player.
-pub const OWNER_SURPLUS_MIN_DIST_M: f32 = 15.0;
+pub const OWNER_SURPLUS_SWEEP_EVERY_MS: f64 = 500.0;
+/// Maximum surplus ambient vehicles retired per Owner sweep pass (never sweeps on-foot peds).
+pub const OWNER_SURPLUS_MAX_PER_PASS: usize = 4;
+/// Minimum distance (m) from any player anchor before a surplus vehicle may be retired
+/// on Owner so cars never visibly vanish right beside a player.
+pub const OWNER_SURPLUS_MIN_DIST_M: f32 = 35.0;
 
-/// Per-frame native ambient density multiplier applied on the Cell Owner inside a shared
-/// cell so the title stops spawning extra vehicles/peds once the synced `PopProfile` budget
-/// is reached, keeping Owner and Mirror strictly 1:1.
+/// Per-frame native ambient vehicle density multiplier applied on the Cell Owner inside
+/// a shared cell so the title throttles extra cars once the synced `PopProfile` budget
+/// is met, keeping Owner and Mirror cleanly aligned.
 pub fn owner_density_multiplier(active_count: usize, cap: usize) -> f32 {
     if cap == 0 || active_count >= cap {
         0.0
     } else if active_count.saturating_mul(4) >= cap.saturating_mul(3) {
         0.35
     } else {
-        0.60
+        0.65
+    }
+}
+
+/// Per-frame native pedestrian density multiplier on the Cell Owner, keyed ONLY on
+/// walking on-foot pedestrians (not car drivers!) so vehicle traffic can never starve
+/// sidewalks into a ghost town.
+pub fn owner_ped_density_multiplier(foot_peds: usize, foot_quota: usize) -> f32 {
+    if foot_quota == 0 {
+        return 0.0;
+    }
+    if foot_peds < foot_quota {
+        0.90
+    } else if foot_peds < foot_quota.saturating_mul(2) {
+        0.50
+    } else {
+        0.20
+    }
+}
+
+/// Number of pedestrian sync slots strictly reserved for on-foot sidewalk pedestrians
+/// (at least half of `ped_limit`, minimum 4 when `ped_limit >= 6`) so car drivers never
+/// crowd walking NPCs out of the shared world.
+pub fn reserved_foot_ped_quota(ped_limit: usize) -> usize {
+    if ped_limit == 0 {
+        0
+    } else if ped_limit < 6 {
+        (ped_limit / 2).max(1)
+    } else {
+        (ped_limit / 2).max(4)
     }
 }
 
@@ -231,15 +264,18 @@ pub fn ambient_sweep_due(last_ms: f64, now: f64) -> bool {
 
 /// Whether local random police spawns & dispatch should be suppressed on this client.
 ///
-/// Always `false` (restoring native cops) when solo, cell owner, disconnected, or feature disabled.
+/// Unconditionally `true` on a Mirror (non-owner) in a shared cell whenever open world
+/// and police AI are enabled (never waits for `police_mirrors_live > 0`, eliminating
+/// local duplicate cop waves and rapid ON/OFF thrashing). Always `false` when solo,
+/// cell owner, disconnected, or feature disabled.
 pub fn should_suppress_local_cops(
     open_world_on: bool,
     police_ai_on: bool,
     solo: bool,
     is_owner: bool,
-    police_mirrors_live: usize,
+    _police_mirrors_live: usize,
 ) -> bool {
-    open_world_on && police_ai_on && !solo && !is_owner && police_mirrors_live > 0
+    open_world_on && police_ai_on && !solo && !is_owner
 }
 
 /// Cadence (ms) for publishing nearby unbound street vehicles to `LocalPopSnapshot.vehs` (`4 Hz`)
@@ -1102,13 +1138,14 @@ mod tests {
         assert!(!should_suppress_local_ambient(true, true, true, false));
         assert!(!should_suppress_local_ambient(true, true, false, true));
         assert!(should_suppress_local_ambient(true, true, false, false));
-        // Only the title's random ambient population types are ever swept.
+        // Only the title's random ambient population types (1..=6 on build 1.0.2.1) are ever swept.
         assert!(!is_ambient_population(0), "unknown");
-        for t in 1..=5 {
+        for t in 1..=6 {
             assert!(is_ambient_population(t));
         }
-        assert!(!is_ambient_population(6), "permanent (story characters)");
-        assert!(!is_ambient_population(7), "mission / script-created");
+        assert!(!is_ambient_population(7), "permanent (story characters)");
+        assert!(!is_ambient_population(8), "mission / script-created");
+        assert!(!is_ambient_population(9), "replay");
         assert!(!is_ambient_population(u32::MAX));
         assert!(ambient_sweep_due(f64::MIN, 0.0), "first pass at once");
         assert!(!ambient_sweep_due(1_000.0, 1_000.0 + AMBIENT_SWEEP_EVERY_MS - 1.0));
@@ -1123,15 +1160,15 @@ mod tests {
         assert_eq!(ambient_density_multiplier(true, false, false, 2), 0.25);
         assert_eq!(ambient_density_multiplier(true, false, false, 3), 0.0);
 
-        // Cop suppression only when non-owner in shared cell with active police mirrors.
+        // Cop suppression is unconditional on Mirror in a shared cell (never waits on mirror count).
         assert!(!should_suppress_local_cops(true, true, true, false, 2));
         assert!(!should_suppress_local_cops(true, true, false, true, 2));
         assert!(!should_suppress_local_cops(true, false, false, false, 2));
-        assert!(!should_suppress_local_cops(true, true, false, false, 0));
+        assert!(should_suppress_local_cops(true, true, false, false, 0));
         assert!(should_suppress_local_cops(true, true, false, false, 1));
 
-        assert_eq!(holding_anchor([10.0, 20.0, 30.0]), [10.0, 20.0, -35.0]);
-        assert_eq!(holding_anchor([10.0, 20.0, -180.0]), [10.0, 20.0, -200.0]);
+        assert_eq!(holding_anchor([10.0, 20.0, 30.0]), [10.0, 20.0, 1830.0]);
+        assert_eq!(holding_anchor([10.0, 20.0, -180.0]), [10.0, 20.0, 1800.0]);
 
         // AmbientSuppressionGate engages suppression immediately (0 ms delay so Mirror never
         // leaks local ambient cars), debounces release across 3.5 s to absorb cell-seam bounces,
@@ -1146,14 +1183,19 @@ mod tests {
         assert!(gate.step(true, true, 12_100.0), "re-entering Mirror suppresses immediately");
         assert!(!gate.step(false, true, 12_200.0), "disconnect restores immediately");
 
-        // Owner 1:1 density cap stops native spawns once the synced profile cap is met.
+        // Owner 1:1 vehicle density cap + lively walking-pedestrian floor.
         assert_eq!(owner_density_multiplier(0, 0), 0.0);
-        assert_eq!(owner_density_multiplier(0, 12), 0.60);
-        assert_eq!(owner_density_multiplier(8, 12), 0.60);
+        assert_eq!(owner_density_multiplier(0, 12), 0.65);
+        assert_eq!(owner_density_multiplier(8, 12), 0.65);
         assert_eq!(owner_density_multiplier(9, 12), 0.35);
         assert_eq!(owner_density_multiplier(11, 12), 0.35);
         assert_eq!(owner_density_multiplier(12, 12), 0.0);
         assert_eq!(owner_density_multiplier(20, 12), 0.0);
+        assert_eq!(reserved_foot_ped_quota(12), 6);
+        assert_eq!(reserved_foot_ped_quota(24), 12);
+        assert!(owner_ped_density_multiplier(0, 12) >= 0.85);
+        assert!(owner_ped_density_multiplier(12, 12) >= 0.45);
+        assert!(owner_ped_density_multiplier(30, 12) > 0.0);
         assert!(owner_surplus_sweep_due(f64::MIN, 0.0));
         assert!(!owner_surplus_sweep_due(1_000.0, 1_000.0 + OWNER_SURPLUS_SWEEP_EVERY_MS - 1.0));
         assert!(owner_surplus_sweep_due(1_000.0, 1_000.0 + OWNER_SURPLUS_SWEEP_EVERY_MS));

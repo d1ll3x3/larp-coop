@@ -530,7 +530,7 @@ natives! {
     SetPedCombatAttributes = 0xf86a_1fe6_6088_6b8c @ 0x3cd_7a40;
     // (ped: Entity, flag_id: i32, value: bool): four cells.
     SetPedConfigFlag = 0x40be_3b9c_e6ec_01b3 @ 0x4bd_8670;
-    // (entity: Entity) -> population type (1..=5 random/ambient, 6 permanent, 7 mission/script): two cells.
+    // (entity: Entity) -> population type (1..=6 random/ambient, 7 permanent, 8 mission/script, 9 replay): two cells.
     GetEntityPopulationType = 0x4928_47a4_521d_779d @ 0x3c0_a5a0;
     // Direct weapon granting & visibility, muzzle-flash / ignore-entity gunfire, ladder climbing,
     // scenarios and prop melee (build 1.0.2.1; every id checked against its handler's bytes).
@@ -626,6 +626,59 @@ natives! {
     GetGameplayCamRelativePitch = 0x57fc_07d8_6655_2144 @ 0x3cd_1f60;
     // (heading_rad: f32 [1], pitch_rad: f32 [1]): two cells; sets both immediately with zero blend.
     SetGameplayCamRelativeRotation = 0x19a2_2eb7_9460_2c16 @ 0x3cd_0020;
+    // Mechanical & visual vehicle damage sync (build 1.0.2.1; handler-verified via decompilation).
+    // (veh: Entity [2]) -> f32: two cells; reads body health (0..=1000).
+    GetVehicleBodyHealth = 0x81cc_3e91_bdee_c47a @ 0x4a8_6150;
+    // (veh: Entity [2], hp: f32 [1]): three cells; writes body health (drives HUD health indicator).
+    SetVehicleBodyHealth = 0x0d73_985f_aa33_551b @ 0x4a9_1fd0;
+    // (veh: Entity [2]) -> f32: two cells; reads petrol tank health.
+    GetVehiclePetrolTankHealth = 0x92af_6741_e1a5_64ca @ 0x4a8_7020;
+    // (veh: Entity [2], hp: f32 [1]): three cells; writes petrol tank health.
+    SetVehiclePetrolTankHealth = 0x1c41_36b3_954d_6e71 @ 0x4a9_4170;
+    // (veh: Entity [2]) -> f32: two cells; reads dirt level (0.0..=15.0).
+    GetVehicleDirtLevel = 0x08de_c777_10f8_6aaa @ 0x4a8_63a0;
+    // (veh: Entity [2], dirt: f32 [1]): three cells; writes dirt level.
+    SetVehicleDirtLevel = 0x116e_a2f5_8a73_cb9f @ 0x4a9_2aa0;
+    // (veh: Entity [2], wheel_idx: i32 [1], completely: bool [1]) -> bool: four cells.
+    IsVehicleTyreBurst = 0x0522_993d_5719_2214 @ 0x4a8_aaf0;
+    // (veh: Entity [2], wheel_idx: i32 [1], on_rim: bool [1], p3: f32 [1]): five cells.
+    SetVehicleTyreBurst = 0x7ebe_f0d1_e7e8_8c8d @ 0x4a9_4c70;
+    // (veh: Entity [2], wheel_idx: i32 [1]): three cells.
+    SetVehicleTyreFixed = 0xe96d_f8fd_94b9_3678 @ 0x4a9_4ce0;
+    // (veh: Entity [2], win_idx: i32 [1]) -> bool: three cells.
+    IsVehicleWindowIntact = 0xc1fa_4ed3_f186_ef59 @ 0x4a8_abd0;
+    // (veh: Entity [2], win_idx: i32 [1]): three cells.
+    SmashVehicleWindow = 0x6e20_d1c3_6cf3_23ae @ 0x4a9_5660;
+    // (veh: Entity [2], door_idx: i32 [1]) -> bool: three cells.
+    IsVehicleDoorDamaged = 0xfd52_cbfd_1686_44a9 @ 0x4a8_9f20;
+    // (veh: Entity [2], door_idx: i32 [1], delete_door: bool [1]): four cells.
+    SetVehicleDoorBroken = 0x5e39_287f_6999_30df @ 0x4a9_2bc0;
+    // Frame sync, phone safety guard, strict mirror generator suppression, and authoritative law detection (build 1.0.2.1; handler-verified).
+    // () -> i32: zero cells; engine frame counter (`DAT_14abbef44`, advances every render frame even when paused).
+    GetFrameCount = 0x030e_ff3e_8820_56a7 @ 0x3e8_5700;
+    // (ped: Entity [2], running_only: bool [1]) -> bool: three cells; true when ped runs item-interaction / mobile phone task 0x162.
+    IsPedInItemInteraction = 0x0742_f412_1381_b7f0 @ 0x44c_08d0;
+    // (ped: Entity [2]): two cells; clears secondary upper-body task without interrupting locomotion.
+    ClearPedSecondaryTask = 0x06df_28f8_e893_1309 @ 0x44b_d4d0;
+    // (mult: f32 [1]): one cell; scales ambient road vehicle density multiplier (`DAT_14a4a7d18`).
+    SetAmbientVehicleDensityMultiplierThisFrame = 0x48e2_4b32_73b0_167d @ 0x4a9_2940;
+    // (min_pos: Vector3 [2], max_pos: Vector3 [2], active: bool [1]): five cells; enables/disables parked/generated vehicles in AABB.
+    SetAllVehicleGeneratorsActiveInArea = 0x62af_3f33_444e_cb04 @ 0x4a8_de20;
+    // (): zero cells; clears all script vehicle-generator suppression boxes.
+    SetAllVehicleGeneratorsActive = 0x775f_d3db_c2a6_9191 @ 0x4a8_df50;
+    // (ped: Entity [2]) -> bool: two cells; authoritative law-enforcement / police ped flag (`PedDestroyComp + 0x3c & 1`).
+    IsPedLawEnforcement = 0xcc53_2654_bf7a_e433 @ 0x3e8_c080;
+    // Drive-by combat, vehicle explosions, and MLO/interior portal room sync (build 1.0.2.1; handler-verified).
+    // (ped: Entity [2], coord: Vector3 [2]): four cells; aims vehicle-seated ped at world coord.
+    TaskVehicleAimAtCoord = 0x07bb_43f0_bb83_e161 @ 0x44c_bf90;
+    // (ped: Entity [2], coord: Vector3 [2], p2: f32 [1]): five cells; fires from vehicle at world coord.
+    TaskVehicleShootAtCoord = 0x2c63_6492_ae6f_8691 @ 0x44c_c070;
+    // (veh: Entity [2], p1: u64 [1], audible: bool [1], owner: Entity [2]): six cells; detonates destroyed vehicle.
+    ExplodeVehicle = 0x13a8_9628_8a23_1261 @ 0x4a8_1600;
+    // (ent: Entity [2]) -> i32: two cells; returns active MLO interior pool handle (0 if outdoors).
+    GetInteriorFromEntity = 0xa89b_909e_4be8_9767 @ 0x3e8_5e00;
+    // (ent: Entity [2], interior_handle: i32 [1]): three cells (decomp-verified `FUN_143eb37f0`); forces entity room portal.
+    ForceRoomForEntity = 0xb368_96ba_43d6_5676 @ 0x3e8_4810;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -770,7 +823,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 269);
+        assert_eq!(NATIVES.len(), 294);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");
