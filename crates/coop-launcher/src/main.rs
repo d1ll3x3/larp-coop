@@ -587,6 +587,7 @@ impl LauncherApp {
         theme::apply_studio_theme(&cc.egui_ctx);
 
         let launcher_dir = mod_files::launcher_dir();
+        updater::cleanup_old_binaries(&launcher_dir);
         let config_path = config::config_file_path(&launcher_dir);
         let server_log_path = launcher_dir.join("server.log");
         let client_log_path = launcher_dir.join("client.log");
@@ -1369,6 +1370,7 @@ impl LauncherApp {
             return;
         }
         self.save_if_dirty(true);
+        self.bot.stop();
         if self.procs.is_running() {
             self.procs.stop_all();
             self.procs.clear_error();

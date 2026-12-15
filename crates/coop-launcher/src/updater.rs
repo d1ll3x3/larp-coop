@@ -545,6 +545,38 @@ fn finish_self_replace(pkg_root: &Path, launcher_dir: &Path, work_dir: &Path) ->
     Ok(())
 }
 
+/// Removes any leftover `*.exe.old` files created during a previous Windows hot-rename update.
+pub fn cleanup_old_binaries(launcher_dir: &Path) {
+    for name in ["coop-launcher.exe.old", "coop-server.exe.old", "coop-client.exe.old"] {
+        let p = launcher_dir.join(name);
+        if p.exists() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_exe_hot(src: &Path, dst: &Path) -> bool {
+    if !src.is_file() {
+        return true;
+    }
+    let old = dst.with_extension("exe.old");
+    let _ = fs::remove_file(&old);
+    if dst.exists() {
+        // Windows allows renaming a running `.exe` in the same folder even while mapped.
+        if fs::rename(dst, &old).is_err() {
+            return false;
+        }
+    }
+    if fs::copy(src, dst).is_ok() {
+        true
+    } else {
+        // Roll back the rename if copying failed (e.g., AV interference) so the old binary stays intact.
+        let _ = fs::rename(&old, dst);
+        false
+    }
+}
+
 #[cfg(windows)]
 fn finish_self_replace(pkg_root: &Path, launcher_dir: &Path, work_dir: &Path) -> Result<(), String> {
     let new_launcher = pkg_root.join(LAUNCHER_EXE_NAME);
@@ -557,17 +589,23 @@ fn finish_self_replace(pkg_root: &Path, launcher_dir: &Path, work_dir: &Path) ->
     let dst_server = target_dir.join(SERVER_EXE_NAME);
     let new_client = pkg_root.join(CLIENT_EXE_NAME);
     let dst_client = target_dir.join(CLIENT_EXE_NAME);
-    let mut extras: Vec<(&Path, &Path)> = Vec::new();
-    if new_server.is_file() {
-        extras.push((&new_server, &dst_server));
+
+    // Hot-rename and replace executables right now while running (Windows permits renaming a mapped
+    // `.exe` in place); any binary that could not be replaced yet is retried by the helper `.cmd`.
+    let mut pending: Vec<(&Path, &Path)> = Vec::new();
+    if !replace_exe_hot(&new_launcher, &current_exe) {
+        pending.push((&new_launcher, &current_exe));
     }
-    if new_client.is_file() {
-        extras.push((&new_client, &dst_client));
+    if new_server.is_file() && !replace_exe_hot(&new_server, &dst_server) {
+        pending.push((&new_server, &dst_server));
+    }
+    if new_client.is_file() && !replace_exe_hot(&new_client, &dst_client) {
+        pending.push((&new_client, &dst_client));
     }
     let pid = std::process::id();
 
     let script_path = std::env::temp_dir().join(format!("larp-coop-apply-{pid}.cmd"));
-    let script = build_windows_update_script(pid, &new_launcher, &current_exe, &extras, work_dir);
+    let script = build_windows_update_script(pid, target_dir, &current_exe, &pending, work_dir);
     fs::write(&script_path, script).map_err(|e| format!("Could not write updater script: {e}"))?;
 
     let mut cmd = hidden_command("cmd.exe");
@@ -578,32 +616,70 @@ fn finish_self_replace(pkg_root: &Path, launcher_dir: &Path, work_dir: &Path) ->
 }
 
 /// Builds the Windows self-replacement `.cmd` script (also unit-tested on Linux).
+///
+/// Uses UTF-8 (`chcp 65001`), `ping` instead of `timeout` (because `timeout` fails
+/// immediately under `Stdio::null()`), retry loops with rename-aside fallback for any
+/// pending locked executables, working-directory preservation on relaunch (`/D`), and
+/// clean `.exe.old` / temp cleanup.
 #[cfg(any(windows, test))]
 pub fn build_windows_update_script(
     pid: u32,
-    staged_launcher: &Path,
+    target_dir: &Path,
     target_launcher: &Path,
-    extra_pairs: &[(&Path, &Path)],
+    pending_pairs: &[(&Path, &Path)],
     work_dir: &Path,
 ) -> String {
     let mut s = String::new();
     s.push_str("@echo off\r\n");
-    s.push_str("setlocal\r\n");
+    s.push_str("setlocal enableextensions\r\n");
+    s.push_str("chcp 65001 >nul 2>&1\r\n");
     s.push_str(&format!(
-        ":wait_loop\r\n\
+        "set \"LOG={}\\update-last.log\"\r\n\
+         set /a WAITS=0\r\n\
+         :wait_loop\r\n\
          tasklist /FI \"PID eq {pid}\" /NH 2>nul | find \"{pid}\" >nul\r\n\
          if not errorlevel 1 (\r\n\
-           timeout /t 1 /nobreak >nul\r\n\
+           set /a WAITS+=1\r\n\
+           if !WAITS! GEQ 30 goto after_wait\r\n\
+           ping -n 2 127.0.0.1 >nul\r\n\
            goto wait_loop\r\n\
-         )\r\n"
+         )\r\n\
+         :after_wait\r\n\
+         ping -n 2 127.0.0.1 >nul\r\n",
+        target_dir.display()
     ));
-    s.push_str(&format!("copy /Y \"{}\" \"{}\" >nul\r\n", staged_launcher.display(), target_launcher.display()));
-    for (src_b, dst_b) in extra_pairs {
-        s.push_str(&format!("copy /Y \"{}\" \"{}\" >nul\r\n", src_b.display(), dst_b.display()));
+    // Note: enabledelayedexpansion so `!WAITS!` and `!TRIES!` evaluate inside parenthesized blocks.
+    s = s.replacen("setlocal enableextensions\r\n", "setlocal enableextensions enabledelayedexpansion\r\n", 1);
+
+    for (src_b, dst_b) in pending_pairs {
+        s.push_str(&format!("call :copy_retry \"{}\" \"{}\"\r\n", src_b.display(), dst_b.display()));
     }
-    s.push_str(&format!("start \"\" \"{}\"\r\n", target_launcher.display()));
+    s.push_str(&format!("del /F /Q \"{}\\coop-launcher.exe.old\" >nul 2>&1\r\n", target_dir.display()));
+    s.push_str(&format!("del /F /Q \"{}\\coop-server.exe.old\" >nul 2>&1\r\n", target_dir.display()));
+    s.push_str(&format!("del /F /Q \"{}\\coop-client.exe.old\" >nul 2>&1\r\n", target_dir.display()));
+    s.push_str(&format!("start \"\" /D \"{}\" \"{}\"\r\n", target_dir.display(), target_launcher.display()));
     s.push_str(&format!("rmdir /S /Q \"{}\" >nul 2>&1\r\n", work_dir.display()));
     s.push_str("del /F /Q \"%~f0\" >nul 2>&1\r\n");
+    s.push_str("exit /b 0\r\n");
+    s.push_str(
+        "\r\n:copy_retry\r\n\
+         set \"SRC=%~1\"\r\n\
+         set \"DST=%~2\"\r\n\
+         set /a TRIES=0\r\n\
+         :copy_try\r\n\
+         copy /Y \"%SRC%\" \"%DST%\" >nul 2>&1\r\n\
+         if not errorlevel 1 exit /b 0\r\n\
+         move /Y \"%DST%\" \"%DST%.old\" >nul 2>&1\r\n\
+         copy /Y \"%SRC%\" \"%DST%\" >nul 2>&1\r\n\
+         if not errorlevel 1 exit /b 0\r\n\
+         set /a TRIES+=1\r\n\
+         if !TRIES! GEQ 25 (\r\n\
+           echo Failed to replace %DST% after 25 retries>>\"%LOG%\"\r\n\
+           exit /b 1\r\n\
+         )\r\n\
+         ping -n 2 127.0.0.1 >nul\r\n\
+         goto copy_try\r\n",
+    );
     s
 }
 
@@ -716,6 +792,15 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
 fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
+        // Prefer built-in Windows 10/11 `tar.exe` (fast, zero PowerShell policy issues);
+        // fall back to PowerShell `Expand-Archive` if `tar.exe` is unavailable.
+        if let Ok(out) = hidden_command("tar.exe")
+            .args(["-xf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
+            .output()
+            && out.status.success()
+        {
+            return Ok(());
+        }
         let ps_cmd = format!(
             "$ProgressPreference='SilentlyContinue'; Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
             archive.to_string_lossy().replace('\'', "''"),
@@ -1239,19 +1324,23 @@ bbc128f6cb986b7a16c79dfc1ca5611f6f0f697efc155677ec27adc11e22a2b1  *larp_coop.dll
     fn windows_update_script_waits_for_pid_copies_and_relaunches() {
         let cmd = build_windows_update_script(
             4242,
-            Path::new(r"C:\Temp\pkg\coop-launcher.exe"),
+            Path::new(r"C:\App"),
             Path::new(r"C:\App\coop-launcher.exe"),
             &[
+                (Path::new(r"C:\Temp\pkg\coop-launcher.exe"), Path::new(r"C:\App\coop-launcher.exe")),
                 (Path::new(r"C:\Temp\pkg\coop-server.exe"), Path::new(r"C:\App\coop-server.exe")),
                 (Path::new(r"C:\Temp\pkg\coop-client.exe"), Path::new(r"C:\App\coop-client.exe")),
             ],
             Path::new(r"C:\Temp\pkg"),
         );
+        assert!(cmd.contains("chcp 65001"));
         assert!(cmd.contains("PID eq 4242"));
-        assert!(cmd.contains(r#"copy /Y "C:\Temp\pkg\coop-launcher.exe" "C:\App\coop-launcher.exe""#));
-        assert!(cmd.contains(r#"copy /Y "C:\Temp\pkg\coop-server.exe" "C:\App\coop-server.exe""#));
-        assert!(cmd.contains(r#"copy /Y "C:\Temp\pkg\coop-client.exe" "C:\App\coop-client.exe""#));
-        assert!(cmd.contains(r#"start "" "C:\App\coop-launcher.exe""#));
+        assert!(cmd.contains("ping -n 2 127.0.0.1"));
+        assert!(!cmd.contains("timeout /t"), "timeout fails under Stdio::null() on Windows");
+        assert!(cmd.contains(r#"call :copy_retry "C:\Temp\pkg\coop-launcher.exe" "C:\App\coop-launcher.exe""#));
+        assert!(cmd.contains(r#"call :copy_retry "C:\Temp\pkg\coop-server.exe" "C:\App\coop-server.exe""#));
+        assert!(cmd.contains(r#"call :copy_retry "C:\Temp\pkg\coop-client.exe" "C:\App\coop-client.exe""#));
+        assert!(cmd.contains(r#"start "" /D "C:\App" "C:\App\coop-launcher.exe""#));
         assert!(cmd.contains("del /F /Q \"%~f0\""));
     }
 }
