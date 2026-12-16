@@ -37,20 +37,36 @@ use coop_proto::{
 pub const CELL_SIZE_M: f32 = 128.0;
 /// Half-width of a cell (metres).
 const CELL_HALF_M: f32 = CELL_SIZE_M * 0.5;
-/// Distance within which two players couple into shared population scope (m).
+/// Distance within which two players couple into shared population scope on legacy profiles (m).
 pub const SHARED_SCOPE_DIST_M: f32 = 150.0;
-/// Distance beyond which players decouple back to zero-overhead solo mode (m).
+/// Distance beyond which players decouple back to zero-overhead solo mode on legacy profiles (m).
 pub const SOLO_DISJOINT_DIST_M: f32 = 180.0;
-/// Distance at which an already-spawned entity despawns on a recipient (m).
+/// Distance at which an already-spawned entity despawns on a recipient on legacy profiles (m).
 pub const SCOPE_EXIT_DIST_M: f32 = 190.0;
+/// Distance within which two players couple into a single shared cluster under `PopProfile::Full` (m).
+/// Couples early (before native road bubbles visually overlap) so Mirrors pre-stream and pre-warm
+/// models from the server's warm world registry well before vehicles come into view.
+pub const FULL_SHARED_SCOPE_DIST_M: f32 = 260.0;
+/// Distance beyond which players decouple back to solo mode under `PopProfile::Full` (m, `60 m` hysteresis).
+pub const FULL_SOLO_DISJOINT_DIST_M: f32 = 320.0;
+/// Radial per-recipient network stream window (m) under `PopProfile::Full`.
+/// Separate from the global server identity registry (`self.entities`), which retains 100% of
+/// active eligible entities loaded by every player's engine at ANY distance (including `> 400 m`).
+/// Keeping transmission bounded to proximity + forward corridor prevents saturating UDP channels
+/// with invisible entities across the map.
+pub const FULL_STREAM_ADMIT_M: f32 = 260.0;
+/// Scope-exit despawn distance (m) for already-streamed entities on a `Full` recipient
+/// (`60 m` hysteresis beyond radial stream admission, `20 m` beyond forward corridor).
+pub const FULL_STREAM_EXIT_M: f32 = 320.0;
 /// Minimum horizontal recipient speed (m/s) before bounded forward corridor anticipation engages.
 pub const CORRIDOR_LEAD_MIN_SPEED_MPS: f32 = 4.0;
 /// Lookahead horizon (s) projected along recipient velocity when driving (`<= CORRIDOR_LEAD_MAX_M`).
 pub const CORRIDOR_LEAD_TIME_S: f32 = 2.0;
 /// Maximum forward velocity projection (m) for corridor admission (keeps radial scope bounded).
 pub const CORRIDOR_LEAD_MAX_M: f32 = 40.0;
-/// Maximum raw distance (m) for forward-corridor moving/critical admission (`5 m` hysteresis below `SCOPE_EXIT_DIST_M`).
-pub const FULL_CORRIDOR_ADMIT_MAX_M: f32 = SCOPE_EXIT_DIST_M - 5.0;
+/// Maximum raw distance (m) for forward-corridor moving/critical admission under `PopProfile::Full`
+/// (reaches `+40 m` ahead of `FULL_STREAM_ADMIT_M` while staying inside `FULL_STREAM_EXIT_M`).
+pub const FULL_CORRIDOR_ADMIT_MAX_M: f32 = FULL_STREAM_ADMIT_M + CORRIDOR_LEAD_MAX_M;
 /// Hysteresis margin before migrating cell ownership on movement (m).
 pub const OWNER_HYSTERESIS_M: f32 = 20.0;
 /// Minimum dwell time (ms) a healthy cell owner holds a cell before a soft
@@ -575,6 +591,26 @@ struct LastSentEntity {
     model_sends: u8,
 }
 
+/// Quantified separation between the unbounded global identity registry and one recipient's
+/// proximity/corridor network stream budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecipientStreamBreakdown {
+    /// Total remote entities currently retained in the server's global identity registry (`owner != recipient`).
+    pub global_remote_total: usize,
+    /// Remote entities currently streamed (`known`) to this recipient.
+    pub streamed_known: usize,
+    /// Remote entities inside this recipient's stream window waiting for a WDRR turn / parent vehicle.
+    pub pending_in_window: u16,
+    /// Remote entities retained in the global registry but deferred from transmission because they
+    /// are far/invisible (`solo`, or outside the `260/300 m` proximity/corridor stream window).
+    pub deferred_far_invisible: u16,
+    /// Remote entities inside the stream window deferred because the per-recipient Full registry
+    /// cap (`MAX_POP_VEHS = 768` / `MAX_POP_PEDS = 640`) was reached.
+    pub deferred_capacity_cap: u16,
+    /// Number of ticks this recipient's datagram budget backed off under severe pool/pending pressure.
+    pub pressure_throttled: u16,
+}
+
 #[derive(Debug, Clone, Default)]
 struct RecipientSyncState {
     known: BTreeMap<WorldEntityId, LastSentEntity>,
@@ -583,6 +619,8 @@ struct RecipientSyncState {
     veh_sched: PopRotationScheduler,
     ped_sched: PopRotationScheduler,
     pending_registration: u16,
+    deferred_far_invisible: u16,
+    deferred_capacity_cap: u16,
     pressure_throttled: u16,
 }
 
@@ -651,6 +689,27 @@ impl ZoneAuthority {
         self.recipients
             .get(&recipient_id)
             .map_or((0, 0), |r| (r.pending_registration, r.pressure_throttled))
+    }
+
+    /// Returns the quantified breakdown separating the server's global remote identity registry
+    /// from `recipient_id`'s proximity-bounded network stream budget.
+    pub fn recipient_stream_breakdown(&self, recipient_id: u8) -> RecipientStreamBreakdown {
+        let global_remote_total = self.entities.values().filter(|e| e.owner_id != recipient_id).count();
+        let Some(r) = self.recipients.get(&recipient_id) else {
+            return RecipientStreamBreakdown {
+                global_remote_total,
+                deferred_far_invisible: global_remote_total.min(usize::from(u16::MAX)) as u16,
+                ..RecipientStreamBreakdown::default()
+            };
+        };
+        RecipientStreamBreakdown {
+            global_remote_total,
+            streamed_known: r.known.len(),
+            pending_in_window: r.pending_registration,
+            deferred_far_invisible: r.deferred_far_invisible,
+            deferred_capacity_cap: r.deferred_capacity_cap,
+            pressure_throttled: r.pressure_throttled,
+        }
     }
 
     /// Returns the recorded retirement reason for `id`, defaulting to `SCOPE_EXIT` if still live.
@@ -926,6 +985,27 @@ impl ZoneAuthority {
         self.entities.get(&id)
     }
 
+    pub fn entity_count(&self) -> usize {
+        self.entities.len()
+    }
+
+    /// Finds the nearest registered world vehicle matching `model` within `max_dist_m` of `pos`
+    /// (used for PopVeh <-> SharedVehicle deduplication when a player boards or parks a vehicle).
+    pub fn find_overlapping_vehicle(&self, model: u64, pos: [f32; 3], max_dist_m: f32) -> Option<WorldEntityId> {
+        if model == 0 || !max_dist_m.is_finite() || max_dist_m <= 0.0 {
+            return None;
+        }
+        self.entities
+            .values()
+            .filter(|e| e.kind.is_vehicle() && e.model == model)
+            .filter_map(|e| {
+                let d = dist_3d(e.pos, pos);
+                (d.is_finite() && d <= max_dist_m).then_some((e.id, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(id, _)| id)
+    }
+
     pub fn assignment(&self, cell: CellId) -> Option<ZoneAssignment> {
         self.cells.get(&cell).map(|r| ZoneAssignment {
             cell,
@@ -968,6 +1048,13 @@ impl ZoneAuthority {
     /// True if `player_id` currently owns at least one active non-solo cell.
     pub fn owns_any_shared_cell(&self, player_id: u8) -> bool {
         self.cells.values().any(|r| r.owner_id == player_id && !r.solo)
+    }
+
+    /// True if `player_id` currently owns any active cell (shared OR solo).
+    /// Used under `PopProfile::Full` so separated players keep the server's shared world
+    /// registry warm with their active engine-loaded entities without cross-syncing while solo.
+    pub fn owns_any_cell(&self, player_id: u8) -> bool {
+        self.cells.values().any(|r| r.owner_id == player_id)
     }
 
     /// True if any recipient still tracks canonical entity `id` (including pending despawns).
@@ -1034,7 +1121,14 @@ impl ZoneAuthority {
             self.recipients.entry(id).or_default();
         }
 
-        // Recompute coupled player pairs with hysteresis (<= 150 m enter, > 180 m exit).
+        // Recompute coupled player pairs with profile-appropriate hysteresis:
+        // - `Full`: `<= 260 m` enter, `> 320 m` exit (couples early before native bubbles overlap).
+        // - Legacy (`Light`/`Medium`/`Heavy`): `<= 150 m` enter, `> 180 m` exit (preserved).
+        let (couple_enter_m, couple_exit_m) = if self.profile.is_full() {
+            (FULL_SHARED_SCOPE_DIST_M, FULL_SOLO_DISJOINT_DIST_M)
+        } else {
+            (SHARED_SCOPE_DIST_M, SOLO_DISJOINT_DIST_M)
+        };
         let ids: Vec<u8> = next_players.keys().copied().collect();
         let mut next_coupled = BTreeSet::new();
         for i in 0..ids.len() {
@@ -1045,7 +1139,7 @@ impl ZoneAuthority {
                 let d = dist_xy(a.pos, b.pos);
                 let same_cell = a.cell() == b.cell();
                 let was_coupled = self.coupled_pairs.contains(&pair);
-                let coupled = same_cell || d <= SHARED_SCOPE_DIST_M || (was_coupled && d <= SOLO_DISJOINT_DIST_M);
+                let coupled = same_cell || d <= couple_enter_m || (was_coupled && d <= couple_exit_m);
                 if coupled {
                     next_coupled.insert(pair);
                 }
@@ -1054,21 +1148,86 @@ impl ZoneAuthority {
         self.coupled_pairs = next_coupled;
         self.players = next_players;
 
-        // Collect all active cells and the members whose scope includes each cell.
+        // Partition players into connected components over `coupled_pairs` so multi-player
+        // clusters never leave unoccupied border cells owned by a Mirror peer.
+        let mut visited = BTreeSet::new();
+        let mut components: Vec<Vec<u8>> = Vec::new();
+        for &root in &ids {
+            if !visited.insert(root) {
+                continue;
+            }
+            let mut stack = vec![root];
+            let mut comp = Vec::new();
+            while let Some(u) = stack.pop() {
+                comp.push(u);
+                for &(a, b) in &self.coupled_pairs {
+                    let nb = if a == u {
+                        Some(b)
+                    } else if b == u {
+                        Some(a)
+                    } else {
+                        None
+                    };
+                    if let Some(v) = nb && visited.insert(v) {
+                        stack.push(v);
+                    }
+                }
+            }
+            comp.sort_unstable();
+            components.push(comp);
+        }
+
+        // Collect all active cells and their authoritative member sets.
+        // For any coupled component (`comp.len() > 1`), EVERY cell in the union of its members'
+        // 3×3 neighborhoods inherits the full component membership so border columns never isolate
+        // a Mirror peer as the sole candidate.
         let mut cell_members: BTreeMap<CellId, Vec<u8>> = BTreeMap::new();
-        for (&id, p) in &self.players {
-            let own_cell = p.cell();
-            if self.is_player_solo(id) {
-                // Solo player owns only their own cell locally; no shared neighborhood overhead.
+        let mut cell_cluster_owner: BTreeMap<CellId, (u8, MigrationReason)> = BTreeMap::new();
+        for comp in &components {
+            if comp.len() == 1 {
+                let id = comp[0];
+                let own_cell = self.players[&id].cell();
                 cell_members.entry(own_cell).or_default().push(id);
             } else {
-                for c in own_cell.neighborhood() {
-                    cell_members.entry(c).or_default().push(id);
+                let mut comp_cells: BTreeSet<CellId> = BTreeSet::new();
+                for &id in comp {
+                    for c in self.players[&id].cell().neighborhood() {
+                        comp_cells.insert(c);
+                    }
+                }
+                let cluster_pick = if self.profile.is_full() {
+                    Some(self.select_cluster_owner(comp, &comp_cells, now_ms))
+                } else {
+                    None
+                };
+                for c in comp_cells {
+                    let entry = cell_members.entry(c).or_default();
+                    entry.extend(comp.iter().copied());
+                    if let Some(pick) = cluster_pick {
+                        cell_cluster_owner.insert(c, pick);
+                    }
                 }
             }
         }
 
         let mut events = Vec::new();
+
+        // Track owners that already held at least one shared cell BEFORE this tick so activating
+        // a brand-new adjacent border cell for the same live Owner does not spuriously bump the
+        // global `pop_epoch` and drop in-flight batches for unrelated Mirrors, plus previously-Solo
+        // owners whose independent solo traffic must retire cleanly if they converge into Mirror.
+        let prior_shared_owners: BTreeSet<u8> = self
+            .cells
+            .values()
+            .filter(|r| !r.solo)
+            .map(|r| r.owner_id)
+            .collect();
+        let prior_solo_owners: BTreeSet<u8> = self
+            .cells
+            .values()
+            .filter(|r| r.solo)
+            .map(|r| r.owner_id)
+            .collect();
 
         // Clear cells that no longer have any active player in scope.
         let gone_cells: Vec<CellId> = self
@@ -1102,12 +1261,27 @@ impl ZoneAuthority {
             let old_solo = old_rec.map(|r| r.solo);
             let old_since_ms = old_rec.map_or(now_ms, |r| r.owner_since_ms);
 
-            let (new_owner, reason) = self.select_cell_owner(cell, old_owner, old_since_ms, now_ms, &members);
+            let (new_owner, reason) = if let Some(&(cluster_owner, cluster_reason)) = cell_cluster_owner.get(&cell) {
+                let eff_reason = if old_owner == Some(cluster_owner) {
+                    MigrationReason::Initial
+                } else if old_owner.is_none() {
+                    if cluster_reason == MigrationReason::WantedPriority {
+                        MigrationReason::WantedPriority
+                    } else {
+                        MigrationReason::Initial
+                    }
+                } else {
+                    cluster_reason
+                };
+                (cluster_owner, eff_reason)
+            } else {
+                self.select_cell_owner(cell, old_owner, old_since_ms, now_ms, &members)
+            };
             let owner_since_ms = if old_owner == Some(new_owner) { old_since_ms } else { now_ms };
-            if (old_owner != Some(new_owner) || old_solo != Some(solo))
-                && !epoch_bumped
-                && (old_owner.is_some() || !solo)
-            {
+            let real_handover = old_owner.is_some() && old_owner != Some(new_owner);
+            let solo_mode_flip = old_solo.is_some() && old_solo != Some(solo);
+            let fresh_shared_owner = old_owner.is_none() && !solo && !prior_shared_owners.contains(&new_owner);
+            if (real_handover || solo_mode_flip || fresh_shared_owner) && !epoch_bumped {
                 self.pop_epoch = self.pop_epoch.saturating_add(1).max(1);
                 epoch_bumped = true;
             }
@@ -1119,18 +1293,19 @@ impl ZoneAuthority {
                     reason,
                 });
                 // Under `Full` profile, transfer world entities physically inside this cell to the
-                // new owner under spatial-handover grace (`2,500 ms`) ONLY when another real-engine
-                // peer takes over in shared scope (`!solo`), so the successor can adopt them with
-                // zero despawn flash while a synthetic `sim_owner` or non-pop peer never inherits
-                // and echoes back the departing real player's entities as 2.5 s ghosts.
+                // new owner with spatial-handover grace (`2,500 ms`) ONLY on an already-shared
+                // handover (`old_solo == Some(false) && !solo`) to a real-engine successor.
+                // Never transfer independent solo-era entities of a player who was Solo (`prior_solo_owners`)
+                // and just converged into Mirror role — those retire cleanly below (zero ghosts/duplicates!).
+                let was_shared_handover = old_solo == Some(false) && !solo && old_owner.is_some();
                 let successor_can_adopt = self.players.get(&new_owner).is_some_and(|p| p.has_real_engine);
-                let grace_deadline = if self.profile.is_full() && !solo && old_owner.is_some() && successor_can_adopt {
+                let grace_deadline = if self.profile.is_full() && was_shared_handover && successor_can_adopt {
                     Some(now_ms.saturating_add(MIGRATION_ADOPTION_GRACE_MS))
                 } else {
                     None
                 };
                 for e in self.entities.values_mut() {
-                    if e.cell() == cell && e.owner_id != new_owner {
+                    if e.cell() == cell && e.owner_id != new_owner && !prior_solo_owners.contains(&e.owner_id) {
                         e.owner_id = new_owner;
                         e.handover_until_ms = grace_deadline;
                     }
@@ -1139,19 +1314,242 @@ impl ZoneAuthority {
             self.cells.insert(cell, CellRecord { owner_id: new_owner, owner_since_ms, solo, members });
         }
 
-        // Remove any remaining entities still owned by disconnected players (no cell successor).
-        let orphaned: Vec<WorldEntityId> = self
+        // Remove entities whose owner disconnected OR who transitioned from Solo Owner -> Mirror
+        // (independent solo-era traffic must never survive or echo as ghosts/duplicates).
+        let active_owners: BTreeSet<u8> = self.cells.values().map(|r| r.owner_id).collect();
+        let orphaned: Vec<(WorldEntityId, u8)> = self
             .entities
             .iter()
-            .filter(|(_, e)| !active_ids.contains(&e.owner_id))
-            .map(|(&id, _)| id)
+            .filter(|(_, e)| {
+                !active_ids.contains(&e.owner_id)
+                    || (prior_solo_owners.contains(&e.owner_id) && !active_owners.contains(&e.owner_id))
+            })
+            .map(|(&id, e)| {
+                let reason = if active_ids.contains(&e.owner_id) {
+                    pop_despawn_reason::MIGRATION_RETIRED
+                } else {
+                    pop_despawn_reason::EXPLICIT_OWNER
+                };
+                (id, reason)
+            })
             .collect();
-        for id in orphaned {
+        for (id, reason) in orphaned {
             self.entities.remove(&id);
-            self.despawn_reasons.insert(id, pop_despawn_reason::EXPLICIT_OWNER);
+            self.despawn_reasons.insert(id, reason);
         }
 
         events
+    }
+
+    /// Elects a single coherent population owner for an entire coupled connected component
+    /// under `PopProfile::Full`, preventing 3+ player split-brain where a Mirror peer ends up
+    /// owning unoccupied border cells while unable to upload entities.
+    fn select_cluster_owner(
+        &self,
+        comp: &[u8],
+        comp_cells: &BTreeSet<CellId>,
+        now_ms: u64,
+    ) -> (u8, MigrationReason) {
+        let capable: Vec<u8> = comp.iter().copied().filter(|id| self.players[id].world_pop_capable).collect();
+        let candidates: &[u8] = if !capable.is_empty() { &capable } else { comp };
+
+        // Identify the dominant incumbent across `comp_cells` (if any).
+        let mut owned_counts: BTreeMap<u8, (usize, u64)> = BTreeMap::new();
+        for cell in comp_cells {
+            if let Some(rec) = self.cells.get(cell) {
+                let entry = owned_counts.entry(rec.owner_id).or_insert((0, rec.owner_since_ms));
+                entry.0 += 1;
+                entry.1 = entry.1.min(rec.owner_since_ms);
+            }
+        }
+        let dominant_old = owned_counts
+            .into_iter()
+            .max_by(|&(a_id, (a_n, _)), &(b_id, (b_n, _))| a_n.cmp(&b_n).then_with(|| b_id.cmp(&a_id)));
+        let old_owner = dominant_old.map(|(id, _)| id);
+        let old_since_ms = dominant_old.map_or(now_ms, |(_, (_, since))| since);
+
+        let non_cap_yield = old_owner.is_some_and(|old| {
+            self.players.get(&old).is_some_and(|p| !p.world_pop_capable) && !capable.is_empty()
+        });
+
+        // 1. Explicit priority owners (story host / sim-owner).
+        if let Some(prio) = candidates
+            .iter()
+            .copied()
+            .find(|id| self.priority_owners.contains(id) && self.is_healthy_candidate(*id))
+        {
+            let reason = if non_cap_yield && old_owner != Some(prio) {
+                MigrationReason::RealPlayerPriority
+            } else {
+                MigrationReason::Initial
+            };
+            return (prio, reason);
+        }
+
+        // 2. Active wanted-chase priority.
+        if let Some(wid) = self.wanted_owner
+            && candidates.contains(&wid)
+            && self.is_healthy_candidate(wid)
+        {
+            let reason = if old_owner == Some(wid) {
+                MigrationReason::Initial
+            } else if non_cap_yield {
+                MigrationReason::RealPlayerPriority
+            } else {
+                MigrationReason::WantedPriority
+            };
+            return (wid, reason);
+        }
+
+        // Worst-case planar distance from `id` to every member in `comp` (a middle player in a
+        // 3-player chain minimizes this so their engine covers all peers' streets).
+        let max_dist_to_comp = |id: u8| -> f32 {
+            let p = self.players[&id].pos;
+            comp.iter()
+                .map(|m| dist_xy(p, self.players[m].pos))
+                .fold(0.0f32, f32::max)
+        };
+
+        // 3. Check incumbent stability (keep healthy incumbent unless stretched beyond single-engine
+        //    reach and another healthy peer covers the cluster clearly better after dwell).
+        let mut migrate_reason = if non_cap_yield {
+            MigrationReason::RealPlayerPriority
+        } else {
+            MigrationReason::Initial
+        };
+        if let Some(curr) = old_owner
+            && candidates.contains(&curr)
+            && let Some(pcurr) = self.players.get(&curr)
+        {
+            let any_unblocked = candidates.iter().any(|&id| {
+                let p = self.players[&id];
+                !p.paused && !p.in_cutscene
+            });
+            if pcurr.paused {
+                if !any_unblocked {
+                    return (curr, MigrationReason::Initial);
+                }
+                migrate_reason = MigrationReason::OwnerPaused;
+            } else if pcurr.in_cutscene {
+                if !any_unblocked {
+                    return (curr, MigrationReason::Initial);
+                }
+                migrate_reason = MigrationReason::OwnerCutscene;
+            } else if pcurr.max_known_pool_pct() > OWNER_POOL_PRESSURE_PCT {
+                migrate_reason = MigrationReason::OwnerPoolPressure;
+            } else if !pcurr.fps_ok {
+                migrate_reason = MigrationReason::OwnerLowFps;
+            } else {
+                let curr_reach = max_dist_to_comp(curr);
+                if curr_reach <= FULL_SHARED_SCOPE_DIST_M
+                    || now_ms.saturating_sub(old_since_ms) < OWNER_MIN_DWELL_MS
+                {
+                    return (curr, MigrationReason::Initial);
+                }
+                let clearly_better = candidates.iter().copied().any(|id| {
+                    id != curr
+                        && self.is_healthy_candidate(id)
+                        && max_dist_to_comp(id) + OWNER_HYSTERESIS_M < curr_reach
+                });
+                if !clearly_better {
+                    return (curr, MigrationReason::Initial);
+                }
+                migrate_reason = MigrationReason::CloserCandidate;
+            }
+        } else if old_owner.is_some() && !non_cap_yield {
+            migrate_reason = if old_owner.is_some_and(|o| !self.players.contains_key(&o)) {
+                MigrationReason::OwnerDisconnected
+            } else {
+                MigrationReason::OwnerLeftCell
+            };
+        }
+
+        // 4. Pick healthiest candidate minimizing max distance to all cluster members (tie-break:
+        //    first-in-cell, then lowest ID).
+        if let Some(winner) = candidates
+            .iter()
+            .copied()
+            .filter(|&id| self.is_healthy_candidate(id))
+            .min_by(|&a, &b| {
+                // Treat players within 20 m reach of each other as tied so first-in-cell / ID stability wins.
+                let ra = max_dist_to_comp(a);
+                let rb = max_dist_to_comp(b);
+                let reach_cmp = if (ra - rb).abs() <= OWNER_HYSTERESIS_M {
+                    std::cmp::Ordering::Equal
+                } else {
+                    ra.total_cmp(&rb)
+                };
+                let ea = self.presence.get(&a).map_or(u64::MAX, |p| p.entered_ms);
+                let eb = self.presence.get(&b).map_or(u64::MAX, |p| p.entered_ms);
+                reach_cmp.then_with(|| ea.cmp(&eb)).then_with(|| a.cmp(&b))
+            })
+        {
+            return (winner, migrate_reason);
+        }
+
+        // 5. All-unhealthy fallback: preserve unblocked incumbent unless another unblocked peer
+        //    provides genuine relief (>= 10% headroom or healthy FPS); if ALL peers are paused or
+        //    in cutscene, stay on `curr` to prevent 1 Hz ping-pong!
+        if let Some(curr) = old_owner
+            && candidates.contains(&curr)
+            && let Some(pcurr) = self.players.get(&curr)
+        {
+            let curr_blocked = pcurr.paused || pcurr.in_cutscene;
+            let any_unblocked = candidates.iter().any(|&id| {
+                let p = self.players[&id];
+                !p.paused && !p.in_cutscene
+            });
+            if curr_blocked && !any_unblocked {
+                return (curr, MigrationReason::Initial);
+            }
+            if !curr_blocked {
+                let curr_pct = pcurr.max_known_pool_pct();
+                let better = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != curr)
+                    .filter(|&id| {
+                        let p = self.players[&id];
+                        if p.paused || p.in_cutscene {
+                            return false;
+                        }
+                        if !pcurr.fps_ok && p.fps_ok {
+                            return true;
+                        }
+                        if pcurr.fps_ok && !p.fps_ok {
+                            return false;
+                        }
+                        p.max_known_pool_pct().saturating_add(OWNER_POOL_FALLBACK_MARGIN_PCT) <= curr_pct
+                    })
+                    .min_by(|&a, &b| {
+                        self.players[&a]
+                            .max_known_pool_pct()
+                            .cmp(&self.players[&b].max_known_pool_pct())
+                            .then_with(|| a.cmp(&b))
+                    });
+                return match better {
+                    Some(winner) => (winner, migrate_reason),
+                    None => (curr, MigrationReason::Initial),
+                };
+            }
+        }
+
+        let fallback = candidates
+            .iter()
+            .copied()
+            .min_by(|&a, &b| {
+                let pa = self.players[&a];
+                let pb = self.players[&b];
+                let blocked_a = pa.paused || pa.in_cutscene;
+                let blocked_b = pb.paused || pb.in_cutscene;
+                blocked_a
+                    .cmp(&blocked_b)
+                    .then_with(|| (!pa.fps_ok).cmp(&!pb.fps_ok))
+                    .then_with(|| pa.max_known_pool_pct().cmp(&pb.max_known_pool_pct()))
+                    .then_with(|| a.cmp(&b))
+            })
+            .expect("cluster always has at least one member");
+        (fallback, migrate_reason)
     }
 
     fn select_cell_owner(
@@ -1218,8 +1616,22 @@ impl ZoneAuthority {
                 if !members.contains(&curr) {
                     migrate_reason = MigrationReason::OwnerLeftCell;
                 } else if p.paused {
+                    let any_unblocked = members.iter().any(|&id| {
+                        let m = self.players[&id];
+                        !m.paused && !m.in_cutscene
+                    });
+                    if !any_unblocked {
+                        return (curr, MigrationReason::Initial);
+                    }
                     migrate_reason = MigrationReason::OwnerPaused;
                 } else if p.in_cutscene {
+                    let any_unblocked = members.iter().any(|&id| {
+                        let m = self.players[&id];
+                        !m.paused && !m.in_cutscene
+                    });
+                    if !any_unblocked {
+                        return (curr, MigrationReason::Initial);
+                    }
                     migrate_reason = MigrationReason::OwnerCutscene;
                 } else if p.max_known_pool_pct() > OWNER_POOL_PRESSURE_PCT {
                     migrate_reason = MigrationReason::OwnerPoolPressure;
@@ -1794,16 +2206,21 @@ impl ZoneAuthority {
                 recip_state.ped_sched.remove(id as u16);
                 ops.push(WorldWireOp::Despawn { id });
             }
+            let far_remote = self.entities.values().filter(|e| e.owner_id != recipient_id).count();
             recip_state.pending_registration = 0;
+            recip_state.deferred_far_invisible = far_remote.min(usize::from(u16::MAX)) as u16;
+            recip_state.deferred_capacity_cap = 0;
             recip_state.pressure_throttled = 0;
             return ops;
         }
 
-        // 1. Explicit removals, self-owned entities, or > 190 m scope exits.
+        // 1. Explicit removals, self-owned entities, or > FULL_STREAM_EXIT_M (320 m) stream-window exits.
+        //    Entities beyond `FULL_STREAM_EXIT_M` stay registered in `self.entities` globally,
+        //    but despawn from this recipient's stream so invisible traffic never saturates UDP.
         let mut despawn_ids = Vec::new();
         for &id in recip_state.known.keys() {
             let keep = self.entities.get(&id).is_some_and(|e| {
-                e.owner_id != recipient_id && dist_xy(e.pos, recip_player.pos) <= SCOPE_EXIT_DIST_M
+                e.owner_id != recipient_id && dist_xy(e.pos, recip_player.pos) <= FULL_STREAM_EXIT_M
             });
             if !keep {
                 despawn_ids.push(id);
@@ -1836,6 +2253,8 @@ impl ZoneAuthority {
         let mut cur_veh = recip_state.known.values().filter(|e| e.kind.is_vehicle()).count();
         let mut veh_cands = Vec::new();
         let mut pending_reg: u16 = 0;
+        let mut deferred_far: u16 = 0;
+        let mut deferred_cap: u16 = 0;
 
         for ent in self.entities.values().filter(|e| e.kind.is_vehicle() && e.owner_id != recipient_id) {
             let known = recip_state.known.get(&ent.id);
@@ -1851,9 +2270,16 @@ impl ZoneAuthority {
                 || (ent.flags & (vflag::POLICE_UNIT | vflag::SIRENS | vflag::MISSION_LOCKED)) != 0;
             let in_forward_corridor = is_moving_or_critical
                 && d <= FULL_CORRIDOR_ADMIT_MAX_M
-                && lead_anchor.is_some_and(|la| dist_xy(ent.pos, la) <= SHARED_SCOPE_DIST_M);
-            if known.is_none() && ((d > SHARED_SCOPE_DIST_M && !in_forward_corridor) || cur_veh >= MAX_POP_VEHS) {
-                continue;
+                && lead_anchor.is_some_and(|la| dist_xy(ent.pos, la) <= FULL_STREAM_ADMIT_M);
+            if known.is_none() {
+                if d > FULL_STREAM_ADMIT_M && !in_forward_corridor {
+                    deferred_far = deferred_far.saturating_add(1);
+                    continue;
+                }
+                if cur_veh >= MAX_POP_VEHS {
+                    deferred_cap = deferred_cap.saturating_add(1);
+                    continue;
+                }
             }
             let discrete_edge = known.is_some_and(|last| {
                 ((ent.flags ^ last.flags) & (vflag::SIRENS | vflag::POLICE_UNIT | vflag::MISSION_LOCKED)) != 0
@@ -1948,8 +2374,15 @@ impl ZoneAuthority {
             let linked_corridor_occupant = !ent.parent_is_shared_veh
                 && ent.vehicle_net_id.is_some_and(|vid| recip_state.known.contains_key(&vid))
                 && d <= FULL_CORRIDOR_ADMIT_MAX_M;
-            if known.is_none() && ((d > SHARED_SCOPE_DIST_M && !linked_corridor_occupant) || cur_ped >= MAX_POP_PEDS) {
-                continue;
+            if known.is_none() {
+                if d > FULL_STREAM_ADMIT_M && !linked_corridor_occupant {
+                    deferred_far = deferred_far.saturating_add(1);
+                    continue;
+                }
+                if cur_ped >= MAX_POP_PEDS {
+                    deferred_cap = deferred_cap.saturating_add(1);
+                    continue;
+                }
             }
             // Linked-occupant invariant: wait until parent PopVeh is registered on this recipient
             // (shared-vehicle parents are tracked independently via `PARENT_SHARED_VEH`).
@@ -2049,6 +2482,8 @@ impl ZoneAuthority {
         }
 
         recip_state.pending_registration = pending_reg;
+        recip_state.deferred_far_invisible = deferred_far;
+        recip_state.deferred_capacity_cap = deferred_cap;
         if severe_pressure {
             recip_state.pressure_throttled = recip_state.pressure_throttled.saturating_add(1);
         }
@@ -3837,9 +4272,10 @@ mod tests {
         z.update_players(&[owner, guest], 1_000);
 
         // 1. Register 120 dense-city vehicles:
-        //    - 80 parked ambient cars around/behind guest (including 10 parked at 165 m ahead -> MUST NOT admit!)
+        //    - 70 parked ambient cars around/behind guest
+        //    - 10 parked ambient cars beyond `FULL_STREAM_ADMIT_M` (270..288 m ahead -> MUST NOT admit!)
         //    - 25 normal street cars around 30..130 m
-        //    - 10 fast oncoming cars at 158..180 m ahead (closing at 40 m/s -> MUST admit early via 40 m lead anchor!)
+        //    - 10 fast oncoming cars at 268..290 m ahead (closing at 40 m/s -> MUST admit early via 40 m lead anchor!)
         //    - 5 police cruisers
         let mut rear_parked_ids = Vec::new();
         let mut far_parked_ahead_ids = Vec::new();
@@ -3853,7 +4289,11 @@ mod tests {
             }
         }
         for i in 0..10 {
-            let mut spec = veh_spec(WorldEntityKind::TrafficVehicle, [160.0 + i as f32 * 2.0, 8.0, 0.0], [0.0; 3]);
+            let mut spec = veh_spec(
+                WorldEntityKind::TrafficVehicle,
+                [FULL_STREAM_ADMIT_M + 10.0 + i as f32 * 2.0, 8.0, 0.0],
+                [0.0; 3],
+            );
             spec.flags = vflag::HANDBRAKE;
             far_parked_ahead_ids.push(z.register_entity(1, spec, 1_000).unwrap());
         }
@@ -3865,7 +4305,7 @@ mod tests {
         let mut oncoming_corridor_ids = Vec::new();
         let mut oncoming_driver_ids = Vec::new();
         for i in 0..10 {
-            let x = 158.0 + i as f32 * 2.4; // 158..179.6 m (> 150 m radial, <= 185 m corridor!)
+            let x = FULL_STREAM_ADMIT_M + 8.0 + i as f32 * 2.4; // 268..289.6 m (> 260 m radial, <= 300 m corridor!)
             let mut spec = veh_spec(WorldEntityKind::TrafficVehicle, [x, 2.0, 0.0], [-15.0, 0.0, 0.0]);
             spec.flags = vflag::ENGINE_ON;
             let vid = z.register_entity(1, spec, 1_000).unwrap();
@@ -3877,7 +4317,11 @@ mod tests {
             oncoming_driver_ids.push(z.register_entity(1, drv, 1_000).unwrap());
         }
         for i in 0..5 {
-            let mut spec = veh_spec(WorldEntityKind::PoliceVehicle, [162.0 + i as f32 * 4.0, -4.0, 0.0], [-10.0, 0.0, 0.0]);
+            let mut spec = veh_spec(
+                WorldEntityKind::PoliceVehicle,
+                [FULL_STREAM_ADMIT_M + 12.0 + i as f32 * 4.0, -4.0, 0.0],
+                [-10.0, 0.0, 0.0],
+            );
             spec.flags = vflag::POLICE_UNIT | vflag::SIRENS;
             z.register_entity(1, spec, 1_000).unwrap();
         }
@@ -3948,5 +4392,151 @@ mod tests {
         let eff_rear_parked = vehicle_corridor_urgency_m([0.0; 3], [25.0, 0.0, 0.0], [-70.0, 0.0, 0.0], [0.0; 3], true);
         assert!(eff_oncoming < eff_rear_parked, "oncoming ({eff_oncoming}) must beat rear parked ({eff_rear_parked})");
         assert!(!rear_parked_ids.is_empty());
+    }
+
+    #[test]
+    fn full_global_registry_keeps_entities_beyond_400m_and_far_separated_players_without_channel_saturation() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Full);
+        // Three players: #1 & #2 coupled near origin, #3 far separated 950 m east (Solo).
+        let p1 = PlayerZoneInput::healthy(1, [0.0, 0.0, 0.0]);
+        let p2 = PlayerZoneInput::healthy(2, [35.0, 0.0, 0.0]);
+        let p3 = PlayerZoneInput::healthy(3, [950.0, 0.0, 0.0]);
+        z.update_players(&[p1, p2, p3], 1_000);
+        assert!(!z.is_player_solo(1));
+        assert!(!z.is_player_solo(2));
+        assert!(z.is_player_solo(3));
+
+        // Register entities on #1 across ALL ranges: nearby (40 m), far (>400 m at 460 m), and ultra-far (650 m).
+        let near_v = z.register_entity(1, veh_spec(WorldEntityKind::TrafficVehicle, [40.0, 0.0, 0.0], [5.0, 0.0, 0.0]), 1_000).unwrap();
+        let far_460_v = z.register_entity(1, veh_spec(WorldEntityKind::TrafficVehicle, [460.0, 0.0, 0.0], [0.0; 3]), 1_000).unwrap();
+        let far_650_p = z.register_entity(1, ped_spec(WorldEntityKind::Npc, [650.0, 0.0, 0.0], false), 1_000).unwrap();
+        // Register entities on Solo #3 at 960 m and 1,420 m (>400 m from #3 as well!).
+        let p3_local_v = z.register_entity(3, veh_spec(WorldEntityKind::TrafficVehicle, [960.0, 0.0, 0.0], [0.0; 3]), 1_000).unwrap();
+        let p3_far_v = z.register_entity(3, veh_spec(WorldEntityKind::TrafficVehicle, [1_420.0, 0.0, 0.0], [0.0; 3]), 1_000).unwrap();
+        assert_eq!(z.entity_count(), 5, "global identity registry must retain ALL loaded entities including >400 m");
+
+        // Recipient #2 (coupled with #1 at x=35) receives ONLY nearby `near_v`, NEVER >300 m invisible entities!
+        let ops_p2 = z.plan_recipient_ops(2, 1_100);
+        let spawned_p2: Vec<WorldEntityId> = ops_p2
+            .iter()
+            .filter_map(|op| match op {
+                WorldWireOp::Spawn(e) => Some(e.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spawned_p2, vec![near_v]);
+        let bd_p2 = z.recipient_stream_breakdown(2);
+        assert_eq!(bd_p2.global_remote_total, 5);
+        assert_eq!(bd_p2.streamed_known, 1);
+        assert_eq!(bd_p2.deferred_far_invisible, 4, "far >400 m & solo-#3 entities must be quantified as deferred_far_invisible");
+        assert_eq!(bd_p2.deferred_capacity_cap, 0);
+
+        // Recipient #3 (Solo at 950 m) receives ZERO cross-sync packets (0 bytes wasted on invisible entities!).
+        let ops_p3 = z.plan_recipient_ops(3, 1_100);
+        assert!(ops_p3.is_empty(), "far solo player must receive zero invisible cross-sync ops");
+        let bd_p3 = z.recipient_stream_breakdown(3);
+        assert_eq!(bd_p3.global_remote_total, 3);
+        assert_eq!(bd_p3.streamed_known, 0);
+        assert_eq!(bd_p3.deferred_far_invisible, 3);
+
+        // When #2 drives east near `far_460_v` while still coupled with #1 (say #1 at 240 m, #2 at 420 m):
+        // `far_460_v` is ALREADY warm in global registry and streams to #2 immediately!
+        z.update_players(
+            &[
+                PlayerZoneInput::healthy(1, [240.0, 0.0, 0.0]),
+                PlayerZoneInput::healthy(2, [420.0, 0.0, 0.0]),
+                p3,
+            ],
+            2_000,
+        );
+        let ops_p2_moved = z.plan_recipient_ops(2, 2_100);
+        assert!(
+            ops_p2_moved.iter().any(|op| matches!(op, WorldWireOp::Spawn(e) if e.id == far_460_v)),
+            "previously >400 m entity must stream immediately from warm global registry once recipient nears it"
+        );
+        // `far_650_p` is 230 m from #2 (<= 260 m) -> also streams cleanly!
+        assert!(
+            ops_p2_moved.iter().any(|op| matches!(op, WorldWireOp::Spawn(e) if e.id == far_650_p)),
+            "650 m ped enters #2 stream window cleanly without re-registration"
+        );
+        // `near_v` at x=40 is now 380 m away (> FULL_STREAM_EXIT_M = 320 m) -> despawns from #2 stream
+        // while staying alive in global registry (still owned by #1 at 200 m!).
+        assert!(
+            ops_p2_moved.iter().any(|op| matches!(op, WorldWireOp::Despawn { id } if *id == near_v)),
+            "entity >320 m away must exit recipient stream"
+        );
+        assert!(z.entity(near_v).is_some(), "entity exiting recipient stream stays intact in global registry");
+
+        // Solo #3 converges with #2 (x=420 -> #3 moves to x=620, 200 m apart): #3 joins cluster as Mirror,
+        // so #3's old independent solo entities (`p3_local_v`, `p3_far_v`) retire cleanly with ZERO duplicates!
+        z.update_players(
+            &[
+                PlayerZoneInput::healthy(1, [240.0, 0.0, 0.0]),
+                PlayerZoneInput::healthy(2, [420.0, 0.0, 0.0]),
+                PlayerZoneInput::healthy(3, [620.0, 0.0, 0.0]),
+            ],
+            3_000,
+        );
+        assert!(!z.is_player_solo(3));
+        assert!(z.entity(p3_local_v).is_none(), "newly-Mirror solo entities must retire cleanly (no ghosts/duplicates)");
+        assert!(z.entity(p3_far_v).is_none());
+    }
+
+    #[test]
+    fn three_plus_players_cluster_prevents_mirror_border_black_hole_and_pop_epoch_storms() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Full);
+        // Reproduces incident-2248 S1865..S1906: #2 is WantedPriority owner in (-3, 8),
+        // #1 is Mirror in (-3, 7), #3 is Mirror in (-3, 8). Unoccupied border column (-2, 6..8)
+        // is ONLY in #1's 3x3 neighborhood, yet MUST be owned by cluster owner #2 (NOT Mirror #1)!
+        z.set_wanted_owner(Some(2));
+        let p1 = PlayerZoneInput::healthy(1, [-320.0, 960.0, 0.0]); // cell (-3, 7)
+        let p2 = PlayerZoneInput::healthy(2, [-320.0, 1080.0, 0.0]); // cell (-3, 8)
+        let p3 = PlayerZoneInput::healthy(3, [-340.0, 1070.0, 0.0]); // cell (-3, 8)
+        z.update_players(&[p1, p2, p3], 1_000);
+        let ep0 = z.pop_epoch();
+
+        let border_cell = CellId { cx: -2, cy: 6 };
+        assert_eq!(
+            z.assignment(border_cell).map(|a| a.owner_id),
+            Some(2),
+            "unoccupied border cell around Mirror #1 must belong to cluster owner #2, never Mirror #1"
+        );
+        // Vehicles registered by #2 inside (-2, 6) MUST succeed (no black hole rejection!).
+        let v = z.register_entity(2, veh_spec(WorldEntityKind::PoliceVehicle, [-200.0, 800.0, 0.0], [0.0; 3]), 1_000);
+        assert!(v.is_some(), "cluster owner #2 must register vehicles in Mirror #1's adjacent border cell");
+
+        // Mirror #1 crosses slightly east into (-2, 7), activating new border column (-1, 6..8)
+        // for the SAME live owner #2: global `pop_epoch` MUST NOT bump!
+        let p1_east = PlayerZoneInput::healthy(1, [-240.0, 960.0, 0.0]); // cell (-2, 7)
+        z.update_players(&[p1_east, p2, p3], 2_000);
+        assert_eq!(z.assignment(CellId { cx: -1, cy: 7 }).map(|a| a.owner_id), Some(2));
+        assert_eq!(
+            z.pop_epoch(),
+            ep0,
+            "expanding border cells for the same live cluster owner must NOT spuriously bump pop_epoch"
+        );
+    }
+
+    #[test]
+    fn all_paused_or_cutscene_members_never_ping_pong_ownership() {
+        for profile in [PopulationProfile::Full, PopulationProfile::Medium] {
+            let mut z = ZoneAuthority::new(profile);
+            let p1 = PlayerZoneInput::healthy(1, [40.0, 40.0, 0.0]);
+            let p2 = PlayerZoneInput::healthy(2, [45.0, 40.0, 0.0]);
+            z.update_players(&[p1, p2], 1_000);
+            let owner0 = z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id;
+            let ep0 = z.pop_epoch();
+
+            // Both players enter cutscene / pause simultaneously across 10 consecutive ticks:
+            // ownership MUST stay pinned on incumbent with ZERO 1 Hz ping-pong!
+            let p1_cut = PlayerZoneInput { in_cutscene: true, ..p1 };
+            let p2_cut = PlayerZoneInput { in_cutscene: true, ..p2 };
+            for step in 1..=10u64 {
+                let ev = z.update_players(&[p1_cut, p2_cut], 1_000 + step * 1_000);
+                assert!(ev.is_empty(), "{profile:?}: simultaneous cutscene must not ping-pong: {ev:?}");
+                assert_eq!(z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, owner0);
+                assert_eq!(z.pop_epoch(), ep0);
+            }
+        }
     }
 }

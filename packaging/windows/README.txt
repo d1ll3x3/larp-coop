@@ -1,4 +1,4 @@
-larp-coop v2.0.0-beta.4.2 (RC2) (Windows x86_64)
+larp-coop v2.0.0-beta.4.3 (RC3) (Windows x86_64)
 ================================================
 
 Independent, open-source (GPL-3.0-or-later) Client-Server co-op mod for build 1.0.2.1
@@ -13,18 +13,22 @@ What is included
 - coop-client.exe     Symmetric co-op client bridge (IPC v28 SPSC queues, protocol v29 <-> coop-server).
 - mods\larp_coop.dll  Offline game-side mod DLL with VEH Crash Guard (larp-coop-crash.log)
                       and script-thread hang watchdog (larp-coop-hang.log): player sync (unique
-                      Primary/Secondary roles + 3rd/4th Extra verified non-protagonist NPCs
-                      protected across respawn, explicit experimental NPC opt-in with Phone/Wallet
-                      warning, opt-in local co-op wardrobe F1->LOOK with zero save/cash edits,
-                      23/24 outfit hardening, blips, waypoints, held server clock/weather),
-                      4-layer native animation sync + combat action mode (set LARP_COOP_ANIM_V2=0
-                      for Beta.1 fallback), shared vehicles with network ownership, angular Hermite
-                      interpolation, lights/high-beams/turn-signals/horn/burnout/doors/lock sync,
-                      interior seat shuffle, boarding door holds, zero-duplicate promotion,
-                      combat/drive-by sync, revive, shared wanted level, Full shared-zone
-                      open-world population sync (640p/768v full-pool census with fast warm
+                      Primary/Secondary roles + 3rd/4th Extra remote civilian NPC rendering while
+                      preserving native local protagonist Phone/Melee/Wallet and fail-closed
+                      local NPC swap crash protection, opt-in local co-op wardrobe F1->LOOK with
+                      zero save/cash edits, 23/24 outfit hardening, blips, waypoints, held server
+                      clock/weather), 4-layer native animation sync + combat action mode (set
+                      LARP_COOP_ANIM_V2=0 for Beta.1 fallback), shared vehicles with single
+                      physical owner mechanical health authority, visual-only guest part damage,
+                      one-shot explosion guard, stopped car/boat collision alignment without
+                      anchoring boats, angular Hermite interpolation, lights/high-beams/turn-
+                      signals/horn/burnout/doors/lock sync, interior seat shuffle, boarding door
+                      holds, zero-duplicate promotion, combat/drive-by sync, anti-flap downed/
+                      hospital revive, shared wanted level, Full shared-zone open-world
+                      population sync (640p/768v full-pool beyond-400m census with fast warm
                       coverage ramp, safe adoption release, and bounded physical engine safety;
-                      legacy Light/Medium/Heavy/Off profiles preserved), and co-op activities HUD.
+                      legacy Light/Medium/Heavy/Off profiles preserved), and flicker-free F1
+                      co-op menu & activities HUD.
 - host-primary.bat    CLI shortcut: starts local coop-server.exe + coop-client.exe.
 - join-secondary.bat  CLI shortcut: connects coop-client.exe to a server.
 - run-server.bat      CLI shortcut: runs a dedicated headless coop-server.exe.

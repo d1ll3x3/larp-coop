@@ -105,6 +105,8 @@ struct Owned {
     coop_persisted: bool,
     /// The title's boat anchor released (boats only).
     unanchored: bool,
+    /// Whether the owned boat had a driver on the previous tick (re-releases auto-anchor on exit).
+    had_driver: bool,
     /// When this client became owner (ms), guarding against stale IPC slot echoes.
     owned_since_ms: f64,
 }
@@ -120,6 +122,7 @@ impl Owned {
             yaw_rate: 0.0,
             coop_persisted,
             unanchored: false,
+            had_driver: false,
             owned_since_ms: now,
         }
     }
@@ -487,12 +490,13 @@ pub(super) unsafe fn maybe_unlock_coop_locked(
     }
 }
 
-/// The world's again, as it would be: unfrozen, no handbrake, throttle, brake or steer bias left on, gravity on.
+/// The world's again, as it would be: unfrozen, visible, no handbrake, throttle, brake or steer bias left on, gravity on.
 /// Door locks are never unconditionally altered here (handled strictly via [`maybe_unlock_coop_locked`]).
 unsafe fn let_go(id: Entity) {
     // SAFETY: script commands and verified fail-closed ECS control clear on the script thread.
     unsafe {
         freeze(id, false);
+        rt::set_visible(id, true);
         let _ = rt::clear_vehicle_controls_safe(None, id);
         call(Native::SetVehicleBrakeLights, Args::new().entity(id).flag(false));
         clear_vehicle_visuals(id, false);
@@ -1117,10 +1121,19 @@ impl Vehicles {
             // SAFETY: as `tick`.
             if unsafe { !exists(o.id) } {
                 gone.push(o.net_id);
-            } else if o.kind == VehicleKind::Boat && !o.unanchored {
+            } else if o.kind == VehicleKind::Boat {
                 // SAFETY: as `tick`.
-                unsafe { unanchor_boat(o.id) };
-                o.unanchored = true;
+                let has_driver = unsafe { in_seat(o.id, DRIVER_SEAT) }.is_some();
+                if o.had_driver && !has_driver {
+                    // The engine can auto-anchor an empty boat on driver exit; release immediately.
+                    o.unanchored = false;
+                }
+                o.had_driver = has_driver;
+                if !o.unanchored {
+                    // SAFETY: as `tick`.
+                    unsafe { unanchor_boat(o.id) };
+                    o.unanchored = true;
+                }
             }
         }
         for net_id in gone {
@@ -1408,7 +1421,11 @@ impl Vehicles {
                     p.rot_vel = [0.0; 3];
                     p.visuals.reset();
                     p.unanchored = false;
-                    if !collision_loaded(id) {
+                    let spawn_in_water = p.kind == VehicleKind::Boat
+                        && call(Native::GetEntitySubmergedLevel, Args::new().entity(id))
+                            .map(float_of)
+                            .is_some_and(|s| s > 0.01);
+                    if !collision_loaded(id) && vehicle::needs_ground_collision_gate(p.kind, spawn_in_water) {
                         log!("vehicle #{}: proxy here ({:#x}, {}), held until its ground loads", p.net_id, slot.model, p.kind.name());
                         p.gate = CollisionGate::default();
                         return;
@@ -1467,6 +1484,10 @@ impl Vehicles {
             let want_siren = slot.flags & vflag::SIRENS != 0;
             let want_engine = (slot.flags & vflag::ENGINE_ON != 0) || want_siren;
             if p.engine_on != Some(want_engine) {
+                if p.engine_on == Some(true) && !want_engine && (p.kind == VehicleKind::Boat || caps.is_verified_boat()) {
+                    // Driver exited the boat: re-release any engine auto-anchor so the hull floats in sync.
+                    p.unanchored = false;
+                }
                 p.engine_on = Some(want_engine);
                 // `disableAutoStart`: no hotwire / kick-start animation for a seated stand-in.
                 call(
@@ -1479,8 +1500,15 @@ impl Vehicles {
                 p.unanchored = true;
             }
 
-            // 1. The zero-clipping collision gate (never frozen under the local player).
-            let gate = p.gate.step(vid, collision_loaded(vid), !(local_inside || entering), c.now);
+            // 1. The zero-clipping collision gate (never frozen under the local player, and
+            // never ground-frozen for boats floating in open water where seabed mesh is absent).
+            let in_water = (p.kind == VehicleKind::Boat || caps.is_verified_boat())
+                && call(Native::GetEntitySubmergedLevel, Args::new().entity(vid))
+                    .map(float_of)
+                    .is_some_and(|s| s > 0.01);
+            let allow_ground_freeze =
+                !(local_inside || entering) && vehicle::needs_ground_collision_gate(p.kind, in_water);
+            let gate = p.gate.step(vid, collision_loaded(vid), allow_ground_freeze, c.now);
             if gate.set_frozen == Some(true) {
                 self.health_delta.col_holds = self.health_delta.col_holds.saturating_add(1);
             }
@@ -1675,6 +1703,7 @@ impl Vehicles {
             // vehicle wheel-contact state in 1.0.2.1); falls back to `SetEntityRotation`
             // only for airborne jumps, rollovers, extreme spinouts, or unavailable native.
             let want_rot = [slot.rot[0], slot.rot[1], target_heading];
+            let someone_on_deck = vehicle::someone_on_vehicle_deck(p.kind, here, c.on_foot);
             let mut applied_orientation = true;
             match vehicle::angular_drive_plan(p.kind, airborne, cur_rot, p.rot_vel, want_rot, slot.vel, yaw_rate, dt_s) {
                 OrientationDrive::Free => {}
@@ -1690,9 +1719,10 @@ impl Vehicles {
                         ];
                         applied_orientation = apply_force_com(vid, vehicle::FORCE_TYPE_ANGULAR_IMPULSE, impulse, true, false);
                     } else if p.kind == VehicleKind::Boat {
-                        // Boat collider briefly asleep: avoid `SetEntityRotation(bWarp = 1)`
-                        // so players standing on deck never clip through the hull.
-                        applied_orientation = true;
+                        // Boat rigid body asleep: keep deck safe while anyone stands on it,
+                        // otherwise fall back to smooth `SetEntityRotation(..., bUpdatePhysics=true)`
+                        // so empty stopped boats never get stuck rotated off-heading/pitch/roll.
+                        applied_orientation = !vehicle::boat_asleep_orientation_fallback(someone_on_deck, cur_rot, want_rot);
                     } else {
                         applied_orientation = false;
                     }
@@ -1711,6 +1741,28 @@ impl Vehicles {
                         set_rotation(vid, preserved);
                     }
                     RotationPlan::Full(r) => set_rotation(vid, r),
+                }
+            }
+            // Stopped/empty vehicle collider alignment: when handbrake or a sleeping rigid body
+            // stalls a parked car or floating boat off-target (with no player inside or on deck),
+            // smoothly lock BOTH visual mesh and physics collider into agreement with the owner.
+            if let Some(align) = vehicle::stationary_align_pose(
+                p.kind,
+                slot.vel,
+                current,
+                here,
+                slot.pos,
+                cur_rot,
+                want_rot,
+                local_inside,
+                someone_on_deck,
+                dt_s,
+            ) {
+                if let Some(next_pos) = align.pos {
+                    put(vid, next_pos);
+                }
+                if let Some(next_rot) = align.rot {
+                    set_rotation(vid, next_rot);
                 }
             }
             // Linear convergence: wake drivetrain from dead stop once; while rolling on wheels

@@ -19,12 +19,22 @@ use std::collections::BTreeMap;
 
 use coop_proto::{DRIVER_SEAT, MAX_VEHICLES, VehicleKind, VehicleState};
 
-/// Two registrations of the same model this near are the same vehicle (m).
+/// Two registrations of the same ground/bike/air model this near are the same vehicle (m).
 pub const DEDUP_SAME_M: f32 = 3.0;
+/// Two registrations of the same boat model this near are the same boat (m),
+/// absorbing ocean wave drift between players so hulls never duplicate on water.
+pub const DEDUP_BOAT_M: f32 = 6.0;
 /// An owner this far from its vehicle hands it over to a closer player (m).
 pub const MIGRATE_FAR_M: f32 = 150.0;
 /// The closer player must be at least this much closer (m): no ping-pong.
 pub const MIGRATE_HYSTERESIS_M: f32 = 10.0;
+/// When an empty/driverless vehicle receives zero `VehicleState` updates from its owner for
+/// this long (e.g. owner dropped past `MAX_OWNED` or stopped simulating it), hand it over to
+/// an occupant or nearby active player instead of freezing collisions for 120 s (ms).
+pub const STALE_OWNER_HANDOFF_MS: u64 = 5_000;
+/// Minimum cooldown between silent-owner fallback handoffs on the same vehicle (ms),
+/// preventing ping-pong if neither peer currently streams it.
+pub const HANDOFF_COOLDOWN_MS: u64 = 10_000;
 /// A vehicle nobody sits in and nobody streamed for this long is dropped (ms).
 pub const STALE_EMPTY_MS: u64 = 120_000;
 
@@ -40,6 +50,10 @@ pub struct VehicleEntry {
     pub rot: [f32; 3],
     pub flags: u16,
     pub last_state_ms: u64,
+    pub last_state_time_ms: u32,
+    pub last_state_seq: u32,
+    pub last_state_owner: u8,
+    pub last_handoff_ms: u64,
     /// `(player, seat)` as their own `PlayerState` says.
     pub occupants: Vec<(u8, i8)>,
 }
@@ -125,7 +139,8 @@ impl VehicleRegistry {
         if let Some(e) = self.map.values().find(|e| e.owner_id == owner && e.tag == tag && e.model == model && tag != 0) {
             return Registered::Existing(e.net_id);
         }
-        if let Some(e) = self.map.values().find(|e| e.model == model && dist(e.pos, pos) < DEDUP_SAME_M) {
+        let dedup_m = if kind == VehicleKind::Boat { DEDUP_BOAT_M } else { DEDUP_SAME_M };
+        if let Some(e) = self.map.values().find(|e| e.model == model && dist(e.pos, pos) < dedup_m) {
             return Registered::Existing(e.net_id);
         }
         if self.map.len() >= MAX_VEHICLES {
@@ -146,6 +161,10 @@ impl VehicleRegistry {
                 rot: [0.0, 0.0, heading],
                 flags: 0,
                 last_state_ms: now_ms,
+                last_state_time_ms: 0,
+                last_state_seq: 0,
+                last_state_owner: 0,
+                last_handoff_ms: now_ms,
                 occupants: vec![(owner, DRIVER_SEAT)],
             },
         );
@@ -211,6 +230,9 @@ impl VehicleRegistry {
         e.rot = st.rot;
         e.flags = st.flags;
         e.last_state_ms = now_ms;
+        e.last_state_time_ms = st.time_ms;
+        e.last_state_seq = st.seq;
+        e.last_state_owner = sender;
         true
     }
 
@@ -301,6 +323,8 @@ impl VehicleRegistry {
                     .filter_map(|p| p.pos.map(|at| (p.id, dist(at, e.pos))))
                     .min_by(|a, b| a.1.total_cmp(&b.1))
             };
+            let owner_silent = now_ms.saturating_sub(e.last_state_ms) >= STALE_OWNER_HANDOFF_MS
+                && now_ms.saturating_sub(e.last_handoff_ms) >= HANDOFF_COOLDOWN_MS;
             let new_owner = if let Some(driver) = e.driver().filter(|d| *d != e.owner_id) {
                 Some(driver)
             } else if !present(e.owner_id) {
@@ -313,11 +337,18 @@ impl VehicleRegistry {
                     .first()
                     .map(|(p, _)| *p)
                     .or_else(|| nearest(Some(e.owner_id)).filter(|(_, d)| *d + MIGRATE_HYSTERESIS_M < owner_d).map(|(id, _)| id))
+            } else if e.driver().is_none() && owner_silent {
+                e.occupants
+                    .first()
+                    .map(|(p, _)| *p)
+                    .or_else(|| nearest(Some(e.owner_id)).filter(|(_, d)| *d <= MIGRATE_FAR_M).map(|(id, _)| id))
             } else {
                 None
             };
             if let Some(owner) = new_owner.filter(|o| *o != e.owner_id) {
                 e.owner_id = owner;
+                e.last_state_ms = now_ms;
+                e.last_handoff_ms = now_ms;
                 out.push(RegistryEvent::OwnerChanged { net_id: e.net_id, new_owner_id: owner });
             }
         }
@@ -596,5 +627,55 @@ mod tests {
         r.advance_owner_state_floor(recycled, 1, 10, 1);
         assert!(r.apply_state_pkt(1, 10, 2, &st(recycled, 1, 15.0), 210));
         assert_eq!(r.get(recycled).unwrap().pos[0], 15.0);
+    }
+
+    #[test]
+    fn boat_registration_dedups_within_6m_wave_drift_while_ground_keeps_3m() {
+        let mut r = VehicleRegistry::new();
+        let Registered::New(boat) = r.register(1, 1, 0xb0a7, VehicleKind::Boat, [0.0, 0.0, 1.0], 0.0, 100) else {
+            panic!()
+        };
+        // Same boat drifted 4.8 m on waves -> MUST deduplicate to the same canonical net_id!
+        assert_eq!(
+            r.register(2, 2, 0xb0a7, VehicleKind::Boat, [4.8, 0.0, 1.2], 0.0, 120),
+            Registered::Existing(boat)
+        );
+        // Same boat model 7.5 m away is a distinct boat.
+        assert!(matches!(
+            r.register(2, 3, 0xb0a7, VehicleKind::Boat, [7.5, 0.0, 1.0], 0.0, 130),
+            Registered::New(_)
+        ));
+        // Two identical ground cars parked 4.5 m apart remain distinct (>= DEDUP_SAME_M = 3.0 m).
+        let Registered::New(car1) = r.register(1, 4, 0xca5, VehicleKind::Ground, [50.0, 0.0, 3.0], 0.0, 140) else {
+            panic!()
+        };
+        let Registered::New(car2) = r.register(2, 5, 0xca5, VehicleKind::Ground, [54.5, 0.0, 3.0], 0.0, 150) else {
+            panic!()
+        };
+        assert_ne!(car1, car2);
+    }
+
+    #[test]
+    fn silent_empty_owner_hands_over_after_5s_with_10s_cooldown_and_zero_ping_pong() {
+        let mut r = VehicleRegistry::new();
+        let Registered::New(boat) = r.register(1, 1, 0xb0a7, VehicleKind::Boat, [10.0, 0.0, 1.0], 0.0, 0) else {
+            panic!()
+        };
+        // Owner #1 exits the last seat and stays nearby (15 m), while #2 stands right on deck (11 m).
+        r.set_occupancy(1, None);
+        let st = VehicleState { net_id: boat, owner_id: 1, pos: [10.0, 0.0, 1.0], ..VehicleState::default() };
+        // While Owner #1 keeps streaming (at t=10_000 ms), ownership MUST stay stable on #1 (zero thrash!).
+        assert!(r.apply_state(1, &st, 10_000));
+        assert!(r.migrate(&[at(1, 15.0), at(2, 11.0)], 12_000).is_empty());
+        assert_eq!(r.get(boat).unwrap().owner_id, 1);
+
+        // Owner #1 stops streaming the empty boat for >= 5 s (STALE_OWNER_HANDOFF_MS): hands off cleanly to #2!
+        let ev = r.migrate(&[at(1, 15.0), at(2, 11.0)], 15_100);
+        assert_eq!(ev, vec![RegistryEvent::OwnerChanged { net_id: boat, new_owner_id: 2 }]);
+        assert_eq!(r.get(boat).unwrap().owner_id, 2);
+
+        // Even if #2 is briefly silent during the 10 s cooldown, ownership MUST NOT ping-pong back to #1!
+        assert!(r.migrate(&[at(1, 15.0), at(2, 11.0)], 21_000).is_empty());
+        assert_eq!(r.get(boat).unwrap().owner_id, 2);
     }
 }

@@ -11,10 +11,10 @@ use super::game::{asks, coords, exists, heading, place, push_game_event};
 use super::rt::call;
 use crate::combat::{self, ExplosionWatch, ShotCounter, WeaponClass};
 use crate::crash::{self, phase};
-use crate::native::{Args, Entity, Native, entity_of};
+use crate::native::{Args, Entity, Native, entity_of, vector_of};
 use crate::party::{
     self, ClockHold, DOWN_DUCK_MS, DOWNED_CONTROLS, DownedInput, HealthReserve, LocalDowned, LocalRevive, ReserveAction,
-    WantedAction, WantedSync,
+    RespawnFadeLatch, WantedAction, WantedSync,
 };
 use crate::walk::{Vec3, far};
 
@@ -29,6 +29,10 @@ pub struct PartyCtx {
     pub enabled: bool,
     /// A loading screen: nothing is touched this tick.
     pub loading: bool,
+    /// Screen is currently black-faded / fading out (hospital respawn transition guard).
+    pub faded: bool,
+    /// Local player's live world position, if readable.
+    pub local_pos: Option<Vec3>,
     /// Remote teammates in the session.
     pub partners: usize,
     pub server: ReviveKind,
@@ -59,6 +63,10 @@ pub struct Fight {
     downed: LocalDowned,
     /// The ped made invincible here (Downed or the post-revive shield).
     shielded_ped: Option<Entity>,
+    /// The ped whose move-rate override was zeroed while Downed on foot.
+    move_rate_locked_ped: Option<Entity>,
+    /// Bridges hospital black-fade gap where the engine clears `IsEntityDead` before teleporting.
+    respawn_fade: RespawnFadeLatch,
     party_ped: Option<Entity>,
     /// Deadline (ms) for Secondary to teleport beside Primary's live respawn spot after a team wipe.
     wipe_rejoin_until_ms: f64,
@@ -264,6 +272,12 @@ impl Fight {
         self.downed.is_down()
     }
 
+    /// Whether post-death hospital black-fade hold is keeping `pflag::DEAD` stable until
+    /// hospital arrival or fade-in completes.
+    pub fn respawn_fade_holding(&self) -> bool {
+        self.respawn_fade.is_holding()
+    }
+
     /// The visible `(health, most)` of `me` (the hidden cushion taken off).
     pub fn visible_health(&self, me: Entity, raw: i32, max: i32) -> (i32, i32) {
         self.reserve.visible(me, raw, max)
@@ -292,6 +306,7 @@ impl Fight {
     /// On the script thread.
     pub unsafe fn party_tick(&mut self, c: &PartyCtx) -> PartyTickOutcome {
         if c.loading {
+            self.respawn_fade.step(false, true, c.local_pos, c.now);
             return PartyTickOutcome {
                 revive_transition: false,
                 ped_replaced: false,
@@ -315,6 +330,11 @@ impl Fight {
                     }
                     self.shielded_ped = None;
                 }
+                if let Some(old_mr) = self.move_rate_locked_ped.take()
+                    && exists(old_mr)
+                {
+                    call(Native::SetPedMoveRateOverride, Args::new().entity(old_mr).float(1.0));
+                }
                 if self.downed.is_down() {
                     log!("revive: the player ped changed while Downed; the new ped starts up");
                 }
@@ -334,6 +354,8 @@ impl Fight {
                 call(Native::SetEntityHealth, Args::new().entity(e).int(h).entity([0, 0]).flag(false).int(0));
             };
             let dead = asks(Native::IsEntityDead, me) || asks(Native::IsPedDeadOrDying, me);
+            let live_pos = c.local_pos.or_else(|| coords(me));
+            self.respawn_fade.step(dead, c.faded || c.loading, live_pos, c.now);
             let (raw, max) = read(me);
             let catch_death = c.enabled && c.partners > 0;
 
@@ -425,6 +447,7 @@ impl Fight {
             };
             if let Some(up) = step.get_up {
                 revive_transition = true;
+                self.respawn_fade.reset();
                 call(Native::ClearPedTasks, Args::new().entity(me).flag(false));
                 call(Native::AnimpostfxStopAll, Args::new());
                 let (cushioned, base) = match self.reserve.applied() {
@@ -556,6 +579,33 @@ impl Fight {
             }
 
             // 4. Invincible while Downed or shielded, and never a moment longer.
+            // Also damp slow involuntary horizontal creep while Downed on foot without
+            // interfering with real physics (explosion knockback, ragdoll, gravity/falling).
+            let want_downed_zero_move = c.enabled && self.downed.is_down() && !c.in_vehicle && exists(target);
+            if want_downed_zero_move {
+                if let Some(prev) = self.move_rate_locked_ped
+                    && prev != target
+                    && exists(prev)
+                {
+                    call(Native::SetPedMoveRateOverride, Args::new().entity(prev).float(1.0));
+                }
+                call(Native::SetPedMoveRateOverride, Args::new().entity(target).float(0.0));
+                self.move_rate_locked_ped = Some(target);
+                let cur_vel = call(Native::GetEntityVelocity, Args::new().entity(target).int(0))
+                    .map(vector_of)
+                    .filter(|v| v.iter().all(|x| x.is_finite()));
+                if let Some(vel) = cur_vel {
+                    let ragdoll = asks(Native::IsPedRagdoll, target);
+                    let falling = asks(Native::IsPedFalling, target);
+                    if party::should_damp_downed_drift(true, c.in_vehicle, ragdoll, falling, vel[0].hypot(vel[1])) {
+                        call(Native::SetEntityVelocity, Args::new().entity(target).vector([0.0, 0.0, vel[2]]));
+                    }
+                }
+            } else if let Some(prev) = self.move_rate_locked_ped.take()
+                && exists(prev)
+            {
+                call(Native::SetPedMoveRateOverride, Args::new().entity(prev).float(1.0));
+            }
             let shield_edge = self.revive.poll_shield(c.now);
             let want_inv = c.enabled && (self.downed.is_down() || self.revive.shield_active(c.now));
             if want_inv {
@@ -591,6 +641,11 @@ impl Fight {
             {
                 call(Native::SetEntityInvincible, Args::new().entity(p).flag(false));
             }
+            if let Some(p) = self.move_rate_locked_ped.take()
+                && exists(p)
+            {
+                call(Native::SetPedMoveRateOverride, Args::new().entity(p).float(1.0));
+            }
             if let Some((ped, base)) = self.reserve.applied() {
                 if exists(ped) {
                     let raw = call(Native::GetEntityHealth, Args::new().entity(ped)).map_or(0, |r| r[0] as i32);
@@ -604,6 +659,7 @@ impl Fight {
             }
             self.downed.reset();
             self.revive.disable();
+            self.respawn_fade.reset();
             self.party_ped = None;
             self.wipe_rejoin_until_ms = 0.0;
         }

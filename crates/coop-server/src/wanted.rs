@@ -189,6 +189,18 @@ impl WantedBook {
             return None;
         }
         if level == 0 && epoch == 0 {
+            let already_clear = self.party == 0
+                && self.raiser_id.is_none()
+                && self.players.values().all(|p| !p.participates() || p.last_level == 0);
+            if already_clear {
+                if let Some(entry) = self.players.get_mut(&id)
+                    && entry.participates()
+                {
+                    entry.report = Some(0);
+                    entry.last_level = 0;
+                }
+                return None;
+            }
             self.party = 0;
             self.epoch = self.epoch.wrapping_add(1).max(1);
             self.raiser_id = None;
@@ -420,5 +432,22 @@ mod tests {
         assert_eq!(w.current(), (3, e0 + 1));
         // Once Peer 2 clears at e0+1, party clears cleanly.
         assert_eq!(w.report(2, 0, e0 + 1), Some((0, e0 + 2)));
+    }
+
+    #[test]
+    fn repeated_zero_clear_when_already_clear_is_idempotent_without_epoch_spam() {
+        let mut w = WantedBook::default();
+        w.add_player(1);
+        w.add_player(2);
+        let (_, e0) = w.current();
+        assert_eq!(w.report(1, 3, e0), Some((3, e0 + 1)));
+        // First explicit clear from 3 -> 0 bumps epoch once.
+        assert_eq!(w.report(2, 0, 0), Some((0, e0 + 2)));
+        // 40 repeated (0, 0) clears while already at 0 MUST be idempotent (0 epoch bumps!).
+        for _ in 0..40 {
+            assert_eq!(w.report(1, 0, 0), None);
+            assert_eq!(w.report(2, 0, 0), None);
+        }
+        assert_eq!(w.current(), (0, e0 + 2));
     }
 }

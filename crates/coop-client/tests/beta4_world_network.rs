@@ -1,5 +1,5 @@
 //! Beta.4 end-to-end world & network integration tests against real `coop-server`
-//! and `coop-client` processes over UDP + `coop-ipc` v27.
+//! and `coop-client` processes over UDP + `coop-ipc` v28.
 //!
 //! Covers:
 //! 1. Natural wanted drop to zero WITHOUT `CMD_HEAL_CLEAR_WANTED` while a bare passive
@@ -16,8 +16,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use coop_ipc::{Ipc, IpcEvent, LocalPopSnapshot, LocalSnapshot, PopPedSlot, PopVehSlot};
-use coop_proto::{PopPedKind, PopVehKind, VehicleKind, pop_pflag, vflag};
+use coop_ipc::{EventKind, Ipc, IpcEvent, LocalPopSnapshot, LocalSnapshot, PopPedSlot, PopVehSlot};
+use coop_proto::{PopPedKind, PopVehKind, ReviveKind, VehicleKind, pflag, pop_pflag, vflag};
 
 struct Proc(Child);
 
@@ -209,7 +209,13 @@ fn natural_wanted_clear_without_cmd_heal_with_passive_observer_and_active_peer_p
     let p2_ipc = dir.join("p2.ipc");
     let obs_ipc = dir.join("obs.ipc");
     let _c1 = spawn_client(port, secret, "RealPrimary", "primary", &p1_ipc, &dir.join("p1.log"));
+    let mut g1 = SimGame::open(&p1_ipc, [40.0, 40.0, 5.0], true);
     let _c2 = spawn_client(port, secret, "RealSecondary", "secondary", &p2_ipc, &dir.join("p2.log"));
+    let mut g2 = SimGame::open(&p2_ipc, [48.0, 40.0, 5.0], true);
+    // Ensure Primary and Secondary claim their story slots before the `auto` passive observer joins.
+    wait_until(&mut [&mut g1, &mut g2], 6_000, "Primary and Secondary connected", |gs| {
+        gs[0].ipc.header().server_connected && gs[1].ipc.header().server_connected
+    });
     // Bare passive observer: connects with no game engine and NEVER sends WantedReport!
     let _obs = Proc(
         Command::new(env!("CARGO_BIN_EXE_coop-client"))
@@ -234,9 +240,6 @@ fn natural_wanted_clear_without_cmd_heal_with_passive_observer_and_active_peer_p
             .spawn()
             .expect("observer coop-client starts"),
     );
-
-    let mut g1 = SimGame::open(&p1_ipc, [40.0, 40.0, 5.0], true);
-    let mut g2 = SimGame::open(&p2_ipc, [48.0, 40.0, 5.0], true);
 
     // Wait for all 3 clients to connect and for g1/g2 to establish shared Owner/Mirror zone & initial wanted epoch.
     wait_until(&mut [&mut g1, &mut g2], 8_000, "initial connection and shared zone", |gs| {
@@ -588,6 +591,404 @@ fn traffic_priority_shared_parent_cleanup_and_per_id_inspect_end_to_end() {
                     .filter(|p| p.active != 0)
                     .all(|p| (p.flags & pop_pflag::PARENT_SHARED_VEH) == 0 && p.veh_net_id == 0)
             })
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rc3_three_peers_full_beyond_400m_far_solo_owner_only_mech_hp_and_revive_hospital() {
+    let dir = test_dir("rc3-three-peers-e2e");
+    let port = free_port();
+    let secret = "rc3-e2e-secret";
+    let srv_log = dir.join("server.log");
+    let _srv = spawn_server(port, secret, &srv_log);
+
+    let p1_ipc = dir.join("p1.ipc");
+    let p2_ipc = dir.join("p2.ipc");
+    let p3_ipc = dir.join("p3.ipc");
+    let _c1 = spawn_client(port, secret, "Host1", "primary", &p1_ipc, &dir.join("p1.log"));
+    let mut g1 = SimGame::open(&p1_ipc, [0.0, 0.0, 5.0], true);
+    let _c2 = spawn_client(port, secret, "Guest2", "secondary", &p2_ipc, &dir.join("p2.log"));
+    let mut g2 = SimGame::open(&p2_ipc, [40.0, 0.0, 5.0], true);
+    // Ensure Host1 claims Primary and Guest2 claims Secondary before `auto` Far3 joins.
+    wait_until(&mut [&mut g1, &mut g2], 6_000, "Host1 and Guest2 connected", |gs| {
+        gs[0].ipc.header().server_connected && gs[1].ipc.header().server_connected
+    });
+    let _c3 = spawn_client(port, secret, "Far3", "auto", &p3_ipc, &dir.join("p3.log"));
+    // P3 starts far separated at x=950 m (Solo!).
+    let mut g3 = SimGame::open(&p3_ipc, [950.0, 0.0, 5.0], true);
+
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 8_000, "3 peers connected with P1 owner, P2 mirror, P3 solo", |gs| {
+        gs.iter().all(|g| g.ipc.header().server_connected)
+            && gs[0].is_owner()
+            && gs[1].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.solo == 0 && r.zone.is_owner == 0)
+            && gs[2].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.solo != 0 && r.zone.is_owner != 0)
+    });
+
+    // 1. P1 publishes vehicles at 30 m (near), 450 m (>400 m!), and 660 m (ultra-far).
+    //    Solo P3 publishes vehicles at 960 m (local) and 1,400 m (>400 m!) to keep the global registry warm.
+    let mk_veh = |net_id: u16, model_hash: u64, x: f32| PopVehSlot {
+        active: 1,
+        kind: PopVehKind::Ambient as u8,
+        veh_kind: VehicleKind::Ground as u8,
+        net_id,
+        entity_gen: 1,
+        model_hash,
+        pos: [x, 0.0, 5.0],
+        flags: vflag::ENGINE_ON,
+        ..PopVehSlot::default()
+    };
+    let mut pop1 = LocalPopSnapshot::boxed_default();
+    pop1.vehs[0] = mk_veh(1, 0x5001, 30.0);
+    pop1.vehs[1] = mk_veh(2, 0x5002, 450.0);
+    pop1.vehs[2] = mk_veh(3, 0x5003, 660.0);
+    pop1.veh_count = 3;
+
+    let mut pop3 = LocalPopSnapshot::boxed_default();
+    pop3.vehs[0] = mk_veh(1, 0x6001, 960.0);
+    pop3.vehs[1] = mk_veh(2, 0x6002, 1_400.0);
+    pop3.veh_count = 2;
+
+    // Wait for P2 to receive ONLY in-window 0x5001, while P3 stays at 0 remote vehicles (0 invisible traffic!).
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 8_000, "P2 receives only in-window car while far P3 gets 0", |gs| {
+        gs[0].ipc.write_pop_local(&pop1);
+        gs[2].ipc.write_pop_local(&pop3);
+        let p2_ok = gs[1].ipc.read_pop_remote_boxed().is_some_and(|r| {
+            let vc = usize::from(r.zone.veh_count).min(r.vehs.len());
+            let models: Vec<u64> = r.vehs[..vc].iter().filter(|v| v.active != 0).map(|v| v.model_hash).collect();
+            models == vec![0x5001]
+        });
+        let p3_zero = gs[2].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.veh_count == 0);
+        p2_ok && p3_zero
+    });
+
+    // Advance P1 to x=220 and P2 to x=420: previously >400 m vehicles 0x5002 (450 m) & 0x5003 (660 m)
+    // MUST stream immediately to P2 from the warm global registry, while 0x5001 (x=30, 390 m > 320 m) despawns!
+    g1.loc.pos = [220.0, 0.0, 5.0];
+    g2.loc.pos = [420.0, 0.0, 5.0];
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 8_000, "P2 receives warm >400m vehicles upon approach", |gs| {
+        gs[0].ipc.write_pop_local(&pop1);
+        gs[2].ipc.write_pop_local(&pop3);
+        gs[1].ipc.read_pop_remote_boxed().is_some_and(|r| {
+            let vc = usize::from(r.zone.veh_count).min(r.vehs.len());
+            let models: Vec<u64> = r.vehs[..vc].iter().filter(|v| v.active != 0).map(|v| v.model_hash).collect();
+            models.contains(&0x5002) && models.contains(&0x5003) && !models.contains(&0x5001)
+        })
+    });
+
+    // Converge Solo P3 to x=600 (180 m from P2 -> joins cluster as Mirror): P3 receives P1's warm cluster cars
+    // with ZERO echoes/duplicates of P3's old solo cars (0x6001/0x6002)!
+    g3.loc.pos = [600.0, 0.0, 5.0];
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 8_000, "converging Solo P3 joins as Mirror without solo duplicates", |gs| {
+        gs[0].ipc.write_pop_local(&pop1);
+        gs[2].ipc.read_pop_remote_boxed().is_some_and(|r| {
+            let vc = usize::from(r.zone.veh_count).min(r.vehs.len());
+            let models: Vec<u64> = r.vehs[..vc].iter().filter(|v| v.active != 0).map(|v| v.model_hash).collect();
+            r.zone.solo == 0
+                && r.zone.is_owner == 0
+                && models.contains(&0x5002)
+                && models.contains(&0x5003)
+                && !models.contains(&0x6001)
+                && !models.contains(&0x6002)
+        })
+    });
+
+    // 2. Owner-only mechanical HP E2E (Boat #10 reproduction, ZERO invulnerability):
+    //    P1 registers Boat, sends initial Owner damage (eng=960, body=954, petrol=1000, ent=960).
+    // SAFETY: test is the sole producer for g1 `game_to_client`.
+    unsafe {
+        let _ = g1.ipc.game_to_client().push(IpcEvent::vehicle_register(
+            10,
+            0xc82c_4aba_ac78_97a2,
+            VehicleKind::Boat as u8,
+            [225.0, 0.0, 2.0],
+            0.0,
+        ));
+    }
+    let mut boat_id = 0u32;
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 6_000, "boat spawns on P1 and P2", |gs| {
+        for ev in &gs[0].events {
+            if ev.kind == EventKind::VehicleSpawned as u8 && ev.u32_a != 0 {
+                boat_id = ev.u32_a;
+            }
+        }
+        boat_id != 0
+            && gs[1]
+                .events
+                .iter()
+                .any(|e| e.kind == EventKind::VehicleSpawned as u8 && e.u32_a == boat_id)
+    });
+    // SAFETY: sole producer for g1 `game_to_client`.
+    unsafe {
+        let _ = g1.ipc.game_to_client().push(IpcEvent::vehicle_damage(
+            false, boat_id, 960, 954, 1000, 960, 0, 0, 0, 0, 0, 0, 1,
+        ));
+    }
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 4_000, "P2 receives initial owner boat damage", |gs| {
+        gs[1].events.iter().any(|e| {
+            e.kind == EventKind::VehicleDamage as u8 && e.decode_vehicle_damage().1 == boat_id
+        })
+    });
+    // Guest P2 sends wrecked HP + visual hits immediately (without needing a post-spawn dead window):
+    // server preserves Owner's mechanical HP while forwarding visual hits!
+    g1.events.clear();
+    g2.events.clear();
+    // SAFETY: sole producer for g2 `game_to_client`.
+    unsafe {
+        let _ = g2.ipc.game_to_client().push(IpcEvent::vehicle_damage(
+            false, boat_id, 350, 350, 0, 350, 0x01, 0x40, 0, 0, 0, 0, 1,
+        ));
+    }
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 4_000, "Owner P1 gets visual hits with mech HP strictly preserved", |gs| {
+        gs[0].events.iter().any(|e| {
+            if e.kind != EventKind::VehicleDamage as u8 {
+                return false;
+            }
+            let (is_pop, nid, eng, body, petrol, ent, tyres, win, ..) = e.decode_vehicle_damage();
+            !is_pop && nid == boat_id && eng == 960 && body == 954 && petrol == 1000 && ent == 960 && tyres == 0x01 && win == 0x40
+        })
+    });
+    // Owner's own fatal damage STILL destroys the boat cleanly (proving ZERO invulnerability!).
+    // SAFETY: sole producer for g1 `game_to_client`.
+    unsafe {
+        let _ = g1.ipc.game_to_client().push(IpcEvent::vehicle_damage(
+            false, boat_id, 0, 150, 0, 0, 0x01, 0x40, 0, 0, 0, 0, 1,
+        ));
+    }
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 4_000, "Owner fatal damage destroys boat on P2", |gs| {
+        gs[1].events.iter().any(|e| {
+            if e.kind != EventKind::VehicleDamage as u8 {
+                return false;
+            }
+            let (is_pop, nid, eng, body, petrol, ent, ..) = e.decode_vehicle_damage();
+            !is_pop && nid == boat_id && eng == 0 && body == 150 && petrol == 0 && ent == 0
+        })
+    });
+
+    // 3. Downed/Alive flicker burst vs Hospital 2,289.2 m respawn E2E:
+    //    Place P1 & P2 1.4 m apart; P2 goes Downed, P1 crouches to start Reviving.
+    g1.loc.pos = [220.0, 0.0, 5.0];
+    g2.loc.pos = [221.4, 0.0, 5.0];
+    g2.loc.flags = pflag::DEAD;
+    g2.loc.health = 0;
+    g2.loc.max_health = 100;
+    g1.loc.flags = pflag::CROUCH;
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 4_000, "P2 enters Reviving", |gs| {
+        gs[1].ipc.header().local_revive == ReviveKind::Reviving as u8
+    });
+    g2.events.clear();
+    // Inject 4 rapid 90 ms `!DEAD` flickers at low health (10 HP) interleaved with `DEAD` at the same spot:
+    // P2 MUST NOT flap to Alive or receive fake 100%!
+    for _ in 0..4 {
+        g2.loc.flags = 0;
+        g2.loc.health = 10;
+        let t_end = Instant::now() + Duration::from_millis(90);
+        while Instant::now() < t_end {
+            g1.tick();
+            g2.tick();
+            g3.tick();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        g2.loc.flags = pflag::DEAD;
+        g2.loc.health = 0;
+        let t_end2 = Instant::now() + Duration::from_millis(90);
+        while Instant::now() < t_end2 {
+            g1.tick();
+            g2.tick();
+            g3.tick();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    assert_ne!(g2.ipc.header().local_revive, ReviveKind::Alive as u8, "flicker burst must not flap P2 back to Alive");
+    assert!(
+        !g2.events.iter().any(|e| {
+            e.kind == EventKind::ReviveState as u8 && e.flags == ReviveKind::Alive as u8
+        }),
+        "flicker burst must emit 0 premature Alive events"
+    );
+
+    // Real hospital respawn jump (+2,289.2 m with !DEAD, health=100): clears immediately to Alive at 0% (not fake 100%)!
+    g2.loc.flags = 0;
+    g2.loc.health = 100;
+    g2.loc.pos = [2_510.6, 0.0, 5.0];
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 4_000, "hospital respawn jump clears immediately at 0%", |gs| {
+        gs[1].ipc.header().local_revive == ReviveKind::Alive as u8
+            && gs[1].events.iter().any(|e| {
+                e.kind == EventKind::ReviveState as u8
+                    && e.flags == ReviveKind::Alive as u8
+                    && e.u32_a == 0
+            })
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rc3_three_peers_full_distant_disconnect_and_reconnect_recovery() {
+    let dir = test_dir("rc3-3p-reconnect");
+    let port = free_port();
+    let secret = "rc3-3p-reconnect-secret";
+
+    let _srv = spawn_server(port, secret, &dir.join("server.log"));
+    std::thread::sleep(Duration::from_millis(200));
+
+    let ipc1 = dir.join("p1.ipc");
+    let ipc2 = dir.join("p2.ipc");
+    let ipc3 = dir.join("p3.ipc");
+    let c1 = spawn_client(port, secret, "P1", "primary", &ipc1, &dir.join("p1.log"));
+    let mut g1 = SimGame::open(&ipc1, [0.0, 0.0, 5.0], true);
+    wait_until(&mut [&mut g1], 6_000, "P1 connected", |gs| {
+        gs[0].ipc.header().server_connected
+    });
+
+    let _c2 = spawn_client(port, secret, "P2", "secondary", &ipc2, &dir.join("p2.log"));
+    let mut g2 = SimGame::open(&ipc2, [120.0, 0.0, 5.0], true);
+    let c3 = spawn_client(port, secret, "P3", "any", &ipc3, &dir.join("p3.log"));
+    let mut g3 = SimGame::open(&ipc3, [1_200.0, 0.0, 5.0], true);
+
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 10_000, "P1 Owner + P2 Mirror + P3 distant Solo", |gs| {
+        gs.iter().all(|g| g.ipc.header().server_connected)
+            && gs[0].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.solo == 0 && r.zone.is_owner != 0)
+            && gs[1].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.solo == 0 && r.zone.is_owner == 0)
+            && gs[2].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.solo != 0 && r.zone.is_owner != 0)
+    });
+
+    let mk_veh = |net_id: u16, model_hash: u64, x: f32| PopVehSlot {
+        active: 1,
+        kind: PopVehKind::Ambient as u8,
+        veh_kind: VehicleKind::Ground as u8,
+        net_id,
+        entity_gen: 1,
+        model_hash,
+        pos: [x, 0.0, 5.0],
+        flags: vflag::ENGINE_ON,
+        ..PopVehSlot::default()
+    };
+    let mut pop1 = LocalPopSnapshot::boxed_default();
+    pop1.vehs[0] = mk_veh(1, 0x7001, 40.0);
+    pop1.vehs[1] = mk_veh(2, 0x7002, 480.0); // > 400 m from P1!
+    pop1.veh_count = 2;
+
+    let mut pop3 = LocalPopSnapshot::boxed_default();
+    pop3.vehs[0] = mk_veh(1, 0x7003, 1_230.0);
+    pop3.vehs[1] = mk_veh(2, 0x7004, 1_650.0); // > 400 m from P3!
+    pop3.veh_count = 2;
+
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 8_000, "P2 receives P1 near car while distant P3 gets 0", |gs| {
+        gs[0].ipc.write_pop_local(&pop1);
+        gs[2].ipc.write_pop_local(&pop3);
+        let p2_has = gs[1].ipc.read_pop_remote_boxed().is_some_and(|r| {
+            let vc = usize::from(r.zone.veh_count).min(r.vehs.len());
+            r.vehs[..vc].iter().any(|v| v.active != 0 && v.model_hash == 0x7001)
+        });
+        let p3_zero = gs[2].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.veh_count == 0);
+        p2_has && p3_zero
+    });
+
+    // Converge P3 into the P1/P2 cluster as Mirror; P3 must not leak old solo cars 0x7003/0x7004.
+    g3.loc.pos = [240.0, 0.0, 5.0];
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 8_000, "P3 converges into 3-peer cluster", |gs| {
+        gs[0].ipc.write_pop_local(&pop1);
+        gs[2].ipc.read_pop_remote_boxed().is_some_and(|r| {
+            let vc = usize::from(r.zone.veh_count).min(r.vehs.len());
+            let models: Vec<u64> = r.vehs[..vc].iter().filter(|v| v.active != 0).map(|v| v.model_hash).collect();
+            r.zone.solo == 0
+                && r.zone.is_owner == 0
+                && models.contains(&0x7001)
+                && models.contains(&0x7002)
+                && !models.contains(&0x7003)
+                && !models.contains(&0x7004)
+        })
+    });
+
+    // 1. Owner P1 disconnects abruptly (process killed -> server times out / evicts P1 cleanly).
+    drop(g1);
+    drop(c1);
+
+    // Remaining cluster (P2 + P3) must elect exactly ONE new Owner cleanly after P1's disconnect.
+    let mut new_owner_idx = 0usize;
+    wait_until(&mut [&mut g2, &mut g3], 15_000, "single new Owner elected after P1 disconnect", |gs| {
+        let p2_own = gs[0].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.solo == 0 && r.zone.is_owner != 0);
+        let p3_own = gs[1].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.solo == 0 && r.zone.is_owner != 0);
+        if p2_own && !p3_own {
+            new_owner_idx = 0;
+            true
+        } else if p3_own && !p2_own {
+            new_owner_idx = 1;
+            true
+        } else {
+            false
+        }
+    });
+
+    let mut pop_new = LocalPopSnapshot::boxed_default();
+    pop_new.vehs[0] = mk_veh(1, 0x7010, 150.0);
+    pop_new.vehs[1] = mk_veh(2, 0x7011, 560.0); // > 400 m!
+    pop_new.veh_count = 2;
+    let mirror_idx = 1 - new_owner_idx;
+    wait_until(&mut [&mut g2, &mut g3], 8_000, "remaining Mirror gets new Owner traffic with 0 stale P1 cars", |gs| {
+        gs[new_owner_idx].ipc.write_pop_local(&pop_new);
+        gs[mirror_idx].ipc.read_pop_remote_boxed().is_some_and(|r| {
+            let vc = usize::from(r.zone.veh_count).min(r.vehs.len());
+            let models: Vec<u64> = r.vehs[..vc].iter().filter(|v| v.active != 0).map(|v| v.model_hash).collect();
+            models.contains(&0x7010) && !models.contains(&0x7001) && !models.contains(&0x7002)
+        })
+    });
+
+    // 2. Primary P1 reconnects on a fresh client process inside the cluster: under host-pinned
+    //    authority P1 cleanly reclaims Owner, publishes fresh traffic 0x7020, and both P2 & P3
+    //    converge as Mirrors receiving 0x7020 with 0 stale P2/old-P1 cars and 0 duplicates!
+    let ipc1_re = dir.join("p1-re.ipc");
+    let _c1_re = spawn_client(port, secret, "P1", "primary", &ipc1_re, &dir.join("p1-re.log"));
+    let mut g1_re = SimGame::open(&ipc1_re, [140.0, 0.0, 5.0], true);
+    let mut pop_re = LocalPopSnapshot::boxed_default();
+    pop_re.vehs[0] = mk_veh(1, 0x7020, 160.0);
+    pop_re.vehs[1] = mk_veh(2, 0x7021, 580.0); // > 400 m!
+    pop_re.veh_count = 2;
+    wait_until(&mut [&mut g2, &mut g3, &mut g1_re], 10_000, "reconnected Primary P1 reclaims Owner and streams 0x7020 cleanly", |gs| {
+        gs[2].ipc.write_pop_local(&pop_re);
+        let p1_own = gs[2].ipc.header().server_connected
+            && gs[2].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.solo == 0 && r.zone.is_owner != 0);
+        let mirror_ok = |g: &SimGame| {
+            g.ipc.read_pop_remote_boxed().is_some_and(|r| {
+                let vc = usize::from(r.zone.veh_count).min(r.vehs.len());
+                let models: Vec<u64> = r.vehs[..vc].iter().filter(|v| v.active != 0).map(|v| v.model_hash).collect();
+                let count_7020 = models.iter().filter(|&&m| m == 0x7020).count();
+                r.zone.solo == 0
+                    && r.zone.is_owner == 0
+                    && count_7020 == 1
+                    && !models.contains(&0x7001)
+                    && !models.contains(&0x7010)
+            })
+        };
+        p1_own && mirror_ok(gs[0]) && mirror_ok(gs[1])
+    });
+
+    // 3. Mirror P3 decouples far away (Solo at x=1_500), disconnects abruptly, and reconnects
+    //    back into the cluster: P3 rejoins cleanly as Mirror without disturbing Primary P1's
+    //    ownership and immediately receives live traffic 0x7020 with 0 duplicates!
+    g3.loc.pos = [1_500.0, 0.0, 5.0];
+    wait_until(&mut [&mut g2, &mut g3, &mut g1_re], 8_000, "P3 decouples to distant Solo", |gs| {
+        gs[2].ipc.write_pop_local(&pop_re);
+        gs[1].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.solo != 0 && r.zone.veh_count == 0)
+    });
+    drop(g3);
+    drop(c3);
+    let ipc3_re = dir.join("p3-re.ipc");
+    let _c3_re = spawn_client(port, secret, "P3", "any", &ipc3_re, &dir.join("p3-re.log"));
+    let mut g3_re = SimGame::open(&ipc3_re, [180.0, 0.0, 5.0], true);
+    wait_until(&mut [&mut g2, &mut g1_re, &mut g3_re], 10_000, "reconnected P3 rejoins as Mirror without disturbing P1", |gs| {
+        gs[1].ipc.write_pop_local(&pop_re);
+        let p1_still_own = gs[1].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.solo == 0 && r.zone.is_owner != 0);
+        let p3_ok = gs[2].ipc.header().server_connected
+            && gs[2].ipc.read_pop_remote_boxed().is_some_and(|r| {
+                let vc = usize::from(r.zone.veh_count).min(r.vehs.len());
+                let models: Vec<u64> = r.vehs[..vc].iter().filter(|v| v.active != 0).map(|v| v.model_hash).collect();
+                let count_7020 = models.iter().filter(|&&m| m == 0x7020).count();
+                r.zone.solo == 0 && r.zone.is_owner == 0 && count_7020 == 1
+            });
+        p1_still_own && p3_ok
     });
 
     let _ = std::fs::remove_dir_all(&dir);

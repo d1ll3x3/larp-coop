@@ -1778,10 +1778,12 @@ impl<T: Copy> Region<T> {
         let mut s = self.seq.load(Ordering::Relaxed);
         // Take over an odd seq left by a dead writer if necessary.
         if s & 1 == 0 {
-            let _ = self.seq.compare_exchange(s, s.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed);
+            let _ = self.seq.compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed);
             s = s.wrapping_add(1);
         }
-        fence(Ordering::Release);
+        // Full AcqRel fence prevents subsequent relaxed word stores from hoisting ahead of the
+        // odd sequence publication even on weakly-ordered architectures (e.g. ARM64).
+        fence(Ordering::AcqRel);
         // SAFETY: reading `value` as 8-byte words (`T: Copy`, size multiple of 8).
         let src = unsafe { std::slice::from_raw_parts((value as *const T).cast::<u64>(), Self::WORDS) };
         for (dst, &word) in self.words().iter().zip(src) {

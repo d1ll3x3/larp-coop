@@ -89,19 +89,18 @@ fn ride(which: usize, context: *mut Context) {
     let work = WORK.load(Ordering::Relaxed);
     let due = now >= NEXT_US.load(Ordering::Relaxed);
     let new_frame = frame_count != 0 && work == 0 && !stopped() && LAST_FRAME_TIMER.load(Ordering::Relaxed) != frame_count;
+    let hud_resubmit = frame_count != 0 && work == 0 && !stopped() && !new_frame && super::game::hud_needs_resubmit(frame_count);
+    let need_render = new_frame || hud_resubmit;
     // Another mod's thread (or any thread without a script) may call these
     // commands too: the work's script commands read the running script from
     // thread-local storage and fault there, so only a script thread runs it.
     // Asked only when work is due, so the hot path stays one atomic swap.
-    if (due || new_frame) && !crate::thread_gate::may_run(work != 0, rt::on_script_thread()) {
+    if (due || need_render) && !crate::thread_gate::may_run(work != 0, rt::on_script_thread()) {
         BUSY.store(false, Ordering::Release);
         return;
     }
     if due {
         NEXT_US.store(now + PACE_US, Ordering::Relaxed);
-        if frame_count != 0 {
-            LAST_FRAME_TIMER.store(frame_count, Ordering::Relaxed);
-        }
         // A panic must not cross into the title: it ends the work instead.
         let result = std::panic::catch_unwind(|| {
             TICKS.fetch_add(1, Ordering::Relaxed);
@@ -119,8 +118,10 @@ fn ride(which: usize, context: *mut Context) {
             let _ = std::panic::catch_unwind(|| unsafe {
                 rt::locked(|| super::game::emergency_teardown_on_script_thread());
             });
+        } else if work == 0 && frame_count != 0 && !super::game::hud_needs_resubmit(frame_count) {
+            LAST_FRAME_TIMER.store(frame_count, Ordering::Relaxed);
         }
-    } else if new_frame && LAST_FRAME_TIMER.swap(frame_count, Ordering::Relaxed) != frame_count {
+    } else if need_render {
         let result = std::panic::catch_unwind(|| {
             // SAFETY: on the title's script thread, between two of its commands.
             unsafe { super::game::on_new_render_frame(frame_count) };
@@ -130,6 +131,8 @@ fn ride(which: usize, context: *mut Context) {
             let _ = std::panic::catch_unwind(|| unsafe {
                 rt::locked(|| super::game::emergency_teardown_on_script_thread());
             });
+        } else if frame_count != 0 {
+            LAST_FRAME_TIMER.store(frame_count, Ordering::Relaxed);
         }
     }
     BUSY.store(false, Ordering::Release);

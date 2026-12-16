@@ -332,6 +332,11 @@ pub fn has_change_player_ped() -> bool {
 /// Preserves the original story ped alive (`cleanup_old = false`) so it can be
 /// parked and restored cleanly.
 ///
+/// Central fail-closed crash shield (`+0x56fac50`): verifies read-only that `new_ped`
+/// resolves to a live, non-deleting story protagonist ped owning ECS slot `0x25`
+/// (`Site::PedControlComp`, `0x4fa_1860`), which `CHANGE_PLAYER_PED -> FUN_142db3760 ->
+/// FUN_145cd8710 -> FUN_1456fac50` dereferences unchecked (`[rcx + 0x15ac] = 30.0f`).
+///
 /// # Safety
 /// On the title's script thread; `new_ped` is an existing ped entity.
 pub unsafe fn change_player_ped(new_ped: Entity) -> bool {
@@ -339,9 +344,37 @@ pub unsafe fn change_player_ped(new_ped: Entity) -> bool {
     if h == 0 || new_ped == [0, 0] {
         return false;
     }
+    // SAFETY: on the script thread; strictly read-only pointer & ECS component inspection.
+    let (allowed, model, deleting, has_ctrl_comp) = unsafe {
+        locked(|| {
+            let Some(ped) = ped_of(new_ped) else {
+                return (false, 0u64, true, false);
+            };
+            let model = model_key(ped).unwrap_or(0);
+            let is_story = crate::protagonist::known_role_for_model(model).is_some();
+            let deleting = is_entity_being_destroyed_locked(ped);
+            let has_ctrl_comp = if site(Site::PedControlComp) {
+                read::<u32>(ped + ENTITY_NUMBER).is_some_and(|num| {
+                    let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedControlComp)(num);
+                    comp >= 0x1_0000
+                })
+            } else {
+                false
+            };
+            let ok = crate::shield::can_change_player_ped(true, is_story, deleting, has_ctrl_comp);
+            (ok, model, deleting, has_ctrl_comp)
+        })
+    };
+    if !allowed {
+        log!(
+            "shield: blocked unsafe CHANGE_PLAYER_PED (ped={:#x}, model={model:#018x}, deleting={deleting}, ctrl_comp={has_ctrl_comp})",
+            new_ped[0]
+        );
+        return false;
+    }
     let args = Args::new().int(0).entity(new_ped).flag(false).flag(false).flag(false);
     crash::push(super::clock_ms() as u32, crash::phase::NATIVE_CALL, native::CHANGE_PLAYER_PED, new_ped[0]);
-    // SAFETY: verified 5-arg (6-cell) handler in build 1.0.2.1.
+    // SAFETY: verified 5-arg (6-cell) handler in build 1.0.2.1 with live ECS slot `0x25` confirmed.
     let r = unsafe { call_at(h, args.cells()) };
     r[0] as u8 != 0
 }
@@ -2061,6 +2094,7 @@ pub unsafe fn ensure_ped_catalog() -> usize {
 ///
 /// # Safety
 /// On the script thread.
+#[allow(dead_code)]
 pub unsafe fn discovered_ped_models() -> Vec<u64> {
     // SAFETY: as this function's.
     if unsafe { ensure_ped_catalog() } == 0 {
@@ -2160,6 +2194,7 @@ pub unsafe fn refresh_user_roster(path: &std::path::Path) {
 ///
 /// # Safety
 /// On the script thread.
+#[allow(dead_code)]
 pub unsafe fn step_discovered_ped_model(step: i32, rand_seed: u64) -> Option<(u64, usize, usize)> {
     {
         let mut rguard = USER_ROSTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -2214,6 +2249,7 @@ fn pick_step_index(len: usize, cursor: Option<usize>, step: i32, rand_seed: u64)
 }
 
 /// Syncs the roster/catalog cursor when switching directly to `model_key` and returns `(1_based_idx, total)` if found.
+#[allow(dead_code)]
 pub fn sync_discovered_ped_cursor(model_key: u64) -> Option<(usize, usize)> {
     let mut roster_hit = None;
     {
@@ -2235,7 +2271,7 @@ pub fn sync_discovered_ped_cursor(model_key: u64) -> Option<(usize, usize)> {
     roster_hit.or(cat_hit)
 }
 
-/// Returns `(current_1_based_idx_or_0, total)` for in-game F7 menu display (prefers user roster when present).
+/// Returns `(current_1_based_idx_or_0, total)` for in-game F1 menu display (prefers user roster when present).
 pub fn ped_catalog_status() -> (usize, usize) {
     {
         let rguard = USER_ROSTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -2257,6 +2293,7 @@ pub fn ped_catalog_status() -> (usize, usize) {
 ///
 /// # Safety
 /// On the script thread.
+#[allow(dead_code)]
 pub unsafe fn nearest_other_ped_model(me: Entity, my_pos: [f32; 3], exclude: &[Entity], max_dist_m: f32) -> Option<(u64, f32)> {
     let mut best: Option<(u64, f32)> = None;
     unsafe {
@@ -3033,20 +3070,27 @@ pub fn engine_frame_count() -> u32 {
     read::<u32>(base + layout::ENGINE_FRAME_COUNT).unwrap_or(0)
 }
 
-/// Reads how many entries are currently queued in the active `DrawRectRt` write buffer
-/// (hard engine cap: `layout::DRAW_RECT_ENGINE_CAP == 400`).
-pub fn hud_rect_slots_used() -> u32 {
+/// Reads the active `DrawRectRt` double-buffer `(write_idx, slots_used)` pair
+/// (`DAT_14a210d10` in `0..=1`, plus entry count at `+0x7d00`; hard cap `400`).
+pub fn hud_rect_buffer_state() -> Option<(u32, u32)> {
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 {
-        return 0;
+        return None;
     }
-    let idx = read::<i32>(base + layout::DRAW_RECT_WRITE_IDX).unwrap_or(0);
+    let idx = read::<i32>(base + layout::DRAW_RECT_WRITE_IDX)?;
     if !(0..=1).contains(&idx) {
-        return 0;
+        return None;
     }
     let count_addr = base
         + layout::DRAW_RECT_BUF_BASE
         + (idx as usize) * layout::DRAW_RECT_BUF_STRIDE
         + layout::DRAW_RECT_COUNT_OFF;
-    read::<u32>(count_addr).unwrap_or(0)
+    let used = read::<u32>(count_addr)?;
+    Some((idx as u32, used))
+}
+
+/// Reads how many entries are currently queued in the active `DrawRectRt` write buffer
+/// (hard engine cap: `layout::DRAW_RECT_ENGINE_CAP == 400`).
+pub fn hud_rect_slots_used() -> u32 {
+    hud_rect_buffer_state().map_or(0, |(_, used)| used)
 }

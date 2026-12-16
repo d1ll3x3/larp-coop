@@ -34,7 +34,7 @@ use super::rt::{self, ModelHold, call};
 use crate::combat::{self, HitWatch};
 use crate::crash::{self, phase};
 use crate::full_pop::{
-    AdaptiveSpawnGate, DensePopMetrics, FULL_OWNER_CORRIDOR_MAX_M, FullPopFunnel, HeadroomDemoteGate,
+    AdaptiveSpawnGate, DensePopMetrics, FullPopFunnel, HeadroomDemoteGate,
     HeadroomReplaceOutcome, MigrationController, ModelPreloadPlanner, PedPriorityBand, PhysicalPoolState,
     RegPedCandidate, RoleTransitionAction, SmartRegVehCandidate, VehPriorityBand, VehSpatialEval, ViewerMotion,
     ZoneRoleMode, active_slot_scan_len, can_launch_mirror_veh_ask, classify_ped_band, classify_veh_band,
@@ -74,6 +74,12 @@ const MAX_OWNER_DESPAWN_EVENTS_PER_SCAN: usize = 32;
 /// Minimum interval (ms) between Mirror funnel telemetry refreshes when cutscenes pause nearby scans.
 const MIRROR_TEL_PUBLISH_MS: f64 = 500.0;
 const MIRROR_DESPAWN_RANGE_M: f32 = 195.0;
+/// Distance (m) beyond which a mirrored entity despawns locally under `PopProfile::Full`
+/// (`40 m` hysteresis beyond the server's `320 m` `Full` per-recipient stream exit; global
+/// server registry continues retaining identities even `> 400 m`).
+const FULL_MIRROR_DESPAWN_RANGE_M: f32 = 360.0;
+/// Light warm-registry Owner scan cadence (ms) while `Solo` under `PopProfile::Full`.
+const SOLO_FULL_WARM_SCAN_MS: f64 = 250.0;
 const VEH_ASK_POLL_MS: f64 = 4_000.0;
 /// How long (ms) to remember a cancelled async `VehicleAsk` so late spawns get reaped cleanly.
 const ORPHAN_ASK_TTL_MS: f64 = 6_000.0;
@@ -1668,7 +1674,7 @@ impl WorldPop {
 
         let base_tel = |pool_hits: u16| WorldTelemetry {
             script_veh_used: c.pools.script_veh_used,
-            script_veh_cap: c.pools.script_veh_cap,
+            script_veh_cap: c.pools.effective_script_veh_cap(),
             pending_veh_used: c.pools.pending_veh_used,
             pending_veh_cap: c.pools.pending_veh_cap,
             pool_hits,
@@ -1679,6 +1685,7 @@ impl WorldPop {
             self.owner_density_cap = None;
             if !self.mirror_peds.is_empty()
                 || !self.mirror_vehs.is_empty()
+                || !self.veh_preload_holds.is_empty()
                 || self.cops_suppressed
                 || self.pool.dormant_ped_count() > 0
                 || self.pool.dormant_veh_count() > 0
@@ -1724,24 +1731,43 @@ impl WorldPop {
                     }
                 }
             }
+            let profile = PopProfile::from_u8(z.profile).unwrap_or(PopProfile::Full);
+            let is_full = profile.is_full();
+            let (cap_vehs, cap_peds) = profile.caps();
             if solo {
                 self.owner_density_cap = None;
-                if self.has_owner_state() {
-                    self.clear_owner_state();
-                }
                 if c.story_probe_on {
                     unsafe { self.maybe_probe_story_world(c) };
                 } else {
                     self.last_story_probe = StoryProbeWorldSummary::default();
+                }
+                if is_full && z.profile != 0 && is_owner && c.server_connected {
+                    // Under `PopProfile::Full`, keep scanning the native loaded world at a light
+                    // 4 Hz cadence with ZERO density throttling or ambient sweeping so the server's
+                    // shared world registry stays warm for instant, pop-free anticipation when peers
+                    // converge (while separated players receive zero cross-sync and zero duplicates).
+                    let wrote = if c.now - self.last_scan_ms >= SOLO_FULL_WARM_SCAN_MS {
+                        self.last_scan_ms = c.now;
+                        crash::push(c.now as u32, phase::WORLD_POP_SCAN, u64::from(z.profile), 1);
+                        let _ = unsafe { self.scan_owner_world(c, true, cap_vehs, cap_peds, z.pop_epoch, out_local) };
+                        true
+                    } else {
+                        false
+                    };
+                    let mut tel = base_tel(self.pool.reuse_hits());
+                    tel.peds_live = if wrote { out_local.ped_count } else { self.owner_id_to_ped.len().min(usize::from(u16::MAX)) as u16 };
+                    tel.vehs_live = if wrote { out_local.veh_count } else { self.owner_id_to_veh.len().min(usize::from(u16::MAX)) as u16 };
+                    tel.story_probe = self.last_story_probe;
+                    return (wrote, tel);
+                }
+                if self.has_owner_state() {
+                    self.clear_owner_state();
                 }
                 let wrote = unsafe { self.maybe_scan_nearby_unbound_vehicles(c, out_local) };
                 let mut tel = base_tel(self.pool.reuse_hits());
                 tel.story_probe = self.last_story_probe;
                 return (wrote, tel);
             }
-            let profile = PopProfile::from_u8(z.profile).unwrap_or(PopProfile::Full);
-            let is_full = profile.is_full();
-            let (cap_vehs, cap_peds) = profile.caps();
             let mut owner_funnel: Option<FullPopFunnel> = None;
             let wrote = if is_owner && c.now - self.last_scan_ms >= SCAN_EVERY_MS {
                 self.last_scan_ms = c.now;
@@ -2236,8 +2262,8 @@ impl WorldPop {
         }
         let (scan_range_m, exit_range_m, sticky_bonus_m) = owner_scan_radii(is_full);
         let lead_anchors = if is_full { unsafe { forward_lead_anchors(c) } } else { Vec::new() };
-        let fast_veh_cull_m = if is_full && !lead_anchors.is_empty() {
-            FULL_OWNER_CORRIDOR_MAX_M.max(exit_range_m) + 4.0
+        let fast_veh_cull_m = if is_full {
+            f32::INFINITY
         } else {
             exit_range_m + 4.0
         };
@@ -2245,13 +2271,16 @@ impl WorldPop {
         let ped_limit = max_peds.min(MAX_POP_PEDS);
 
         // 1. Scan VEHICLE_POOL without allocating IDs up front (eliminates net_id churn).
+        //    Under `PopProfile::Full`, ZERO radial cutoff is applied: 100% of active eligible
+        //    vehicles loaded by the engine (even > 400 m) enter the shared identity census.
         let mut veh_cands: Vec<(u8, f32, PopVehSlot, Entity, usize)> = Vec::with_capacity(if is_full { 128 } else { 32 });
         let mut veh_entity_to_id: HashMap<Entity, u16> = HashMap::new();
         let cop_hash = combat::joaat("COP");
         unsafe {
             rt::each_vehicle(|rec| {
                 funnel.vehs_detected = funnel.vehs_detected.saturating_add(1);
-                if let Some(fast_pos) = rt::entity_pos(rec)
+                if !is_full
+                    && let Some(fast_pos) = rt::entity_pos(rec)
                     && min_anchor_distance(fast_pos, &anchors).is_some_and(|d| d > fast_veh_cull_m)
                 {
                     funnel.excl_out_of_scope = funnel.excl_out_of_scope.saturating_add(1);
@@ -2282,14 +2311,12 @@ impl WorldPop {
                     return;
                 };
                 let incumbent = self.owner_veh_ids.contains_key(&id);
-                let max_d = if incumbent { exit_range_m } else { scan_range_m };
-                let corridor_candidate = is_full
-                    && !lead_anchors.is_empty()
-                    && d_real <= FULL_OWNER_CORRIDOR_MAX_M
-                    && min_anchor_distance(pos, &lead_anchors).is_some_and(|dl| dl <= scan_range_m);
-                if d_real > max_d && !corridor_candidate {
-                    funnel.excl_out_of_scope = funnel.excl_out_of_scope.saturating_add(1);
-                    return;
+                if !is_full {
+                    let max_d = if incumbent { exit_range_m } else { scan_range_m };
+                    if d_real > max_d {
+                        funnel.excl_out_of_scope = funnel.excl_out_of_scope.saturating_add(1);
+                        return;
+                    }
                 }
                 let Some(model) = rt::model_key(rec) else {
                     funnel.excl_non_human_or_invalid = funnel.excl_non_human_or_invalid.saturating_add(1);
@@ -2486,7 +2513,8 @@ impl WorldPop {
         unsafe {
             rt::each_ped(|rec| {
                 funnel.peds_detected = funnel.peds_detected.saturating_add(1);
-                if let Some(fast_pos) = rt::entity_pos(rec)
+                if !is_full
+                    && let Some(fast_pos) = rt::entity_pos(rec)
                     && min_anchor_distance(fast_pos, &anchors).is_some_and(|d| d > exit_range_m + 4.0)
                 {
                     funnel.excl_out_of_scope = funnel.excl_out_of_scope.saturating_add(1);
@@ -2517,10 +2545,12 @@ impl WorldPop {
                     return;
                 };
                 let incumbent = self.owner_ped_ids.contains_key(&id);
-                let max_d = if incumbent { exit_range_m } else { scan_range_m };
-                if d > max_d {
-                    funnel.excl_out_of_scope = funnel.excl_out_of_scope.saturating_add(1);
-                    return;
+                if !is_full {
+                    let max_d = if incumbent { exit_range_m } else { scan_range_m };
+                    if d > max_d {
+                        funnel.excl_out_of_scope = funnel.excl_out_of_scope.saturating_add(1);
+                        return;
+                    }
                 }
                 let Some(model) = rt::model_key(rec) else {
                     funnel.excl_non_human_or_invalid = funnel.excl_non_human_or_invalid.saturating_add(1);
@@ -2839,7 +2869,8 @@ impl WorldPop {
                 },
                 _ => None,
             };
-            if should_retire_mirror(true, model_changed, dist, MIRROR_DESPAWN_RANGE_M, slot.age_ms) {
+            let despawn_range_m = if is_full { FULL_MIRROR_DESPAWN_RANGE_M } else { MIRROR_DESPAWN_RANGE_M };
+            if should_retire_mirror(true, model_changed, dist, despawn_range_m, slot.age_ms) {
                 self.scratch_gone.push(nid);
             }
         }
@@ -3505,7 +3536,8 @@ impl WorldPop {
                     _ => None,
                 }
             };
-            if should_retire_mirror(true, model_changed, dist, MIRROR_DESPAWN_RANGE_M, slot.age_ms) {
+            let despawn_range_m = if is_full { FULL_MIRROR_DESPAWN_RANGE_M } else { MIRROR_DESPAWN_RANGE_M };
+            if should_retire_mirror(true, model_changed, dist, despawn_range_m, slot.age_ms) {
                 self.scratch_gone.push(nid);
             }
         }

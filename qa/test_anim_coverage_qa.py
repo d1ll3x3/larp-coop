@@ -1,10 +1,11 @@
-"""Unit and offline real-binary loopback tests for qa/anim_coverage_qa.py (Option B Wire v27 / IPC v26).
+"""Unit and offline real-binary loopback tests for qa/anim_coverage_qa.py (Option B Wire v29 / IPC v28).
 
 Exercises both pure timeline coverage analysis (Option B + Fallback A) and a real
 localhost session (`coop-server` + 2 `coop-client` + `bridge qa-peer --scenario anim-matrix`)
 without launching any game, touching saves, or reading user config.
 """
 
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -301,6 +302,8 @@ class OfflineBotLoopbackIntegrationTests(unittest.TestCase):
         debug_client = REPO_ROOT / "target" / "debug" / "coop-client"
         debug_server = REPO_ROOT / "target" / "debug" / "coop-server"
         if not (debug_client.is_file() and debug_server.is_file()):
+            if os.environ.get("COOP_REQUIRE_REAL_E2E") == "1":
+                self.fail("COOP_REQUIRE_REAL_E2E=1 set but target/debug/coop-{client,server} not built")
             self.skipTest("target/debug/coop-{client,server} not built yet")
 
         report = cov.run_offline_anim_qa(

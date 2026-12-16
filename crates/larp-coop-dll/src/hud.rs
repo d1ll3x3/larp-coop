@@ -23,10 +23,99 @@ use coop_proto::{activity, pflag};
 /// (shared with the title's own 2D draw calls), so capping our HUD strictly at `350`
 /// prevents buffer overflow and dropped-quad flicker.
 pub const MAX_RECTS_PER_FRAME: usize = 350;
+/// Safety reserve (slots) left free in the title's 400-quad `DrawRectRt` ring buffer
+/// when computing the live per-frame HUD rect budget.
+pub const ENGINE_RECT_RESERVE: u32 = 8;
+/// Maximum distinct atomic HUD widgets tracked per frame for clean whole-widget truncation.
+pub const MAX_HUD_WIDGETS: usize = 16;
 /// Maximum distance (m) at which floating 3D nameplates render above alive teammates.
 pub const NAMEPLATE_MAX_DIST_M: f32 = 150.0;
 /// Maximum 3D `DrawLightWithRange` point-light beacons emitted per frame.
 pub const MAX_WORLD_LIGHTS: usize = 5;
+
+/// Computes the safe per-frame HUD rect budget given how many slots the title has already
+/// queued in the active 400-quad `DrawRectRt` write buffer.
+pub fn compute_frame_rect_budget(engine_used_slots: u32) -> usize {
+    let avail = crate::layout::DRAW_RECT_ENGINE_CAP
+        .saturating_sub(engine_used_slots.saturating_add(ENGINE_RECT_RESERVE)) as usize;
+    avail.min(MAX_RECTS_PER_FRAME)
+}
+
+/// Record of the last HUD quad batch submitted into the engine's double-buffered `DrawRectRt` pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudSubmitRecord {
+    pub frame_count: u32,
+    pub write_idx: u32,
+    pub end_slot: u32,
+}
+
+/// Pure render/sim deduplication guard for build `1.0.2.1`'s double-buffered `DrawRectRt` pool
+/// (`DAT_14a210d10` write index + `count` at `+0x7d00`).
+///
+/// Eliminates BOTH double-alpha blending (same frame, same buffer, our quads still present)
+/// AND skipped-frame HUD flicker caused by:
+/// - `FUN_1406ae930` clearing the active write buffer AFTER an early-frame script hook already drew,
+/// - `FUN_140511a80` flipping `DAT_14a210d10` (`0 <-> 1`) before `DAT_14abbef44` advances,
+/// - or a temporary `avail == 0` frame where nothing was submitted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HudFrameSubmitGuard {
+    last: Option<HudSubmitRecord>,
+}
+
+impl HudFrameSubmitGuard {
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+
+    pub fn last(&self) -> Option<HudSubmitRecord> {
+        self.last
+    }
+
+    /// Returns `true` when cached HUD drawables must be submitted now.
+    pub fn should_submit(&self, frame_count: Option<u32>, buf_state: Option<(u32, u32)>) -> bool {
+        let Some(fc) = frame_count else {
+            return true;
+        };
+        let Some(prev) = self.last else {
+            return true;
+        };
+        if fc != prev.frame_count {
+            return true;
+        }
+        if let Some((write_idx, cur_used)) = buf_state
+            && (write_idx != prev.write_idx || cur_used < prev.end_slot)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Records a completed non-empty submission. If `submitted_rects == 0` (e.g. engine buffer
+    /// momentarily full), keeps the frame unlatched so a later pass can still draw.
+    pub fn record_submit(
+        &mut self,
+        frame_count: Option<u32>,
+        buf_state_after: Option<(u32, u32)>,
+        submitted_rects: usize,
+        submitted_lights: usize,
+    ) {
+        if submitted_rects == 0 && submitted_lights == 0 {
+            return;
+        }
+        let Some(fc) = frame_count else {
+            return;
+        };
+        let (write_idx, end_slot) = match buf_state_after {
+            Some((wi, used_after)) => (wi, used_after.max(submitted_rects as u32)),
+            None => (0, submitted_rects as u32),
+        };
+        self.last = Some(HudSubmitRecord {
+            frame_count: fc,
+            write_idx,
+            end_slot,
+        });
+    }
+}
 
 /// Logical 16:9 horizontal pixel unit in normalized `[0.0..=1.0]` screen coordinates.
 pub const PX_W: f32 = 1.0 / 1920.0;
@@ -198,12 +287,17 @@ impl<const N: usize> HudText<N> {
     }
 
     pub fn push_exact_upper(&mut self, s: &str) {
-        for &raw in s.as_bytes() {
+        for ch in s.chars() {
             if self.len() >= N {
                 break;
             }
-            let up = raw.to_ascii_uppercase();
-            self.buf[self.len()] = if glyph_rows(up).is_some() { up } else { b' ' };
+            let b = if ch.is_ascii() {
+                let up = (ch as u8).to_ascii_uppercase();
+                if glyph_rows(up).is_some() { up } else { b' ' }
+            } else {
+                b' '
+            };
+            self.buf[self.len()] = b;
             self.len += 1;
         }
     }
@@ -226,6 +320,10 @@ impl<const N: usize> Write for HudText<N> {
 #[derive(Debug, Clone)]
 pub struct HudPlan {
     pub rects: Vec<RectCmd>,
+    budget_cap: usize,
+    widget_ends: [usize; MAX_HUD_WIDGETS],
+    widget_count: usize,
+    pub clipped_text: bool,
     lights: [WorldLight; MAX_WORLD_LIGHTS],
     light_count: usize,
     pub radar: Option<RadarTarget>,
@@ -241,6 +339,10 @@ impl Default for HudPlan {
     fn default() -> HudPlan {
         HudPlan {
             rects: Vec::with_capacity(MAX_RECTS_PER_FRAME),
+            budget_cap: MAX_RECTS_PER_FRAME,
+            widget_ends: [0; MAX_HUD_WIDGETS],
+            widget_count: 0,
+            clipped_text: false,
             lights: [WorldLight::default(); MAX_WORLD_LIGHTS],
             light_count: 0,
             radar: None,
@@ -257,6 +359,9 @@ impl Default for HudPlan {
 impl HudPlan {
     pub fn clear(&mut self) {
         self.rects.clear();
+        self.budget_cap = MAX_RECTS_PER_FRAME;
+        self.widget_count = 0;
+        self.clipped_text = false;
         self.light_count = 0;
         self.radar = None;
         self.top_header.clear();
@@ -264,6 +369,67 @@ impl HudPlan {
         self.bottom_prompt.clear();
         self.waypoint_badge.clear();
         self.ally_badge_count = 0;
+    }
+
+    /// Sets the active per-frame rect ceiling (clamped to [`MAX_RECTS_PER_FRAME`]).
+    pub fn set_budget(&mut self, max_rects: usize) {
+        self.budget_cap = max_rects.min(MAX_RECTS_PER_FRAME);
+    }
+
+    pub fn budget_cap(&self) -> usize {
+        self.budget_cap
+    }
+
+    /// Records the end of a completely drawn HUD widget so submission-time capping never
+    /// slices through the middle of a card or bitmap letter.
+    pub fn commit_widget(&mut self) {
+        let len = self.rects.len();
+        if len == 0 {
+            return;
+        }
+        if self.widget_count > 0 && self.widget_ends[self.widget_count - 1] == len {
+            return;
+        }
+        if self.widget_count < MAX_HUD_WIDGETS {
+            self.widget_ends[self.widget_count] = len;
+            self.widget_count += 1;
+        } else {
+            self.widget_ends[MAX_HUD_WIDGETS - 1] = len;
+        }
+    }
+
+    /// Returns the largest complete-widget rect prefix fitting within `avail_slots`
+    /// (guarantees zero mid-glyph or half-card truncation at submit time).
+    pub fn complete_rect_count_within(&self, avail_slots: usize) -> usize {
+        if self.rects.len() <= avail_slots {
+            return self.rects.len();
+        }
+        let mut best = 0usize;
+        for &end in &self.widget_ends[..self.widget_count] {
+            if end <= avail_slots {
+                best = end;
+            } else {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Minimum contiguous rectangles required to draw at least the first complete widget
+    /// (`0` if `rects` is empty).
+    pub fn min_widget_rects(&self) -> usize {
+        if self.rects.is_empty() {
+            0
+        } else if self.widget_count > 0 {
+            self.widget_ends[0].min(self.rects.len())
+        } else {
+            self.rects.len()
+        }
+    }
+
+    /// Rolls back a partially emitted widget cleanly if it overflowed the budget.
+    pub fn rollback(&mut self, mark: usize) {
+        self.rects.truncate(mark);
     }
 
     pub fn lights(&self) -> &[WorldLight] {
@@ -275,11 +441,11 @@ impl HudPlan {
     }
 
     pub fn remaining_rects(&self) -> usize {
-        MAX_RECTS_PER_FRAME.saturating_sub(self.rects.len())
+        self.budget_cap.saturating_sub(self.rects.len())
     }
 
     pub fn push_rect(&mut self, cx: f32, cy: f32, w: f32, h: f32, color: Rgba) -> bool {
-        if self.rects.len() >= MAX_RECTS_PER_FRAME {
+        if self.rects.len() >= self.budget_cap {
             return false;
         }
         if w <= 0.0 || h <= 0.0 || color.a == 0 || !cx.is_finite() || !cy.is_finite() {
@@ -350,7 +516,7 @@ impl HudEngine {
         self.build_with_extras(input, false, None, plan, project);
     }
 
-    /// Full HUD build including floating 3D teammate nameplates and the in-game `F7` Co-op Menu.
+    /// Full HUD build including floating 3D teammate nameplates and the in-game `F1` Co-op Menu.
     pub fn build_with_extras(
         &mut self,
         input: &HudInput<'_>,
@@ -388,9 +554,37 @@ impl HudEngine {
         story_guidance: Option<GuestStoryPhase>,
         story_objective: Option<[f32; 3]>,
         plan: &mut HudPlan,
+        project: impl FnMut([f32; 3]) -> Option<[f32; 2]>,
+    ) {
+        self.build_with_budget(
+            input,
+            nameplates_enabled,
+            menu,
+            story_guidance,
+            story_objective,
+            MAX_RECTS_PER_FRAME,
+            plan,
+            project,
+        );
+    }
+
+    /// Full HUD build bounded to `max_rects` (computed from the live engine `DrawRectRt`
+    /// ring-buffer headroom) with strict whole-widget & whole-glyph atomicity so letters
+    /// never clip or corrupt under any combination of menu, toast, revive, activity, and nameplates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_budget(
+        &mut self,
+        input: &HudInput<'_>,
+        nameplates_enabled: bool,
+        menu: Option<&crate::menu::MenuView>,
+        story_guidance: Option<GuestStoryPhase>,
+        story_objective: Option<[f32; 3]>,
+        max_rects: usize,
+        plan: &mut HudPlan,
         mut project: impl FnMut([f32; 3]) -> Option<[f32; 2]>,
     ) {
         plan.clear();
+        plan.set_budget(max_rects);
 
         // 1. Update activity state & 5-second Victory/Failed result latch.
         let active_banner = self.observe_activity(input.activity, input.now_ms);
@@ -490,71 +684,134 @@ impl HudEngine {
             });
         }
 
-        // 3. Priority 1: Bottom-Center Local Rescue / Ally Revive Card.
+        // 3. Priority 1: Bottom-Center Local Rescue / Ally Revive Card (survival-critical).
+        let mark = plan.rects.len();
         self.emit_bottom_revive_card(input, &downed_allies[..downed_count], fast_pulse, plan);
+        if plan.rects.len() > mark {
+            plan.commit_widget();
+        }
 
-        // 4. Priority 2: Top-Center Co-op Activity Card, or advisory Guest Story/Cutscene Guidance.
-        // While the F1 menu is open, Row 0 already surfaces live host regroup status; yield the
-        // top-center story card quads so the F1 menu + toast never clip inside the 350-rect cap.
+        // 4. Priority 2 (when open): In-Game `F1` Co-op / Trainer Overlay Menu (top-left glass panel).
+        // Placed ahead of activity banners, 3D badges, and nameplates so opening F1 ALWAYS renders
+        // complete, crisp, uncorrupted rows + footer toast with zero mid-glyph clipping.
         let menu_open = menu.is_some_and(|m| m.open);
+        if let Some(mv) = menu
+            && mv.open
+        {
+            let mark = plan.rects.len();
+            if emit_coop_menu(mv, plan) && plan.rects.len() > mark {
+                plan.commit_widget();
+            } else {
+                plan.rollback(mark);
+            }
+        }
+
+        // 5. Priority 3: Top-Center Co-op Activity Card, or advisory Guest Story/Cutscene Guidance.
+        // While the F1 menu is open, Row 0 already surfaces live host regroup status; yield the
+        // top-center story card quads and emit an activity card only when it fits completely.
         if let Some(banner) = active_banner {
+            let mark = plan.rects.len();
+            let prev_clip = plan.clipped_text;
+            plan.clipped_text = false;
             self.emit_top_activity_card(input, banner, fast_pulse, plan);
+            if plan.clipped_text && menu_open {
+                plan.rollback(mark);
+                plan.clipped_text = prev_clip;
+            } else {
+                plan.clipped_text |= prev_clip;
+                if plan.rects.len() > mark {
+                    plan.commit_widget();
+                }
+            }
         } else if let Some(phase) = story_guidance
             && !menu_open
         {
+            let mark = plan.rects.len();
             emit_guest_story_card(phase, plan);
+            if plan.rects.len() > mark {
+                plan.commit_widget();
+            }
         }
 
-        // 5. Priority 3: Floating 3D Downed Teammate Rescue Badges.
+        // 6. Priority 4: Floating 3D Downed Teammate Rescue Badges (atomic whole-badge commit).
         for &(idx, dist_opt) in &downed_allies[..downed_count] {
-            if plan.remaining_rects() < 18 {
+            if plan.remaining_rects() < 24 {
                 break;
             }
             let r = &input.remotes[idx];
             let anchor = [r.pos[0], r.pos[1], r.pos[2] + 1.15];
             if let Some(screen) = project(anchor) {
+                let mark = plan.rects.len();
+                let prev_clip = plan.clipped_text;
+                let prev_badges = plan.ally_badge_count;
+                plan.clipped_text = false;
                 emit_floating_ally_badge(r, dist_opt, screen, fast_pulse, plan);
+                if plan.clipped_text {
+                    plan.rollback(mark);
+                    plan.ally_badge_count = prev_badges;
+                    plan.clipped_text = prev_clip;
+                    break;
+                }
+                plan.clipped_text = prev_clip;
+                if plan.rects.len() > mark {
+                    plan.commit_widget();
+                }
             }
         }
 
-        // 6. Priority 4: 3D Projected World Waypoint Reticle & Badge (`GOAL 185M` / `ZONE 32M` / `OBJ 140M`).
+        // 7. Priority 5: 3D Projected World Waypoint Reticle & Badge (`GOAL 185M` / `ZONE 32M` / `OBJ 140M`).
         if activity_has_target
             && let Some(act) = input.activity
-            && plan.remaining_rects() >= 20
+            && plan.remaining_rects() >= 24
         {
             let world_anchor = [act.target_pos[0], act.target_pos[1], act.target_pos[2] + 1.5];
             if let Some(screen) = project(world_anchor) {
                 let dist_opt = input.local_pos.map(|lp| dist_xy(lp, act.target_pos));
                 let outside_holdout = act.kind == activity::KIND_HOLDOUT
                     && is_outside_holdout(input.local_pos, act.target_pos, &act.label);
+                let mark = plan.rects.len();
+                let prev_clip = plan.clipped_text;
+                plan.clipped_text = false;
                 emit_waypoint_badge(act.kind, dist_opt, outside_holdout, screen, fast_pulse, plan);
+                if plan.clipped_text {
+                    plan.rollback(mark);
+                    plan.clipped_text = prev_clip;
+                } else {
+                    plan.clipped_text = prev_clip;
+                    if plan.rects.len() > mark {
+                        plan.commit_widget();
+                    }
+                }
             }
         } else if !activity_has_target
             && !menu_open
             && let Some(obj_pos) = story_objective.filter(|&p| has_valid_target_pos(p))
-            && plan.remaining_rects() >= 20
+            && plan.remaining_rects() >= 24
         {
             let world_anchor = [obj_pos[0], obj_pos[1], obj_pos[2] + 1.5];
             if let Some(screen) = project(world_anchor) {
                 let dist_opt = input.local_pos.map(|lp| dist_xy(lp, obj_pos));
+                let mark = plan.rects.len();
+                let prev_clip = plan.clipped_text;
+                plan.clipped_text = false;
                 emit_story_objective_badge(dist_opt, screen, plan);
+                if plan.clipped_text {
+                    plan.rollback(mark);
+                    plan.clipped_text = prev_clip;
+                } else {
+                    plan.clipped_text = prev_clip;
+                    if plan.rects.len() > mark {
+                        plan.commit_widget();
+                    }
+                }
             }
         }
 
-        // 7. Priority 5: In-Game `F1` Co-op / Trainer Overlay Menu (top-left glass panel).
-        // Placed ahead of world nameplates so opening F1 never disappears with 2-3 teammates on screen.
-        if let Some(mv) = menu
-            && mv.open
-            && plan.remaining_rects() >= 80
-        {
-            emit_coop_menu(mv, plan);
-        }
-
-        // 8. Priority 6: Floating 3D Teammate Nameplates (name + HP bar + PAUSED/CUTSCENE / distance).
-        // Require >= 64 remaining rects so a nameplate never starts rendering and gets half-clipped.
+        // 8. Priority 6: Floating 3D Teammate Nameplates (atomic whole-nameplate commit).
+        // Each nameplate rolls back cleanly if it cannot render every character intact.
         if nameplates_enabled {
             for r in input.remotes.iter() {
-                if plan.remaining_rects() < 64 {
+                if plan.remaining_rects() < 24 {
                     break;
                 }
                 if r.active == 0
@@ -578,7 +835,19 @@ impl HudEngine {
                 };
                 let anchor = [r.pos[0], r.pos[1], r.pos[2] + z_off];
                 if let Some(screen) = project(anchor) {
+                    let mark = plan.rects.len();
+                    let prev_clip = plan.clipped_text;
+                    plan.clipped_text = false;
                     emit_teammate_nameplate(r, dist_opt, screen, plan);
+                    if plan.clipped_text {
+                        plan.rollback(mark);
+                        plan.clipped_text = prev_clip;
+                        break;
+                    }
+                    plan.clipped_text = prev_clip;
+                    if plan.rects.len() > mark {
+                        plan.commit_widget();
+                    }
                 }
             }
         }
@@ -1206,26 +1475,110 @@ fn emit_teammate_nameplate(r: &RemotePlayerSlot, dist_opt: Option<f32>, screen: 
     draw_progress_bar(plan, cx, cy + 0.5 * pill_h - 5.0 * PX_H, pill_w - 14.0 * PX_W, 3.5 * PX_H, hp_pct, hp_col);
 }
 
-fn emit_coop_menu(mv: &crate::menu::MenuView, plan: &mut HudPlan) {
-    // Render a compact 4-row scrollable window so the full menu + nameplates always fit
-    // safely inside the title's 400-entry `DrawRectRt` frame buffer with zero overflow.
-    const VISIBLE_ROWS: usize = 4;
+/// Exact compile-time rectangle count required to rasterize `text` with zero clipping.
+pub fn text_rect_count(text: &[u8]) -> usize {
+    text.iter()
+        .map(|&raw| {
+            let ch = raw.to_ascii_uppercase();
+            if ch == b' ' { 0 } else { usize::from(glyph_compiled(ch).len) }
+        })
+        .sum()
+}
+
+/// Returns the longest prefix of `text` fitting inside `max_chars` and `max_rects` on a clean
+/// whole-character boundary (never emitting half of a glyph).
+fn fit_text_prefix(text: &[u8], max_chars: usize, max_rects: usize) -> &[u8] {
+    let cap = text.len().min(max_chars);
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, &raw) in text[..cap].iter().enumerate() {
+        let ch = raw.to_ascii_uppercase();
+        let cost = if ch == b' ' { 0 } else { usize::from(glyph_compiled(ch).len) };
+        if used + cost > max_rects {
+            break;
+        }
+        used += cost;
+        end = idx + 1;
+    }
+    while end > 0 && text[end - 1] == b' ' {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn emit_coop_menu(mv: &crate::menu::MenuView, plan: &mut HudPlan) -> bool {
+    // Adaptive 3-row (falling back to 2 or 1 under tight dynamic engine quad headroom)
+    // integer-2x bitmap window so EVERY single row + toast always fits cleanly inside
+    // `plan.remaining_rects()` with zero sub-pixel stroke corruption and zero mid-glyph clipping.
+    const DEFAULT_VISIBLE_ROWS: usize = 3;
+    const MENU_CHROME_RECTS: usize = 9;
+    const PANEL_W_PX: f32 = 420.0;
+    const MENU_FONT_SCALE: f32 = 2.0;
+    // Max whole characters fitting cleanly inside `PANEL_W_PX` at integer 2x scale (`12 px/char`).
+    const MAX_ROW_CHARS: usize = 31;
+    const MAX_FOOTER_CHARS: usize = 32;
+
     let total = crate::menu::MENU_ROWS;
     let sel = mv.selected.min(total.saturating_sub(1));
-    let win_start = if sel + 1 >= VISIBLE_ROWS {
-        (sel + 1 - VISIBLE_ROWS).min(total.saturating_sub(VISIBLE_ROWS))
+    let mut title = HudText::<24>::new();
+    let _ = write!(title, "F1 MENU {}/{}", sel + 1, total);
+    let footer_raw: &[u8] = if !mv.toast.is_empty() {
+        mv.toast.as_bytes()
     } else {
-        0
+        b"UP/DN L/R ENT F1"
     };
-    let win_end = (win_start + VISIBLE_ROWS).min(total);
+
+    let avail = plan.remaining_rects();
+    let title_cost = text_rect_count(title.as_bytes());
+    let footer_full_cost = text_rect_count(&footer_raw[..footer_raw.len().min(MAX_FOOTER_CHARS)]);
+
+    let window_for = |visible: usize| -> (usize, usize) {
+        let v = visible.min(total).max(1);
+        let start = if sel + 1 >= v {
+            (sel + 1 - v).min(total.saturating_sub(v))
+        } else {
+            0
+        };
+        (start, (start + v).min(total))
+    };
+
+    // Select the largest visible window (3 -> 2 -> 1) whose complete chrome + title + rows + footer
+    // fits strictly within `avail` with ZERO character truncation.
+    let mut chosen: Option<(usize, usize, bool)> = None;
+    for vis in [DEFAULT_VISIBLE_ROWS, 2, 1] {
+        let (ws, we) = window_for(vis);
+        let rows_cost: usize = (ws..we)
+            .map(|i| {
+                let bytes = mv.rows[i].as_bytes();
+                text_rect_count(&bytes[..bytes.len().min(MAX_ROW_CHARS)])
+            })
+            .sum();
+        if MENU_CHROME_RECTS + title_cost + rows_cost + footer_full_cost <= avail {
+            chosen = Some((ws, we, true));
+            break;
+        }
+    }
+    // Under extreme budget pressure (e.g. local downed card + heavy engine rect load),
+    // keep the selected row + title intact and fit as much of the footer as fits cleanly on whole chars.
+    let (win_start, win_end, full_footer) = match chosen {
+        Some(c) => c,
+        None => {
+            let sel_bytes = mv.rows[sel].as_bytes();
+            let sel_cost = text_rect_count(&sel_bytes[..sel_bytes.len().min(MAX_ROW_CHARS)]);
+            if MENU_CHROME_RECTS + title_cost + sel_cost > avail {
+                return false;
+            }
+            (sel, sel + 1, false)
+        }
+    };
     let shown = win_end - win_start;
 
     let left_x = 0.022;
     let top_y = 0.055;
-    let panel_w = 390.0 * PX_W;
-    let header_h = 30.0 * PX_H;
-    let row_h = 26.0 * PX_H;
-    let footer_h = 26.0 * PX_H;
+    let panel_w = PANEL_W_PX * PX_W;
+    let header_h = 32.0 * PX_H;
+    let row_h = 28.0 * PX_H;
+    let footer_h = 28.0 * PX_H;
     let pad_y = 6.0 * PX_H;
     let body_h = (shown as f32) * row_h + 2.0 * pad_y;
     let total_h = header_h + body_h + footer_h;
@@ -1236,14 +1589,11 @@ fn emit_coop_menu(mv: &crate::menu::MenuView, plan: &mut HudPlan) {
     plan.push_rect(cx, cy, panel_w, total_h, COL_BG_DARK);
     plan.push_rect(cx, top_y + 0.5 * header_h, panel_w, header_h, Rgba::new(22, 34, 52, 238));
     plan.push_rect(cx, top_y + 1.5 * PX_H, panel_w, 3.0 * PX_H, COL_CYAN);
-    let header_text_y = top_y + 0.5 * (header_h - (GLYPH_H as f32) * 1.6 * PX_H) + 1.0 * PX_H;
-    let mut title = HudText::<24>::new();
-    let _ = write!(title, "F1 MENU {}/{}", sel + 1, total);
-    draw_text_left(plan, title.as_bytes(), left_x + 14.0 * PX_W, header_text_y, 1.6, COL_TEXT);
+    let glyph_h_px = (GLYPH_H as f32) * MENU_FONT_SCALE * PX_H;
+    let header_text_y = top_y + 0.5 * (header_h - glyph_h_px) + 1.0 * PX_H;
+    draw_text_left(plan, title.as_bytes(), left_x + 14.0 * PX_W, header_text_y, MENU_FONT_SCALE, COL_TEXT);
 
     let rows_top = top_y + header_h + pad_y;
-    let row_scale = 1.45;
-    let glyph_h_px = (GLYPH_H as f32) * row_scale * PX_H;
     for (slot, idx) in (win_start..win_end).enumerate() {
         let row = &mv.rows[idx];
         let ry = rows_top + (slot as f32 + 0.5) * row_h;
@@ -1254,10 +1604,12 @@ fn emit_coop_menu(mv: &crate::menu::MenuView, plan: &mut HudPlan) {
         }
         let col = if selected { COL_TEXT } else { COL_TEXT_SUB };
         let ty = ry - 0.5 * glyph_h_px;
-        draw_text_left(plan, row.as_bytes(), left_x + 16.0 * PX_W, ty, row_scale, col);
+        let bytes = row.as_bytes();
+        let clamped = &bytes[..bytes.len().min(MAX_ROW_CHARS)];
+        draw_text_left(plan, clamped, left_x + 16.0 * PX_W, ty, MENU_FONT_SCALE, col);
     }
 
-    // Compact right-edge scrollbar track + thumb showing window position inside all 12 rows.
+    // Compact right-edge scrollbar track + thumb showing window position inside all rows.
     if total > shown {
         let track_x = left_x + panel_w - 7.0 * PX_W;
         let track_h = (shown as f32) * row_h;
@@ -1270,16 +1622,18 @@ fn emit_coop_menu(mv: &crate::menu::MenuView, plan: &mut HudPlan) {
         plan.push_rect(track_x, thumb_cy, 3.0 * PX_W, thumb_h, COL_CYAN);
     }
 
-    // Footer separator + either active toast or concise control hint.
+    // Footer separator + either active toast or concise control hint (always crisp 2x integer scale).
     let footer_top = top_y + header_h + body_h;
-    plan.push_rect(cx, footer_top, panel_w - 16.0 * PX_W, 1.5 * PX_H, Rgba::new(56, 189, 248, 100));
-    let footer_scale = 1.25;
-    let footer_ty = footer_top + 0.5 * (footer_h - (GLYPH_H as f32) * footer_scale * PX_H);
-    if !mv.toast.is_empty() {
-        draw_text_left(plan, mv.toast.as_bytes(), left_x + 14.0 * PX_W, footer_ty, footer_scale, COL_EMERALD);
+    plan.push_rect(cx, footer_top, panel_w - 16.0 * PX_W, 2.0 * PX_H, Rgba::new(56, 189, 248, 100));
+    let footer_ty = footer_top + 0.5 * (footer_h - glyph_h_px);
+    let footer_color = if !mv.toast.is_empty() { COL_EMERALD } else { COL_AMBER };
+    let footer_slice = if full_footer {
+        &footer_raw[..footer_raw.len().min(MAX_FOOTER_CHARS)]
     } else {
-        draw_text_left(plan, b"ARROWS ENTER F1:OFF", left_x + 14.0 * PX_W, footer_ty, footer_scale, COL_AMBER);
-    }
+        fit_text_prefix(footer_raw, MAX_FOOTER_CHARS, plan.remaining_rects())
+    };
+    draw_text_left(plan, footer_slice, left_x + 14.0 * PX_W, footer_ty, MENU_FONT_SCALE, footer_color);
+    true
 }
 
 fn draw_progress_bar(
@@ -1330,6 +1684,14 @@ pub fn draw_text_centered(
 /// Rasterizes left-aligned uppercase ASCII bytes starting at `(left_x, top_y)`
 /// using horizontal row-run merging combined with vertical continuation merging.
 ///
+/// Guarantees:
+/// - **Whole-glyph atomicity**: if a glyph's `entry.len` rectangles do not all fit in
+///   `plan.remaining_rects()`, sets `plan.clipped_text = true` and stops cleanly BEFORE
+///   emitting a partial/corrupted letter.
+/// - **Pixel-grid edge snapping**: adjacent merged rectangles within one glyph share exact
+///   snapped logical pixel edges (`PX_W` / `PX_H`) with `>= 1.0 px` minimum stroke thickness,
+///   eliminating sub-pixel gaps and vanished bars on `E`/`F`/`R`/`S`/`8`.
+///
 /// Returns the number of [`RectCmd`] primitives emitted.
 pub fn draw_text_left(
     plan: &mut HudPlan,
@@ -1339,18 +1701,14 @@ pub fn draw_text_left(
     scale: f32,
     color: Rgba,
 ) -> usize {
-    if text.is_empty() || scale <= 0.0 {
+    if text.is_empty() || !scale.is_finite() || scale <= 0.0 || !left_x.is_finite() || !top_y.is_finite() {
         return 0;
     }
     let before = plan.rects.len();
-    let step_x = (GLYPH_ADVANCE as f32) * scale * PX_W;
-    let px_w = scale * PX_W;
-    let px_h = scale * PX_H;
+    let origin_x_px = (left_x / PX_W).round();
+    let origin_y_px = (top_y / PX_H).round();
 
     for (idx, &raw_ch) in text.iter().enumerate() {
-        if plan.remaining_rects() == 0 {
-            break;
-        }
         let ch = raw_ch.to_ascii_uppercase();
         if ch == b' ' {
             continue;
@@ -1359,18 +1717,35 @@ pub fn draw_text_left(
         if entry.len == 0 {
             continue;
         }
-        let gx = left_x + (idx as f32) * step_x;
+        let needed = usize::from(entry.len);
+        if plan.remaining_rects() < needed {
+            plan.clipped_text = true;
+            break;
+        }
+        let gx_px = origin_x_px + ((idx * GLYPH_ADVANCE) as f32 * scale).round();
+        let glyph_mark = plan.rects.len();
+        let mut ok = true;
         let mut r_idx = 0usize;
-        while r_idx < entry.len as usize {
+        while r_idx < needed {
             let (c0, c1, r0, r1) = entry.rects[r_idx];
-            let w = f32::from(c1 - c0) * px_w;
-            let h = f32::from(r1 - r0) * px_h;
-            let cx = gx + f32::from(c0) * px_w + 0.5 * w;
-            let cy = top_y + f32::from(r0) * px_h + 0.5 * h;
+            let x0 = (gx_px + f32::from(c0) * scale).round();
+            let x1 = (gx_px + f32::from(c1) * scale).round().max(x0 + 1.0);
+            let y0 = (origin_y_px + f32::from(r0) * scale).round();
+            let y1 = (origin_y_px + f32::from(r1) * scale).round().max(y0 + 1.0);
+            let w = (x1 - x0) * PX_W;
+            let h = (y1 - y0) * PX_H;
+            let cx = (x0 + 0.5 * (x1 - x0)) * PX_W;
+            let cy = (y0 + 0.5 * (y1 - y0)) * PX_H;
             if !plan.push_rect(cx, cy, w, h, color) {
+                ok = false;
                 break;
             }
             r_idx += 1;
+        }
+        if !ok {
+            plan.rollback(glyph_mark);
+            plan.clipped_text = true;
+            break;
         }
     }
     plan.rects.len() - before
@@ -1774,6 +2149,10 @@ pub const fn glyph_rows(ch: u8) -> Option<[u8; GLYPH_H]> {
         b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
         b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
         b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        b'#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        b'\'' => [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
         _ => return None,
     };
     Some(rows)
@@ -1812,7 +2191,7 @@ mod tests {
 
     #[test]
     fn glyph_run_merging_is_lossless_and_cuts_rect_count_dramatically() {
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:%/-!.+*[]()?, ";
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:%/-!.+*[]()?,<>#=_' ";
         let mut total_raw_pixels = 0usize;
         let mut total_merged_rects = 0usize;
 
@@ -1904,11 +2283,13 @@ mod tests {
         );
         assert!(plan.rects.len() <= MAX_RECTS_PER_FRAME);
 
-        // Hammer `draw_text_left` directly past the cap and verify strict clamping at MAX_RECTS_PER_FRAME.
+        // Hammer `draw_text_left` directly past the cap and verify strict clamping at <= MAX_RECTS_PER_FRAME
+        // with whole-glyph atomicity (never half-drawing a letter when fewer rects than glyph.len remain).
         for _ in 0..40 {
             draw_text_left(&mut plan, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 0.1, 0.5, 1.5, COL_TEXT);
         }
-        assert_eq!(plan.rects.len(), MAX_RECTS_PER_FRAME);
+        assert!(plan.rects.len() <= MAX_RECTS_PER_FRAME);
+        assert!(plan.clipped_text);
         for r in &plan.rects {
             assert!((0.0..=1.0).contains(&r.cx) && (0.0..=1.0).contains(&r.cy));
             assert!(r.w > 0.0 && r.h > 0.0);
@@ -2713,5 +3094,183 @@ mod tests {
         );
         assert_eq!(plan.waypoint_badge.as_str(), "GOAL 50M");
         assert_eq!(plan.radar.unwrap().pos, [50.0, 0.0, 10.0]);
+    }
+
+    #[test]
+    fn f1_menu_never_corrupts_or_half_draws_letters_under_all_rows_toasts_and_dynamic_budgets() {
+        let mut eng = HudEngine::default();
+        let mut plan = HudPlan::default();
+        let party = PartyState::default();
+        let mut peer1 = make_remote(1, [20.0, 0.0, 10.0], 0, 0, false);
+        put_str(&mut peer1.name, "MateOne");
+        peer1.health = 180;
+        peer1.max_health = 200;
+        let mut peer2 = make_remote(2, [30.0, 0.0, 10.0], 0, 0, false);
+        put_str(&mut peer2.name, "MateTwo");
+        peer2.health = 120;
+        peer2.max_health = 200;
+        let remotes = [peer1, peer2];
+
+        // 1. Sweep EVERY row 0..MENU_ROWS with longest toast AND active nameplates AND simulated
+        //    engine DrawRectRt pressure (`used = 0, 60, 140` slots): NEVER half-draws a letter!
+        for engine_used in [0u32, 60, 140] {
+            let budget = compute_frame_rect_budget(engine_used);
+            let mut menu = crate::menu::CoopMenu::default();
+            let none = crate::menu::MenuKeys::default();
+            let down = crate::menu::MenuKeys { down: true, ..none };
+            let _ = menu.step(crate::menu::MenuKeys { toggle: true, ..none }, true, true, 10.0);
+            menu.set_toast("USE F1->LOOK (SAFE WARDROBE)", 10.0);
+            for row in 0..crate::menu::MENU_ROWS {
+                let mv = menu.view(20.0);
+                eng.build_with_budget(
+                    &HudInput {
+                        in_cutscene: false,
+                        local_pos: Some([0.0, 0.0, 10.0]),
+                        party: &party,
+                        remotes: &remotes,
+                        activity: None,
+                        now_ms: 20.0,
+                    },
+                    true,
+                    Some(&mv),
+                    None,
+                    None,
+                    budget,
+                    &mut plan,
+                    |_| Some([0.55, 0.45]),
+                );
+                assert!(
+                    plan.rects.len() <= budget,
+                    "engine_used={engine_used} row={row}: {} > {budget}",
+                    plan.rects.len()
+                );
+                assert!(
+                    !plan.clipped_text,
+                    "engine_used={engine_used} row={row}: F1 menu must NEVER emit clipped/corrupted glyphs"
+                );
+                assert!(!plan.rects.is_empty(), "F1 menu must remain visible even at engine_used={engine_used}");
+                // Verify submit-time whole-widget slicing never slices inside a glyph even if engine
+                // rect usage spikes unexpectedly right before DrawRectRt submission.
+                for late_avail in [0usize, 50, 150, 220, 350] {
+                    let safe_n = plan.complete_rect_count_within(late_avail);
+                    assert!(safe_n <= late_avail && safe_n <= plan.rects.len());
+                    assert!(
+                        safe_n == 0 || safe_n == plan.rects.len() || plan.widget_ends[..plan.widget_count].contains(&safe_n),
+                        "submit slice {safe_n} must always land on a whole-widget boundary"
+                    );
+                }
+                let t = 40.0 + (row as f64) * 40.0;
+                let _ = menu.step(down, true, true, t);
+                let _ = menu.step(none, true, true, t + 10.0);
+            }
+        }
+
+        // 2. Direct whole-glyph atomicity check: with 3 rects left and `'B'` needing 6 rects,
+        //    draw_text_left emits 0 rects (NEVER 3 of 6 corrupted strokes!).
+        plan.clear();
+        plan.set_budget(3);
+        let emitted = draw_text_left(&mut plan, b"B", 0.1, 0.1, 2.0, COL_TEXT);
+        assert_eq!(emitted, 0, "glyph needing > remaining rects must never be half-drawn");
+        assert!(plan.rects.is_empty());
+        assert!(plan.clipped_text);
+
+        // 3. UTF-8 safety in HudText::push_exact_upper (1 space per non-ASCII char, never 2-4 garbage bytes)
+        //    and new ASCII glyphs (`#`, `=`, `_`, `'`).
+        let mut t = HudText::<24>::new();
+        t.push_exact_upper("HELI #1/3");
+        assert_eq!(t.as_str(), "HELI #1/3");
+        assert!(glyph_compiled(b'#').len > 0);
+        let mut utf = HudText::<24>::new();
+        utf.push_exact_upper("AéB");
+        assert_eq!(utf.as_str(), "A B", "multi-byte UTF-8 char must map to single space, not 2 bytes");
+    }
+
+    #[test]
+    fn hud_frame_submit_guard_prevents_double_alpha_and_recovers_after_buffer_wipe_or_flip() {
+        let mut g = HudFrameSubmitGuard::default();
+
+        // Frame 100, write_idx 0, empty buffer -> must submit.
+        assert!(g.should_submit(Some(100), Some((0, 0))));
+        g.record_submit(Some(100), Some((0, 210)), 210, 0);
+
+        // Same frame 100, same write_idx 0, buffer still holds >= 210 quads -> skip (no double-alpha!).
+        assert!(!g.should_submit(Some(100), Some((0, 210))));
+        assert!(!g.should_submit(Some(100), Some((0, 245))));
+
+        // Engine FUN_1406ae930 wipes the buffer mid-frame (count drops back to 0 on SAME frame 100!)
+        // -> guard detects wipe immediately and re-submits so frame 100 never flickers blank!
+        assert!(g.should_submit(Some(100), Some((0, 0))));
+        g.record_submit(Some(100), Some((0, 210)), 210, 0);
+        assert!(!g.should_submit(Some(100), Some((0, 210))));
+
+        // Engine FUN_140511a80 flips double-buffer write index 0 -> 1 before frame counter increments
+        // -> guard detects flip and submits cleanly into buffer 1!
+        assert!(g.should_submit(Some(100), Some((1, 0))));
+        g.record_submit(Some(100), Some((1, 210)), 210, 0);
+        assert!(!g.should_submit(Some(100), Some((1, 210))));
+
+        // Next frame 101 -> must submit.
+        assert!(g.should_submit(Some(101), Some((1, 0))));
+
+        // Zero-rect submission (e.g. engine momentarily full) never latches out later retries!
+        let mut g2 = HudFrameSubmitGuard::default();
+        g2.record_submit(Some(200), Some((0, 400)), 0, 0);
+        assert!(g2.should_submit(Some(200), Some((0, 10))));
+    }
+
+    #[test]
+    fn hud_coexistence_preserves_revive_and_f1_menu_without_corrupting_letters() {
+        let mut eng = HudEngine::default();
+        let mut plan = HudPlan::default();
+        let party = PartyState { local_revive: 2, local_revive_pct: 64, local_reviver: 1, ..PartyState::default() };
+
+        let mut peer1 = make_remote(1, [3.0, 0.0, 10.0], 1, 0, true);
+        put_str(&mut peer1.name, "MateOne");
+        let mut peer2 = make_remote(2, [12.0, 0.0, 10.0], 1, 0, true);
+        put_str(&mut peer2.name, "MateTwo");
+        let remotes = [peer1, peer2];
+
+        let act = make_activity(
+            phase_code::ACTIVE,
+            activity::KIND_HOLDOUT,
+            42,
+            65,
+            500,
+            [30.0, 15.0, 10.0],
+            "Zone Holdout: HOLD ZONE - WAVE 2 (18S)",
+        );
+
+        let mut menu = crate::menu::CoopMenu::default();
+        let _ = menu.step(crate::menu::MenuKeys { toggle: true, ..Default::default() }, true, true, 10.0);
+        menu.set_toast("USE F1->LOOK (SAFE WARDROBE)", 10.0);
+        let mv = menu.view(20.0);
+
+        // Tight engine pressure (`engine_used = 80` -> 312 rect ceiling) with EVERY HUD widget active:
+        // local downed revive card + open F1 menu + longest toast + Holdout card + 2 downed ally badges + nameplates.
+        let budget = compute_frame_rect_budget(80);
+        eng.build_with_budget(
+            &HudInput {
+                in_cutscene: false,
+                local_pos: Some([0.0, 0.0, 10.0]),
+                party: &party,
+                remotes: &remotes,
+                activity: Some(&act),
+                now_ms: 20.0,
+            },
+            true,
+            Some(&mv),
+            None,
+            None,
+            budget,
+            &mut plan,
+            |_| Some([0.5, 0.4]),
+        );
+
+        assert!(plan.rects.len() <= budget, "coexistence plan {} exceeded budget {budget}", plan.rects.len());
+        assert!(!plan.clipped_text, "coexistence must drop whole lower-priority widgets, never clip glyphs");
+        assert!(plan.widget_count >= 2, "both survival revive card and open F1 menu must commit cleanly");
+        assert!(plan.min_widget_rects() > 0 && plan.min_widget_rects() <= plan.rects.len());
+        assert_eq!(plan.complete_rect_count_within(plan.min_widget_rects() - 1), 0);
+        assert_eq!(plan.complete_rect_count_within(plan.min_widget_rects()), plan.min_widget_rects());
     }
 }

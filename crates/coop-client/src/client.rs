@@ -82,6 +82,15 @@ const SERVER_TIMEOUT_MS: u64 = 8_000;
 const STATE_MIN_SEND_MS: u64 = 18;
 const STATE_SEND_MS: u64 = 20;
 const VEH_KEEPALIVE_SEND_MS: u64 = 200;
+/// Warm `Solo` `Full`-profile global registry uplink cadence (ms, 4 Hz, `1+1` datagrams)
+/// active only while other players are in the session so convergence starts pre-warmed.
+const POP_SOLO_UPLINK_MS: u64 = 250;
+/// Post-handoff client-side settle window (ms) suppressing outgoing non-owner `VehicleDamage` bounces.
+const GUEST_DAMAGE_HANDOFF_GRACE_MS: u64 = 2_000;
+/// Horizontal/vertical speed threshold (m/s) below which a stationary parked vehicle never coasts.
+const PARKED_VEH_COAST_SPEED_MPS: f32 = 0.35;
+/// Horizontal speed threshold (m/s) below which an empty/idling boat never arc-extrapolates wave bobbing.
+const IDLE_BOAT_COAST_SPEED_MPS: f32 = 1.2;
 const PAUSED_SEND_MS: u64 = 333;
 const IPC_WRITE_MS: u64 = 6;
 /// Steady-state cadence (ms) for rewriting the `90.3 KiB` `RemotePopSnapshot` IPC region
@@ -594,9 +603,14 @@ struct SharedVehicle {
     tag: u32,
     model: u64,
     kind: VehicleKind,
-    /// Where the registry last put it (spawn, or our own last state).
+    /// Latest known live world pose (updated on every accepted `VehicleState` and own send,
+    /// so handoffs and `STALE_MS` lulls never snap back to stale registration coordinates).
     pos: [f32; 3],
+    rot: [f32; 3],
     heading: f32,
+    last_flags: u16,
+    last_heard_ms: Option<u64>,
+    owner_changed_ms: Option<u64>,
     last_sent_time_ms: u32,
     last_sent_at_ms: u64,
     /// Server packet-number floor latched on `VehicleSpawned` / `VehicleOwnerChanged`
@@ -1674,6 +1688,11 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     && v.owner_id == st.owner_id
                     && v.min_state_pkt.is_none_or(|min| coop_proto::reliable::seq_gt(pkt_num, min))
                 {
+                    v.pos = st.pos;
+                    v.rot = st.rot;
+                    v.heading = st.rot[2];
+                    v.last_flags = st.flags;
+                    v.last_heard_ms = Some(now_ms);
                     v.track.push(st, now_ms as f64);
                 }
             }
@@ -1974,7 +1993,11 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                         model,
                         kind,
                         pos,
+                        rot: [0.0, 0.0, heading],
                         heading,
+                        last_flags: 0,
+                        last_heard_ms: None,
+                        owner_changed_ms: None,
                         last_sent_time_ms: 0,
                         last_sent_at_ms: 0,
                         min_state_pkt: Some(pkt_num),
@@ -1986,6 +2009,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 }
                 if entry.owner_id != owner_id {
                     entry.track.clear();
+                    entry.owner_changed_ms = Some(now_ms);
                     entry.last_sent_time_ms = 0;
                     entry.last_sent_at_ms = 0;
                     if entry.min_state_pkt.is_none_or(|prev| coop_proto::reliable::seq_gt(pkt_num, prev)) {
@@ -2010,6 +2034,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 {
                     v.owner_id = new_owner_id;
                     v.track.clear();
+                    v.owner_changed_ms = Some(now_ms);
                     v.last_sent_time_ms = 0;
                     v.last_sent_at_ms = 0;
                     if v.min_state_pkt.is_none_or(|prev| coop_proto::reliable::seq_gt(pkt_num, prev)) {
@@ -2148,6 +2173,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             }
             ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo, pop_epoch } => {
                 let is_owner = owner_id == self.local_id;
+                let was_owner = self.zone.is_owner != 0;
                 let owner_role_changed = self.zone.is_owner != u8::from(is_owner)
                     || self.zone.solo != u8::from(solo);
                 self.zone.cell_x = cell_x;
@@ -2166,7 +2192,12 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 }
                 self.pop_remote_dirty = true;
                 if owner_role_changed {
-                    self.clear_owner_uplink_state();
+                    // Under `Full` profile, staying Owner across `Solo <-> Shared` preserves our
+                    // already-warm server registry mapping & snapshot-diff baseline cleanly.
+                    let full_owner_continuous = profile == PopProfile::Full && was_owner && is_owner;
+                    if !full_owner_continuous {
+                        self.clear_owner_uplink_state();
+                    }
                 }
                 self.push_event_to_game(IpcEvent::zone_assignment_with_epoch(
                     cell_x,
@@ -2436,6 +2467,14 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                         door_lock_status,
                     ) = ev.decode_vehicle_damage();
                     if net_id != 0 {
+                        if !is_pop
+                            && let Some(v) = self.vehicles.get(&net_id)
+                            && v.owner_id != self.local_id
+                            && v.owner_changed_ms
+                                .is_some_and(|t| now_ms.saturating_sub(t) < GUEST_DAMAGE_HANDOFF_GRACE_MS)
+                        {
+                            continue;
+                        }
                         self.queue_reliable(&ReliableMsg::VehicleDamage {
                             is_pop,
                             net_id,
@@ -2592,7 +2631,10 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     v.last_sent_time_ms = sample_time;
                     v.last_sent_at_ms = now_ms;
                     v.pos = owned.pos;
+                    v.rot = owned.rot;
                     v.heading = owned.rot[2];
+                    v.last_flags = owned.flags & coop_proto::vflag::KNOWN;
+                    v.last_heard_ms = Some(now_ms);
                     let vseq = self.vstate_seq;
                     self.vstate_seq = self.vstate_seq.wrapping_add(1);
                     let vs = VehicleState {
@@ -2659,19 +2701,30 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     z: loc.waypoint.pos[2],
                 });
             }
-            // Full-pool Owner uplink (15 Hz): zero-stack `read_pop_local_into`, snapshot-diff
-            // despawns (eliminating `QUEUE_CAP` drops), 4-tier WDRR rotation (`<= 3+3` datagrams/tick),
-            // and 2 s fragmented `PopPresenceManifest` covering all 640 peds / 768 vehicles!
-            if self.zone.solo == 0
+            // Full-pool Owner uplink (15 Hz when coupled, 4 Hz / 1+1 budget when Solo `Full` with
+            // active peers so the server's global shared registry stays warm with zero cross-sync
+            // downlink to Solo clients and zero uplink when truly alone).
+            let coupled_owner_due = self.zone.solo == 0
                 && self.zone.is_owner != 0
                 && self.zone.profile != 0
-                && now_ms.saturating_sub(self.last_pop_sent_ms) >= POP_SEND_MS
+                && now_ms.saturating_sub(self.last_pop_sent_ms) >= POP_SEND_MS;
+            let solo_full_warm_due = self.zone.solo != 0
+                && self.zone.is_owner != 0
+                && self.zone.profile == PopProfile::Full as u8
+                && !self.peers.is_empty()
+                && now_ms.saturating_sub(self.last_pop_sent_ms) >= POP_SOLO_UPLINK_MS;
+            if (coupled_owner_due || solo_full_warm_due)
                 && self.ipc.read_pop_local_into(&mut self.pop_local_scratch)
             {
                 std::mem::swap(&mut self.pop_local_buf, &mut self.pop_local_scratch);
                 self.last_pop_sent_ms = now_ms;
                 self.pop_remote_dirty = true;
-                self.pump_owner_pop_uplink(loc.pos, now_ms);
+                let (max_v, max_p) = if coupled_owner_due {
+                    (MAX_POP_VEH_DATAGRAMS_PER_TICK, MAX_POP_PED_DATAGRAMS_PER_TICK)
+                } else {
+                    (1, 1)
+                };
+                self.pump_owner_pop_uplink(loc.pos, now_ms, max_v, max_p);
             } else if (self.zone.is_owner == 0 || self.zone.solo != 0)
                 && now_ms.saturating_sub(self.last_mirror_local_pop_read_ms) >= 250
                 && self.ipc.read_pop_local_into(&mut self.pop_local_scratch)
@@ -2772,8 +2825,14 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
     }
 
     /// Streams Owner `LocalPopSnapshot` using snapshot-diff despawns, 4-tier WDRR rotation
-    /// (`<= 3` veh + `<= 3` ped datagrams per `66 ms` tick), and 2 s fragmented presence manifests.
-    fn pump_owner_pop_uplink(&mut self, local_pos: [f32; 3], now_ms: u64) {
+    /// (`<= max_veh_dgrams` veh + `<= max_ped_dgrams` ped datagrams per tick), and 2 s fragmented manifests.
+    fn pump_owner_pop_uplink(
+        &mut self,
+        local_pos: [f32; 3],
+        now_ms: u64,
+        max_veh_dgrams: usize,
+        max_ped_dgrams: usize,
+    ) {
         let mut anchors: Vec<[f32; 3]> = Vec::with_capacity(self.peers.len() + 1);
         anchors.push(local_pos);
         for peer in self.peers.values() {
@@ -2977,7 +3036,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
         let picked_veh_ids = self.owner_veh_sched.select_batch(
             now_ms,
             &veh_cands,
-            MAX_POP_VEH_DATAGRAMS_PER_TICK,
+            max_veh_dgrams,
             MAX_POP_VEH_BATCH,
             MAX_POP_BATCH_BODY_BYTES,
         );
@@ -2993,7 +3052,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
         let picked_ped_ids = self.owner_ped_sched.select_batch(
             now_ms,
             &ped_cands,
-            MAX_POP_PED_DATAGRAMS_PER_TICK,
+            max_ped_dgrams,
             MAX_POP_PED_BATCH,
             MAX_POP_BATCH_BODY_BYTES,
         );
@@ -3053,6 +3112,9 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             mine(a).cmp(&mine(b)).then(dist(a).total_cmp(&dist(b))).then(a.net_id.cmp(&b.net_id))
         });
         for (dst, v) in out.iter_mut().zip(order) {
+            let fallback_age_ms = v
+                .last_heard_ms
+                .map_or(u32::MAX, |t| now_ms.saturating_sub(t).min(u64::from(u32::MAX - 1)) as u32);
             *dst = VehicleSlot {
                 active: 1,
                 kind: v.kind as u8,
@@ -3060,14 +3122,44 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 net_id: v.net_id,
                 model: v.model,
                 tag: v.tag,
-                age_ms: u32::MAX,
+                age_ms: fallback_age_ms,
                 pos: v.pos,
-                rot: [0.0, 0.0, v.heading],
+                vel: [0.0; 3],
+                rot: v.rot,
+                flags: (v.last_flags & !vflag::ENGINE_ON) | vflag::HANDBRAKE,
                 ..VehicleSlot::default()
             };
             if v.owner_id != self.local_id
-                && let Some((st, _)) = v.track.sample(now_ms as f64)
+                && let Some((mut st, shown)) = v.track.sample(now_ms as f64)
             {
+                // Clamp coasting overshoot on parked/empty vehicles and idling boats so jitter,
+                // keepalive spacing, or ocean wave bobbing never shifts a stationary collision hull.
+                if matches!(shown, coop_proto::interp::Shown::Coasting(_))
+                    && let Some(newest) = v.track.newest()
+                {
+                    let speed_xy = newest.vel[0].hypot(newest.vel[1]);
+                    let engine_off = (newest.flags & vflag::ENGINE_ON) == 0;
+                    if v.kind == VehicleKind::Boat {
+                        if engine_off && speed_xy < IDLE_BOAT_COAST_SPEED_MPS {
+                            st.pos = newest.pos;
+                            st.rot = newest.rot;
+                            st.yaw_rate_mrad = 0;
+                            st.vel = if speed_xy < 0.5 {
+                                [0.0; 3]
+                            } else {
+                                [newest.vel[0] * 0.5, newest.vel[1] * 0.5, 0.0]
+                            };
+                        }
+                    } else if engine_off
+                        && ((newest.flags & vflag::HANDBRAKE) != 0
+                            || (speed_xy < PARKED_VEH_COAST_SPEED_MPS && newest.vel[2].abs() < PARKED_VEH_COAST_SPEED_MPS))
+                    {
+                        st.pos = newest.pos;
+                        st.rot = newest.rot;
+                        st.vel = [0.0; 3];
+                        st.yaw_rate_mrad = 0;
+                    }
+                }
                 dst.age_ms = (now_ms as f64 - v.track.heard_ms()).clamp(0.0, f64::from(u32::MAX - 1)) as u32;
                 dst.pos = st.pos;
                 dst.vel = st.vel;
@@ -3113,14 +3205,27 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             if let Some(st) = peer.track.at(now_ms as f64) {
                 slot.age_ms = (now_ms as f64 - peer.track.heard_ms()).max(0.0).min(f64::from(u32::MAX)) as u32;
                 slot.time_ms = st.time_ms;
-                slot.flags = st.flags;
+                let downed_or_dead = peer.revive != ReviveKind::Alive || (st.flags & pflag::DEAD != 0);
+                slot.flags = if peer.revive != ReviveKind::Alive {
+                    st.flags | pflag::DEAD
+                } else {
+                    st.flags
+                };
                 slot.health = st.health;
                 slot.max_health = st.max_health;
                 slot.weapon_hash = st.weapon_hash;
-                slot.pos = st.pos;
-                slot.vel = st.vel;
+                if downed_or_dead {
+                    // Anchor downed/dead bodies to un-extrapolated newest sample with zero velocity
+                    // so blast/fall velocity never coasts or slides a downed teammate across the floor.
+                    slot.pos = peer.track.newest().map_or(st.pos, |n| n.pos);
+                    slot.vel = [0.0; 3];
+                    slot.move_speed = 0.0;
+                } else {
+                    slot.pos = st.pos;
+                    slot.vel = st.vel;
+                    slot.move_speed = st.move_speed;
+                }
                 slot.heading = st.heading;
-                slot.move_speed = st.move_speed;
                 slot.aim_at = st.aim_at;
                 slot.model_key = st.model_key;
                 slot.outfit_hash = st.outfit_hash;
@@ -3455,10 +3560,19 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
         hdr.world_pop_overflow_peds.store(combined_ov_p, Ordering::Relaxed);
         hdr.world_pop_overflow_vehs.store(combined_ov_v, Ordering::Relaxed);
         hdr.pop_epoch.store(self.zone.pop_epoch, Ordering::Relaxed);
-        hdr.server_connected.store(u8::from(self.connected), Ordering::Release);
-        hdr.local_player_id.store(self.local_id, Ordering::Release);
-        hdr.assigned_role.store(self.assigned_role as u8, Ordering::Release);
-        hdr.remote_count.store(count as u8, Ordering::Release);
+        if self.connected {
+            // Publish identity & roster BEFORE `server_connected = 1` so readers never observe a
+            // connected session with stale `local_player_id == 0` or stale `assigned_role`.
+            hdr.local_player_id.store(self.local_id, Ordering::Release);
+            hdr.assigned_role.store(self.assigned_role as u8, Ordering::Release);
+            hdr.remote_count.store(count as u8, Ordering::Release);
+            hdr.server_connected.store(1, Ordering::Release);
+        } else {
+            hdr.server_connected.store(0, Ordering::Release);
+            hdr.local_player_id.store(self.local_id, Ordering::Release);
+            hdr.assigned_role.store(self.assigned_role as u8, Ordering::Release);
+            hdr.remote_count.store(count as u8, Ordering::Release);
+        }
         hdr.rtt_ms.store(self.rtt_ms.round().clamp(0.0, f64::from(u16::MAX)) as u16, Ordering::Relaxed);
         hdr.interp_delay_ms.store(max_delay.round().clamp(0.0, f64::from(u16::MAX)) as u16, Ordering::Relaxed);
         hdr.server_tick.store(self.world.server_tick, Ordering::Relaxed);
@@ -3517,6 +3631,8 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
         }
         let hdr = self.ipc.header_raw();
         hdr.server_connected.store(0, Ordering::Release);
+        hdr.local_player_id.store(0, Ordering::Release);
+        hdr.assigned_role.store(0, Ordering::Release);
         hdr.remote_count.store(0, Ordering::Release);
         hdr.vehicle_count.store(0, Ordering::Relaxed);
         hdr.party_wanted.store(0, Ordering::Relaxed);
@@ -4849,6 +4965,170 @@ mod tests {
         client.pump_game_outbound(1_100);
         assert_eq!(client.story_cmd_seq, before_story_seq, "extra Any client must never emit StoryCmd");
         assert_eq!(client.reliable.pending_len(), pending_before, "extra Any StoryCmd must not enter reliable queue");
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downed_peer_never_coasts_blast_velocity_and_holds_dead_flag_through_udp_flicker() {
+        let (mut client, dir, key) = make_test_client("downed-drift");
+        let srv_run = 77u32;
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 1, 1, 1, 0,
+            &ReliableMsg::Welcome { player_id: 1, assigned_role: Protagonist::Primary, max_players: 4, tick_hz: 30, server_time_ms: 1_000 },
+        ));
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 2, 2, 1, 0,
+            &ReliableMsg::PlayerJoined { player_id: 2, role: Protagonist::Secondary, name: "DownedPeer".into() },
+        ));
+        // Authoritative server marks peer #2 Downed.
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 3, 3, 1, 0,
+            &ReliableMsg::ReviveState { player_id: 2, state: ReviveKind::Downed, reviver_id: 0, progress_pct: 0 },
+        ));
+        // Peer #2 sends a blast-velocity sample (vel = [14, 0, 0]) and a 1-frame `!DEAD` UDP flicker.
+        let mut st = PlayerState {
+            player_id: 2,
+            seq: 1,
+            time_ms: 1_000,
+            pos: [100.0, 200.0, 5.0],
+            vel: [14.0, 0.0, 0.0],
+            move_speed: 6.0,
+            flags: 0, // 1-frame UDP flicker without DEAD!
+            ..PlayerState::default()
+        };
+        client.peers.get_mut(&2).unwrap().track.push(st, 1_000.0);
+        st.seq = 2;
+        st.time_ms = 1_033;
+        client.peers.get_mut(&2).unwrap().track.push(st, 1_033.0);
+
+        // Sample 220 ms later (well inside coast window): position MUST stay anchored at [100, 200, 5]
+        // with zero velocity, zero move_speed, and DEAD flag held!
+        client.write_ipc(1_253);
+        let snap = client.ipc.read_client().unwrap();
+        let slot = snap.remotes[0];
+        assert_eq!(slot.player_id, 2);
+        assert_eq!(slot.pos, [100.0, 200.0, 5.0], "downed peer must not coast along blast velocity");
+        assert_eq!(slot.vel, [0.0; 3]);
+        assert_eq!(slot.move_speed, 0.0);
+        assert_ne!(slot.flags & pflag::DEAD, 0, "DEAD flag must hold steady while server revive != Alive");
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parked_car_and_empty_boat_hold_exact_pose_without_coast_drift_or_spawn_snap_on_handoff() {
+        let (mut client, dir, key) = make_test_client("veh-parked-boat");
+        let srv_run = 88u32;
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 1, 1, 1, 0,
+            &ReliableMsg::Welcome { player_id: 2, assigned_role: Protagonist::Secondary, max_players: 4, tick_hz: 30, server_time_ms: 1_000 },
+        ));
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 2, 2, 1, 0,
+            &ReliableMsg::PlayerJoined { player_id: 1, role: Protagonist::Primary, name: "Owner".into() },
+        ));
+        // Spawn Car #5 at x=0 and Boat #10 at x=0.
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 3, 3, 1, 0,
+            &ReliableMsg::VehicleSpawned {
+                net_id: 5,
+                owner_id: 1,
+                tag: 1,
+                model: 0xca5,
+                kind: VehicleKind::Ground,
+                pos: [0.0, 0.0, 3.0],
+                heading: 0.0,
+            },
+        ));
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 4, 4, 1, 0,
+            &ReliableMsg::VehicleSpawned {
+                net_id: 10,
+                owner_id: 1,
+                tag: 2,
+                model: 0xb0a7,
+                kind: VehicleKind::Boat,
+                pos: [0.0, 50.0, 1.0],
+                heading: 0.0,
+            },
+        ));
+
+        // Drive both far away to parked spots and send VehicleState with residual jitter/wave velocity.
+        let t_recv = client.now_ms();
+        let car_st = VehicleState {
+            net_id: 5,
+            owner_id: 1,
+            seq: 1,
+            time_ms: 5_000,
+            pos: [500.0, 20.0, 3.0],
+            vel: [0.25, 0.10, 0.0],
+            rot: [0.02, -0.01, 1.5],
+            flags: vflag::HANDBRAKE, // engine off, parked!
+            steer_i8: 0,
+            yaw_rate_mrad: 120,
+        };
+        let boat_st = VehicleState {
+            net_id: 10,
+            owner_id: 1,
+            seq: 1,
+            time_ms: 5_000,
+            pos: [600.0, -300.0, 1.4],
+            vel: [0.35, -0.20, 0.45], // wave bobbing!
+            rot: [0.08, -0.05, 2.2],
+            flags: 0, // engine off, idling on water!
+            steer_i8: 0,
+            yaw_rate_mrad: 180,
+        };
+        client.handle_datagram(&seal_unreliable(&key, 0, srv_run, 5, &UnreliableMsg::VehicleState(car_st)));
+        client.handle_datagram(&seal_unreliable(&key, 0, srv_run, 6, &UnreliableMsg::VehicleState(boat_st)));
+
+        // 250 ms later (coasting past newest sample): BOTH parked car and empty boat MUST hold exact
+        // newest pose with zero drift/extrapolation!
+        let slots = client.vehicle_slots(t_recv + 250);
+        let s_car = slots.iter().find(|s| s.net_id == 5).unwrap();
+        let s_boat = slots.iter().find(|s| s.net_id == 10).unwrap();
+        assert_eq!(s_car.pos, [500.0, 20.0, 3.0], "parked car must not coast off its collision box");
+        assert_eq!(s_car.vel, [0.0; 3]);
+        assert_eq!(s_car.yaw_rate_mrad, 0);
+        assert_eq!(s_boat.pos, [600.0, -300.0, 1.4], "empty boat must not extrapolate ocean wave bobbing");
+        assert_eq!(s_boat.vel, [0.0; 3]);
+        assert_eq!(s_boat.yaw_rate_mrad, 0);
+
+        // Ownership hands over (#1 -> #3) clearing track: slots MUST retain live pose [500, 20, 3],
+        // NEVER snapping back to initial spawn coords [0, 0, 3]!
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 7, 5, 1, 0,
+            &ReliableMsg::VehicleOwnerChanged { net_id: 5, new_owner_id: 3 },
+        ));
+        let t_handoff = client.vehicles[&5].owner_changed_ms.expect("handoff timestamps settle grace");
+        let slots_after = client.vehicle_slots(t_handoff + 10);
+        let s_car_after = slots_after.iter().find(|s| s.net_id == 5).unwrap();
+        assert_eq!(s_car_after.pos, [500.0, 20.0, 3.0], "handoff must never revert to registration spawn pos");
+        assert_eq!(s_car_after.rot, [0.02, -0.01, 1.5], "handoff must preserve full 3D rotation");
+
+        // Post-handoff non-owner VehicleDamage event inside 2 s grace MUST be suppressed client-side!
+        let pending_before = client.reliable.pending_len();
+        // SAFETY: sole test producer.
+        unsafe {
+            assert!(client.ipc.game_to_client().push(IpcEvent::vehicle_damage(
+                false, 5, 350, 350, 1000, 350, 0x01, 0, 0, 0, 0, 0, 1
+            )));
+        }
+        client.pump_game_outbound(t_handoff + 200);
+        assert_eq!(client.reliable.pending_len(), pending_before, "post-handoff guest damage bounce must be suppressed");
+
+        // After 2,000 ms settle grace, genuine guest visual damage passes through cleanly.
+        // SAFETY: sole test producer.
+        unsafe {
+            assert!(client.ipc.game_to_client().push(IpcEvent::vehicle_damage(
+                false, 5, 1000, 1000, 1000, 1000, 0x01, 0, 0, 0, 0, 0, 1
+            )));
+        }
+        client.pump_game_outbound(t_handoff + GUEST_DAMAGE_HANDOFF_GRACE_MS + 100);
+        assert!(client.reliable.pending_len() > pending_before, "post-grace guest visual hit must forward");
 
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);

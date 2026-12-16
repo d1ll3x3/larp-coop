@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Offline reproducible Beta.2 Option B animation coverage QA harness.
+"""Offline reproducible Option B animation coverage QA harness.
 
-Runs a private ephemeral localhost session using real `coop-server` (Wire v27),
-two real `coop-client` instances (IPC v26 `LARPC26`, `75_584` B: receiver + bot),
+Runs a private ephemeral localhost session using real `coop-server` (Wire v29),
+two real `coop-client` instances (IPC v28 `LARPC28`, `309_952` B: receiver + bot),
 and `coop-client bridge qa-peer --scenario anim-matrix` without launching any game,
 reading user configuration, or touching game saves.
 
 Polls the receiver's shared-memory IPC via `coop-client inspect --once --json`
 to measure real end-to-end Option B (`remotes[].anim`) AND Beta.1 / `TaskSig`
 coverage across:
-  - IPC v26 header (`LARPC26`, version `26`, `75_584` B),
+  - IPC v28 header (`LARPC28`, version `28`, `309_952` B),
   - all 4 concurrent animation layers (base locomotion, stance, upper-body, full-body),
   - Option B wire-transported `AnimLayerSnapshot` (`epoch`, monotonic `seq`, `active[]`,
     `320 ms` redundant `edges[]`, relative `elapsed_ms`, `snap_flag::PAUSED`, and

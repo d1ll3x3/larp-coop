@@ -330,8 +330,15 @@ fn four_player_extra_any_standins_never_duplicate_protagonists_and_roles_stay_st
         NPC_MODEL,
         &[(ROLE_SECONDARY, MODEL_SECONDARY), (ROLE_ANY, extra3)]
     ));
-    // Connected Extra (ROLE_ANY) temporarily still on protagonist DOES raise role_warning_in_session until switched.
-    assert!(role_warning_in_session(
+    // Connected Extra (ROLE_ANY) stays natively on their local protagonist while publishing their
+    // remote civilian NPC via `remote_published_model` -> zero false role_warning_in_session!
+    assert!(!role_warning_in_session(
+        true,
+        ROLE_ANY,
+        extra3,
+        &[(ROLE_PRIMARY, MODEL_PRIMARY), (ROLE_SECONDARY, MODEL_SECONDARY)]
+    ));
+    assert!(!role_warning_in_session(
         true,
         ROLE_ANY,
         MODEL_PRIMARY,
@@ -339,10 +346,10 @@ fn four_player_extra_any_standins_never_duplicate_protagonists_and_roles_stay_st
     ));
 
     // Verify real `coop_ipc::Ipc` v28 header delivery (`server_connected=1, local_player_id=3, assigned_role=0`)
-    // flows directly into DLL `ExtraRoleGate` -> `pick_verified_extra_npc` -> `LocalRoleSwitch` without
-    // ever falling back to `MODEL_PRIMARY` or `MODEL_SECONDARY`.
+    // flows directly into DLL `ExtraRoleGate` -> `remote_published_model` with ZERO local `CHANGE_PLAYER_PED`
+    // while remote RC2/RC3 peers render a deterministic verified non-protagonist street civilian NPC.
     use coop_ipc::Ipc;
-    use larp_coop::protagonist::{ExtraRoleGate, LocalRoleSwitch, SwitchEvent, SwitchWorld, pick_verified_extra_npc};
+    use larp_coop::protagonist::{ExtraRoleGate, LocalRoleSwitch, SwitchEvent, SwitchWorld, remote_published_model};
     use std::sync::atomic::Ordering;
 
     let dir = std::env::temp_dir().join(format!("larp-dll-any-ipc-{}", std::process::id()));
@@ -363,13 +370,16 @@ fn four_player_extra_any_standins_never_duplicate_protagonists_and_roles_stay_st
     let mut gate = ExtraRoleGate::default();
     assert!(!gate.is_extra_active(hdr.server_connected, hdr.local_player_id, hdr.assigned_role, 1_000.0));
     assert!(gate.is_extra_active(hdr.server_connected, hdr.local_player_id, hdr.assigned_role, 1_200.0));
-    let assigned_npc = pick_verified_extra_npc(hdr.local_player_id, 0, |_| true, &[]).expect("verified extra NPC");
-    assert!(is_non_protagonist_playable_model(assigned_npc));
-    assert_ne!(assigned_npc, MODEL_PRIMARY);
-    assert_ne!(assigned_npc, MODEL_SECONDARY);
+    let (published_npc, clear_outfit) = remote_published_model(true, hdr.local_player_id, MODEL_PRIMARY);
+    assert!(clear_outfit);
+    assert_eq!(published_npc, 0x1ac3_3233_2a7e_7c3f);
+    assert!(is_non_protagonist_playable_model(published_npc));
+    assert_ne!(published_npc, MODEL_PRIMARY);
+    assert_ne!(published_npc, MODEL_SECONDARY);
 
     struct SimpleSwitch {
         current: Entity,
+        change_calls: usize,
     }
     impl SwitchWorld for SimpleSwitch {
         fn can_switch(&self) -> bool { true }
@@ -381,6 +391,7 @@ fn four_player_extra_any_standins_never_duplicate_protagonists_and_roles_stay_st
             Some((0x3000, [301, 0]))
         }
         fn change_player_ped(&mut self, new_ped: Entity) -> bool {
+            self.change_calls += 1;
             self.current = new_ped;
             true
         }
@@ -394,18 +405,16 @@ fn four_player_extra_any_standins_never_duplicate_protagonists_and_roles_stay_st
     }
 
     let me: Entity = [10, 0];
-    let mut w = SimpleSwitch { current: me };
+    let mut w = SimpleSwitch { current: me, change_calls: 0 };
     let mut sw = LocalRoleSwitch::default();
-    assert!(sw.set_extra_npc_model(Some(assigned_npc)));
+    assert!(!sw.set_extra_npc_model(Some(published_npc)));
+    assert!(!sw.set_custom_model(Some(published_npc)));
     assert_eq!(
         sw.step(&mut w, true, hdr.assigned_role, MODEL_PRIMARY, me, [10.0, 20.0, 25.0], 0.0, false, 0, 1_200.0),
-        SwitchEvent::Loading { role: ROLE_ANY, model: assigned_npc }
+        SwitchEvent::Nothing
     );
-    assert!(matches!(
-        sw.step(&mut w, true, hdr.assigned_role, MODEL_PRIMARY, me, [10.0, 20.0, 25.0], 0.0, false, 0, 1_250.0),
-        SwitchEvent::Switched { role: ROLE_ANY, model, orig_id, borrowed_id }
-        if model == assigned_npc && orig_id == me && borrowed_id == [301, 0]
-    ));
+    assert_eq!(w.change_calls, 0);
+    assert_eq!(w.current, me);
     drop(ipc);
     let _ = fs::remove_dir_all(&dir);
 }

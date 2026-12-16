@@ -132,10 +132,14 @@ impl HealthReserve {
         }
     }
 
-    /// Takes over a cushion the caller set itself (after a resurrect).
+    /// Takes over a cushion the caller set itself (after an in-place resurrect).
+    ///
+    /// Called only after the title already accepted the cushion on this ped, so keeping
+    /// `confirmed = true` prevents the next tick (`raw == DOWNED_HEALTH_FLOOR`) from
+    /// misreading the downed floor as a title-side raw-health clamp and stripping the cushion.
     pub fn adopt(&mut self, ped: Entity, base: i32) {
         self.on = Some((ped, base));
-        self.confirmed = false;
+        self.confirmed = true;
         self.rejected = false;
     }
 
@@ -440,6 +444,104 @@ pub struct Resurrect {
     pub downed: bool,
 }
 
+/// Maximum number of in-place `CATCH_DEATH` resurrections attempted within
+/// [`CATCH_DEATH_WINDOW_MS`] so dying inside a burning wreck or continuous lethal hazard
+/// cannot spin-loop `ResurrectPed` + `place(..., z+0.12)` and flap `downed <-> alive`.
+pub const MAX_CATCH_DEATH_ATTEMPTS: u8 = 2;
+/// Rolling window (ms) bounding [`MAX_CATCH_DEATH_ATTEMPTS`].
+pub const CATCH_DEATH_WINDOW_MS: f64 = 4_000.0;
+/// Continuous alive duration (ms) required to reset the catch-death anti-flap counter.
+pub const CATCH_DEATH_STABLE_RESET_MS: f64 = 1_000.0;
+/// Maximum duration (ms) to keep publishing `pflag::DEAD` after a title death clears
+/// `IsEntityDead` behind a black fade before hospital teleport completes.
+pub const RESPAWN_FADE_HOLD_MAX_MS: f64 = 10_000.0;
+/// Displacement (m) from the recorded death spot confirming hospital/respawn arrival and
+/// releasing [`RespawnFadeLatch`] immediately.
+pub const RESPAWN_HOSPITAL_JUMP_M: f32 = 25.0;
+/// Horizontal speed ceiling (m/s) below which a crouched, non-ragdolled, non-falling
+/// Downed player is treated as involuntary micro-creep rather than explosion knockback.
+pub const DOWNED_DRIFT_MAX_SPEED_MS: f32 = 1.2;
+
+/// Returns `true` when horizontal XY velocity should be gently zeroed (preserving live Z
+/// gravity) to stop involuntary sliding/crawling while Downed, while leaving legitimate
+/// physical impulses (explosion knockback, vehicle hits, ragdoll, falling) untouched.
+pub fn should_damp_downed_drift(
+    downed: bool,
+    in_vehicle: bool,
+    ragdoll: bool,
+    falling: bool,
+    vel_xy: f32,
+) -> bool {
+    downed
+        && !in_vehicle
+        && !ragdoll
+        && !falling
+        && vel_xy.is_finite()
+        && vel_xy > 0.05
+        && vel_xy < DOWNED_DRIFT_MAX_SPEED_MS
+}
+
+/// Keeps `pflag::DEAD` published across the title's hospital-respawn black-fade gap
+/// (where the engine clears `IsEntityDead` and restores HP ~1 s BEFORE teleporting the
+/// ped to the hospital), preventing false remote `revived in place` followed by a 2 km warp.
+///
+/// Never arms for healthy players, so legitimate fast-travel, waypoint teleports, and
+/// interior fades are completely unaffected.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RespawnFadeLatch {
+    dead_seen: bool,
+    hold_since_ms: Option<f64>,
+    death_pos: Option<Vec3>,
+}
+
+impl RespawnFadeLatch {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_holding(&self) -> bool {
+        self.hold_since_ms.is_some()
+    }
+
+    /// Updates the latch and returns `true` when `pflag::DEAD` (and `health = 0`) should stay
+    /// held across an active post-death black fade until hospital arrival or fade-in.
+    pub fn step(&mut self, dead: bool, faded_or_loading: bool, pos: Option<Vec3>, now: f64) -> bool {
+        let valid_pos = pos.filter(|p| p.iter().all(|c| c.is_finite()));
+        if dead {
+            self.dead_seen = true;
+            self.hold_since_ms = None;
+            if valid_pos.is_some() {
+                self.death_pos = valid_pos;
+            }
+            return false;
+        }
+        if !self.dead_seen {
+            return false;
+        }
+        if let (Some(dp), Some(cur)) = (self.death_pos, valid_pos) {
+            let dx = cur[0] - dp[0];
+            let dy = cur[1] - dp[1];
+            let dz = cur[2] - dp[2];
+            if (dx * dx + dy * dy + dz * dz).sqrt() > RESPAWN_HOSPITAL_JUMP_M {
+                // Ped arrived at the hospital / distant respawn point: release immediately so
+                // remote peers trigger `RecreateFar` cleanly at the new location.
+                self.reset();
+                return false;
+            }
+        }
+        if !faded_or_loading {
+            self.reset();
+            return false;
+        }
+        let since = *self.hold_since_ms.get_or_insert(now);
+        if now - since >= RESPAWN_FADE_HOLD_MAX_MS {
+            self.reset();
+            return false;
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LocalRevive {
     server: ReviveKind,
@@ -449,6 +551,9 @@ pub struct LocalRevive {
     tried_ms: Option<f64>,
     shield_until_ms: Option<f64>,
     shield_applied: bool,
+    catch_count: u8,
+    catch_window_ms: f64,
+    alive_since_ms: Option<f64>,
 }
 
 impl Default for LocalRevive {
@@ -461,6 +566,9 @@ impl Default for LocalRevive {
             tried_ms: None,
             shield_until_ms: None,
             shield_applied: false,
+            catch_count: 0,
+            catch_window_ms: 0.0,
+            alive_since_ms: None,
         }
     }
 }
@@ -524,7 +632,17 @@ impl LocalRevive {
             self.dead_since = None;
             self.died_at = None;
             self.tried_ms = None;
+            let alive_since = *self.alive_since_ms.get_or_insert(now);
+            if now - alive_since >= CATCH_DEATH_STABLE_RESET_MS {
+                self.catch_count = 0;
+                self.catch_window_ms = 0.0;
+            }
             return None;
+        }
+        self.alive_since_ms = None;
+        if self.catch_count > 0 && now - self.catch_window_ms >= CATCH_DEATH_WINDOW_MS {
+            self.catch_count = 0;
+            self.catch_window_ms = 0.0;
         }
         let since = *self.dead_since.get_or_insert(now);
         if self.died_at.is_none() {
@@ -533,7 +651,9 @@ impl LocalRevive {
         if self.tried_ms.is_some_and(|t| now - t < RESURRECT_RETRY_MS) {
             return None;
         }
-        let caught = catch_death && now - since >= CATCH_DEATH_MS;
+        let caught = catch_death
+            && self.catch_count < MAX_CATCH_DEATH_ATTEMPTS
+            && now - since >= CATCH_DEATH_MS;
         let revived = server == ReviveKind::Alive && (matches!(before, ReviveKind::Downed | ReviveKind::Reviving) || self.tried_ms.is_some());
         let bled_out = server == ReviveKind::Dead && now - self.server_since >= RESPAWN_DELAY_MS;
         let orphaned = now - since >= ORPHAN_DEAD_MS;
@@ -549,7 +669,12 @@ impl LocalRevive {
             return None;
         };
         self.tried_ms = Some(now);
-        if !caught {
+        if caught {
+            if self.catch_count == 0 {
+                self.catch_window_ms = now;
+            }
+            self.catch_count = self.catch_count.saturating_add(1);
+        } else {
             self.shield_until_ms = Some(now + POST_REVIVE_SHIELD_MS);
             self.shield_applied = false;
         }
@@ -931,6 +1056,99 @@ mod tests {
         assert!(!DOWNED_CONTROLS.contains(&joaat("input_look_lr")));
         assert!(!DOWNED_CONTROLS.contains(&joaat("input_look_ud")));
         assert!(DOWNED_CONTROLS.contains(&joaat("input_move_ud")) && DOWNED_CONTROLS.contains(&joaat("input_attack")));
+    }
+
+    #[test]
+    fn health_reserve_adopt_keeps_cushion_confirmed_at_downed_floor() {
+        let mut r = HealthReserve::default();
+        let me: Entity = [0x1111, 1];
+        r.adopt(me, 200);
+        assert!(r.is_confirmed());
+        assert_eq!(r.floor(me), Some(DOWNED_HEALTH_FLOOR));
+        // On the very next tick at raw == DOWNED_HEALTH_FLOOR (2000), must NOT falsely reject/release!
+        assert_eq!(r.step(true, me, DOWNED_HEALTH_FLOOR, 200 + HEALTH_RESERVE, false), None);
+        assert!(r.is_confirmed());
+        assert!(!r.is_rejected());
+        assert_eq!(r.visible(me, DOWNED_HEALTH_FLOOR, 200 + HEALTH_RESERVE), (0, 200));
+    }
+
+    #[test]
+    fn catch_death_anti_flap_stops_repeated_resurrects_in_fire_while_allowing_teammate_revive() {
+        let here = Some(([10.0, 20.0, 5.0], 0.5));
+        let mut r = LocalRevive::default();
+        // Attempt 1 at 80 ms succeeds.
+        assert!(r.step_with(ReviveKind::Alive, true, here, true, 1_000.0).is_none());
+        assert!(r.step_with(ReviveKind::Alive, true, here, true, 1_000.0 + CATCH_DEATH_MS).is_some_and(|b| b.downed));
+        // Briefly alive for 50 ms after ResurrectPed, then killed again by burning wreck!
+        assert!(r.step_with(ReviveKind::Downed, false, here, true, 1_120.0).is_none());
+        assert!(r.step_with(ReviveKind::Downed, true, here, true, 1_150.0).is_none());
+        // Attempt 2 succeeds after CATCH_DEATH_MS.
+        assert!(r.step_with(ReviveKind::Downed, true, here, true, 1_150.0 + CATCH_DEATH_MS).is_some_and(|b| b.downed));
+        // Killed a 3rd time within CATCH_DEATH_WINDOW_MS (4 s): anti-flap halts repeated ResurrectPed nudges!
+        assert!(r.step_with(ReviveKind::Downed, false, here, true, 1_260.0).is_none());
+        assert!(r.step_with(ReviveKind::Downed, true, here, true, 1_300.0).is_none());
+        for step in 0..10 {
+            let t = 1_300.0 + CATCH_DEATH_MS + f64::from(step) * 200.0;
+            assert_eq!(
+                r.step_with(ReviveKind::Downed, true, here, true, t),
+                None,
+                "fire loop must not flap ResurrectPed beyond MAX_CATCH_DEATH_ATTEMPTS"
+            );
+        }
+        // A real teammate revive (Downed -> Alive) STILL brings the player back cleanly.
+        let back = r.step_with(ReviveKind::Alive, true, here, true, 3_500.0).expect("teammate revive still works");
+        assert!(!back.downed);
+    }
+
+    #[test]
+    fn respawn_fade_latch_bridges_hospital_black_screen_without_blocking_healthy_travel() {
+        let mut latch = RespawnFadeLatch::default();
+        let death_spot = [100.0, 200.0, 15.0];
+        let hospital_spot = [100.0 + 2289.2, 200.0, 22.0];
+
+        // 1. Healthy fast-travel / interior black fade NEVER arms the latch.
+        assert!(!latch.step(false, true, Some(death_spot), 1_000.0));
+        assert!(!latch.is_holding());
+        assert!(!latch.step(false, true, Some(hospital_spot), 1_500.0));
+        assert!(!latch.is_holding());
+
+        // 2. Real death at +190.723 s, then engine clears IsEntityDead at +194.244 s while screen
+        //    is still faded out only 1.4 m from death spot -> latch holds pflag::DEAD!
+        assert!(!latch.step(true, false, Some(death_spot), 190_723.0));
+        assert!(!latch.step(true, true, Some(death_spot), 193_500.0));
+        assert!(
+            latch.step(false, true, Some([101.4, 200.0, 15.0]), 194_244.0),
+            "must keep DEAD held while black-faded at death spot"
+        );
+        assert!(latch.is_holding());
+
+        // 3. At +195.343 s engine teleports ped 2289.2 m to hospital -> releases IMMEDIATELY!
+        assert!(
+            !latch.step(false, true, Some(hospital_spot), 195_343.0),
+            "hospital jump > 25 m releases latch immediately for clean RecreateFar"
+        );
+        assert!(!latch.is_holding());
+
+        // 4. Safety timeout prevents permanent hold if screen stays faded forever.
+        assert!(!latch.step(true, true, Some(death_spot), 200_000.0));
+        assert!(latch.step(false, true, Some(death_spot), 200_100.0));
+        assert!(!latch.step(false, true, Some(death_spot), 200_100.0 + RESPAWN_FADE_HOLD_MAX_MS));
+    }
+
+    #[test]
+    fn downed_drift_damper_distinguishes_explosion_knockback_from_involuntary_creep() {
+        // Involuntary slow creep while Downed on foot -> damp XY!
+        assert!(should_damp_downed_drift(true, false, false, false, 0.35));
+        assert!(should_damp_downed_drift(true, false, false, false, 0.95));
+        // Legitimate explosion knockback / ragdoll / falling / seated -> preserve real physics!
+        assert!(!should_damp_downed_drift(true, false, false, false, 4.5));
+        assert!(!should_damp_downed_drift(true, false, true, false, 0.5));
+        assert!(!should_damp_downed_drift(true, false, false, true, 0.5));
+        assert!(!should_damp_downed_drift(true, true, false, false, 0.5));
+        // Alive player walking slowly -> untouched!
+        assert!(!should_damp_downed_drift(false, false, false, false, 0.5));
+        // Practically stopped -> no redundant velocity writes.
+        assert!(!should_damp_downed_drift(true, false, false, false, 0.01));
     }
 
 }

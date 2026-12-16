@@ -8,7 +8,9 @@
 //! - `BlipAddForCoords` / `SetBlipCoords` / `SetBlipScale` / `RemoveBlip` +
 //!   `SetPausemapCoordsWithRadius` / `ClearPausemapCoords` for radar and pause-map guidance.
 
-use crate::hud::{HudEngine, HudInput, HudPlan, RadarTarget};
+use crate::hud::{
+    HudEngine, HudFrameSubmitGuard, HudInput, HudPlan, HudSubmitRecord, RadarTarget, compute_frame_rect_budget,
+};
 use crate::map::{BLIPS_EVERY_MS, Keeper, OnKeeper, STYLES_AGAIN_MS, WAYPOINT_BLIP_STYLES, name_hash};
 use crate::native::{Args, Native};
 
@@ -54,7 +56,7 @@ pub struct Hud {
     pausemap_active: bool,
     pausemap_pos: [f32; 3],
     pausemap_radius: f32,
-    drawn_frame_timer: Option<u32>,
+    submit_guard: HudFrameSubmitGuard,
 }
 
 impl Hud {
@@ -66,6 +68,21 @@ impl Hud {
     /// Whether cached 2D HUD quads or 3D beacons are active and need per-render-frame submission.
     pub fn has_drawables(&self) -> bool {
         !self.plan.rects.is_empty() || !self.plan.lights().is_empty()
+    }
+
+    /// Minimum free `DrawRectRt` slots required before a same-frame resubmit can draw anything
+    /// (`0` when 3D lights are active or no 2D rects are queued).
+    pub fn min_resubmit_budget(&self) -> usize {
+        if !self.plan.lights().is_empty() {
+            0
+        } else {
+            self.plan.min_widget_rects()
+        }
+    }
+
+    /// Last successfully submitted `(frame_count, write_idx, end_slot)` batch, if any.
+    pub fn last_submit(&self) -> Option<HudSubmitRecord> {
+        self.submit_guard.last()
     }
     /// Evaluates and draws all active co-op activity and revive HUD widgets,
     /// 3D world beacons, radar objective blips, and pause-map highlights.
@@ -101,12 +118,14 @@ impl Hud {
             activity: ctx.activity,
             now_ms: ctx.now,
         };
-        self.engine.build_with_story_objective(
+        let live_budget = compute_frame_rect_budget(rt::hud_rect_slots_used());
+        self.engine.build_with_budget(
             &input,
             ctx.nameplates_enabled,
             ctx.menu,
             ctx.story_guidance,
             ctx.story_objective,
+            live_budget,
             &mut self.plan,
             |world_pos| {
                 // SAFETY: script thread; stack `f32` outputs live across the synchronous handler call.
@@ -129,22 +148,21 @@ impl Hud {
         }
     }
 
-    /// Submits the cached 3D beacons and 2D screen quads at most once per distinct engine
-    /// `GET_FRAME_COUNT()` render frame (eliminates double-alpha blending, pause stalls, and
-    /// skipped-frame flicker at any FPS or under frame generation), while clamping strictly
-    /// inside the engine's 400-quad shared `DrawRectRt` buffer.
+    /// Submits the cached 3D beacons and 2D screen quads at most once per live engine
+    /// `DrawRectRt` double-buffer generation (recovering immediately if `FUN_1406ae930` cleared
+    /// the write buffer after an early-frame hook or `FUN_140511a80` flipped `DAT_14a210d10`),
+    /// and always truncates on whole-widget boundaries so letters are never sliced in half.
     ///
     /// # Safety
     /// Must be called on the title's script thread.
     pub unsafe fn draw_cached_for_frame(&mut self, frame_count: Option<u32>) {
-        if let Some(fc) = frame_count {
-            if self.drawn_frame_timer == Some(fc) {
-                return;
-            }
-            self.drawn_frame_timer = Some(fc);
+        let buf_before = rt::hud_rect_buffer_state();
+        if !self.submit_guard.should_submit(frame_count, buf_before) {
+            return;
         }
 
         // 2. Render pulsing 3D world beacons (`DrawLightWithRange`).
+        let mut lights_drawn = 0usize;
         for light in self.plan.lights() {
             // SAFETY: script thread; verified 7-cell `DrawLightWithRange` handler.
             unsafe {
@@ -159,38 +177,43 @@ impl Hud {
                         .float(light.intensity),
                 );
             }
+            lights_drawn += 1;
         }
 
-        // 3. Render 2D screen quads (`SetScriptGfxDrawOrder(7)` + `DrawRectRt(-1, ...)`).
+        // 3. Render 2D screen quads (`SetScriptGfxDrawOrder(7)` + `DrawRectRt(-1, ...)`),
+        // strictly on whole-widget boundaries inside the engine's 400-quad shared ring buffer.
+        let mut rects_drawn = 0usize;
         if !self.plan.rects.is_empty() {
-            let used = rt::hud_rect_slots_used();
-            let avail = crate::layout::DRAW_RECT_ENGINE_CAP.saturating_sub(used.saturating_add(4)) as usize;
-            let limit = self.plan.rects.len().min(avail);
-            if limit == 0 {
-                return;
-            }
-            // SAFETY: script thread; verified 1-cell `SetScriptGfxDrawOrder` and 10-cell `DrawRectRt`.
-            // `rt_slot = -1` targets the main screen (`0..=7` are offscreen render targets).
-            unsafe {
-                call(Native::SetScriptGfxDrawOrder, Args::new().int(7));
-                for rect in &self.plan.rects[..limit] {
-                    call(
-                        Native::DrawRectRt,
-                        Args::new()
-                            .int(-1)
-                            .float(rect.cx)
-                            .float(rect.cy)
-                            .float(rect.w)
-                            .float(rect.h)
-                            .float(0.0)
-                            .int(i32::from(rect.color.r))
-                            .int(i32::from(rect.color.g))
-                            .int(i32::from(rect.color.b))
-                            .int(i32::from(rect.color.a)),
-                    );
+            let used = buf_before.map_or(0, |(_, u)| u);
+            let avail = compute_frame_rect_budget(used);
+            let limit = self.plan.complete_rect_count_within(avail);
+            if limit > 0 {
+                // SAFETY: script thread; verified 1-cell `SetScriptGfxDrawOrder` and 10-cell `DrawRectRt`.
+                // `rt_slot = -1` targets the main screen (`0..=7` are offscreen render targets).
+                unsafe {
+                    call(Native::SetScriptGfxDrawOrder, Args::new().int(7));
+                    for rect in &self.plan.rects[..limit] {
+                        call(
+                            Native::DrawRectRt,
+                            Args::new()
+                                .int(-1)
+                                .float(rect.cx)
+                                .float(rect.cy)
+                                .float(rect.w)
+                                .float(rect.h)
+                                .float(0.0)
+                                .int(i32::from(rect.color.r))
+                                .int(i32::from(rect.color.g))
+                                .int(i32::from(rect.color.b))
+                                .int(i32::from(rect.color.a)),
+                        );
+                    }
                 }
+                rects_drawn = limit;
             }
         }
+        let buf_after = rt::hud_rect_buffer_state();
+        self.submit_guard.record_submit(frame_count, buf_after, rects_drawn, lights_drawn);
     }
 
     /// Immediately removes any active objective radar blip, clears pause-map
@@ -219,7 +242,7 @@ impl Hud {
         }
         self.pausemap_pos = [0.0; 3];
         self.pausemap_radius = 0.0;
-        self.drawn_frame_timer = None;
+        self.submit_guard.reset();
         self.engine.reset();
         self.plan.clear();
     }

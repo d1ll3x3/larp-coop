@@ -708,6 +708,98 @@ pub enum DownedAction {
     RecreateFar,
 }
 
+/// Continuous alive confirmation (ms) required before standing a collapsed stand-in back
+/// up in place (`<= IN_PLACE_REVIVE_MAX_M`) when the transition did not come from a completed
+/// teammate revive (`revive == 2`). Absorbs 1-tick death/fade/role-switch flickers while keeping
+/// far hospital respawns (`> 20 m`) and real teammate revives instantaneous (0 ms).
+pub const DOWNED_REVIVE_DEBOUNCE_MS: f64 = 300.0;
+
+/// Debounced mirror-side downed/revive transition latch preventing single-tick `DEAD = 0`
+/// flickers from standing a collapsed remote stand-in up and sliding it across the ground.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DownedMirrorLatch {
+    downed: bool,
+    last_revive: u8,
+    alive_since_ms: Option<f64>,
+}
+
+impl DownedMirrorLatch {
+    pub fn is_downed(&self) -> bool {
+        self.downed
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn step(
+        &mut self,
+        flags: u16,
+        revive: u8,
+        entity_exists: bool,
+        here: Option<Vec3>,
+        target_pos: Vec3,
+        now: f64,
+    ) -> DownedAction {
+        let raw_downed = remote_is_downed(flags, revive);
+        if !self.downed {
+            self.last_revive = revive;
+            if raw_downed {
+                self.downed = true;
+                self.alive_since_ms = None;
+                return DownedAction::Down;
+            }
+            return DownedAction::None;
+        }
+        if raw_downed {
+            self.last_revive = revive;
+            self.alive_since_ms = None;
+            return DownedAction::StayDown;
+        }
+        // Raw state reports alive while stand-in is collapsed.
+        if !entity_exists || here.is_none_or(|h| far(h, target_pos) > IN_PLACE_REVIVE_MAX_M) {
+            self.downed = false;
+            self.last_revive = revive;
+            self.alive_since_ms = None;
+            return DownedAction::RecreateFar;
+        }
+        if self.last_revive == 2 {
+            // Teammate revive just completed: stand up immediately without debounce.
+            self.downed = false;
+            self.last_revive = revive;
+            self.alive_since_ms = None;
+            return DownedAction::ReviveInPlace;
+        }
+        let since = *self.alive_since_ms.get_or_insert(now);
+        if now - since < DOWNED_REVIVE_DEBOUNCE_MS {
+            return DownedAction::StayDown;
+        }
+        self.downed = false;
+        self.last_revive = revive;
+        self.alive_since_ms = None;
+        DownedAction::ReviveInPlace
+    }
+}
+
+/// Returns `true` when short-range stand-in teleport / stuck relocation must be suppressed
+/// so legitimate physical impulses (downed body, explosion ragdoll knockback, getting-up
+/// animation) play out cleanly without sliding or snapping the ped, while still allowing
+/// true large-gap teleports (`> LARGE_GAP_M`) once alive.
+pub fn should_suppress_standin_relocate(
+    downed: bool,
+    ragdoll: bool,
+    getting_up: bool,
+    gap: f32,
+) -> bool {
+    if downed {
+        return true;
+    }
+    if ragdoll || getting_up {
+        return !gap.is_finite() || gap <= LARGE_GAP_M;
+    }
+    false
+}
+
 pub fn downed_transition(
     was_downed: bool,
     is_downed: bool,
@@ -3627,5 +3719,54 @@ mod tests {
             vb2.step(BoardingObs { seat: 2, in_target_seat: false, ..seated_pass }, 300.0),
             BoardingStep::SeatImmediate { net_id: 7, seat: 2 }
         );
+    }
+
+    #[test]
+    fn downed_mirror_latch_filters_flicker_while_keeping_revive_and_hospital_instant() {
+        let mut latch = DownedMirrorLatch::default();
+        let body = Some([100.0, 200.0, 10.0]);
+        let near_spot = [101.4, 200.0, 10.0];
+        let hospital_spot = [2389.2, 200.0, 18.0];
+
+        // 1. Go down -> instant Down.
+        assert_eq!(latch.step(pflag::DEAD, 1, true, body, near_spot, 1_000.0), DownedAction::Down);
+        assert!(latch.is_downed());
+
+        // 2. Rapid 10x alive/downed flickers (150 ms alive spikes) within 1.4 m NEVER stand the body up!
+        for i in 0..10 {
+            let t = 1_100.0 + f64::from(i) * 350.0;
+            assert_eq!(latch.step(0, 0, true, body, near_spot, t), DownedAction::StayDown);
+            assert_eq!(latch.step(0, 0, true, body, near_spot, t + 150.0), DownedAction::StayDown);
+            assert_eq!(latch.step(pflag::DEAD, 1, true, body, near_spot, t + 200.0), DownedAction::StayDown);
+        }
+        assert!(latch.is_downed());
+
+        // 3. Hospital respawn jump (> 20 m) fires RecreateFar IMMEDIATELY (0 ms delay)!
+        assert_eq!(latch.step(0, 0, true, body, hospital_spot, 5_000.0), DownedAction::RecreateFar);
+        assert!(!latch.is_downed());
+
+        // 4. Genuine teammate revive (revive == 2 -> alive nearby) fires ReviveInPlace IMMEDIATELY (0 ms delay)!
+        assert_eq!(latch.step(pflag::DEAD, 1, true, body, near_spot, 6_000.0), DownedAction::Down);
+        assert_eq!(latch.step(pflag::DEAD, 2, true, body, near_spot, 6_500.0), DownedAction::StayDown);
+        assert_eq!(latch.step(0, 0, true, body, near_spot, 6_550.0), DownedAction::ReviveInPlace);
+        assert!(!latch.is_downed());
+
+        // 5. Sustained non-revive alive signal (>= 300 ms) still stands up cleanly.
+        assert_eq!(latch.step(pflag::DEAD, 0, true, body, near_spot, 7_000.0), DownedAction::Down);
+        assert_eq!(latch.step(0, 0, true, body, near_spot, 7_100.0), DownedAction::StayDown);
+        assert_eq!(latch.step(0, 0, true, body, near_spot, 7_100.0 + DOWNED_REVIVE_DEBOUNCE_MS), DownedAction::ReviveInPlace);
+    }
+
+    #[test]
+    fn standin_relocate_guard_protects_downed_and_ragdoll_without_blocking_far_travel() {
+        // Downed body is NEVER relocated at any gap.
+        assert!(should_suppress_standin_relocate(true, false, false, 8.0));
+        assert!(should_suppress_standin_relocate(true, true, false, 500.0));
+        // Explosion ragdoll / getting up within <= LARGE_GAP_M (25 m) plays out natively without snapping.
+        assert!(should_suppress_standin_relocate(false, true, false, 12.0));
+        assert!(should_suppress_standin_relocate(false, false, true, 12.0));
+        // Legitimate far travel (> 25 m) when alive is NEVER blocked.
+        assert!(!should_suppress_standin_relocate(false, true, false, 35.0));
+        assert!(!should_suppress_standin_relocate(false, false, false, 12.0));
     }
 }

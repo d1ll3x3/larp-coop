@@ -160,6 +160,8 @@ class FullPopReplayPackageVerificationTests(unittest.TestCase):
     def test_verify_package_against_fresh_beta4_binaries_and_negative_checks(self):
         c_bin, s_bin = fpr.resolve_binaries(package_dir=REPO_ROOT / "target" / "debug")
         if not fpr.is_executable(c_bin) or not fpr.is_executable(s_bin):
+            if os.environ.get("COOP_REQUIRE_REAL_E2E") == "1":
+                self.fail("COOP_REQUIRE_REAL_E2E=1 set but target/debug coop-client/coop-server not built")
             self.skipTest("target/debug coop-client/coop-server not built")
 
         ws_ver = fpr.read_workspace_version(REPO_ROOT)
@@ -220,6 +222,8 @@ class FullPopReplayPackageVerificationTests(unittest.TestCase):
     def test_cli_verify_package_invocation_never_touches_active_port(self):
         pkg_dir = REPO_ROOT / "target" / "debug"
         if not (pkg_dir / "coop-client").is_file() or not (pkg_dir / "coop-server").is_file():
+            if os.environ.get("COOP_REQUIRE_REAL_E2E") == "1":
+                self.fail("COOP_REQUIRE_REAL_E2E=1 set but target/debug binaries not built")
             self.skipTest("target/debug binaries not built")
         proc = subprocess.run(
             [sys.executable, str(QA_DIR / "full_pop_replay.py"), "--mode", "verify-package", "--package-dir", str(pkg_dir)],

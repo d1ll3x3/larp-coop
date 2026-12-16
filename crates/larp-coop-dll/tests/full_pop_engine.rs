@@ -229,8 +229,9 @@ fn police_mission_priority_replacement_rotation_liveness_and_mission_guards() {
     assert!(!can_sweep_ambient_ped(false, false, 8, true, true, false));
     assert!(!can_sweep_ambient_occupant(false, false, 7, false, false));
 
-    // Owner Full policy preserves native world without surplus sweep; legacy keeps Beta.2 scan/sweep.
-    assert_eq!(owner_scan_radii(true), (145.0, 170.0, 20.0));
+    // Owner Full policy captures all engine-loaded entities without a radial cap and skips surplus sweep;
+    // legacy keeps Beta.2 scan/sweep.
+    assert_eq!(owner_scan_radii(true), (f32::INFINITY, f32::INFINITY, larp_coop::full_pop::FULL_OWNER_STICKY_BONUS_M));
     assert_eq!(owner_scan_radii(false), (110.0, 135.0, 18.0));
     assert!(!should_run_owner_surplus_sweep(true, false));
     assert!(should_run_owner_surplus_sweep(false, false));

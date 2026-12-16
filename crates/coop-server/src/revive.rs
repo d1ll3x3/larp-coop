@@ -60,6 +60,16 @@ pub const DECAY_DELAY_MS: f64 = 350.0;
 pub const DECAY_PCT_PER_S: f64 = 15.0;
 /// After a finished revive, DEAD flags are ignored this long (ms).
 pub const REVIVED_GRACE_MS: f64 = 3_000.0;
+/// Minimum continuous `!dead` duration required in multiplayer before a `Downed` player
+/// still at the same spot (`< DOWNED_RESPAWN_JUMP_M`) self-clears back to `Alive` (ms),
+/// absorbing transient `ResurrectPed` / explosion-fire flag flickers without flapping.
+pub const DOWNED_CLEAR_DEBOUNCE_MS: f64 = 750.0;
+/// Longer debounce (ms) while a teammate is actively `Reviving` OR while visible health
+/// remains low (`< 50%`), preserving rescue priority over 1-frame engine transitions.
+pub const REVIVING_CLEAR_DEBOUNCE_MS: f64 = 1_000.0;
+/// Position jump (m) from the downed spot that immediately recognizes a real hospital
+/// respawn or legitimate teleport/fast-travel when `!dead` without ever blocking travel.
+pub const DOWNED_RESPAWN_JUMP_M: f32 = 15.0;
 /// Smooth live progress broadcast step while reviving (percent).
 pub const BROADCAST_STEP_PCT: u8 = 2;
 
@@ -71,6 +81,8 @@ pub struct ReviveInput {
     pub dead: bool,
     pub crouch: bool,
     pub in_vehicle: bool,
+    pub health: u16,
+    pub max_health: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +99,8 @@ struct Entry {
     bled_ms: f64,
     grace_ms: f64,
     decay_hold_ms: f64,
+    clear_ms: f64,
+    downed_pos: Option<[f32; 3]>,
     sent_pct: u8,
 }
 
@@ -99,6 +113,8 @@ impl Default for Entry {
             bled_ms: 0.0,
             grace_ms: 0.0,
             decay_hold_ms: 0.0,
+            clear_ms: 0.0,
+            downed_pos: None,
             sent_pct: 0,
         }
     }
@@ -197,7 +213,7 @@ impl ReviveBook {
             let near_downed = is_living_on_foot
                 && p.pos.is_some_and(|pos| {
                     players.iter().any(|other| {
-                        if other.id == p.id || !other.dead {
+                        if other.id == p.id {
                             return false;
                         }
                         let Some(other_entry) = self.entries.get(&other.id) else {
@@ -301,57 +317,77 @@ impl ReviveBook {
                 continue;
             };
             let before = *e;
+            let mut completed_revive = false;
             e.grace_ms = (e.grace_ms - dt_ms).max(0.0);
             match e.state {
                 ReviveKind::Alive => {
                     if p.dead && e.grace_ms <= 0.0 {
-                        *e = Entry { state: ReviveKind::Downed, ..Entry::default() };
+                        *e = Entry { state: ReviveKind::Downed, downed_pos: p.pos, ..Entry::default() };
                     }
                 }
-                ReviveKind::Downed | ReviveKind::Reviving if !p.dead => {
-                    // The game brought them back itself.
-                    *e = Entry::default();
-                }
-                ReviveKind::Downed | ReviveKind::Reviving => match reviver_for(p, e.state, e.reviver) {
-                    Some((r, mode)) => {
-                        e.state = ReviveKind::Reviving;
-                        e.reviver = r;
-                        e.decay_hold_ms = DECAY_DELAY_MS;
-                        let duration_ms = match mode {
-                            ReviveMode::Fast => REVIVE_MS,
-                            ReviveMode::Stand => STAND_REVIVE_MS,
-                        };
-                        e.progress = (e.progress + dt_ms / duration_ms * 100.0).min(100.0);
-                        if e.progress + 1e-9 >= 100.0 {
-                            *e = Entry { grace_ms: REVIVED_GRACE_MS, sent_pct: 100, ..Entry::default() };
-                        }
+                ReviveKind::Downed | ReviveKind::Reviving => {
+                    let respawn_jump = !p.dead
+                        && e.downed_pos.zip(p.pos).is_some_and(|(a, b)| dist(a, b) >= DOWNED_RESPAWN_JUMP_M);
+                    let solo_clear = !p.dead && players.len() <= 1;
+                    let low_health = p.max_health > 0 && u32::from(p.health) * 2 < u32::from(p.max_health);
+                    let debounce_ms = if e.state == ReviveKind::Reviving || low_health {
+                        REVIVING_CLEAR_DEBOUNCE_MS
+                    } else {
+                        DOWNED_CLEAR_DEBOUNCE_MS
+                    };
+                    if !p.dead {
+                        e.clear_ms += dt_ms;
+                    } else {
+                        e.clear_ms = 0.0;
                     }
-                    None => {
-                        e.state = ReviveKind::Downed;
-                        e.reviver = 0;
-                        let decay_dt_ms = if e.decay_hold_ms >= dt_ms {
-                            e.decay_hold_ms -= dt_ms;
-                            0.0
-                        } else {
-                            let rem = dt_ms - e.decay_hold_ms;
-                            e.decay_hold_ms = 0.0;
-                            rem
-                        };
-                        if decay_dt_ms > 0.0 {
-                            e.progress = (e.progress - decay_dt_ms / 1000.0 * DECAY_PCT_PER_S).max(0.0);
-                        }
-                        if any_living_player {
-                            // Infinite wait while any teammate is still alive.
-                            e.bled_ms = 0.0;
-                        } else {
-                            // Team wipe (or solo player): settle briefly, then mark Dead together.
-                            e.bled_ms += dt_ms;
-                            if e.bled_ms >= TEAM_WIPE_DELAY_MS {
-                                *e = Entry { state: ReviveKind::Dead, ..Entry::default() };
+                    if respawn_jump || solo_clear || (!p.dead && e.clear_ms >= debounce_ms) {
+                        // Real hospital respawn/teleport, solo self-recovery, or sustained in-place
+                        // recovery: return to Alive honestly at 0% (NEVER fake 100%!).
+                        *e = Entry::default();
+                    } else {
+                        match reviver_for(p, e.state, e.reviver) {
+                            Some((r, mode)) => {
+                                e.state = ReviveKind::Reviving;
+                                e.reviver = r;
+                                e.decay_hold_ms = DECAY_DELAY_MS;
+                                let duration_ms = match mode {
+                                    ReviveMode::Fast => REVIVE_MS,
+                                    ReviveMode::Stand => STAND_REVIVE_MS,
+                                };
+                                e.progress = (e.progress + dt_ms / duration_ms * 100.0).min(100.0);
+                                if e.progress + 1e-9 >= 100.0 {
+                                    completed_revive = true;
+                                    *e = Entry { grace_ms: REVIVED_GRACE_MS, sent_pct: 100, ..Entry::default() };
+                                }
+                            }
+                            None => {
+                                e.state = ReviveKind::Downed;
+                                e.reviver = 0;
+                                let decay_dt_ms = if e.decay_hold_ms >= dt_ms {
+                                    e.decay_hold_ms -= dt_ms;
+                                    0.0
+                                } else {
+                                    let rem = dt_ms - e.decay_hold_ms;
+                                    e.decay_hold_ms = 0.0;
+                                    rem
+                                };
+                                if decay_dt_ms > 0.0 {
+                                    e.progress = (e.progress - decay_dt_ms / 1000.0 * DECAY_PCT_PER_S).max(0.0);
+                                }
+                                if any_living_player {
+                                    // Infinite wait while any teammate is still alive.
+                                    e.bled_ms = 0.0;
+                                } else {
+                                    // Team wipe (or solo player): settle briefly, then mark Dead together.
+                                    e.bled_ms += dt_ms;
+                                    if e.bled_ms >= TEAM_WIPE_DELAY_MS {
+                                        *e = Entry { state: ReviveKind::Dead, ..Entry::default() };
+                                    }
+                                }
                             }
                         }
                     }
-                },
+                }
                 ReviveKind::Dead => {
                     if !p.dead {
                         *e = Entry::default();
@@ -363,11 +399,7 @@ impl ReviveBook {
             let stepped = e.state == ReviveKind::Reviving && pct.abs_diff(e.sent_pct) >= BROADCAST_STEP_PCT;
             if changed || stepped {
                 e.sent_pct = pct;
-                let shown = if e.state == ReviveKind::Alive && before.state == ReviveKind::Reviving {
-                    100
-                } else {
-                    pct
-                };
+                let shown = if completed_revive { 100 } else { pct };
                 out.push(ReviveUpdate { player_id: p.id, state: e.state, reviver_id: e.reviver, progress_pct: shown });
             }
         }
@@ -380,7 +412,15 @@ mod tests {
     use super::*;
 
     fn p(id: u8, x: f32, dead: bool, crouch: bool) -> ReviveInput {
-        ReviveInput { id, pos: Some([x, 0.0, 0.0]), dead, crouch, in_vehicle: false }
+        ReviveInput {
+            id,
+            pos: Some([x, 0.0, 0.0]),
+            dead,
+            crouch,
+            in_vehicle: false,
+            health: if dead { 0 } else { 100 },
+            max_health: 100,
+        }
     }
 
     fn run(book: &mut ReviveBook, players: &[ReviveInput], ms: f64) -> Vec<ReviveUpdate> {
@@ -580,5 +620,58 @@ mod tests {
         let ups = b.step(&[p(1, 0.0, false, false), p(2, 1.0, false, true)], 100.0);
         assert_eq!(ups[0].state, ReviveKind::Alive);
         assert!(b.snapshot().is_empty());
+    }
+
+    #[test]
+    fn dead_flag_flicker_burst_never_flaps_downed_or_emits_fake_100_while_hospital_jump_clears_immediately() {
+        // 1. Reproduces incident-2248 S1940..S1959 & S2233..S2241: 10 rapid `!dead` flickers
+        //    (e.g. `ResurrectPed` in fire/blast) while downed at the same spot MUST stay Downed/Reviving
+        //    with ZERO spurious `Alive` flips and ZERO fake `100%`!
+        let mut b = ReviveBook::default();
+        b.step(&[p(1, 0.0, false, false), p(2, 1.4, false, false)], 100.0);
+        let init = b.step(&[p(1, 0.0, true, false), p(2, 1.4, false, false)], 100.0);
+        assert_eq!(init, vec![ReviveUpdate { player_id: 1, state: ReviveKind::Downed, reviver_id: 0, progress_pct: 0 }]);
+
+        // Teammate #2 crouches at 1.4 m to rescue #1: enters Reviving.
+        let start = b.step(&[p(1, 0.0, true, false), p(2, 1.4, false, true)], 100.0);
+        assert_eq!(start[0].state, ReviveKind::Reviving);
+
+        // 10 flickers of `!dead` (100 ms each) interleaved with `dead` over 3 s at same spot:
+        // rescue priority MUST keep progressing cleanly without ANY fake `Alive(100%)`!
+        let mut alive_flips = 0usize;
+        for cycle in 0..5 {
+            let mut flicker = p(1, 0.2, false, false);
+            flicker.health = 10; // still at downed floor
+            let u1 = b.step(&[flicker, p(2, 1.4, false, true)], 100.0);
+            let u2 = b.step(&[p(1, 0.2, true, false), p(2, 1.4, false, true)], 100.0);
+            for u in u1.into_iter().chain(u2) {
+                if u.state == ReviveKind::Alive {
+                    alive_flips += 1;
+                }
+            }
+            assert_eq!(b.state_of(1), ReviveKind::Reviving, "cycle {cycle}: flicker must never drop Reviving");
+        }
+        assert_eq!(alive_flips, 0, "flickers must produce 0 premature Alive flips");
+
+        // 2. Real hospital respawn (`2,289.2 m` jump while `!dead`, incident-2248 +195.343s):
+        //    clears immediately to Alive with HONEST 0% (never fake 100%, never blocks travel!).
+        let hosp = b.step(&[p(1, 2_289.2, false, false), p(2, 1.4, false, true)], 100.0);
+        assert_eq!(
+            hosp,
+            vec![ReviveUpdate { player_id: 1, state: ReviveKind::Alive, reviver_id: 0, progress_pct: 0 }],
+            "hospital respawn jump must clear immediately with 0% (never fake 100%)"
+        );
+        assert_eq!(b.state_of(1), ReviveKind::Alive);
+
+        // 3. Sustained in-place self-recovery (`>= REVIVING_CLEAR_DEBOUNCE_MS`) with restored health
+        //    also clears honestly at 0% (never fake 100%).
+        b.step(&[p(1, 0.0, true, false), p(2, 1.4, false, true)], 100.0);
+        b.step(&[p(1, 0.0, true, false), p(2, 1.4, false, true)], 100.0);
+        assert_eq!(b.state_of(1), ReviveKind::Reviving);
+        let cleared = run(&mut b, &[p(1, 0.0, false, false), p(2, 10.0, false, false)], REVIVING_CLEAR_DEBOUNCE_MS + 100.0);
+        assert_eq!(
+            cleared.last().copied(),
+            Some(ReviveUpdate { player_id: 1, state: ReviveKind::Alive, reviver_id: 0, progress_pct: 0 })
+        );
     }
 }

@@ -68,7 +68,7 @@ impl ImpactGate {
         let (Some(a), Some(t)) = (attacker_pos, target_pos) else { return ImpactVerdict::UnknownPosition };
         let dist = ((a[0] - t[0]).powi(2) + (a[1] - t[1]).powi(2) + (a[2] - t[2]).powi(2)).sqrt();
         let reach = impact.kind.reach_m();
-        if dist > reach {
+        if !dist.is_finite() || dist > reach {
             return ImpactVerdict::OutOfReach { dist, reach };
         }
         ImpactVerdict::Forward
@@ -101,6 +101,10 @@ mod tests {
         assert_eq!(g.check(1, me, None, &hit(3, ImpactKind::Bullet), 0), ImpactVerdict::NoTarget);
         assert_eq!(g.check(1, me, Some(None), &hit(2, ImpactKind::Bullet), 0), ImpactVerdict::UnknownPosition);
         assert_eq!(g.check(1, me, Some(Some([0.0; 3])), &hit(1, ImpactKind::Melee), 0), ImpactVerdict::SelfHit);
+        assert!(matches!(
+            g.check(1, Some([f32::NAN, 0.0, 0.0]), Some(Some([0.0; 3])), &hit(2, ImpactKind::Bullet), 0),
+            ImpactVerdict::OutOfReach { .. }
+        ));
     }
 
     #[test]

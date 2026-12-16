@@ -1,7 +1,7 @@
-"""Real-binary localhost QA tests for Beta.3 Full Shared-Zone Population Sync (`IPC v27` / `Wire v28`).
+"""Real-binary localhost QA tests for Full Shared-Zone Population Sync (`IPC v28` / `Wire v29`).
 
 Exercises:
-1. Pure schema/funnel assertions for `LARPC27` (`v27`, `309_952` B), `PopProfile::Full = 4`,
+1. Pure schema/funnel assertions for `LARPC28` (`v28`, `309_952` B), `PopProfile::Full = 4`,
    `u16` census counts above 255 (`320/420` and `600/700`), and measurable overflow counters.
 2. Live localhost integration with real `coop-server` (no `--pop-profile` flag, proving `Full = 4`
    is the default for new sessions) + two real `coop-client` instances + `bridge qa-peer --scenario full-pop`
@@ -172,6 +172,8 @@ class FullPopRealBinaryIntegrationTests(unittest.TestCase):
     def test_real_binaries_default_full_profile_exceeds_legacy_heavy_caps_without_game(self):
         client_bin, server_bin = find_binaries()
         if client_bin is None or server_bin is None:
+            if os.environ.get("COOP_REQUIRE_REAL_E2E") == "1":
+                self.fail("COOP_REQUIRE_REAL_E2E=1 set but target/debug or target/release coop-client/coop-server binaries not built")
             self.skipTest("target/debug or target/release coop-client/coop-server binaries not built")
 
         root = Path(tempfile.mkdtemp(prefix="qa-full-pop-"))

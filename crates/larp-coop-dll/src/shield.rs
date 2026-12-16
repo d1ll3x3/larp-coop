@@ -147,6 +147,22 @@ pub fn can_set_ped_health(st: PedHealthGuardState, require_existing_comp: bool) 
     }
 }
 
+/// Pure central gate for `CHANGE_PLAYER_PED`:
+/// Build `1.0.2.1` `CHANGE_PLAYER_PED` -> `FUN_142db3760` calls `FUN_144fa1860(entity_num)`
+/// (ECS Ped control component slot `0x25`) with no null check and passes it directly into
+/// `FUN_145cd8710` -> `FUN_1456fac50`, which writes `30.0f` to `[rcx + 0x15ac]` (`0xc0000005`
+/// access violation when null). Script-spawned non-protagonist NPCs also lack player combat/melee
+/// bindings and `PlayerCharacterComponent` (breaking punches and Phone).
+/// Fails closed unless the target is a live, non-deleting story protagonist ped owning ECS slot `0x25`.
+pub fn can_change_player_ped(
+    has_live_ped: bool,
+    is_story_protagonist: bool,
+    ped_deleting: bool,
+    has_control_comp: bool,
+) -> bool {
+    has_live_ped && is_story_protagonist && !ped_deleting && has_control_comp
+}
+
 /// Pure post-release validation gate for `release_mission_entity(id)` followed by `destroy(rec)`:
 /// returns `Some(rec)` only if the entity still exists after releasing mission ownership,
 /// resolves to the exact same live pool record pointer (`after_rec == before_rec`), and has not
@@ -278,5 +294,18 @@ mod tests {
         // Null / invalid pointer.
         assert_eq!(can_destroy_after_release(None, true, Some(rec), false), None);
         assert_eq!(can_destroy_after_release(Some(0x100), true, Some(0x100), false), None);
+    }
+
+    #[test]
+    fn change_player_ped_guard_fails_closed_on_non_protagonist_or_missing_control_comp() {
+        assert!(can_change_player_ped(true, true, false, true));
+        // Missing live ped or deleting ped.
+        assert!(!can_change_player_ped(false, true, false, true));
+        assert!(!can_change_player_ped(true, true, true, true));
+        // Exact +0x56fac50 crash condition: missing ECS PedControlComp (slot 0x25).
+        assert!(!can_change_player_ped(true, true, false, false));
+        // Non-protagonist NPC blocked even if a ped record exists (preserves Phone/Melee).
+        assert!(!can_change_player_ped(true, false, false, true));
+        assert!(!can_change_player_ped(true, false, false, false));
     }
 }

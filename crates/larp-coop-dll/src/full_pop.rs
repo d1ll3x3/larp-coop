@@ -40,12 +40,26 @@ pub const CENSUS_MAX_PEDS: usize = 640;
 /// Full-pool vehicle census capacity (`> 100%` of verified `VEHICLE_POOL ~ 700`).
 pub const CENSUS_MAX_VEHS: usize = 768;
 
-/// Owner capture admission radius (m) under `PopProfile::Full` (aligned with `150 m` server scope).
-pub const FULL_OWNER_SCAN_RANGE_M: f32 = 145.0;
-/// Owner sticky exit radius (m) under `PopProfile::Full` (`25 m` hysteresis before `190 m` server exit).
-pub const FULL_OWNER_EXIT_RANGE_M: f32 = 170.0;
+/// Owner capture admission radius (m) under `PopProfile::Full`: unbounded (`f32::INFINITY`) so
+/// 100% of active eligible entities loaded by the engine (even `> 400 m`) enter the Full identity
+/// census without any arbitrary radial cutoff (`excl_out_of_scope == 0`); network transmission and
+/// physical materialization apply proximity budgets independently downstream.
+pub const FULL_OWNER_SCAN_RANGE_M: f32 = f32::INFINITY;
+/// Owner sticky exit radius (m) under `PopProfile::Full` (unbounded — entities retire only when
+/// the engine unloads/destroys them or census exceeds `640p / 768v`).
+pub const FULL_OWNER_EXIT_RANGE_M: f32 = f32::INFINITY;
+/// Reference corridor distance (m) for bounded velocity-anticipation helpers and benchmarks.
+pub const FULL_STREAM_CORRIDOR_REF_M: f32 = 260.0;
 /// Distance hysteresis bonus (m) for already-registered Owner entities under `PopProfile::Full`.
-pub const FULL_OWNER_STICKY_BONUS_M: f32 = 20.0;
+pub const FULL_OWNER_STICKY_BONUS_M: f32 = 25.0;
+/// Minimum plausible `VEHICLE_SCRIPT_COUNT` pool capacity on build `1.0.2.1` (hard cap `100`).
+/// Guards against callers accidentally forwarding small pending-request counts (e.g. `1`) as
+/// `script_veh_cap`, which would otherwise collapse `script_veh_safe_ceiling()` to `0`.
+pub const MIN_VALID_SCRIPT_VEH_CAP: u16 = 60;
+/// Maximum distance (m) at which an approaching registered vehicle may trigger `HeadroomDemoteGate`
+/// to evict a distant parked ambient mirror (allows fast oncoming traffic up to `200 m` ahead to
+/// preempt far parked cars smoothly while keeping ultra-far `> 200 m` census entries from thrashing slots).
+pub const APPROACH_DEMOTE_MAX_DIST_M: f32 = 200.0;
 /// Legacy Owner scan radius (m) preserved identically for `Light`/`Medium`/`Heavy`.
 pub const LEGACY_OWNER_SCAN_RANGE_M: f32 = 110.0;
 /// Legacy Owner exit radius (m) preserved identically for `Light`/`Medium`/`Heavy`.
@@ -190,13 +204,20 @@ pub struct PhysicalPoolState {
 }
 
 impl PhysicalPoolState {
-    /// Safe upper bound on total engine `VEHICLE_SCRIPT_COUNT` (`<= 80` free roam, `<= 70` in mission).
-    pub fn script_veh_safe_ceiling(self) -> u16 {
-        let cap = if self.script_veh_cap == 0 {
+    /// Normalized verified `VEHICLE_SCRIPT_COUNT` pool capacity (`<= 100`).
+    /// Falls back to `ENGINE_SCRIPT_VEH_CAP` (`100`) when zero or implausibly small
+    /// (`< MIN_VALID_SCRIPT_VEH_CAP`, e.g. a leaked async pending-request count like `1`).
+    pub const fn effective_script_veh_cap(self) -> u16 {
+        if self.script_veh_cap < MIN_VALID_SCRIPT_VEH_CAP || self.script_veh_cap > ENGINE_SCRIPT_VEH_CAP as u16 {
             ENGINE_SCRIPT_VEH_CAP as u16
         } else {
-            self.script_veh_cap.min(ENGINE_SCRIPT_VEH_CAP as u16)
-        };
+            self.script_veh_cap
+        }
+    }
+
+    /// Safe upper bound on total engine `VEHICLE_SCRIPT_COUNT` (`<= 80` free roam, `<= 70` in mission).
+    pub fn script_veh_safe_ceiling(self) -> u16 {
+        let cap = self.effective_script_veh_cap();
         let reserve = if self.in_mission {
             MISSION_SCRIPT_VEH_RESERVE
         } else {
@@ -480,11 +501,7 @@ impl FullPopFunnel {
     /// Copies live physical engine pool watermarks into this funnel record.
     pub fn stamp_pools(&mut self, p: PhysicalPoolState) {
         self.script_veh_used = p.script_veh_used;
-        self.script_veh_cap = if p.script_veh_cap == 0 {
-            ENGINE_SCRIPT_VEH_CAP as u16
-        } else {
-            p.script_veh_cap
-        };
+        self.script_veh_cap = p.effective_script_veh_cap();
         self.pending_veh_used = p.pending_veh_used;
         self.pending_veh_cap = if p.pending_veh_cap == 0 {
             PENDING_VEH_CAP as u16
@@ -986,9 +1003,10 @@ pub const CORRIDOR_LEAD_TIME_S: f32 = 2.0;
 /// Maximum forward velocity projection (m) so driving shifts scope ahead along the road corridor
 /// without blindly inflating the radial circle behind/beside the player.
 pub const CORRIDOR_LEAD_MAX_M: f32 = 40.0;
-/// Maximum physical distance (m) from a real player anchor at which Owner may admit forward
-/// moving/police/mission traffic via the velocity lead anchor (`<= SCOPE_EXIT_DIST_M - 5 m`).
-pub const FULL_OWNER_CORRIDOR_MAX_M: f32 = 185.0;
+/// Maximum physical distance (m) for bounded forward-corridor admission when a finite radial
+/// `scan_range_m` is enforced (e.g. legacy/bounded stream checks; `Full` census uses unbounded
+/// engine-loaded capture via `FULL_OWNER_SCAN_RANGE_M = f32::INFINITY`).
+pub const FULL_OWNER_CORRIDOR_MAX_M: f32 = 320.0;
 /// Maximum urgency-distance reduction (m) awarded to actively closing/approaching vehicles.
 pub const APPROACH_URGENCY_MAX_BONUS_M: f32 = 55.0;
 /// Forward-cone cosine threshold (`~70 deg` half-angle) for prioritization and view checks.
@@ -1148,9 +1166,12 @@ pub fn eval_vehicle_spatial(
     }
 }
 
-/// Evaluates whether an Owner vehicle lies within scope, admitting forward moving/police/mission
-/// traffic early along bounded `lead_anchors` (up to `FULL_OWNER_CORRIDOR_MAX_M = 185 m` under
-/// `Full`) while keeping stationary parked ambient cars strictly within `scan_range_m` (`145 m`).
+/// Evaluates whether an Owner vehicle lies within scope and computes its effective priority
+/// distance. Under `PopProfile::Full` with unbounded census (`scan_range_m == f32::INFINITY`),
+/// EVERY finite engine-loaded vehicle (including `> 400 m`) is admitted with zero radial cutoff,
+/// while forward `lead_anchors` reduce effective sort distance for approaching moving/critical
+/// traffic. When a finite `scan_range_m` is supplied, admits forward moving/critical traffic early
+/// along `lead_anchors` up to `FULL_OWNER_CORRIDOR_MAX_M` while keeping parked cars inside `scan_range_m`.
 #[allow(clippy::too_many_arguments)]
 pub fn owner_vehicle_within_scope(
     pos: Vec3,
@@ -1163,6 +1184,18 @@ pub fn owner_vehicle_within_scope(
     is_full: bool,
 ) -> Option<f32> {
     let d_real = min_anchor_distance(pos, real_anchors)?;
+    if !d_real.is_finite() {
+        return None;
+    }
+    if is_full && scan_range_m.is_infinite() {
+        if is_moving_or_critical
+            && !lead_anchors.is_empty()
+            && let Some(d_lead) = min_anchor_distance(pos, lead_anchors)
+        {
+            return Some(d_real.min(d_lead));
+        }
+        return Some(d_real);
+    }
     let max_real = if incumbent { exit_range_m } else { scan_range_m };
     if d_real <= max_real {
         return Some(d_real);
@@ -1340,7 +1373,7 @@ impl HeadroomDemoteGate {
         if let Some(worst) = tier_a {
             let wins = if best_waiting.band < worst.band {
                 best_waiting.spatial.urgency_dist_m <= worst.spatial.dist_m + 30.0
-                    || (best_waiting.spatial.closing_mps >= 4.0 && best_waiting.spatial.dist_m <= FULL_OWNER_SCAN_RANGE_M)
+                    || (best_waiting.spatial.closing_mps >= 4.0 && best_waiting.spatial.dist_m <= APPROACH_DEMOTE_MAX_DIST_M)
             } else if worst.spatial.behind_view && best_waiting.spatial.in_forward_cone {
                 best_waiting.spatial.dist_m + 15.0 < worst.spatial.dist_m
             } else {
@@ -2144,51 +2177,82 @@ mod tests {
         let driving = ViewerMotion { pos: [0.0, 0.0, 0.0], vel: [25.0, 0.0, 0.0], heading_rad: 0.0 };
         assert_eq!(driving.lead_anchor(), Some([40.0, 0.0, 0.0]));
 
-        // Owner corridor admission: admits oncoming traffic at 175 m ahead via lead anchor,
-        // while keeping parked ambient strictly within 145 m radial scan (zero rear bloat).
+        // 1a. Unbounded Full census: admits EVERY engine-loaded vehicle even > 400 m (zero radial cutoff!),
+        //     while biasing oncoming moving traffic ahead via the 40 m lead anchor.
         let real_anchors = [driving.pos];
         let lead_anchors = [driving.lead_anchor().unwrap()];
+        let far_loaded_oncoming = owner_vehicle_within_scope(
+            [620.0, 0.0, 0.0],
+            &real_anchors,
+            &lead_anchors,
+            true,
+            false,
+            FULL_OWNER_SCAN_RANGE_M,
+            FULL_OWNER_EXIT_RANGE_M,
+            true,
+        )
+        .expect("Full census must admit engine-loaded vehicles > 400 m without arbitrary radial clip");
+        let far_loaded_parked = owner_vehicle_within_scope(
+            [620.0, 0.0, 0.0],
+            &real_anchors,
+            &lead_anchors,
+            false,
+            false,
+            FULL_OWNER_SCAN_RANGE_M,
+            FULL_OWNER_EXIT_RANGE_M,
+            true,
+        )
+        .expect("Full census must admit engine-loaded parked vehicles > 400 m into identity registry");
+        assert!(far_loaded_oncoming < far_loaded_parked, "lead anchor prioritizes oncoming traffic ({far_loaded_oncoming} < {far_loaded_parked})");
+
+        // 1b. Bounded corridor window check (finite 260 m stream/corridor reference):
+        //     admits oncoming traffic 30 m ahead of 260 m (`290 m`) via 40 m lead anchor, while
+        //     keeping parked ambient and rear traffic inside the bounded radial stream window.
+        let bounded_scan = FULL_STREAM_CORRIDOR_REF_M;
+        let bounded_exit = FULL_STREAM_CORRIDOR_REF_M + 25.0;
+        let ahead_corridor = bounded_scan + 30.0;
+        let behind_far = -(bounded_scan + 15.0);
         assert!(
             owner_vehicle_within_scope(
-                [175.0, 0.0, 0.0],
+                [ahead_corridor, 0.0, 0.0],
                 &real_anchors,
                 &lead_anchors,
                 true,
                 false,
-                FULL_OWNER_SCAN_RANGE_M,
-                FULL_OWNER_EXIT_RANGE_M,
+                bounded_scan,
+                bounded_exit,
                 true
             )
             .is_some(),
-            "approaching moving vehicle 175 m ahead must admit early via 40 m lead anchor"
+            "approaching moving vehicle at {ahead_corridor} m ahead must admit early via 40 m lead anchor"
         );
         assert!(
             owner_vehicle_within_scope(
-                [175.0, 0.0, 0.0],
+                [ahead_corridor, 0.0, 0.0],
                 &real_anchors,
                 &lead_anchors,
                 false,
                 false,
-                FULL_OWNER_SCAN_RANGE_M,
-                FULL_OWNER_EXIT_RANGE_M,
+                bounded_scan,
+                bounded_exit,
                 true
             )
             .is_none(),
-            "parked ambient at 175 m must NOT inflate scope"
+            "parked ambient beyond bounded window ({ahead_corridor} m) must NOT inflate corridor"
         );
         assert!(
             owner_vehicle_within_scope(
-                [-160.0, 0.0, 0.0],
+                [behind_far, 0.0, 0.0],
                 &real_anchors,
                 &lead_anchors,
                 true,
                 false,
-                FULL_OWNER_SCAN_RANGE_M,
-                FULL_OWNER_EXIT_RANGE_M,
+                bounded_scan,
+                bounded_exit,
                 true
             )
             .is_none(),
-            "moving car 160 m behind must NOT be admitted via forward lead anchor"
+            "moving car at {behind_far} m behind must NOT be admitted via forward lead anchor"
         );
 
         // 2. Approach urgency: oncoming car 100 m ahead closing at 40 m/s outranks rear parked car at 50 m.
@@ -2424,8 +2488,8 @@ mod tests {
             let non_mirror_script_vehs: u16 = 36; // 80 - 36 = 44 available mirror slots (exact RC1 incident ratio!)
             let mut viewer = ViewerMotion { pos: [0.0, 0.0, 0.0], vel: [22.0, 0.0, 0.0], heading_rad: 0.0 };
 
-            // Mirror live state: net_id -> materialized_at_ms
-            let mut live: HashMap<u16, f64> = HashMap::new();
+            // Mirror live state: net_id -> materialized_at_ms (BTreeMap for 100% deterministic iteration)
+            let mut live: std::collections::BTreeMap<u16, f64> = std::collections::BTreeMap::new();
             // Pre-populate 44 live mirrors at t=0: 4 Mission + 6 Police + 8 Occupied + 26 Parked (behind/far).
             for sv in &vehs {
                 if live.len() >= 44 {
@@ -2438,8 +2502,8 @@ mod tests {
             assert_eq!(live.len(), 44);
 
             // Loading & Asking stages: net_id -> (model, ready_at_ms, is_cold_streaming)
-            let mut loading: HashMap<u16, (u64, f64, bool)> = HashMap::new();
-            let mut asking: HashMap<u16, (u64, f64)> = HashMap::new();
+            let mut loading: std::collections::BTreeMap<u16, (u64, f64, bool)> = std::collections::BTreeMap::new();
+            let mut asking: std::collections::BTreeMap<u16, (u64, f64)> = std::collections::BTreeMap::new();
 
             // Eviction queues: legacy uses mixed FIFO (25 peds ahead of vehicles); smart uses EntityRecyclePool
             // (vehicle-first paced destroy at exact POP_DESTROY_MIN_MS = 250 ms).
@@ -2461,7 +2525,7 @@ mod tests {
             let mut spawn_gate = AdaptiveSpawnGate::default();
             let mut headroom_gate = HeadroomDemoteGate::default();
             let mut preloader = ModelPreloadPlanner::default();
-            let mut preload_ready_at: HashMap<u64, f64> = HashMap::new();
+            let mut preload_ready_at: std::collections::BTreeMap<u64, f64> = std::collections::BTreeMap::new();
             let mut warm_models: HashSet<u64> = HashSet::new();
             let mut metrics = DensePopMetrics::default();
 
@@ -2553,6 +2617,8 @@ mod tests {
 
                 // 2. Scope census: legacy uses 145 m radial; smart uses 145 m radial + 40 m forward lead anchor
                 //    for moving/critical traffic (up to 185 m ahead).
+                const BENCH_SCAN_M: f32 = 145.0;
+                const BENCH_EXIT_M: f32 = 170.0;
                 let real_anchors = [viewer.pos];
                 let lead_anchors: Vec<Vec3> = if smart { viewer.lead_anchor().into_iter().collect() } else { Vec::new() };
                 let mut registered_idxs = Vec::new();
@@ -2567,13 +2633,13 @@ mod tests {
                             &lead_anchors,
                             is_mov_or_crit,
                             inc,
-                            FULL_OWNER_SCAN_RANGE_M,
-                            FULL_OWNER_EXIT_RANGE_M,
+                            BENCH_SCAN_M,
+                            BENCH_EXIT_M,
                             true,
                         )
                         .is_some()
                     } else {
-                        far(sv.pos, viewer.pos) <= if inc { FULL_OWNER_EXIT_RANGE_M } else { FULL_OWNER_SCAN_RANGE_M }
+                        far(sv.pos, viewer.pos) <= if inc { BENCH_EXIT_M } else { BENCH_SCAN_M }
                     };
                     if in_scope {
                         registered_idxs.push(idx);
@@ -2760,7 +2826,7 @@ mod tests {
                     }
                 }
 
-                let cold_loading_now = |ld: &HashMap<u16, (u64, f64, bool)>| {
+                let cold_loading_now = |ld: &std::collections::BTreeMap<u16, (u64, f64, bool)>| {
                     ld.values().filter(|&&(_, _, is_cold)| is_cold).count()
                 };
                 max_inflight_models_seen =
@@ -3110,5 +3176,73 @@ mod tests {
         assert_eq!(a_min, 43, "After holds 43/44 live slots continuously (zero cascade!)");
         assert_eq!(a_q, 1, "After never stacks more than 1 pending vehicle eviction");
         assert!(a_adm >= 8, "After safely rotates >= 8 closer urgent cars into slots in 3 s (got {a_adm})");
+    }
+
+    #[test]
+    fn script_veh_cap_sanitizes_pending_request_count_and_full_scan_admits_beyond_400m() {
+        // Reproduces incident-2248 D37994/D38280/D38476: `rt::script_vehicle_count()` returned
+        // `(script_vehs=79, pending_req=1)` which previously collapsed `script_veh_safe_ceiling()` to 0!
+        let mut pools = healthy_pools();
+        pools.script_veh_used = 79;
+        pools.script_veh_cap = 1; // bogus pending-request count < MIN_VALID_SCRIPT_VEH_CAP!
+        assert_eq!(u32::from(pools.effective_script_veh_cap()), ENGINE_SCRIPT_VEH_CAP);
+        assert_eq!(pools.script_veh_safe_ceiling(), 80, "free-roam ceiling must remain 80/100");
+        assert_eq!(pools.script_veh_headroom(), 1, "79/100 must keep 1 slot headroom when raw cap was 1");
+
+        // Even with raw cap = 0 or 12, normalizes safely to 100; mission still enforces 70/100 ceiling.
+        pools.script_veh_cap = 0;
+        pools.in_mission = true;
+        assert_eq!(pools.script_veh_safe_ceiling(), 70);
+        assert_eq!(pools.script_veh_headroom(), 0, "79 >= 70 mission ceiling still enforces physical safety");
+
+        // Funnel telemetry stamps the sanitized cap (100), never `/1`.
+        let mut funnel = FullPopFunnel::default();
+        pools.script_veh_cap = 1;
+        funnel.stamp_pools(pools);
+        assert_eq!(u32::from(funnel.script_veh_cap), ENGINE_SCRIPT_VEH_CAP);
+
+        // Unbounded `Full` owner scan admits engine-loaded vehicles at 460 m and 850 m (> 400 m!)
+        // with zero arbitrary radial cutoff, while rejecting NaN/infinite coordinates safely.
+        assert!(FULL_OWNER_SCAN_RANGE_M.is_infinite());
+        let anchors = [[0.0, 0.0, 5.0]];
+        assert_eq!(
+            owner_vehicle_within_scope(
+                [460.0, 0.0, 5.0],
+                &anchors,
+                &[],
+                false,
+                false,
+                FULL_OWNER_SCAN_RANGE_M,
+                FULL_OWNER_EXIT_RANGE_M,
+                true,
+            ),
+            Some(460.0)
+        );
+        assert_eq!(
+            owner_vehicle_within_scope(
+                [850.0, 0.0, 5.0],
+                &anchors,
+                &[],
+                false,
+                false,
+                FULL_OWNER_SCAN_RANGE_M,
+                FULL_OWNER_EXIT_RANGE_M,
+                true,
+            ),
+            Some(850.0)
+        );
+        assert_eq!(
+            owner_vehicle_within_scope(
+                [f32::NAN, 0.0, 5.0],
+                &anchors,
+                &[],
+                false,
+                false,
+                FULL_OWNER_SCAN_RANGE_M,
+                FULL_OWNER_EXIT_RANGE_M,
+                true,
+            ),
+            None
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Pure state machine for the in-game `F7` Co-op / Trainer overlay menu.
+//! Pure state machine for the in-game `F1` Co-op / Trainer overlay menu.
 //!
 //! Zero `unsafe`, zero heap allocations per frame, 100% deterministic for unit tests.
 //! Rendered inside the game via [`crate::hud::HudEngine`] (`DrawRectRt` bitmap font)
@@ -62,7 +62,7 @@ pub const MENU_TIMES: [(&str, u8, u8); 6] = [
 /// Raw polled key state for one script-thread tick (only active while the title window has focus).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MenuKeys {
-    /// Open / close toggle (`F7` or `Numpad *`).
+    /// Open / close toggle (`F1` or `Numpad *`).
     pub toggle: bool,
     /// Move selection up (`Up` or `Numpad 8`).
     pub up: bool,
@@ -155,14 +155,12 @@ impl RepeatKey {
     }
 }
 
-/// Pure interactive state for the in-game `F7` Co-op / Trainer overlay.
+/// Pure interactive state for the in-game `F1` Co-op / Trainer overlay.
 #[derive(Debug, Clone)]
 pub struct CoopMenu {
     open: bool,
     selected: usize,
     veh_idx: usize,
-    char_idx: usize,
-    char_total: usize,
     char_action_idx: usize,
     time_idx: usize,
     weather_idx: usize,
@@ -200,8 +198,6 @@ impl Default for CoopMenu {
             open: false,
             selected: 0,
             veh_idx: 0,
-            char_idx: 0,
-            char_total: 0,
             char_action_idx: 0,
             time_idx: 2, // 12:00 NOON
             weather_idx: 0, // CLEAR
@@ -247,11 +243,8 @@ impl CoopMenu {
         self.open = false;
     }
 
-    /// Updates the displayed live NPC catalog cursor (`1..=total`, or `0` before browsing).
-    pub fn sync_catalog(&mut self, cur_1based: usize, total: usize) {
-        self.char_idx = cur_1based;
-        self.char_total = total;
-    }
+    /// Retained for compatibility; local NPC catalog browsing is disabled fail-closed.
+    pub fn sync_catalog(&mut self, _cur_1based: usize, _total: usize) {}
 
     /// Updates Row 0's voluntary host-regroup label from live session host health.
     pub fn sync_regroup(&mut self, hint: RegroupMenuHint) {
@@ -364,11 +357,11 @@ impl CoopMenu {
                     return MenuAction::None;
                 }
                 4 => {
-                    if !self.is_extra_role && !self.exp_npc_opt_in {
-                        self.set_toast("EXP NPC: NO PHONE/WALLET (ENTER)", now_ms);
-                        return MenuAction::None;
-                    }
-                    return if right { MenuAction::NextCharacter } else { MenuAction::PrevCharacter };
+                    self.set_toast(
+                        if self.is_extra_role { "EXTRA: REMOTE NPC ONLY" } else { "USE F1->LOOK (SAFE WARDROBE)" },
+                        now_ms,
+                    );
+                    return MenuAction::None;
                 }
                 5 => {
                     self.char_action_idx = 1 - self.char_action_idx;
@@ -461,26 +454,18 @@ impl CoopMenu {
                 MenuAction::SpawnVehicle(model)
             }
             4 => {
-                if !self.is_extra_role && !self.exp_npc_opt_in {
-                    self.exp_npc_opt_in = true;
-                    self.set_toast("EXP NPC ON: NO PHONE/WALLET", now_ms);
-                    MenuAction::EnableExperimentalNpc
-                } else {
-                    MenuAction::RandomCharacter
-                }
+                self.set_toast(
+                    if self.is_extra_role { "EXTRA: REMOTE NPC ONLY" } else { "USE F1->LOOK (SAFE WARDROBE)" },
+                    now_ms,
+                );
+                MenuAction::None
             }
             5 => {
                 if self.char_action_idx == 0 {
-                    if !self.is_extra_role && !self.exp_npc_opt_in {
-                        self.set_toast("OPT IN ON EXP NPC ROW FIRST", now_ms);
-                        MenuAction::None
-                    } else {
-                        MenuAction::AdoptNearbyNpc
-                    }
+                    self.set_toast("NPC SWAP DISABLED (SAFE)", now_ms);
+                    MenuAction::None
                 } else {
-                    if !self.is_extra_role {
-                        self.exp_npc_opt_in = false;
-                    }
+                    self.exp_npc_opt_in = false;
                     MenuAction::RestoreCharacter
                 }
             }
@@ -628,26 +613,11 @@ impl CoopMenu {
         let _ = write!(rows[2], "HEAL + CLEAR STARS");
         let _ = write!(rows[3], "SPAWN: <{}>", MENU_VEHICLES[self.veh_idx].0);
         if self.is_extra_role {
-            if self.char_total > 0 && self.char_idx > 0 {
-                let _ = write!(rows[4], "EXTRA NPC: <{}/{}>", self.char_idx, self.char_total);
-            } else if self.char_total > 0 {
-                let _ = write!(rows[4], "EXTRA NPC: <BROWSE {}>", self.char_total);
-            } else {
-                let _ = write!(rows[4], "EXTRA NPC: <PREV/NEXT>");
-            }
-            let _ = write!(rows[5], "CHAR: <{}>", if self.char_action_idx == 0 { "ADOPT NEARBY" } else { "DEFAULT NPC" });
-        } else if !self.exp_npc_opt_in {
-            let _ = write!(rows[4], "EXP NPC: <OFF>");
-            let _ = write!(rows[5], "CHAR: <{}>", if self.char_action_idx == 0 { "ADOPT NEARBY" } else { "PROTAGONIST" });
+            let _ = write!(rows[4], "EXTRA: <REMOTE NPC>");
+            let _ = write!(rows[5], "CHAR: <{}>", if self.char_action_idx == 0 { "NPC SWAP OFF" } else { "PROTAGONIST" });
         } else {
-            if self.char_total > 0 && self.char_idx > 0 {
-                let _ = write!(rows[4], "EXP NPC: <{}/{}>", self.char_idx, self.char_total);
-            } else if self.char_total > 0 {
-                let _ = write!(rows[4], "EXP NPC: <BROWSE {}>", self.char_total);
-            } else {
-                let _ = write!(rows[4], "EXP NPC: <PREV/NEXT>");
-            }
-            let _ = write!(rows[5], "CHAR: <{}>", if self.char_action_idx == 0 { "ADOPT NEARBY" } else { "PROTAGONIST" });
+            let _ = write!(rows[4], "NPC SWAP: <DISABLED>");
+            let _ = write!(rows[5], "CHAR: <{}>", if self.char_action_idx == 0 { "NPC SWAP OFF" } else { "PROTAGONIST" });
         }
         let _ = write!(rows[6], "TIME: <{}>", MENU_TIMES[self.time_idx].0);
         let _ = write!(rows[7], "CLOCK: <{}>", if self.clock_frozen { "FROZEN" } else { "LIVE" });
@@ -728,7 +698,7 @@ mod tests {
         let mut m = CoopMenu::default();
         assert!(!m.is_open());
 
-        // Toggle open on F7 rising edge; held F7 does not re-toggle.
+        // Toggle open on F1 rising edge; held F1 does not re-toggle.
         let toggle = MenuKeys { toggle: true, ..MenuKeys::default() };
         assert_eq!(m.step(toggle, true, true, 100.0), MenuAction::None);
         assert!(m.is_open());
@@ -755,34 +725,27 @@ mod tests {
             MenuAction::SpawnVehicle(MENU_VEHICLES[1].1)
         );
 
-        // Row 4 (EXP NPC): default OFF blocks accidental Left/Right with Phone/Wallet warning;
-        // explicit Enter opts in -> then Left/Right/Enter browse normally and synced counter shows.
+        // Row 4 (NPC SWAP): disabled fail-closed to prevent +0x56fac50 crashes and broken Phone/Melee.
         assert_eq!(m.step(down, true, true, 580.0), MenuAction::None);
         assert_eq!(m.step(none, true, true, 600.0), MenuAction::None);
         assert_eq!(m.view(610.0).selected, 4);
-        assert_eq!(m.view(610.0).rows[4].as_str(), "EXP NPC: <OFF>");
+        assert_eq!(m.view(610.0).rows[4].as_str(), "NPC SWAP: <DISABLED>");
         assert_eq!(m.step(MenuKeys { left: true, ..MenuKeys::default() }, true, true, 612.0), MenuAction::None);
-        assert!(m.view(613.0).toast.as_str().contains("NO PHONE/WALLET"));
+        assert!(m.view(613.0).toast.as_str().contains("SAFE WARDROBE"));
         assert_eq!(m.step(none, true, true, 614.0), MenuAction::None);
-        assert_eq!(
-            m.step(MenuKeys { accept: true, ..MenuKeys::default() }, true, true, 616.0),
-            MenuAction::EnableExperimentalNpc
-        );
-        assert!(m.exp_npc_opt_in());
+        assert_eq!(m.step(MenuKeys { accept: true, ..MenuKeys::default() }, true, true, 616.0), MenuAction::None);
+        assert!(!m.exp_npc_opt_in());
         assert_eq!(m.step(none, true, true, 618.0), MenuAction::None);
-        assert_eq!(m.step(MenuKeys { left: true, ..MenuKeys::default() }, true, true, 620.0), MenuAction::PrevCharacter);
-        assert_eq!(m.step(none, true, true, 640.0), MenuAction::None);
-        assert_eq!(m.step(MenuKeys { right: true, ..MenuKeys::default() }, true, true, 660.0), MenuAction::NextCharacter);
+        assert_eq!(m.step(MenuKeys { right: true, ..MenuKeys::default() }, true, true, 660.0), MenuAction::None);
         assert_eq!(m.step(none, true, true, 680.0), MenuAction::None);
-        assert_eq!(m.step(MenuKeys { accept: true, ..MenuKeys::default() }, true, true, 700.0), MenuAction::RandomCharacter);
-        assert_eq!(m.step(none, true, true, 720.0), MenuAction::None);
         m.sync_catalog(14, 320);
-        assert_eq!(m.view(730.0).rows[4].as_str(), "EXP NPC: <14/320>");
+        assert_eq!(m.view(730.0).rows[4].as_str(), "NPC SWAP: <DISABLED>");
 
-        // Row 5 (CHAR action): Enter -> AdoptNearbyNpc (when opted in); Right + Enter -> RestoreCharacter (clears opt-in).
+        // Row 5 (CHAR action): slot 0 blocks unsafe NPC adopt; Right + Enter -> RestoreCharacter.
         assert_eq!(m.step(down, true, true, 740.0), MenuAction::None);
         assert_eq!(m.step(none, true, true, 760.0), MenuAction::None);
-        assert_eq!(m.step(MenuKeys { accept: true, ..MenuKeys::default() }, true, true, 780.0), MenuAction::AdoptNearbyNpc);
+        assert_eq!(m.step(MenuKeys { accept: true, ..MenuKeys::default() }, true, true, 780.0), MenuAction::None);
+        assert!(m.view(790.0).toast.as_str().contains("DISABLED"));
         assert_eq!(m.step(none, true, true, 800.0), MenuAction::None);
         assert_eq!(m.step(MenuKeys { right: true, ..MenuKeys::default() }, true, true, 820.0), MenuAction::None);
         assert_eq!(m.step(none, true, true, 840.0), MenuAction::None);

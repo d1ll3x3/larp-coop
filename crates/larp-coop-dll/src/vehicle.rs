@@ -147,7 +147,21 @@ pub const AIR_PULL_Z: f32 = 1.0;
 pub const AIR_VZ_MAX: f32 = 25.0;
 /// Below this owner speed (m/s) and within [`PARKED_GAP_M`], a wheeled proxy stands on its handbrake.
 pub const PARKED_SPEED_MS: f32 = 0.35;
-pub const PARKED_GAP_M: f32 = 0.75;
+pub const PARKED_GAP_M: f32 = 0.32;
+/// Tighter vertical wave-free tolerance (m) for stopped/empty floating boats so owner and
+/// guest empty hulls stay aligned instead of drifting 0.85 m apart on desynced waves.
+pub const PARKED_BOAT_FREE_DZ_M: f32 = 0.25;
+/// Minimum horizontal error (m) above which a stalled stopped/empty proxy gently glides its
+/// visual + physics transform back into exact collider alignment with the owner.
+pub const STATIONARY_ALIGN_MIN_GAP_M: f32 = 0.12;
+/// Maximum distance (m) handled by smooth stationary collider alignment (larger gaps use
+/// velocity steering / warp hysteresis).
+pub const STATIONARY_ALIGN_MAX_GAP_M: f32 = 3.5;
+/// Maximum proxy speed (m/s) considered stalled/stopped for stationary alignment.
+pub const STATIONARY_PROXY_MAX_SPEED_MS: f32 = 0.22;
+/// Orientation mismatch threshold (radians, 2.5 degrees) triggering smooth stationary or
+/// sleeping-boat collider alignment (`SetEntityRotation(..., bUpdatePhysics = true)`).
+pub const STATIONARY_ALIGN_ANG_RAD: f32 = 2.5 * std::f32::consts::PI / 180.0;
 /// A motorcycle in a wheelie or stoppie (one wheel up) still holds the road with the
 /// other: owner pitch up to ~75 degrees, roll (cornering lean) up to ~58 degrees,
 /// within this height (m) and below this vertical speed (m/s).
@@ -661,15 +675,17 @@ pub fn steer_with_dt(
             Steer { velocity: [x, y, z], handbrake: false }
         }
         VehicleKind::Boat => {
+            let want_speed = want_vel[0].hypot(want_vel[1]);
+            let wave_free_dz = if want_speed < PARKED_SPEED_MS { PARKED_BOAT_FREE_DZ_M } else { BOAT_WAVE_FREE_DZ_M };
             let (x, y) = flat(want_vel[0], want_vel[1], false);
             let pull_vz = (want_vel[2] + dz * CAR_PULL * BOAT_PULL_Z).clamp(-CAR_VZ_MAX, CAR_VZ_MAX);
             let z = if current[2].is_finite() {
                 let live_vz = current[2].clamp(BOAT_WAVE_VZ_MIN, BOAT_WAVE_VZ_MAX);
-                if dz.abs() < BOAT_WAVE_FREE_DZ_M && want_vel[2].abs() < BOAT_WAVE_FREE_VZ_MS {
-                    // Preserve natural wave buoyancy bobbing inside 0.85 m.
+                if dz.abs() < wave_free_dz && want_vel[2].abs() < BOAT_WAVE_FREE_VZ_MS {
+                    // Preserve natural wave buoyancy bobbing inside wave_free_dz.
                     live_vz
                 } else if dz.abs() < BOAT_WAVE_BLEND_DZ_M {
-                    let t_dz = ((dz.abs() - BOAT_WAVE_FREE_DZ_M) / (BOAT_WAVE_BLEND_DZ_M - BOAT_WAVE_FREE_DZ_M)).clamp(0.0, 1.0);
+                    let t_dz = ((dz.abs() - wave_free_dz) / (BOAT_WAVE_BLEND_DZ_M - wave_free_dz)).clamp(0.0, 1.0);
                     let w_dz = t_dz * t_dz * (3.0 - 2.0 * t_dz);
                     let t_vz = ((want_vel[2].abs() - BOAT_WAVE_FREE_VZ_MS) / 3.0).clamp(0.0, 1.0);
                     let w = w_dz.max(t_vz * 0.60);
@@ -1203,7 +1219,12 @@ pub fn linear_impulse_delta(
     }
     let dz = (want_z - here_z).abs();
     let (free_dz, free_vz) = if kind == VehicleKind::Boat {
-        (BOAT_WAVE_FREE_DZ_M, BOAT_WAVE_FREE_VZ_MS)
+        let boat_dz = if steer_vel[0].hypot(steer_vel[1]) < PARKED_SPEED_MS {
+            PARKED_BOAT_FREE_DZ_M
+        } else {
+            BOAT_WAVE_FREE_DZ_M
+        };
+        (boat_dz, BOAT_WAVE_FREE_VZ_MS)
     } else {
         (SUSPENSION_FREE_DZ_M, SUSPENSION_FREE_VZ_MS)
     };
@@ -1213,6 +1234,153 @@ pub fn linear_impulse_delta(
         (steer_vel[2] - cur_vel[2]).clamp(-4.0, 4.0)
     };
     Some([dvx, dvy, dvz])
+}
+
+/// Whether `CollisionGate` should freeze this vehicle while waiting for static ground
+/// collision around it (`HasCollisionLoadedAroundEntity`).
+///
+/// Floating boats (`VehicleKind::Boat` with `in_water == true`) rely on water buoyancy rather
+/// than static seabed geometry; freezing them over open ocean turns them into kinematic
+/// gliders whose colliders drift out of sync with buoyancy. Dry-land boats (`!in_water`) and
+/// wheeled/air vehicles keep ground collision protection.
+pub const fn needs_ground_collision_gate(kind: VehicleKind, in_water: bool) -> bool {
+    !(matches!(kind, VehicleKind::Boat) && in_water)
+}
+
+/// Returns `true` when any on-foot player (`local` or remote stand-in) is standing above a
+/// vehicle's hull/roof deck so transform-updating fallbacks never shift the floor out from
+/// under their feet.
+pub fn someone_on_vehicle_deck(kind: VehicleKind, veh_pos: Vec3, on_foot: &[Vec3]) -> bool {
+    if !veh_pos.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let horiz_r = if kind == VehicleKind::Boat { 8.5 } else { 2.8 };
+    on_foot.iter().any(|p| {
+        p.iter().all(|c| c.is_finite())
+            && (p[0] - veh_pos[0]).hypot(p[1] - veh_pos[1]) <= horiz_r
+            && p[2] > veh_pos[2] + DECK_HEIGHT_OFFSET_M
+            && p[2] < veh_pos[2] + 3.5
+    })
+}
+
+/// Returns `true` when a boat whose physics rigid-body collider is asleep (no inertia tensor
+/// readable) has an orientation error exceeding [`STATIONARY_ALIGN_ANG_RAD`] on pitch, roll,
+/// or yaw and no player is standing on deck — allowing smooth eased `SetEntityRotation(..., true)`
+/// instead of silently dropping all rotation updates forever.
+pub fn boat_asleep_orientation_fallback(someone_on_deck: bool, cur_rot: Vec3, want_rot: Vec3) -> bool {
+    if someone_on_deck || !cur_rot.iter().chain(&want_rot).all(|c| c.is_finite()) {
+        return false;
+    }
+    turn(cur_rot[0], want_rot[0]).abs() > STATIONARY_ALIGN_ANG_RAD
+        || turn(cur_rot[1], want_rot[1]).abs() > STATIONARY_ALIGN_ANG_RAD
+        || turn(cur_rot[2], want_rot[2]).abs() > STATIONARY_ALIGN_ANG_RAD
+}
+
+/// Smooth physics+visual alignment step for stopped/empty vehicles (cars, bikes, boats) whose
+/// handbrake or sleeping rigid body stalled off-target, locking both visual mesh and physics
+/// collider (`SetEntityCoordsNoOffset` + `SetEntityRotation(..., bUpdatePhysics = true)`) into
+/// agreement between players without anchoring boats to ground or disturbing deck passengers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StationaryAlignStep {
+    pub pos: Option<Vec3>,
+    pub rot: Option<Vec3>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stationary_align_pose(
+    kind: VehicleKind,
+    owner_vel: Vec3,
+    cur_vel: Vec3,
+    here: Vec3,
+    want_pos: Vec3,
+    cur_rot: Vec3,
+    want_rot: Vec3,
+    local_inside: bool,
+    someone_on_deck: bool,
+    dt_s: f32,
+) -> Option<StationaryAlignStep> {
+    if local_inside || someone_on_deck || kind == VehicleKind::Air {
+        return None;
+    }
+    if !here.iter().chain(&want_pos).chain(&cur_rot).chain(&want_rot).all(|c| c.is_finite()) {
+        return None;
+    }
+    let owner_speed = if owner_vel[0].is_finite() && owner_vel[1].is_finite() {
+        owner_vel[0].hypot(owner_vel[1])
+    } else {
+        return None;
+    };
+    if owner_speed >= PARKED_SPEED_MS {
+        return None;
+    }
+    let cur_speed = if cur_vel[0].is_finite() && cur_vel[1].is_finite() {
+        cur_vel[0].hypot(cur_vel[1])
+    } else {
+        0.0
+    };
+    if cur_speed >= STATIONARY_PROXY_MAX_SPEED_MS {
+        return None;
+    }
+    let dx = want_pos[0] - here[0];
+    let dy = want_pos[1] - here[1];
+    let dz = want_pos[2] - here[2];
+    let gap_xy = dx.hypot(dy);
+    let gap_3d = (dx * dx + dy * dy + dz * dz).sqrt();
+    if gap_3d > STATIONARY_ALIGN_MAX_GAP_M {
+        return None;
+    }
+    let dt = if dt_s.is_finite() { dt_s.clamp(0.004, 0.10) } else { DEFAULT_DT_S };
+    let alpha = (1.0 - (-6.0 * dt).exp()).clamp(0.05, 0.35);
+    let (dp, dr, dh) = (turn(cur_rot[0], want_rot[0]), turn(cur_rot[1], want_rot[1]), turn(cur_rot[2], want_rot[2]));
+
+    match kind {
+        VehicleKind::Ground | VehicleKind::Bike => {
+            // Cars/bikes preserve local road Z & slope pitch/roll so wheels never sink or float.
+            let pos = if gap_xy > STATIONARY_ALIGN_MIN_GAP_M && dz.abs() < CAR_GROUND_DZ_M {
+                let next_z = if dz.abs() < SUSPENSION_BLEND_DZ_M { here[2] } else { here[2] + dz * alpha };
+                Some([here[0] + dx * alpha, here[1] + dy * alpha, next_z])
+            } else {
+                None
+            };
+            let rot = if dh.abs() > STATIONARY_ALIGN_ANG_RAD {
+                let next_h = (cur_rot[2] + dh * alpha).rem_euclid(std::f32::consts::TAU);
+                Some(preserve_slope_rotation(cur_rot, want_rot, next_h, dt))
+            } else {
+                None
+            };
+            if pos.is_some() || rot.is_some() {
+                Some(StationaryAlignStep { pos, rot })
+            } else {
+                None
+            }
+        }
+        VehicleKind::Boat => {
+            // Floating boats align full 3D hull pose (pitch, roll, yaw) and Z beyond wave tolerance
+            // without ever grounding or anchoring to seabed.
+            let need_z = dz.abs() > PARKED_BOAT_FREE_DZ_M;
+            let pos = if gap_xy > STATIONARY_ALIGN_MIN_GAP_M || need_z {
+                let next_z = if need_z { here[2] + dz * alpha } else { here[2] };
+                Some([here[0] + dx * alpha, here[1] + dy * alpha, next_z])
+            } else {
+                None
+            };
+            let rot = if dp.abs() > STATIONARY_ALIGN_ANG_RAD
+                || dr.abs() > STATIONARY_ALIGN_ANG_RAD
+                || dh.abs() > STATIONARY_ALIGN_ANG_RAD
+            {
+                let next_h = (cur_rot[2] + dh * alpha).rem_euclid(std::f32::consts::TAU);
+                Some([cur_rot[0] + dp * alpha, cur_rot[1] + dr * alpha, next_h])
+            } else {
+                None
+            };
+            if pos.is_some() || rot.is_some() {
+                Some(StationaryAlignStep { pos, rot })
+            } else {
+                None
+            }
+        }
+        VehicleKind::Air => None,
+    }
 }
 
 /// Grace window (ms) ignoring stale IPC `VehicleSlot.owner_id` echoes right after a
@@ -3976,5 +4144,106 @@ mod tests {
         assert!(guard.contains(9));
         guard.prune(|id| id == 9, 25_000.0);
         assert!(!guard.contains(9));
+    }
+
+    #[test]
+    fn stopped_car_and_boat_collision_alignment_converges_without_anchoring_boats_or_shifting_decks() {
+        let deg = std::f32::consts::PI / 180.0;
+
+        // 1. Floating boats over open water NEVER freeze in ground CollisionGate (and never ground),
+        //    while dry-land boats and wheeled cars retain ground collision protection.
+        assert!(!needs_ground_collision_gate(VehicleKind::Boat, true));
+        assert!(needs_ground_collision_gate(VehicleKind::Boat, false));
+        assert!(needs_ground_collision_gate(VehicleKind::Ground, false));
+        assert!(needs_ground_collision_gate(VehicleKind::Ground, true));
+        assert!(!may_ground(VehicleKind::Boat, false, false));
+
+        // 2. Stopped wheeled car 0.60 m off + 8 deg rotated no longer freezes on handbrake at 0.75 m:
+        //    steer_with_dt pulls it in, and stationary_align_pose converges visual + physics pose
+        //    down to < 0.12 m & < 2.5 deg while preserving local hill pitch/roll & road Z!
+        let s_far = steer(VehicleKind::Ground, [10.60, 20.0, 5.0], [0.0; 3], [10.0, 20.0, 5.0], [0.0; 3], true);
+        assert!(!s_far.handbrake, "0.60 m offset must not slam handbrake prematurely");
+        let mut car_pos = [10.0, 20.0, 5.02];
+        let mut car_rot = [5.0 * deg, -3.0 * deg, 0.0];
+        let want_car_pos = [10.60, 20.0, 5.10];
+        let want_car_rot = [0.0, 0.0, 12.0 * deg];
+        for _ in 0..40 {
+            if let Some(step) = stationary_align_pose(
+                VehicleKind::Ground,
+                [0.0; 3],
+                [0.0; 3],
+                car_pos,
+                want_car_pos,
+                car_rot,
+                want_car_rot,
+                false,
+                false,
+                1.0 / 60.0,
+            ) {
+                if let Some(p) = step.pos {
+                    assert!((p[2] - 5.02).abs() < 1e-5, "cars preserve local road Z inside suspension window");
+                    car_pos = p;
+                }
+                if let Some(r) = step.rot {
+                    assert!((r[0] - 5.0 * deg).abs() < 1e-5 && (r[1] + 3.0 * deg).abs() < 1e-5, "cars preserve hill slope");
+                    car_rot = r;
+                }
+            }
+        }
+        assert!((car_pos[0] - want_car_pos[0]).abs() <= STATIONARY_ALIGN_MIN_GAP_M + 1e-3);
+        assert!(turn(car_rot[2], want_car_rot[2]).abs() <= STATIONARY_ALIGN_ANG_RAD + 1e-3);
+
+        // 3. Stopped empty boat with asleep collider aligns full 3D pitch, roll, yaw & Z > 0.25 m
+        //    without ever grounding, AND yields safely whenever anyone stands on deck!
+        assert!(boat_asleep_orientation_fallback(false, [0.0, 0.0, 0.0], [6.0 * deg, -5.0 * deg, 15.0 * deg]));
+        assert!(!boat_asleep_orientation_fallback(true, [0.0, 0.0, 0.0], [6.0 * deg, -5.0 * deg, 15.0 * deg]));
+        assert!(someone_on_vehicle_deck(VehicleKind::Boat, [100.0, 200.0, 1.0], &[[101.0, 202.0, 1.9]]));
+        assert!(!someone_on_vehicle_deck(VehicleKind::Boat, [100.0, 200.0, 1.0], &[[115.0, 200.0, 1.9]]));
+        assert_eq!(
+            stationary_align_pose(
+                VehicleKind::Boat,
+                [0.0; 3],
+                [0.0; 3],
+                [100.0, 200.0, 1.0],
+                [100.8, 200.0, 1.6],
+                [0.0; 3],
+                [8.0 * deg, -6.0 * deg, 20.0 * deg],
+                false,
+                true,
+                1.0 / 60.0,
+            ),
+            None,
+            "must never warp boat hull under a player standing on deck"
+        );
+        let mut boat_pos = [100.0, 200.0, 1.0];
+        let mut boat_rot = [0.0, 0.0, 0.0];
+        let want_boat_pos = [100.8, 200.0, 1.65];
+        let want_boat_rot = [8.0 * deg, -6.0 * deg, 20.0 * deg];
+        for _ in 0..45 {
+            if let Some(step) = stationary_align_pose(
+                VehicleKind::Boat,
+                [0.0; 3],
+                [0.0; 3],
+                boat_pos,
+                want_boat_pos,
+                boat_rot,
+                want_boat_rot,
+                false,
+                false,
+                1.0 / 60.0,
+            ) {
+                if let Some(p) = step.pos {
+                    boat_pos = p;
+                }
+                if let Some(r) = step.rot {
+                    boat_rot = r;
+                }
+            }
+        }
+        assert!((boat_pos[0] - want_boat_pos[0]).abs() <= STATIONARY_ALIGN_MIN_GAP_M + 1e-3);
+        assert!((boat_pos[2] - want_boat_pos[2]).abs() <= PARKED_BOAT_FREE_DZ_M + 1e-3);
+        assert!(turn(boat_rot[0], want_boat_rot[0]).abs() <= STATIONARY_ALIGN_ANG_RAD + 1e-3);
+        assert!(turn(boat_rot[1], want_boat_rot[1]).abs() <= STATIONARY_ALIGN_ANG_RAD + 1e-3);
+        assert!(turn(boat_rot[2], want_boat_rot[2]).abs() <= STATIONARY_ALIGN_ANG_RAD + 1e-3);
     }
 }

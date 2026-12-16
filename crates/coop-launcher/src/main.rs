@@ -273,8 +273,8 @@ fn filter_log_lines(raw: &str, needle: &str) -> String {
 }
 
 /// Human-readable release candidate suffix shown in the launcher title/header
-/// so RC2 local builds cannot be confused with RC1 (`2.0.0-beta.4`).
-const RELEASE_CANDIDATE_TAG: &str = "RC2";
+/// so RC3 local builds cannot be confused with RC1 (`2.0.0-beta.4`) or RC2 (`2.0.0-beta.4.2`).
+const RELEASE_CANDIDATE_TAG: &str = "RC3";
 
 fn launcher_version_label() -> String {
     format!("v{} ({RELEASE_CANDIDATE_TAG})", env!("CARGO_PKG_VERSION"))
@@ -612,7 +612,6 @@ struct LauncherApp {
     ped_rand_nonce: u64,
     recent_characters: Vec<u64>,
     last_observed_model: u64,
-    exp_npc_opt_in: bool,
 }
 
 impl LauncherApp {
@@ -702,7 +701,6 @@ impl LauncherApp {
             ped_rand_nonce: 1,
             recent_characters: Vec::new(),
             last_observed_model: 0,
-            exp_npc_opt_in: false,
         };
         if !app.cfg.favorites.is_empty() {
             app.ped_filter = PedFilter::Favorites;
@@ -947,7 +945,7 @@ impl LauncherApp {
     }
 
     /// Exports the user's saved roster (`self.cfg.favorites`) beside the IPC file so
-    /// in-game `F7` backward/forward browsing steps through the same character list.
+    /// in-game `F1` menu metadata and Test Bot browsing share the same character list.
     fn sync_ped_roster_file(&self) {
         let path = coop_ipc::ped_roster_path(self.ipc.path());
         if self.cfg.favorites.is_empty() {
@@ -2139,7 +2137,7 @@ impl LauncherApp {
         let st = self.ipc.status().clone();
         let can_switch_live = st.client_live && st.game_live;
 
-        // Track live character switches (including those triggered from in-game F7 or Adopt Nearby).
+        // Track live character switches (including those triggered from in-game F1 or role assignment).
         if st.local_model_key != 0 && st.local_model_key != self.last_observed_model {
             self.last_observed_model = st.local_model_key;
             self.record_recent_character(st.local_model_key);
@@ -2158,7 +2156,9 @@ impl LauncherApp {
         }
 
         let is_extra_role = st.server_connected && st.local_role == "Extra (NPC)";
-        let can_npc_swap = can_switch_live && (is_extra_role || self.exp_npc_opt_in);
+        // RC3 safe identity: local non-protagonist CHANGE_PLAYER_PED is disabled fail-closed in the DLL
+        // to eliminate build 1.0.2.1 slot-0x25 crashes and preserve native Phone/Melee/Wallet.
+        let can_npc_swap = false;
 
         // 1. Active Character Hero Card
         theme::card_frame().show(ui, |ui| {
@@ -2186,25 +2186,18 @@ impl LauncherApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_enabled_ui(can_switch_live, |ui| {
-                        let restore_lbl = if is_extra_role { "Default Extra NPC" } else { "Restore Protagonist" };
-                        let restore_tip = if is_extra_role {
-                            "Returns to your assigned verified safe non-protagonist NPC for this 3rd/4th player slot"
-                        } else {
-                            "Returns immediately to your original story protagonist ped with full phone & wallet (also automatic when a story mission starts)"
-                        };
+                        let restore_lbl = "Restore Protagonist";
+                        let restore_tip =
+                            "Returns immediately to your original story protagonist ped with full Phone, Melee & Wallet";
                         if theme::tinted_button(ui, restore_lbl, ACCENT_AMBER, Vec2::new(0.0, 34.0))
                             .on_hover_text(restore_tip)
                             .clicked()
                         {
-                            if !is_extra_role {
-                                self.exp_npc_opt_in = false;
-                            }
-                            let msg = if is_extra_role {
-                                "Returning to default verified extra NPC..."
-                            } else {
-                                "Restoring original story protagonist..."
-                            };
-                            self.send_sandbox_cmd(ipc_sandbox::CMD_RESTORE_CHARACTER, 0, msg);
+                            self.send_sandbox_cmd(
+                                ipc_sandbox::CMD_RESTORE_CHARACTER,
+                                0,
+                                "Restoring original story protagonist...",
+                            );
                         }
                     });
                     if st.local_model_key != 0 {
@@ -2317,26 +2310,19 @@ impl LauncherApp {
             });
             ui.add_space(8.0);
 
-            // 2.0 Identity & Experimental Full-NPC Avatar Notice (never touches saves, money, or logical role).
+            // 2.0 Safe RC3 Identity Notice (never touches saves, money, or logical role).
             theme::subcard_frame().show(ui, |ui| {
                 if is_extra_role {
                     ui.label(
-                        RichText::new("3rd/4th Extra Player Slot (Any): automatically uses a verified non-protagonist NPC (protected after death) so Primary & Secondary are never duplicated. Phone is blocked on NPCs to prevent engine crashes.")
+                        RichText::new("3rd/4th Extra Player Slot (Any): locally keeps your real story protagonist (100% Phone, Melee, Wallet & Weapons, zero crashes) while remote peers render you as a verified non-protagonist civilian NPC.")
                             .small()
                             .color(ACCENT_BLUE),
                     );
                 } else {
                     ui.label(
-                        RichText::new("Primary/Secondary keep their real story protagonist identity by default (100% Phone, Wallet & Missions). For clothing & hair without losing Phone/Wallet, use the in-game F1 -> LOOK Co-op Wardrobe.")
+                        RichText::new("Primary/Secondary keep their real story protagonist identity (100% Phone, Melee, Wallet & Missions). Local non-protagonist NPC swaps are disabled in RC3 for crash safety. For clothing & hair, use the in-game F1 -> LOOK Co-op Wardrobe; the browser below remains available for Test Bot models.")
                             .small()
                             .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.exp_npc_opt_in,
-                        RichText::new("[Experimental] Enable full NPC avatar swap (suspends in-game Phone & live Wallet while active; saves, money & logical role are never modified)")
-                            .small()
-                            .color(ACCENT_AMBER),
                     );
                 }
             });
@@ -2401,9 +2387,9 @@ impl LauncherApp {
                         }
                     });
                     if !can_switch_live {
-                        ui.label(RichText::new("Attach to a live session for instant switching.").small().color(TEXT_MUTED));
+                        ui.label(RichText::new("Attach to a live session for protagonist switching or inspect models for Test Bot.").small().color(TEXT_MUTED));
                     } else if !can_npc_swap {
-                        ui.label(RichText::new("Tick Experimental opt-in above to unlock full NPC avatar swap.").small().color(ACCENT_AMBER));
+                        ui.label(RichText::new("Local NPC swaps are disabled in RC3 (safe mode). Use F1 -> LOOK for clothing/hair or 'Set Bot' below.").small().color(ACCENT_AMBER));
                     }
                 });
             });
@@ -2446,7 +2432,7 @@ impl LauncherApp {
                             .unwrap_or_else(|| format!("{:#06x}", (key & 0xffff) as u16));
                         let is_cur = st.local_model_key == key;
                         let is_story = key == PRIMARY_MODEL_KEY || key == SECONDARY_MODEL_KEY;
-                        let recent_ok = can_switch_live && if is_extra_role { !is_story } else { is_story || self.exp_npc_opt_in };
+                        let recent_ok = can_switch_live && !is_extra_role && is_story;
                         ui.add_enabled_ui(recent_ok, |ui| {
                             if ui.selectable_label(is_cur, RichText::new(&lbl).small()).clicked() {
                                 self.record_recent_character(key);
@@ -2525,8 +2511,7 @@ impl LauncherApp {
                                                     theme::status_pill(ui, sex.tag(), sex.color(), false);
                                                 }
                                                 let row_is_story = model_key == PRIMARY_MODEL_KEY || model_key == SECONDARY_MODEL_KEY;
-                                                let row_play_ok = can_switch_live
-                                                    && if is_extra_role { !row_is_story } else { row_is_story || self.exp_npc_opt_in };
+                                                let row_play_ok = can_switch_live && !is_extra_role && row_is_story;
                                                 let name_resp = ui.add(
                                                     egui::Label::new(
                                                         RichText::new(display_name)
@@ -2640,10 +2625,9 @@ impl LauncherApp {
                                 if let Some(key) = live_key {
                                     ui.add_enabled_ui(can_switch_live && !is_extra_role, |ui| {
                                         if theme::tinted_button(ui, "Play Now", accent, Vec2::ZERO)
-                                            .on_disabled_hover_text("Extra (3rd/4th) player slots use verified non-protagonist NPCs")
+                                            .on_disabled_hover_text("Extra (3rd/4th) player slots keep their native protagonist locally and render remotely as civilian NPCs")
                                             .clicked()
                                         {
-                                            self.exp_npc_opt_in = false;
                                             self.send_sandbox_cmd(
                                                 ipc_sandbox::CMD_SET_CHARACTER,
                                                 key,
@@ -2721,9 +2705,7 @@ impl LauncherApp {
                             self.apply_bot_character(key, &lbl);
                         }
                         let custom_is_story = parsed_key.is_some_and(|k| k == PRIMARY_MODEL_KEY || k == SECONDARY_MODEL_KEY);
-                        let apply_me_ok = can_switch_live
-                            && parsed_key.is_some()
-                            && if is_extra_role { !custom_is_story } else { custom_is_story || self.exp_npc_opt_in };
+                        let apply_me_ok = can_switch_live && !is_extra_role && custom_is_story;
                         ui.add_enabled_ui(apply_me_ok, |ui| {
                             if theme::tinted_button(ui, "Apply to Me", ACCENT_GREEN, Vec2::ZERO).clicked()
                                 && let Some(key) = parsed_key
@@ -2813,8 +2795,7 @@ impl LauncherApp {
                                         self.apply_bot_character(fav.model_key, &fav.name);
                                     }
                                     let fav_is_story = fav.model_key == PRIMARY_MODEL_KEY || fav.model_key == SECONDARY_MODEL_KEY;
-                                    let fav_play_ok = can_switch_live
-                                        && if is_extra_role { !fav_is_story } else { fav_is_story || self.exp_npc_opt_in };
+                                    let fav_play_ok = can_switch_live && !is_extra_role && fav_is_story;
                                     ui.add_enabled_ui(fav_play_ok, |ui| {
                                         if theme::tinted_button(ui, "Play As", ACCENT_VIOLET, Vec2::ZERO).clicked() {
                                             self.send_sandbox_cmd(
@@ -4797,7 +4778,6 @@ mod tests {
             ped_rand_nonce: 1,
             recent_characters: Vec::new(),
             last_observed_model: 0,
-            exp_npc_opt_in: false,
         };
         app.refresh_dll_status();
         app
@@ -5115,9 +5095,9 @@ mod tests {
     }
 
     #[test]
-    fn launcher_version_label_displays_beta4_rc2() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.0-beta.4.2");
-        assert_eq!(crate::updater::CURRENT_VERSION, "2.0.0-beta.4.2");
-        assert_eq!(launcher_version_label(), "v2.0.0-beta.4.2 (RC2)");
+    fn launcher_version_label_displays_beta4_rc3() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.0-beta.4.3");
+        assert_eq!(crate::updater::CURRENT_VERSION, "2.0.0-beta.4.3");
+        assert_eq!(launcher_version_label(), "v2.0.0-beta.4.3 (RC3)");
     }
 }

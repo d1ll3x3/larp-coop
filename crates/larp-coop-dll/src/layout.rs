@@ -94,6 +94,9 @@ sites! {
     VehAppearanceComp = 0x4e6_8150, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3a];
     // `(entity_num: u32) -> usize` (0: none): resolves Ped health component `0x15` (`FUN_145049640`).
     PedHealthComp = 0x504_9640, [0xb8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8d, 0x15, 0x64, 0x5d, 0xb7, 0x05];
+    // `(entity_num: u32) -> usize` (0: none): resolves Ped control component `0x25` (`FUN_144fa1860`),
+    // dereferenced unchecked by `CHANGE_PLAYER_PED` -> `FUN_142db3760` -> `FUN_145cd8710` -> `+0x56fac50`.
+    PedControlComp = 0x4fa_1860, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a];
 }
 
 /// Verified `CVehicleAppearanceComponent` read-only fitted recipe list offsets (build `1.0.2.1`, `FUN_141244dc0`).
@@ -722,7 +725,7 @@ mod tests {
 
     #[test]
     fn every_site_is_listed_once_and_in_order() {
-        assert_eq!(SITES.len(), 49);
+        assert_eq!(SITES.len(), 50);
         assert_eq!(USER_PAUSE_HEAD.len(), 7);
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].1, 0x222_6a90);
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].2, &[0x89, 0x0d, 0x1a, 0x0e, 0x95, 0x08, 0xc3]);
@@ -732,6 +735,11 @@ mod tests {
         assert_eq!(
             SITES[Site::PedHealthComp as usize].2,
             &[0xb8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8d, 0x15, 0x64, 0x5d, 0xb7, 0x05]
+        );
+        assert_eq!(SITES[Site::PedControlComp as usize].1, 0x4fa_1860);
+        assert_eq!(
+            SITES[Site::PedControlComp as usize].2,
+            &[0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3a]
         );
         for (i, (site, at, head)) in SITES.iter().enumerate() {
             assert_eq!(*site as usize, i);

@@ -1521,6 +1521,8 @@ class DistLinuxRebuildSeparationTests(unittest.TestCase):
     def test_stale_dist_linux_inspect_never_produces_false_green_movement_matrix(self):
         dist_client, dist_server = find_dist_linux_binaries()
         if dist_client is None or dist_server is None:
+            if os.environ.get("COOP_REQUIRE_DIST_LINUX") == "1":
+                self.fail("COOP_REQUIRE_DIST_LINUX=1 set but dist/linux binaries not present")
             self.skipTest("dist/linux binaries not present")
         with EphemeralLocalSession(
             dist_client, dist_server, start_processes=True, game_role="primary"

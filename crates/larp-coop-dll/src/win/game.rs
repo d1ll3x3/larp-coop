@@ -37,7 +37,7 @@
 //! remote player is and left through the title's own exit.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use coop_ipc::{
     AuthoritativeWorld, CONTROL_MUTE_TIMEOUT_MS, EventKind, InputMuteGuard, IpcEvent, Liveness, LocalSnapshot, MAX_OUTFIT_ITEMS, MAX_REMOTES,
@@ -591,6 +591,7 @@ struct Avatar {
     stuck: StuckWatch,
     stance: walk::StanceController,
     was_dead: bool,
+    downed_latch: walk::DownedMirrorLatch,
     last_diag_ms: f64,
     dressing: OutfitSync,
     appearance_next_ms: f64,
@@ -755,6 +756,7 @@ impl Avatar {
             stuck: StuckWatch::default(),
             stance: walk::StanceController::default(),
             was_dead: false,
+            downed_latch: walk::DownedMirrorLatch::default(),
             last_diag_ms: f64::MIN,
             dressing: OutfitSync::default(),
             appearance_next_ms: f64::MIN,
@@ -930,6 +932,7 @@ impl Avatar {
         self.fire_hold_until_ms = f64::MIN;
         self.crouch_said = false;
         self.was_dead = false;
+        self.downed_latch.reset();
         self.dressing.reset();
         self.appearance_next_ms = f64::MIN;
         self.riding = None;
@@ -1062,6 +1065,7 @@ impl Avatar {
                                 self.no_jack_flag = None;
                                 self.no_jack_ms = f64::MIN;
                                 self.was_dead = false;
+                                self.downed_latch.reset();
                                 self.revive_grace_until_ms = f64::MIN;
                                 self.last_diag_ms = now;
                                 self.dressing.reset();
@@ -1092,6 +1096,7 @@ impl Avatar {
                         self.hold.release();
                         self.stage = Stage::None;
                         self.was_dead = false;
+                        self.downed_latch.reset();
                         self.rel_group = None;
                         self.no_jack_flag = None;
                         self.no_jack_ms = f64::MIN;
@@ -1110,16 +1115,20 @@ impl Avatar {
                         self.dress_like_remote(ped, &slot.outfit, now);
                     }
 
-                    // Downed / reviving / in-place revive mirroring (preserves body & revives in place <= 20 m).
-                    let downed = walk::remote_is_downed(slot.flags, slot.revive);
+                    // Downed / reviving / in-place revive mirroring (preserves body & revives in place <= 20 m,
+                    // debouncing single-tick alive flickers while keeping teammate revive & far hospital respawn instant).
                     let here_now = coords(id);
-                    match walk::downed_transition(self.was_dead, downed, exists(id), here_now, slot.pos) {
+                    let downed_act = self.downed_latch.step(slot.flags, slot.revive, exists(id), here_now, slot.pos, now);
+                    self.was_dead = self.downed_latch.is_downed();
+                    match downed_act {
                         walk::DownedAction::Down => {
                             self.was_dead = true;
                             self.release_driver_door_lock(ctx.other_driver_locked);
                             self.riding = None;
                             self.boarding.reset();
                             self.on_deck = false;
+                            self.stuck.reset();
+                            self.large_gap.reset();
                             self.on_tasks_cleared();
                             self.stance.reset();
                             self.jump.reset();
@@ -2102,7 +2111,14 @@ impl Avatar {
                 }
             }
             let warp_m = walk::effective_warp_limit(tune.warp_m, self.stuck.paused(now), veh_grace);
-            if gap > warp_m {
+            let relocate_downed = self.was_dead || walk::remote_is_downed(slot.flags, slot.revive);
+            let suppress_relocate = walk::should_suppress_standin_relocate(
+                relocate_downed,
+                asks(Native::IsPedRagdoll, id),
+                asks(Native::IsPedGettingUp, id),
+                gap,
+            );
+            if gap > warp_m && !suppress_relocate {
                 if gap <= walk::SOFT_CONVERGE_MAX_GAP_M && !self.was_dead {
                     // Inside build 1.0.2.1's <= 20 m task-preserving radius (`keep_tasks = true`):
                     // relocate without calling ClearPedTasksImmediately, and invalidate cached
@@ -4233,9 +4249,13 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
         if asks(Native::IsPedSprinting, me) {
             flags |= pflag::SPRINT;
         }
-        if downed || asks(Native::IsEntityDead, me) {
-            // Co-op Downed is published as DEAD with health 0: the server's revive
-            // book takes it from there while the title never runs its own death.
+        let dead_or_fading = downed
+            || asks(Native::IsEntityDead, me)
+            || asks(Native::IsPedDeadOrDying, me)
+            || g.fight.respawn_fade_holding();
+        if dead_or_fading {
+            // Co-op Downed, engine death/dying, and post-death hospital black-fade gap are all
+            // published consistently as DEAD with health 0 so peers never see 1-tick alive flaps.
             flags |= pflag::DEAD;
         }
         if asks(Native::IsPedJumping, me) || (!in_any_veh && asks(Native::IsEntityInAir, me) && vel[2] > 1.8) {
@@ -4395,7 +4415,7 @@ unsafe fn sample_local(g: &mut Game, me: Entity, story: Story, now: f64) -> Opti
                 valid: 1,
                 time_ms: (now as u32).max(1),
                 flags,
-                health: if downed { 0 } else { health.clamp(0, 65535) as u16 },
+                health: if dead_or_fading { 0 } else { health.clamp(0, 65535) as u16 },
                 max_health: max_health.clamp(0, 65535) as u16,
                 weapon_hash,
                 pos,
@@ -4659,7 +4679,7 @@ struct Game {
     pop_local_buf: Box<coop_ipc::LocalPopSnapshot>,
     last_story_snap: Option<coop_ipc::StorySnapshot>,
     last_anim_remote: Option<coop_ipc::RemoteAnimTable>,
-    /// In-game `F7` Co-op / Trainer overlay menu state.
+    /// In-game `F1` Co-op / Trainer overlay menu state.
     coop_menu: crate::menu::CoopMenu,
     /// Session-wide stability & entity-cap health meter (periodic + final log report).
     session_health: SessionHealth,
@@ -4677,11 +4697,11 @@ struct Game {
     wardrobe_job: crate::wardrobe::LocalRestoreJob,
     /// Stability latch confirming an authoritative connected 3rd/4th extra (`ROLE_ANY`) assignment.
     extra_role_gate: protagonist::ExtraRoleGate,
-    /// Candidate rotation counter if an extra-role NPC model fails spawn/outfit validation.
-    extra_npc_attempt: usize,
-    /// Rate-limiter for extra-role phone-block log/toast warnings (ms).
+    /// One-shot log flag for active remote-only extra (`ROLE_ANY`) representation.
+    extra_role_logged: bool,
+    /// Rate-limiter for passive phone-guard warning if an external tool swapped to a non-protagonist ped.
     extra_phone_warn_ms: f64,
-    /// Explicit opt-in for experimental full-NPC avatar mode on Primary/Secondary (`false` by default).
+    /// Retained flag (always `false` while unsafe local NPC `CHANGE_PLAYER_PED` is disabled).
     exp_npc_opt_in: bool,
 }
 
@@ -4790,7 +4810,7 @@ impl Default for Game {
             wardrobe_writer: None,
             wardrobe_job: crate::wardrobe::LocalRestoreJob::default(),
             extra_role_gate: protagonist::ExtraRoleGate::default(),
-            extra_npc_attempt: 0,
+            extra_role_logged: false,
             extra_phone_warn_ms: f64::MIN,
             exp_npc_opt_in: false,
         }
@@ -4939,7 +4959,7 @@ unsafe fn restore_rel_group_damage(g: &mut Game, me: Option<Entity>) {
     }
 }
 
-/// Foreground-guarded Win32 virtual-key reader for the in-game `F7` Co-op Menu.
+/// Foreground-guarded Win32 virtual-key reader for the in-game `F1` Co-op Menu.
 /// Resolves `user32.dll` dynamically via `GetModuleHandleA` + `GetProcAddress` (zero
 /// link-time `user32.lib` dependency, works on both Windows 11 and Wine/Proton).
 fn poll_menu_keys() -> crate::menu::MenuKeys {
@@ -5046,7 +5066,7 @@ pub unsafe fn emergency_teardown_on_script_thread() {
             w.shutdown();
         }
         g.extra_role_gate.reset();
-        g.extra_npc_attempt = 0;
+        g.extra_role_logged = false;
         g.exp_npc_opt_in = false;
         g.role_switch.set_extra_npc_model(None);
         g.last_story_snap = None;
@@ -5056,6 +5076,7 @@ pub unsafe fn emergency_teardown_on_script_thread() {
         // SAFETY: script thread.
         unsafe {
             g.hud.clear();
+            sync_hud_ride_state(&g.hud);
             restore_muted_entities(g, None);
             restore_rel_group_damage(g, None);
             for av in &mut g.avatars {
@@ -5116,6 +5137,7 @@ pub fn clear_mute_state_on_stop() {
                     if g.hud.has_resources() {
                         g.hud.clear();
                     }
+                    sync_hud_ride_state(&g.hud);
                     restore_muted_entities(g, None);
                     restore_rel_group_damage(g, None);
                     for av in &mut g.avatars {
@@ -5164,7 +5186,7 @@ pub fn clear_mute_state_on_stop() {
             w.shutdown();
         }
         g.extra_role_gate.reset();
-        g.extra_npc_attempt = 0;
+        g.extra_role_logged = false;
         g.exp_npc_opt_in = false;
         g.role_switch.set_extra_npc_model(None);
         g.last_story_snap = None;
@@ -5186,6 +5208,56 @@ pub fn clear_mute_state_on_stop() {
 }
 
 static GAME: Mutex<Option<Game>> = Mutex::new(None);
+/// Lock-free mirror of live HUD state for `win/ride.rs` so buffer wipes (`FUN_1406ae930`)
+/// and double-buffer flips (`DAT_14a210d10`) trigger immediate same-frame HUD re-submission
+/// with a single relaxed atomic check on the hot path when HUD is hidden.
+static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HUD_LAST_FRAME: AtomicU32 = AtomicU32::new(0);
+static HUD_LAST_WRITE_IDX: AtomicU32 = AtomicU32::new(u32::MAX);
+static HUD_LAST_END_SLOT: AtomicU32 = AtomicU32::new(0);
+static HUD_MIN_BUDGET: AtomicU32 = AtomicU32::new(0);
+
+fn sync_hud_ride_state(hud: &super::hud::Hud) {
+    let active = hud.has_drawables();
+    HUD_ACTIVE.store(active, Ordering::Relaxed);
+    HUD_MIN_BUDGET.store(hud.min_resubmit_budget().min(u32::MAX as usize) as u32, Ordering::Relaxed);
+    if let Some(rec) = hud.last_submit() {
+        HUD_LAST_FRAME.store(rec.frame_count, Ordering::Relaxed);
+        HUD_LAST_WRITE_IDX.store(rec.write_idx, Ordering::Relaxed);
+        HUD_LAST_END_SLOT.store(rec.end_slot, Ordering::Relaxed);
+    } else {
+        HUD_LAST_FRAME.store(0, Ordering::Relaxed);
+        HUD_LAST_WRITE_IDX.store(u32::MAX, Ordering::Relaxed);
+        HUD_LAST_END_SLOT.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Fast lock-free check used by `win/ride.rs`: returns `true` when active HUD drawables are
+/// missing from the engine's current `DrawRectRt` write buffer (new frame, double-buffer flip
+/// `DAT_14a210d10`, or post-submission buffer clear `FUN_1406ae930`).
+pub fn hud_needs_resubmit(frame_count: u32) -> bool {
+    if !HUD_ACTIVE.load(Ordering::Relaxed) || frame_count == 0 {
+        return false;
+    }
+    let buf_state = rt::hud_rect_buffer_state();
+    if let Some((_, cur_used)) = buf_state {
+        let avail = crate::hud::compute_frame_rect_budget(cur_used);
+        let min_needed = HUD_MIN_BUDGET.load(Ordering::Relaxed) as usize;
+        if avail < min_needed || (min_needed == 0 && avail == 0 && HUD_LAST_FRAME.load(Ordering::Relaxed) == frame_count) {
+            // Engine buffer cannot fit even the first complete widget; wait until FUN_1406ae930 clears or flips it.
+            return false;
+        }
+    }
+    if HUD_LAST_FRAME.load(Ordering::Relaxed) != frame_count {
+        return true;
+    }
+    if let Some((write_idx, cur_used)) = buf_state {
+        let prev_idx = HUD_LAST_WRITE_IDX.load(Ordering::Relaxed);
+        let prev_end = HUD_LAST_END_SLOT.load(Ordering::Relaxed);
+        return write_idx != prev_idx || cur_used < prev_end;
+    }
+    false
+}
 
 /// Lightweight per-render-frame callback (>100 FPS intermediate frames between 100 Hz `tick()`s)
 /// that keeps immediate-mode HUD quads/3D beacons and `DisableAllControlActions` completely flicker-free.
@@ -5211,6 +5283,7 @@ pub unsafe fn on_new_render_frame(frame_count: u32) {
                 crash::push(clock_ms() as u32, phase::HUD, u64::from(frame_count), 1);
                 g.hud.draw_cached_for_frame(Some(frame_count));
             }
+            sync_hud_ride_state(&g.hud);
         });
     }
 }
@@ -5427,10 +5500,7 @@ unsafe fn tick_inner() {
                                 }
                                 if let Some(plan) = plan {
                                     log!(
-                                        "vehicle #{net_id}: applied bounded guest damage on owner (eng={:?} body={:?} ent={:?} tyres={:#x} win={:#x} door={:#x})",
-                                        plan.set_engine_hp,
-                                        plan.set_body_hp,
-                                        plan.set_entity_hp,
+                                        "vehicle #{net_id}: applied visual guest damage on owner (tyres={:#x} win={:#x} door={:#x})",
                                         plan.burst_tyres,
                                         plan.smash_windows,
                                         plan.break_doors
@@ -5796,41 +5866,23 @@ unsafe fn tick_inner() {
         }
     }
 
-    // 7. Equal client role switch, 3rd/4th extra (`ROLE_ANY`) safe NPC assignment, & explicit experimental NPC swap.
+    // 7. Equal client story-protagonist role switch (Extra `ROLE_ANY` stays natively on local protagonist
+    //    and publishes a remote-only civilian NPC via `remote_published_model` — zero local NPC `CHANGE_PLAYER_PED`).
     let is_extra_role = g.extra_role_gate.is_extra_active(server_connected, local_id, assigned_role, now);
-    if !server_connected {
-        g.extra_npc_attempt = 0;
-        g.role_switch.set_extra_npc_model(None);
-    } else if is_extra_role {
-        if g.role_switch.extra_npc_model().is_none() && world_settled && !signals.loading {
-            let mut valid_fn = |m: u64| unsafe { asks_model(Native::IsModelValid, m) && rt::model_number(m).is_some() };
-            let chosen = protagonist::pick_verified_extra_npc(local_id, g.extra_npc_attempt, &mut valid_fn, &[])
-                .or_else(|| {
-                    let catalog = unsafe { rt::discovered_ped_models() };
-                    protagonist::pick_verified_extra_npc(local_id, g.extra_npc_attempt, &mut valid_fn, &catalog)
-                });
-            if let Some(model) = chosen {
-                if g.role_switch.set_extra_npc_model(Some(model)) {
-                    log!(
-                        "extra role (any): assigned verified non-protagonist NPC {model:#018x} for player #{local_id} (attempt {})",
-                        g.extra_npc_attempt
-                    );
-                }
-            } else if now - g.extra_phone_warn_ms > 10_000.0 {
-                g.extra_phone_warn_ms = now;
-                log!("extra role (any): no verified non-protagonist NPC model available yet (refusing protagonist fallback)");
-            }
-        }
-    } else {
-        g.extra_npc_attempt = 0;
-        g.role_switch.set_extra_npc_model(None);
+    g.role_switch.set_extra_npc_model(None);
+    if !server_connected || !is_extra_role {
+        g.extra_role_logged = false;
+    } else if !g.extra_role_logged && world_settled && !signals.loading {
+        g.extra_role_logged = true;
+        let pub_npc = protagonist::fallback_extra_npc_for_peer(local_id);
+        log!(
+            "extra role (any): keeping native local story protagonist (phone & melee intact); publishing remote NPC {pub_npc:#018x} for player #{local_id}"
+        );
     }
 
-    // Phone safety guard: non-protagonist NPCs lack `PlayerCharacterComponent`, which causes
-    // the title's Phone -> Contacts script (`0x17ca1d94`) to null-deref at `0x3de5770`.
-    // Always cancel secondary item interaction immediately; for Primary/Secondary experimental NPC
-    // restore the real story protagonist, while for connected extra (`ROLE_ANY`) players keep them
-    // on their safe non-protagonist NPC without dropping back to a duplicate protagonist.
+    // Passive phone safety guard: never forces a character swap (`CHANGE_PLAYER_PED`).
+    // Only cancels secondary item interaction if an external tool placed a non-protagonist ped in
+    // control (which lacks `PlayerCharacterComponent` and crashes Phone -> Contacts at `0x3de5770`).
     if protagonist::known_role_for_model(local_model).is_none()
         && unsafe {
             call(Native::IsPedInItemInteraction, Args::new().entity(me).flag(false))
@@ -5840,24 +5892,16 @@ unsafe fn tick_inner() {
         unsafe {
             call(Native::ClearPedSecondaryTask, Args::new().entity(me));
         }
-        if is_extra_role {
-            if now - g.extra_phone_warn_ms > 2_500.0 {
-                g.extra_phone_warn_ms = now;
-                g.coop_menu.set_toast("EXTRA NPC: NO PHONE", now);
-                log!("phone guard: blocked phone on extra-role NPC ({local_model:#018x}) without restoring protagonist");
-            }
-        } else if g.role_switch.has_custom_model() {
-            g.role_switch.clear_custom_model();
-            g.exp_npc_opt_in = false;
-            g.coop_menu.set_toast(if in_veh { "EXIT CAR FOR PHONE" } else { "STORY PED FOR PHONE" }, now);
-            log!("phone guard: blocked phone on experimental NPC ({local_model:#018x}, in_veh={in_veh}); restoring real story protagonist");
+        if now - g.extra_phone_warn_ms > 2_500.0 {
+            g.extra_phone_warn_ms = now;
+            g.coop_menu.set_toast("NON-PROTAGONIST: NO PHONE", now);
+            log!("phone guard: passively cancelled secondary item task on non-protagonist ped ({local_model:#018x}) without swapping");
         }
     }
     let role_switch_auto = server_connected
         && feature_flags & feature::ROLE_SWITCH != 0
         && AUTO_ROLE_SWITCH_OFF.load(Ordering::Relaxed) == 0;
-    let switch_enabled =
-        world_settled && (role_switch_auto || g.role_switch.has_custom_model() || (is_extra_role && g.role_switch.has_extra_npc()));
+    let switch_enabled = world_settled && role_switch_auto && !is_extra_role;
     let role_gate = mission::role_switch_gate(switch_enabled, story, g.role_switch.is_active());
     if let (Some(pos), Some(h)) = (local_pos, unsafe { heading(me) }) {
         crash::push(now as u32, phase::ROLE_SWITCH, u64::from(assigned_role), local_model);
@@ -5880,18 +5924,28 @@ unsafe fn tick_inner() {
             unsettled: !world_settled,
             moving,
         });
-        let fallback_outfit = if is_extra_role || g.role_switch.has_custom_model() {
-            0
-        } else {
-            g.secondary.map_or(0, |s| s.1)
-        };
+        let fallback_outfit = g.secondary.map_or(0, |s| s.1);
+        let revive_active_pre = world_settled
+            && server_connected
+            && feature_flags & feature::REVIVE != 0
+            && client_state
+                .as_ref()
+                .is_some_and(|cs| cs.remotes.iter().any(|s| s.active != 0 && s.player_id != 0));
         match role_gate {
             RoleGate::Run { enabled } => {
-                let ev = g.role_switch.step(&mut Live, enabled, assigned_role, local_model, me, pos, h, busy, fallback_outfit, now);
-                if is_extra_role && matches!(ev, protagonist::SwitchEvent::Failed { .. }) {
-                    g.extra_npc_attempt = g.extra_npc_attempt.wrapping_add(1);
-                    g.role_switch.set_extra_npc_model(None);
-                }
+                let ev = g.role_switch.step_with_revive(
+                    &mut Live,
+                    enabled,
+                    assigned_role,
+                    local_model,
+                    me,
+                    pos,
+                    h,
+                    busy,
+                    fallback_outfit,
+                    revive_active_pre,
+                    now,
+                );
                 log_switch(ev);
             }
             RoleGate::Hold => {}
@@ -6500,6 +6554,8 @@ unsafe fn tick_inner() {
         me,
         enabled: revive_on,
         loading: signals.loading,
+        faded: signals.faded_out || signals.fading_out,
+        local_pos,
         partners: active_slots.len(),
         server: server_revive,
         in_vehicle: in_veh,
@@ -6644,7 +6700,7 @@ unsafe fn tick_inner() {
     let waypoints_on = world_settled && server_connected && feature_flags & feature::WAYPOINTS != 0;
     unsafe { show_on_map(&mut g.map, &active_slots, blips_on, waypoints_on, now) };
 
-    // 10b. Export discovered playable ped catalog once for the launcher list, load opt-in co-op wardrobe, and tick `F7` menu + HUD.
+    // 10b. Export discovered playable ped catalog once for the launcher list, load opt-in co-op wardrobe, and tick `F1` menu + HUD.
     if !g.wardrobe_init
         && let Some(ipc) = IPC.get()
     {
@@ -6785,17 +6841,15 @@ unsafe fn tick_inner() {
                 }
             }
             crate::menu::MenuAction::SpawnVehicle(model) => sandbox_cmds.push((ipc_sandbox::CMD_SPAWN_VEHICLE, model)),
-            crate::menu::MenuAction::EnableExperimentalNpc => {
-                g.exp_npc_opt_in = true;
-                log!(
-                    "experimental full-NPC avatar opted in for role={} (suspends phone & live wallet while active; logical role, saves & cash untouched)",
-                    protagonist::role_name(assigned_role)
-                );
+            crate::menu::MenuAction::EnableExperimentalNpc
+            | crate::menu::MenuAction::PrevCharacter
+            | crate::menu::MenuAction::NextCharacter
+            | crate::menu::MenuAction::RandomCharacter
+            | crate::menu::MenuAction::AdoptNearbyNpc => {
+                g.exp_npc_opt_in = false;
+                log!("menu: local non-protagonist NPC swap disabled (safe mode; use F1->LOOK for compatible wardrobe)");
+                g.coop_menu.set_toast("NPC SWAP DISABLED (SAFE)", now);
             }
-            crate::menu::MenuAction::PrevCharacter => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_PREV_CHARACTER)),
-            crate::menu::MenuAction::NextCharacter => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_ANY_CHARACTER)),
-            crate::menu::MenuAction::RandomCharacter => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_RANDOM_CHARACTER)),
-            crate::menu::MenuAction::AdoptNearbyNpc => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_CAPTURE_NEAREST)),
             crate::menu::MenuAction::RestoreCharacter => sandbox_cmds.push((ipc_sandbox::CMD_RESTORE_CHARACTER, 0)),
             crate::menu::MenuAction::SetTime { hour, minute } => {
                 if let Some(ipc) = IPC.get() {
@@ -6940,6 +6994,7 @@ unsafe fn tick_inner() {
         now,
     };
     unsafe { g.hud.tick(&hud_ctx) };
+    sync_hud_ride_state(&g.hud);
 
     // 11. Server-authoritative clock & weather sync.
     crash::push(now as u32, phase::WORLD_CLOCK, 0, 0);
@@ -7247,118 +7302,29 @@ unsafe fn tick_inner() {
                     } else if arg == ipc_sandbox::MODEL_ANY_CHARACTER
                         || arg == ipc_sandbox::MODEL_PREV_CHARACTER
                         || arg == ipc_sandbox::MODEL_RANDOM_CHARACTER
+                        || arg == ipc_sandbox::MODEL_CAPTURE_NEAREST
                     {
-                        if let Some(ipc) = IPC.get() {
-                            unsafe { rt::refresh_user_roster(&coop_ipc::ped_roster_path(ipc.path())) };
-                        }
-                        let step = if arg == ipc_sandbox::MODEL_PREV_CHARACTER {
-                            -1
-                        } else if arg == ipc_sandbox::MODEL_RANDOM_CHARACTER {
-                            0
-                        } else {
-                            1
-                        };
-                        let seed = (now.to_bits()).wrapping_add(u64::from(g.shots)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                        let mut picked = None;
-                        for retry in 0..8u64 {
-                            let Some((model, num, total)) =
-                                (unsafe { rt::step_discovered_ped_model(step, seed.wrapping_add(retry)) })
-                            else {
-                                break;
-                            };
-                            if is_extra_role && !protagonist::is_non_protagonist_playable_model(model) {
-                                continue;
-                            }
-                            picked = Some((model, num, total));
-                            break;
-                        }
-                        match picked {
-                            Some((model, num, total)) => match protagonist::check_character_swap_policy(is_extra_role, true, model) {
-                                Ok(decision) => {
-                                    if g.role_switch.set_custom_model(Some(model)) {
-                                        if decision == protagonist::SwapDecision::AllowExperimentalNpc {
-                                            g.exp_npc_opt_in = true;
-                                            log!(
-                                                "sandbox: experimental full-NPC avatar #{num}/{total} ({model:#018x}) for role={} (phone & live wallet suspended; saves/cash/role untouched)",
-                                                protagonist::role_name(assigned_role)
-                                            );
-                                            g.coop_menu.set_toast(&format!("EXP NPC #{num}/{total} (NO PHONE)"), now);
-                                        } else {
-                                            log!("sandbox: catalog character #{num}/{total} ({model:#018x})");
-                                            g.coop_menu.set_toast(&format!("NPC #{num}/{total}"), now);
-                                        }
-                                    }
-                                }
-                                Err(denial) => {
-                                    log!("sandbox: character {model:#018x} denied ({denial:?})");
-                                    g.coop_menu.set_toast(denial.toast(), now);
-                                }
-                            },
-                            None => {
-                                log!("sandbox: no verified eligible NPC models found in engine registry");
-                                g.coop_menu.set_toast(
-                                    if is_extra_role { "EXTRA ROLE: NPC ONLY" } else { "NO PED MODELS FOUND" },
-                                    now,
-                                );
-                            }
-                        }
-                    } else if arg == ipc_sandbox::MODEL_CAPTURE_NEAREST {
-                        if let Some(pos) = local_pos {
-                            let exclude: Vec<Entity> = g.avatars.iter().filter_map(|a| a.id()).collect();
-                            match unsafe { rt::nearest_other_ped_model(me, pos, &exclude, 25.0) } {
-                                Some((model, dist)) => match protagonist::check_character_swap_policy(is_extra_role, true, model) {
-                                    Ok(decision) => {
-                                        let _ = rt::sync_discovered_ped_cursor(model);
-                                        if g.role_switch.set_custom_model(Some(model)) {
-                                            if decision == protagonist::SwapDecision::AllowExperimentalNpc {
-                                                g.exp_npc_opt_in = true;
-                                                log!(
-                                                    "sandbox: experimental full-NPC adopt {model:#018x} ({dist:.1} m) for role={} (phone & live wallet suspended; saves/cash/role untouched)",
-                                                    protagonist::role_name(assigned_role)
-                                                );
-                                                g.coop_menu.set_toast("EXP NPC: NO PHONE/WALLET", now);
-                                            } else {
-                                                log!("sandbox: adopting nearby NPC character {model:#018x} ({dist:.1} m away)");
-                                                g.coop_menu.set_toast(&format!("ADOPTED NPC ({dist:.0}M)"), now);
-                                            }
-                                        }
-                                    }
-                                    Err(denial) => {
-                                        log!("sandbox: nearby ped {model:#018x} denied ({denial:?})");
-                                        g.coop_menu.set_toast(denial.toast(), now);
-                                    }
-                                },
-                                None => {
-                                    log!("sandbox: no living human NPC found within 25 m to adopt");
-                                    g.coop_menu.set_toast("NO NPC WITHIN 25M", now);
-                                }
-                            }
-                        }
+                        log!(
+                            "sandbox: blocked unsafe local NPC swap command ({arg:#018x}) to prevent +0x56fac50 crash & preserve native phone/melee"
+                        );
+                        g.coop_menu.set_toast("NPC SWAP DISABLED (SAFE)", now);
                     } else if protagonist::is_playable_model(arg)
                         && unsafe { asks_model(Native::IsModelValid, arg) }
                     {
-                        match protagonist::check_character_swap_policy(is_extra_role, true, arg) {
-                            Ok(decision) => {
-                                let pos_tag = rt::sync_discovered_ped_cursor(arg);
-                                if g.role_switch.set_custom_model(Some(arg)) {
-                                    if decision == protagonist::SwapDecision::AllowExperimentalNpc {
-                                        g.exp_npc_opt_in = true;
-                                        log!(
-                                            "sandbox: experimental full-NPC switch {arg:#018x} for role={} (phone & live wallet suspended; saves/cash/role untouched)",
-                                            protagonist::role_name(assigned_role)
-                                        );
-                                        g.coop_menu.set_toast("EXP NPC: NO PHONE/WALLET", now);
-                                    } else if let Some((num, total)) = pos_tag {
-                                        log!("sandbox: switching to catalog character #{num}/{total} ({arg:#018x})");
-                                        g.coop_menu.set_toast(&format!("NPC #{num}/{total}"), now);
-                                    } else {
-                                        log!("sandbox: switching to character {arg:#018x}");
-                                        g.coop_menu.set_toast("SWITCHING CHARACTER", now);
-                                    }
+                        match protagonist::check_character_swap_policy(is_extra_role, false, arg) {
+                            Ok(_) => {
+                                if AUTO_ROLE_SWITCH_OFF.load(Ordering::Relaxed) != 0 {
+                                    log!("sandbox: character switch {arg:#018x} skipped because auto role switch is OFF");
+                                    g.coop_menu.set_toast("AUTO ROLE SWITCH IS OFF", now);
+                                } else if g.role_switch.set_custom_model(Some(arg)) {
+                                    log!("sandbox: switching to story protagonist {arg:#018x}");
+                                    g.coop_menu.set_toast("SWITCHING PROTAGONIST", now);
                                 }
                             }
                             Err(denial) => {
-                                log!("sandbox: character {arg:#018x} denied ({denial:?})");
+                                log!(
+                                    "sandbox: blocked unsafe local character swap {arg:#018x} ({denial:?}) to prevent +0x56fac50 crash & preserve native phone/melee"
+                                );
                                 g.coop_menu.set_toast(denial.toast(), now);
                             }
                         }
@@ -7369,14 +7335,9 @@ unsafe fn tick_inner() {
                 }
                 ipc_sandbox::CMD_RESTORE_CHARACTER => {
                     g.role_switch.clear_custom_model();
-                    if is_extra_role {
-                        log!("sandbox: returning extra-role player to default verified non-protagonist NPC");
-                        g.coop_menu.set_toast("DEFAULT EXTRA NPC", now);
-                    } else {
-                        g.exp_npc_opt_in = false;
-                        log!("sandbox: restoring original story protagonist");
-                        g.coop_menu.set_toast("PROTAGONIST RESTORED", now);
-                    }
+                    g.exp_npc_opt_in = false;
+                    log!("sandbox: restoring original story protagonist");
+                    g.coop_menu.set_toast("PROTAGONIST RESTORED", now);
                 }
                 ipc_sandbox::CMD_DAMAGE_VEHICLE => unsafe {
                     let target_veh = g
@@ -7801,6 +7762,11 @@ unsafe fn tick_inner() {
             if std::mem::take(&mut g.local_jump_latched) {
                 snap.flags |= pflag::JUMPING;
             }
+            let (pub_model, clear_outfit) = protagonist::remote_published_model(is_extra_role, local_id, snap.model_key);
+            snap.model_key = pub_model;
+            if clear_outfit {
+                snap.outfit_hash = 0;
+            }
             let remote_roles: Vec<(u8, u64)> = active_slots.iter().map(|s| (s.role, s.model_key)).collect();
             let role_warn = protagonist::role_warning_in_session(server_connected, assigned_role, snap.model_key, &remote_roles);
 
@@ -7813,7 +7779,7 @@ unsafe fn tick_inner() {
             snap.blips_active = g.map.blips.len().min(255) as u8;
             snap.role_warning = u8::from(role_warn);
             snap.waypoint = g.local_waypoint;
-            snap.outfit = g.local_outfit;
+            snap.outfit = if clear_outfit { OutfitSnapshot::default() } else { g.local_outfit };
             snap.flags |= unsafe { Fight::ragdoll_flag(me) };
             snap.shots = g.shots;
             snap.vehicle_net_id = published.vehicle_net_id;
@@ -8317,11 +8283,7 @@ unsafe fn step_vehicle_damages(g: &mut Game, zone_owner_shared: bool, now: f64) 
             let sampled = unsafe { sample_vehicle_damage_for_proxy(id) };
             if let Some(worse) = g.veh_damages.observe_proxy_damage(nid, id, sampled, now) {
                 log!(
-                    "vehicle #{nid}: proxy reported bounded guest damage (eng={} body={} petrol={} ent={} tyres={:#x} win={:#x} door={:#x})",
-                    worse.engine_hp,
-                    worse.body_hp,
-                    worse.petrol_hp,
-                    worse.entity_hp,
+                    "vehicle #{nid}: proxy reported visual guest damage (tyres={:#x} win={:#x} door={:#x})",
                     worse.tyre_burst_mask,
                     worse.window_broken_mask,
                     worse.door_broken_mask
