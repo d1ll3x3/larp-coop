@@ -12,11 +12,11 @@ use coop_proto::{DRIVER_SEAT, VehicleKind, vflag};
 use super::game::{asks, asks_model, collision_loaded, coords, exists, freeze, heading, model_of, place, push_game_event, put, velocity_of};
 use super::rt::{self, call};
 use crate::crash::{self, phase};
-use crate::native::{Args, Entity, Native, entity_of, vector_of};
+use crate::native::{Args, Entity, Native, entity_of, float_of, vector_of};
 use crate::shield::RateGate;
 use crate::vehicle::{
-    self, Boarding, Car, CarWorld, CollisionGate, CollisionMode, ControlAsk, Nearby, OrientationDrive, Registrar, Role, RotationPlan, SeatFix,
-    VehicleControlWrite, VehicleVisualPlan, VehicleVisualSync, WarpWatch,
+    self, AdoptionPick, Boarding, Car, CarWorld, CollisionGate, CollisionMode, ControlAsk, MirrorCandidate, Nearby, OrientationDrive,
+    RecentDespawns, Registrar, Role, RotationPlan, SeatFix, VehicleControlWrite, VehicleVisualPlan, VehicleVisualSync, WarpWatch,
 };
 use crate::walk::{Vec3, far};
 
@@ -176,6 +176,7 @@ pub struct Vehicles {
     control: ControlAsk,
     proxies: Vec<Proxy>,
     owned: Vec<Owned>,
+    recent_despawns: RecentDespawns,
     asked_models: Vec<u64>,
     kinds: Vec<(u64, Option<VehicleKind>, f64)>,
     spawn_gate: RateGate,
@@ -936,6 +937,7 @@ impl Vehicles {
         }
         self.registrar.clear();
         self.control = ControlAsk::default();
+        self.recent_despawns.clear();
         let models = std::mem::take(&mut self.asked_models);
         for m in models {
             rt::finish_model_load(m);
@@ -1000,7 +1002,7 @@ impl Vehicles {
                 log!("vehicles: shared vehicles on (owner simulates, proxies elsewhere)");
             }
             self.drive_handoff(c);
-            self.keep_owned(c);
+            self.keep_owned(c, veh_damages);
             self.run_proxies(c, col_req, veh_damages);
             self.published(c)
         }
@@ -1108,7 +1110,7 @@ impl Vehicles {
     }
 
     /// Owned vehicles: still here (else despawned), still ours (the slots say).
-    unsafe fn keep_owned(&mut self, c: &Ctx) {
+    unsafe fn keep_owned(&mut self, c: &Ctx, veh_damages: &mut crate::veh_damage::VehDamageLedger) {
         let mut gone = Vec::new();
         for o in &mut self.owned {
             crash::push(c.now as u32, phase::VEHICLE_OWNED, u64::from(o.net_id), o.id[0]);
@@ -1123,6 +1125,7 @@ impl Vehicles {
         }
         for net_id in gone {
             self.owned.retain(|o| o.net_id != net_id);
+            self.recent_despawns.record(net_id, c.now);
             log!("vehicle #{net_id}: gone from this world; despawned");
             push_game_event(IpcEvent::vehicle_despawn(net_id));
         }
@@ -1141,6 +1144,7 @@ impl Vehicles {
                 && c.now - o.owned_since_ms >= vehicle::OWNERSHIP_HANDOFF_GRACE_MS
             {
                 let o = self.owned.remove(idx);
+                veh_damages.change_owner(o.net_id, false, c.now);
                 log!("vehicle #{}: registry confirms player #{new_owner} owns it; demoted to proxy", o.net_id);
                 let mut p = Proxy::new(o.net_id, 0, o.kind);
                 // SAFETY: as `tick`.
@@ -1164,6 +1168,8 @@ impl Vehicles {
         col_req: &mut vehicle::CollisionRequestScheduler,
         veh_damages: &mut crate::veh_damage::VehDamageLedger,
     ) {
+        self.recent_despawns
+            .prune(|nid| c.slots.iter().any(|s| s.active != 0 && s.net_id == nid), c.now);
         // Forget proxies the registry no longer lists.
         let mut i = 0;
         while i < self.proxies.len() {
@@ -1185,7 +1191,7 @@ impl Vehicles {
             i += 1;
         }
         for slot in c.slots.iter().filter(|s| s.active != 0 && s.net_id != 0 && s.model != 0) {
-            if self.owned.iter().any(|o| o.net_id == slot.net_id) {
+            if self.owned.iter().any(|o| o.net_id == slot.net_id) || self.recent_despawns.contains(slot.net_id) {
                 continue;
             }
             // Never a duplicate of the vehicle the local player sits in or is entering:
@@ -1279,6 +1285,7 @@ impl Vehicles {
                     let is_mission = c.in_mission && asks(Native::IsEntityAMissionEntity, id);
                     maybe_unlock_coop_locked(id, veh_damages, local_in, is_mission, false);
                 }
+                veh_damages.change_owner(p.net_id, true, c.now);
                 log!("vehicle #{}: owned by this game now; simulated here", p.net_id);
                 self.owned.push(Owned::new(p.net_id, id, p.kind, true, c.now));
                 continue;
@@ -1297,87 +1304,96 @@ impl Vehicles {
                 if !c.can_spawn {
                     return;
                 }
-                // Adopt an empty (or slow ambient NPC-driven) street vehicle of the model
-                // right there first; ask for a new one only when none is eligible.
+                // Adopt the closest alive matching vehicle (comparing open-world mirrors and
+                // nearby street cars by true distance so a just-promoted mirror sitting at 0 m
+                // always beats an unrelated mirror parked farther down the block); ask for a new
+                // vehicle only when none is eligible.
                 if matches!(self.proxies[idx].car, Car::None) {
                     let kind = self.proxies[idx].kind;
-                    // The open-world mirror of this very street vehicle is here: promoted in
-                    // place (the world mirror forgets it untouched), never a second copy.
-                    let mirror = c
+                    let mirror_candidates: Vec<MirrorCandidate> = c
                         .mirrors
                         .iter()
-                        .filter(|(id, _, model)| *model == slot.model && !bound.contains(id) && local_vid != Some(*id) && self.entering != Some(*id))
-                        .filter_map(|&(id, record, _)| coords(id).map(|at| (far(at, slot.pos), id, record)))
-                        .filter(|(d, ..)| *d < 2.0 * vehicle::adopt_within(kind))
-                        .min_by(|a, b| a.0.total_cmp(&b.0));
-                    if let Some((d, id, record)) = mirror
-                        && exists(id)
-                    {
-                        let p = &mut self.proxies[idx];
-                        let mut w = LiveCars { asked: &mut self.asked_models };
-                        p.car.adopt(&mut w, slot.model, record, id);
-                        p.record = record;
-                        p.warp.reset();
-                        p.steer_bias = f32::NAN;
-                        p.last_step_ms = None;
-                        p.prev_rot = None;
-                        p.rot_vel = [0.0; 3];
-                        p.handbrake = None;
-                        p.siren = None;
-                        p.engine_on = None;
-                        p.visuals.reset();
-                        p.unanchored = false;
-                        p.gate = if collision_loaded(id) { CollisionGate::adopted_settled(id) } else { CollisionGate::default() };
-                        log!("vehicle #{}: promoted the open-world mirror {:#x} {d:.1} m away in place (no duplicate)", p.net_id, slot.model);
-                    }
-                }
-                if matches!(self.proxies[idx].car, Car::None) {
-                    let kind = self.proxies[idx].kind;
+                        .filter(|(id, _, model)| {
+                            *model == slot.model
+                                && !bound.contains(id)
+                                && local_vid != Some(*id)
+                                && self.entering != Some(*id)
+                                && exists(*id)
+                        })
+                        .filter_map(|&(id, record, model)| {
+                            let at = coords(id)?;
+                            let alive = vehicle_adoptable_alive(id);
+                            Some(MirrorCandidate { record, id, model, at, alive })
+                        })
+                        .collect();
                     let near = nearby_vehicles(slot.model, slot.pos, kind, &bound, local_vid, self.entering, c.me);
-                    if let Some(n) = vehicle::adoptable(&near, slot.model, slot.pos, kind) {
-                        if let Some(drv) = n.npc_driver
-                            && exists(drv)
-                            && drv != c.me
-                            && !asks(Native::IsPedAPlayer, drv)
-                        {
-                            // The wheel is vacant on this very frame: out of the seat and
-                            // beside the driver door, never dragging the car down the block.
-                            call(Native::ClearPedTasksImmediately, Args::new().entity(drv).flag(false).flag(true));
-                            let yaw = rotation(n.id)[2];
-                            if yaw.is_finite() {
-                                put(drv, vehicle::driver_door_point(n.at, yaw, vehicle::NPC_EJECT_BESIDE_M));
+                    match vehicle::select_proxy_adoption(&mirror_candidates, &near, slot.model, slot.pos, kind) {
+                        Some(AdoptionPick::Mirror { record, id, dist: d }) => {
+                            let p = &mut self.proxies[idx];
+                            let mut w = LiveCars { asked: &mut self.asked_models };
+                            p.car.adopt(&mut w, slot.model, record, id);
+                            p.record = record;
+                            p.warp.reset();
+                            p.steer_bias = f32::NAN;
+                            p.last_step_ms = None;
+                            p.prev_rot = None;
+                            p.rot_vel = [0.0; 3];
+                            p.handbrake = None;
+                            p.siren = None;
+                            p.engine_on = None;
+                            p.visuals.reset();
+                            p.unanchored = false;
+                            p.gate = if collision_loaded(id) { CollisionGate::adopted_settled(id) } else { CollisionGate::default() };
+                            log!("vehicle #{}: promoted the open-world mirror {:#x} {d:.1} m away in place (no duplicate)", p.net_id, slot.model);
+                        }
+                        Some(AdoptionPick::Street(n)) => {
+                            if let Some(drv) = n.npc_driver
+                                && exists(drv)
+                                && drv != c.me
+                                && !asks(Native::IsPedAPlayer, drv)
+                            {
+                                // The wheel is vacant on this very frame: out of the seat and
+                                // beside the driver door, never dragging the car down the block.
+                                call(Native::ClearPedTasksImmediately, Args::new().entity(drv).flag(false).flag(true));
+                                let yaw = rotation(n.id)[2];
+                                if yaw.is_finite() {
+                                    put(drv, vehicle::driver_door_point(n.at, yaw, vehicle::NPC_EJECT_BESIDE_M));
+                                }
+                                if slot.vel[0].hypot(slot.vel[1]) < vehicle::PARKED_SPEED_MS {
+                                    set_velocity(n.id, [0.0; 3]);
+                                }
                             }
-                            if slot.vel[0].hypot(slot.vel[1]) < vehicle::PARKED_SPEED_MS {
-                                set_velocity(n.id, [0.0; 3]);
+                            let p = &mut self.proxies[idx];
+                            let mut w = LiveCars { asked: &mut self.asked_models };
+                            p.car.adopt(&mut w, slot.model, n.record, n.id);
+                            p.record = n.record;
+                            p.warp.reset();
+                            p.steer_bias = f32::NAN;
+                            p.last_step_ms = None;
+                            p.prev_rot = None;
+                            p.rot_vel = [0.0; 3];
+                            p.handbrake = None;
+                            p.siren = None;
+                            p.engine_on = None;
+                            p.visuals.reset();
+                            p.unanchored = false;
+                            p.gate = if collision_loaded(n.id) {
+                                CollisionGate::adopted_settled(n.id)
+                            } else {
+                                CollisionGate::default()
+                            };
+                            log!(
+                                "vehicle #{}: adopted street {:#x} already here ({}, no duplicate)",
+                                p.net_id,
+                                slot.model,
+                                if n.npc_driver.is_some() { "ejected ambient driver" } else { "empty" }
+                            );
+                        }
+                        None => {
+                            if !c.pool_ok || !self.spawn_gate.take(c.now, VEHICLE_SPAWN_MIN_MS) {
+                                return;
                             }
                         }
-                        let p = &mut self.proxies[idx];
-                        let mut w = LiveCars { asked: &mut self.asked_models };
-                        p.car.adopt(&mut w, slot.model, n.record, n.id);
-                        p.record = n.record;
-                        p.warp.reset();
-                        p.steer_bias = f32::NAN;
-                        p.last_step_ms = None;
-                        p.prev_rot = None;
-                        p.rot_vel = [0.0; 3];
-                        p.handbrake = None;
-                        p.siren = None;
-                        p.engine_on = None;
-                        p.visuals.reset();
-                        p.unanchored = false;
-                        p.gate = if collision_loaded(n.id) {
-                            CollisionGate::adopted_settled(n.id)
-                        } else {
-                            CollisionGate::default()
-                        };
-                        log!(
-                            "vehicle #{}: adopted street {:#x} already here ({}, no duplicate)",
-                            p.net_id,
-                            slot.model,
-                            if n.npc_driver.is_some() { "ejected ambient driver" } else { "empty" }
-                        );
-                    } else if !c.pool_ok || !self.spawn_gate.take(c.now, VEHICLE_SPAWN_MIN_MS) {
-                        return;
                     }
                 }
                 if self.proxies[idx].car.here().is_none() {
@@ -1890,8 +1906,18 @@ pub(super) unsafe fn probe_ground_z(at: Vec3) -> Option<f32> {
     (ok && gz.is_finite()).then_some(gz)
 }
 
-/// The world's vehicles of `model` near `at` (for adoption: empty ones first,
-/// plus stopped/slow ambient NPC-driven street cars right at `at`).
+/// True when `id` is alive and not burning/wrecked (safe to adopt as a live proxy).
+unsafe fn vehicle_adoptable_alive(id: Entity) -> bool {
+    // SAFETY: script thread; `id` is a live vehicle handle.
+    unsafe {
+        let dead = asks(Native::IsEntityDead, id);
+        let eng = call(Native::GetVehicleEngineHealth, Args::new().entity(id)).map(float_of);
+        vehicle::is_adoptable_health(dead, eng)
+    }
+}
+
+/// The world's vehicles of `model` near `at` (for adoption: empty alive ones first,
+/// plus stopped/slow ambient NPC-driven alive street cars right at `at`).
 unsafe fn nearby_vehicles(
     model: u64,
     at: Vec3,
@@ -1914,6 +1940,9 @@ unsafe fn nearby_vehicles(
         for r in records {
             let Some(id) = rt::script_id(r) else { continue };
             let Some(c) = coords(id).filter(|c| far(*c, at) < search_r) else { continue };
+            if !vehicle_adoptable_alive(id) {
+                continue;
+            }
             let unbound = !bound.contains(&id) && local != Some(id) && entering != Some(id);
             let driver = in_seat(id, DRIVER_SEAT);
             match driver {

@@ -381,7 +381,7 @@ impl IpcMonitor {
             if st.client_live {
                 st.server_connected = h.server_connected;
                 st.local_player_id = h.local_player_id;
-                st.local_role = role_label(h.assigned_role);
+                st.local_role = role_label_for_session(h.assigned_role, h.server_connected);
                 st.rtt_ms = h.rtt_ms;
                 st.interp_delay_ms = h.interp_delay_ms;
                 st.server_tick = h.server_tick;
@@ -424,7 +424,7 @@ impl IpcMonitor {
                         st.remotes.push(RemotePeer {
                             player_id: slot.player_id,
                             name: get_str(&slot.name),
-                            role: role_label(slot.role),
+                            role: role_label_for_session(slot.role, true),
                             health_pct: slot.health_pct(),
                             paused: slot.flags & pflag::PAUSED != 0,
                             dead: slot.flags & pflag::DEAD != 0,
@@ -596,10 +596,11 @@ pub fn telemetry_bar_line(st: &LiveStatus) -> String {
     )
 }
 
-fn role_label(role: u8) -> String {
+fn role_label_for_session(role: u8, connected: bool) -> String {
     match Protagonist::from_u8(role) {
         Some(Protagonist::Primary) => "Primary".into(),
         Some(Protagonist::Secondary) => "Secondary".into(),
+        _ if connected => "Extra (NPC)".into(),
         _ => "Auto".into(),
     }
 }
@@ -777,5 +778,13 @@ mod tests {
         drop(mon);
         drop(ipc);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn role_label_distinguishes_offline_auto_from_connected_extra_npc() {
+        assert_eq!(role_label_for_session(Protagonist::Any as u8, false), "Auto");
+        assert_eq!(role_label_for_session(Protagonist::Any as u8, true), "Extra (NPC)");
+        assert_eq!(role_label_for_session(Protagonist::Primary as u8, true), "Primary");
+        assert_eq!(role_label_for_session(Protagonist::Secondary as u8, true), "Secondary");
     }
 }

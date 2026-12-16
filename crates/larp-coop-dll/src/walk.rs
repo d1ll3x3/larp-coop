@@ -613,6 +613,7 @@ pub fn walk_cells(walk: &Walk) -> [u64; 10] {
 pub enum ModelFrom {
     Remote,
     RoleOverride,
+    ExtraNpc,
     Secondary,
     KnownRole,
     Local,
@@ -627,7 +628,35 @@ pub fn choose_model(
     local_role: u8,
     prefer_role_model: bool,
 ) -> (u64, u32, ModelFrom) {
-    use crate::protagonist::{ROLE_ANY, complement, is_playable_model, known_model_for_role, known_role_for_model};
+    choose_model_with_extra(remote, remote_role, 0, secondary, local, local_role, prefer_role_model)
+}
+
+/// Selects the stand-in model for a remote peer.
+///
+/// For 3rd/4th extra (`ROLE_ANY`) peers, never spawns a story protagonist (`MODEL_PRIMARY` /
+/// `MODEL_SECONDARY`) or copies `local`/`secondary` when `extra_fallback` is a verified
+/// non-protagonist NPC model (preventing duplicate protagonists during join or hospital respawn).
+pub fn choose_model_with_extra(
+    remote: (u64, u32),
+    remote_role: u8,
+    extra_fallback: u64,
+    secondary: Option<(u64, u32)>,
+    local: (u64, u32),
+    local_role: u8,
+    prefer_role_model: bool,
+) -> (u64, u32, ModelFrom) {
+    use crate::protagonist::{
+        ROLE_ANY, complement, is_non_protagonist_playable_model, is_playable_model, known_model_for_role,
+        known_role_for_model,
+    };
+    if remote_role == ROLE_ANY {
+        if is_non_protagonist_playable_model(remote.0) {
+            return (remote.0, remote.1, ModelFrom::Remote);
+        }
+        if prefer_role_model && is_non_protagonist_playable_model(extra_fallback) {
+            return (extra_fallback, 0, ModelFrom::ExtraNpc);
+        }
+    }
     if prefer_role_model
         && is_playable_model(remote.0)
         && is_playable_model(local.0)

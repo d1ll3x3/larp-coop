@@ -67,10 +67,152 @@ pub const MODEL_SECONDARY: u64 = 0x6b13_b6b4_3f95_9856;
 /// screen / menu; requesting it via `RequestModel` triggers an engine assert.
 pub const MODEL_PLACEHOLDER: u64 = 0xb7b4_fc80_6678_d5d2;
 
+/// Verified build `1.0.2.1` non-protagonist human civilian NPC models used as safe
+/// defaults for 3rd/4th extra (`ROLE_ANY`) co-op players (excludes both story
+/// protagonists, police models, and [`MODEL_PLACEHOLDER`]).
+pub const VERIFIED_EXTRA_NPC_MODELS: [u64; 4] = [
+    0x8a7a_70e9_6c6f_56a8,
+    0xe6cb_a91c_740f_aa34,
+    0x1ac3_3233_2a7e_7c3f,
+    0x0027_32c4_9a2b_3b85,
+];
+
+/// Confirmation window (ms) requiring `(server_connected, local_id != 0, assigned_role == ROLE_ANY)`
+/// to hold stably before treating the local client as a 3rd/4th extra player (guards against
+/// 1-tick IPC torn reads between `server_connected` and `assigned_role` on `Welcome`).
+pub const EXTRA_ROLE_CONFIRM_MS: f64 = 150.0;
+
 /// Whether a model key is a real, spawnable character model (not zero and not
 /// the loading-screen placeholder).
 pub fn is_playable_model(model: u64) -> bool {
     model != 0 && model != MODEL_PLACEHOLDER
+}
+
+/// Whether a model key is a playable non-protagonist NPC model (excludes zero,
+/// [`MODEL_PLACEHOLDER`], [`MODEL_PRIMARY`], and [`MODEL_SECONDARY`]).
+pub fn is_non_protagonist_playable_model(model: u64) -> bool {
+    is_playable_model(model) && known_role_for_model(model).is_none()
+}
+
+/// Deterministically picks a verified, safe, non-protagonist human NPC model for an
+/// extra (`ROLE_ANY`) co-op player (`player_id`, retrying with `attempt = 0, 1, ...`
+/// if an earlier candidate failed spawn/outfit validation).
+///
+/// Checks [`VERIFIED_EXTRA_NPC_MODELS`] first, then falls back to `catalog` (runtime
+/// discovered non-protagonist peds). Returns `None` if nothing passes `is_valid`
+/// (fail closed — never auto-assigns a story protagonist).
+pub fn pick_verified_extra_npc(
+    player_id: u8,
+    attempt: usize,
+    mut is_valid: impl FnMut(u64) -> bool,
+    catalog: &[u64],
+) -> Option<u64> {
+    let curated_len = VERIFIED_EXTRA_NPC_MODELS.len();
+    let base = usize::from(player_id.saturating_sub(1));
+    for step in 0..curated_len {
+        let cand = VERIFIED_EXTRA_NPC_MODELS[(base + attempt + step) % curated_len];
+        if is_non_protagonist_playable_model(cand) && is_valid(cand) {
+            return Some(cand);
+        }
+    }
+    if !catalog.is_empty() {
+        let cat_base = base.wrapping_add(attempt);
+        for step in 0..catalog.len() {
+            let cand = catalog[(cat_base + step) % catalog.len()];
+            if is_non_protagonist_playable_model(cand) && is_valid(cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Pure deterministic fallback model for rendering a remote extra (`ROLE_ANY`) peer
+/// before their own NPC model arrives (never returns a story protagonist).
+pub fn fallback_extra_npc_for_peer(player_id: u8) -> u64 {
+    let idx = usize::from(player_id.saturating_sub(1)) % VERIFIED_EXTRA_NPC_MODELS.len();
+    VERIFIED_EXTRA_NPC_MODELS[idx]
+}
+
+/// Stability latch distinguishing an offline/connecting `ROLE_ANY` state from an
+/// authoritative 3rd/4th extra-player `ROLE_ANY` assignment from the server.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ExtraRoleGate {
+    seen_since: Option<f64>,
+}
+
+impl ExtraRoleGate {
+    pub fn reset(&mut self) {
+        self.seen_since = None;
+    }
+
+    pub fn is_extra_active(&mut self, server_connected: bool, local_id: u8, assigned_role: u8, now_ms: f64) -> bool {
+        if !server_connected || local_id == 0 || assigned_role != ROLE_ANY {
+            self.seen_since = None;
+            return false;
+        }
+        let since = *self.seen_since.get_or_insert(now_ms);
+        now_ms - since >= EXTRA_ROLE_CONFIRM_MS
+    }
+}
+
+/// Reason a character appearance swap was rejected under co-op role-identity rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapDenial {
+    /// Connected extra (`ROLE_ANY`) player cannot switch into a reserved story protagonist.
+    ProtagonistReservedForExtra,
+    /// `Primary` / `Secondary` player has not explicitly enabled experimental full-NPC avatar mode.
+    ExperimentalOptInRequired,
+    /// Model key is zero or the non-playable loading placeholder.
+    UnplayableModel,
+}
+
+impl SwapDenial {
+    pub fn toast(self) -> &'static str {
+        match self {
+            SwapDenial::ProtagonistReservedForExtra => "EXTRA ROLE: NPC ONLY",
+            SwapDenial::ExperimentalOptInRequired => "EXP NPC: OPT IN FIRST",
+            SwapDenial::UnplayableModel => "INVALID CHARACTER MODEL",
+        }
+    }
+}
+
+/// Allowed outcome of [`check_character_swap_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapDecision {
+    /// Standard swap (extra `ROLE_ANY` player picking a non-protagonist NPC, or restoring protagonist).
+    AllowNormal,
+    /// Explicit experimental full-NPC avatar on `Primary`/`Secondary` (suspends in-game Phone
+    /// and live Wallet while active; preserves logical role, saves, and cash untouched).
+    AllowExperimentalNpc,
+}
+
+/// Enforces co-op identity boundaries without mutating role assignment, saves, or cash:
+/// - Connected extra (`ROLE_ANY`) players may use any verified non-protagonist NPC and cannot
+///   switch into `MODEL_PRIMARY` or `MODEL_SECONDARY`.
+/// - `Primary` / `Secondary` (and offline) players keep their real protagonist identity by default;
+///   full-NPC avatar swapping requires explicit `experimental_npc_opt_in == true`.
+pub fn check_character_swap_policy(
+    is_extra_role: bool,
+    experimental_npc_opt_in: bool,
+    target_model: u64,
+) -> Result<SwapDecision, SwapDenial> {
+    if !is_playable_model(target_model) {
+        return Err(SwapDenial::UnplayableModel);
+    }
+    if is_extra_role {
+        if known_role_for_model(target_model).is_some() {
+            return Err(SwapDenial::ProtagonistReservedForExtra);
+        }
+        return Ok(SwapDecision::AllowNormal);
+    }
+    if known_role_for_model(target_model).is_some() {
+        return Ok(SwapDecision::AllowNormal);
+    }
+    if !experimental_npc_opt_in {
+        return Err(SwapDenial::ExperimentalOptInRequired);
+    }
+    Ok(SwapDecision::AllowExperimentalNpc)
 }
 
 /// Whether `pos` lies inside the live playable world (finite, not the origin,
@@ -518,6 +660,9 @@ pub struct LocalRoleSwitch {
     story_ready_since: Option<f64>,
     pending_orig: Option<(Entity, Vec3)>,
     custom_model: Option<u64>,
+    /// Assigned verified non-protagonist NPC model for connected 3rd/4th extra (`ROLE_ANY`)
+    /// players; persists across death/respawn so extra players never duplicate protagonists.
+    extra_npc_model: Option<u64>,
 }
 
 impl LocalRoleSwitch {
@@ -537,6 +682,37 @@ impl LocalRoleSwitch {
 
     pub fn is_active(&self) -> bool {
         matches!(self.state, SwitchState::Active { .. })
+    }
+
+    /// Sets or clears the verified non-protagonist NPC model assigned to a connected
+    /// 3rd/4th extra (`ROLE_ANY`) player. Rejects protagonists (`MODEL_PRIMARY`,
+    /// `MODEL_SECONDARY`), zero, and [`MODEL_PLACEHOLDER`].
+    pub fn set_extra_npc_model(&mut self, model: Option<u64>) -> bool {
+        match model {
+            Some(m) => {
+                if !is_non_protagonist_playable_model(m) {
+                    return false;
+                }
+                let changed = self.extra_npc_model != Some(m);
+                self.extra_npc_model = Some(m);
+                if changed && matches!(self.state, SwitchState::Cooldown { .. }) {
+                    self.state = SwitchState::Idle;
+                }
+                true
+            }
+            None => {
+                self.extra_npc_model = None;
+                true
+            }
+        }
+    }
+
+    pub fn extra_npc_model(&self) -> Option<u64> {
+        self.extra_npc_model
+    }
+
+    pub fn has_extra_npc(&self) -> bool {
+        self.extra_npc_model.is_some()
     }
 
     /// Requests switching the local player ped to a specific verified character
@@ -573,16 +749,33 @@ impl LocalRoleSwitch {
         self.custom_model.is_some()
     }
 
+    /// Active non-protagonist target for a connected extra (`ROLE_ANY`) player:
+    /// prefers their explicit non-protagonist custom NPC choice, else their assigned `extra_npc_model`.
+    fn extra_target(&self, local_role: u8) -> Option<u64> {
+        if local_role != ROLE_ANY {
+            return None;
+        }
+        let assigned = self.extra_npc_model?;
+        Some(self.custom_model.filter(|&m| is_non_protagonist_playable_model(m)).unwrap_or(assigned))
+    }
+
     /// Whether a switch is loading or should start (enabled, and either a custom
-    /// character was requested or the player plays another protagonist than the
-    /// one assigned, whose model is known): what else moves the player waits for it.
+    /// character was requested, a connected extra `ROLE_ANY` player needs their safe
+    /// NPC, or the player plays another protagonist than the one assigned).
     pub fn wants_to_switch(&self, enabled: bool, local_role: u8, local_model: u64) -> bool {
         match self.state {
             SwitchState::Loading { .. } => true,
-            SwitchState::Active { target_model, .. } => self.custom_model.is_some_and(|m| m != target_model),
+            SwitchState::Active { target_model, .. } => {
+                if let Some(extra_m) = self.extra_target(local_role) {
+                    extra_m != target_model
+                } else {
+                    self.custom_model.is_some_and(|m| m != target_model)
+                }
+            }
             SwitchState::Idle | SwitchState::Cooldown { .. } | SwitchState::Respawn { .. } => {
                 enabled
-                    && (self.custom_model.is_some_and(|m| m != local_model)
+                    && (self.extra_target(local_role).is_some_and(|m| m != local_model)
+                        || self.custom_model.is_some_and(|m| m != local_model)
                         || (role_mismatch(local_role, local_model) && known_model_for_role(local_role) != 0))
             }
         }
@@ -664,9 +857,12 @@ impl LocalRoleSwitch {
                 if !enabled {
                     return self.restore(w, Some(pos), "session paused or ended");
                 }
+                let extra_desired = self.extra_target(local_role);
+                let persist_extra = extra_desired.is_some();
                 let is_custom = target_role == ROLE_ANY;
                 if is_custom {
-                    match self.custom_model {
+                    let desired = if persist_extra { extra_desired } else { self.custom_model };
+                    match desired {
                         None => return self.restore(w, Some(pos), "restored protagonist"),
                         Some(next_m) if next_m != target_model => {
                             return self.restore_inner(w, Some(pos), "switching character", false);
@@ -683,7 +879,9 @@ impl LocalRoleSwitch {
                     // make sure the original story ped is unparked at a playable
                     // elevation (never leaving the player parked out of play)
                     // and yield cleanly.
-                    self.custom_model = None;
+                    if !persist_extra {
+                        self.custom_model = None;
+                    }
                     if w.exists(orig_id) {
                         let at = if me == orig_id && is_playable_pos(pos) { pos } else { orig_saved };
                         w.unpark_original(orig_id, at);
@@ -696,22 +894,37 @@ impl LocalRoleSwitch {
                     return SwitchEvent::Restored { reason: "game took player control", orig_id };
                 }
                 if !w.exists(borrowed_id) {
-                    let ev = self.restore(w, Some(pos), "borrowed ped removed");
-                    self.state = if is_custom { SwitchState::Idle } else { SwitchState::Cooldown { until: now + SWITCH_RETRY_MS } };
+                    let ev = self.restore_inner(w, Some(pos), "borrowed ped removed", !persist_extra);
+                    self.state = if is_custom && !persist_extra {
+                        SwitchState::Idle
+                    } else {
+                        SwitchState::Cooldown { until: now + SWITCH_RETRY_MS }
+                    };
                     return ev;
                 }
                 if w.dead(borrowed_id) {
-                    let ev = self.restore(w, Some(pos), "borrowed ped died");
-                    // Auto-role returns after respawn settles; custom switch yields cleanly to protagonist.
-                    self.state = if is_custom { SwitchState::Idle } else { SwitchState::Respawn { calm_since: None } };
+                    let ev = self.restore_inner(w, Some(pos), "borrowed ped died", !persist_extra);
+                    // Auto-role AND connected extra `ROLE_ANY` NPC return after hospital respawn
+                    // settles; Primary/Secondary custom disguise yields cleanly to protagonist.
+                    self.state = if is_custom && !persist_extra {
+                        SwitchState::Idle
+                    } else {
+                        SwitchState::Respawn { calm_since: None }
+                    };
                     return ev;
                 }
                 SwitchEvent::Nothing
             }
             SwitchState::Loading { target_role, target_model, number, asked, since } => {
+                let extra_desired = self.extra_target(local_role);
+                let persist_extra = extra_desired.is_some();
                 let is_custom = target_role == ROLE_ANY;
                 let still_wanted = if is_custom {
-                    self.custom_model == Some(target_model)
+                    if persist_extra {
+                        extra_desired == Some(target_model)
+                    } else {
+                        self.custom_model == Some(target_model)
+                    }
                 } else {
                     self.custom_model.is_none() && local_role == target_role
                 };
@@ -753,7 +966,7 @@ impl LocalRoleSwitch {
                             borrowed_id: me,
                         };
                     }
-                    if is_custom {
+                    if is_custom && !persist_extra {
                         self.custom_model = None;
                     }
                     self.clear_story_pending();
@@ -762,12 +975,16 @@ impl LocalRoleSwitch {
                     return SwitchEvent::Nothing;
                 }
                 if now - since > SWITCH_MODEL_WAIT_MS {
-                    if is_custom {
+                    if is_custom && (!persist_extra || self.custom_model == Some(target_model)) {
                         self.custom_model = None;
                     }
                     self.clear_story_pending();
                     w.release_model(target_model, asked);
-                    self.state = if is_custom { SwitchState::Idle } else { SwitchState::Cooldown { until: now + SWITCH_RETRY_MS } };
+                    self.state = if is_custom && !persist_extra {
+                        SwitchState::Idle
+                    } else {
+                        SwitchState::Cooldown { until: now + SWITCH_RETRY_MS }
+                    };
                     return SwitchEvent::Failed { reason: "model did not load in time" };
                 }
                 if busy {
@@ -816,12 +1033,16 @@ impl LocalRoleSwitch {
                     return SwitchEvent::Nothing;
                 }
                 let Some((ped, new_id)) = w.spawn_ped(number, pos, heading, fallback_outfit) else {
-                    if is_custom {
+                    if is_custom && (!persist_extra || self.custom_model == Some(target_model)) {
                         self.custom_model = None;
                     }
                     self.clear_story_pending();
                     w.release_model(target_model, asked);
-                    self.state = if is_custom { SwitchState::Idle } else { SwitchState::Cooldown { until: now + SWITCH_RETRY_MS } };
+                    self.state = if is_custom && !persist_extra {
+                        SwitchState::Idle
+                    } else {
+                        SwitchState::Cooldown { until: now + SWITCH_RETRY_MS }
+                    };
                     return SwitchEvent::Failed { reason: "could not spawn role ped" };
                 };
                 self.clear_story_pending();
@@ -838,12 +1059,16 @@ impl LocalRoleSwitch {
                     };
                     SwitchEvent::Switched { role: target_role, model: target_model, orig_id: me, borrowed_id: new_id }
                 } else {
-                    if is_custom {
+                    if is_custom && (!persist_extra || self.custom_model == Some(target_model)) {
                         self.custom_model = None;
                     }
                     w.destroy_ped(ped, new_id);
                     w.release_model(target_model, asked);
-                    self.state = if is_custom { SwitchState::Idle } else { SwitchState::Cooldown { until: now + SWITCH_YIELD_MS } };
+                    self.state = if is_custom && !persist_extra {
+                        SwitchState::Idle
+                    } else {
+                        SwitchState::Cooldown { until: now + SWITCH_YIELD_MS }
+                    };
                     SwitchEvent::Failed { reason: "CHANGE_PLAYER_PED refused" }
                 }
             }
@@ -872,7 +1097,13 @@ impl LocalRoleSwitch {
                 if !enabled || busy || !w.can_switch() {
                     return SwitchEvent::Nothing;
                 }
-                let (target_role, target_model) = if let Some(custom) = self.custom_model {
+                let persist_extra = self.extra_target(local_role).is_some();
+                let (target_role, target_model) = if let Some(extra_m) = self.extra_target(local_role) {
+                    if local_model == extra_m {
+                        return SwitchEvent::Nothing;
+                    }
+                    (ROLE_ANY, extra_m)
+                } else if let Some(custom) = self.custom_model {
                     if local_model == custom {
                         self.custom_model = None;
                         return SwitchEvent::Nothing;
@@ -890,12 +1121,14 @@ impl LocalRoleSwitch {
                 };
                 let is_custom = target_role == ROLE_ANY;
                 let Some(number) = w.model_number(target_model) else {
-                    if is_custom {
+                    if is_custom && (!persist_extra || self.custom_model == Some(target_model)) {
                         self.custom_model = None;
-                        self.state = SwitchState::Idle;
-                    } else {
-                        self.state = SwitchState::Cooldown { until: now + SWITCH_YIELD_MS };
                     }
+                    self.state = if is_custom && !persist_extra {
+                        SwitchState::Idle
+                    } else {
+                        SwitchState::Cooldown { until: now + SWITCH_YIELD_MS }
+                    };
                     return SwitchEvent::Failed { reason: "role model not in this build" };
                 };
                 let is_story_target = known_role_for_model(target_model).is_some();
@@ -920,6 +1153,13 @@ impl LocalRoleSwitch {
 pub fn role_warning(local_role: u8, local_model: u64, remotes: &[(u8, u64)]) -> bool {
     role_mismatch(local_role, local_model)
         || remotes.iter().any(|(role, model)| (local_role != ROLE_ANY && *role == local_role) || (local_model != 0 && *model == local_model))
+}
+
+/// Session-aware role warning: also flags when a connected extra (`ROLE_ANY`)
+/// player is still temporarily standing on a story protagonist model.
+pub fn role_warning_in_session(server_connected: bool, local_role: u8, local_model: u64, remotes: &[(u8, u64)]) -> bool {
+    role_warning(local_role, local_model, remotes)
+        || (server_connected && local_role == ROLE_ANY && known_role_for_model(local_model).is_some())
 }
 
 /// What reading a person's outfit found (`win/rt.rs::outfit_probe`), for
@@ -1895,5 +2135,185 @@ mod tests {
         assert!(!sw.is_active());
         assert_eq!(w.current, ME);
         assert_eq!(w.destroyed, vec![id_a, id_b]);
+    }
+
+    #[test]
+    fn extra_role_gate_and_verified_npc_picker_never_assign_protagonists() {
+        let mut gate = ExtraRoleGate::default();
+        // Offline or missing local_id or Primary/Secondary never trigger extra NPC mode.
+        assert!(!gate.is_extra_active(false, 3, ROLE_ANY, 0.0));
+        assert!(!gate.is_extra_active(true, 0, ROLE_ANY, 200.0));
+        assert!(!gate.is_extra_active(true, 1, ROLE_PRIMARY, 400.0));
+        assert!(!gate.is_extra_active(true, 2, ROLE_SECONDARY, 600.0));
+
+        // 1-tick torn read on Welcome (server_connected=true before assigned_role updates) does NOT trigger.
+        assert!(!gate.is_extra_active(true, 1, ROLE_ANY, 1_000.0));
+        assert!(!gate.is_extra_active(true, 1, ROLE_PRIMARY, 1_033.0));
+
+        // Stable connected ROLE_ANY (3rd/4th player) activates cleanly after EXTRA_ROLE_CONFIRM_MS.
+        assert!(!gate.is_extra_active(true, 3, ROLE_ANY, 2_000.0));
+        assert!(!gate.is_extra_active(true, 3, ROLE_ANY, 2_100.0));
+        assert!(gate.is_extra_active(true, 3, ROLE_ANY, 2_150.0));
+
+        // Player #3 and Player #4 receive distinct verified non-protagonist NPC models.
+        let p3 = pick_verified_extra_npc(3, 0, |_| true, &[]).expect("p3 NPC");
+        let p4 = pick_verified_extra_npc(4, 0, |_| true, &[]).expect("p4 NPC");
+        assert_ne!(p3, p4);
+        assert!(is_non_protagonist_playable_model(p3));
+        assert!(is_non_protagonist_playable_model(p4));
+
+        // Fallback to catalog still filters out protagonists and placeholder, and fails closed if none valid.
+        let catalog = [MODEL_PRIMARY, MODEL_SECONDARY, MODEL_PLACEHOLDER, 0x5555_6666_7777_8888];
+        let picked = pick_verified_extra_npc(3, 0, |m| !VERIFIED_EXTRA_NPC_MODELS.contains(&m), &catalog);
+        assert_eq!(picked, Some(0x5555_6666_7777_8888));
+        assert_eq!(pick_verified_extra_npc(3, 0, |_| false, &catalog), None);
+    }
+
+    #[test]
+    fn character_swap_policy_preserves_protagonist_identity_and_isolates_extra_role() {
+        let npc = VERIFIED_EXTRA_NPC_MODELS[0];
+        // Extra (ROLE_ANY) allows non-protagonist NPCs directly and blocks both protagonists.
+        assert_eq!(check_character_swap_policy(true, false, npc), Ok(SwapDecision::AllowNormal));
+        assert_eq!(
+            check_character_swap_policy(true, true, MODEL_PRIMARY),
+            Err(SwapDenial::ProtagonistReservedForExtra)
+        );
+        assert_eq!(
+            check_character_swap_policy(true, true, MODEL_SECONDARY),
+            Err(SwapDenial::ProtagonistReservedForExtra)
+        );
+        assert_eq!(check_character_swap_policy(true, false, MODEL_PLACEHOLDER), Err(SwapDenial::UnplayableModel));
+
+        // Primary / Secondary keep real protagonist identity by default; NPC requires explicit experimental opt-in.
+        assert_eq!(check_character_swap_policy(false, false, MODEL_PRIMARY), Ok(SwapDecision::AllowNormal));
+        assert_eq!(check_character_swap_policy(false, false, MODEL_SECONDARY), Ok(SwapDecision::AllowNormal));
+        assert_eq!(
+            check_character_swap_policy(false, false, npc),
+            Err(SwapDenial::ExperimentalOptInRequired)
+        );
+        assert_eq!(
+            check_character_swap_policy(false, true, npc),
+            Ok(SwapDecision::AllowExperimentalNpc)
+        );
+    }
+
+    #[test]
+    fn extra_any_player_switches_to_safe_npc_and_is_protected_after_death() {
+        const ME: Entity = [10, 0];
+        let npc_default = VERIFIED_EXTRA_NPC_MODELS[2];
+        let npc_custom = VERIFIED_EXTRA_NPC_MODELS[3];
+
+        struct ExtraMock {
+            current: Entity,
+            next_id: u64,
+            alive: Vec<Entity>,
+            dead_ids: Vec<Entity>,
+            destroyed: Vec<Entity>,
+        }
+        impl SwitchWorld for ExtraMock {
+            fn can_switch(&self) -> bool { true }
+            fn model_number(&mut self, _: u64) -> Option<u32> { Some(42) }
+            fn request_model(&mut self, _: u64) -> bool { true }
+            fn model_loaded(&mut self, _: u64) -> bool { true }
+            fn release_model(&mut self, _: u64, _: bool) {}
+            fn spawn_ped(&mut self, number: u32, _: Vec3, _: f32, _: u32) -> Option<(usize, Entity)> {
+                let id = [self.next_id, 0];
+                self.next_id += 1;
+                self.alive.push(id);
+                Some((number as usize + 0x2000, id))
+            }
+            fn change_player_ped(&mut self, new_ped: Entity) -> bool {
+                self.current = new_ped;
+                true
+            }
+            fn player_ped(&mut self) -> Option<Entity> { Some(self.current) }
+            fn exists(&mut self, id: Entity) -> bool { self.alive.contains(&id) }
+            fn dead(&mut self, id: Entity) -> bool { self.dead_ids.contains(&id) }
+            fn coords(&mut self, _: Entity) -> Option<Vec3> { Some([10.0, 20.0, 27.0]) }
+            fn park_original(&mut self, _: Entity, _: Vec3) {}
+            fn unpark_original(&mut self, _: Entity, _: Vec3) {}
+            fn destroy_ped(&mut self, _: usize, id: Entity) {
+                self.destroyed.push(id);
+                self.alive.retain(|e| *e != id);
+            }
+        }
+
+        let mut w = ExtraMock {
+            current: ME,
+            next_id: 300,
+            alive: vec![ME],
+            dead_ids: Vec::new(),
+            destroyed: Vec::new(),
+        };
+        let mut sw = LocalRoleSwitch::default();
+        let p0 = [10.0, 20.0, 27.0];
+
+        // Refuses protagonist models as extra NPC.
+        assert!(!sw.set_extra_npc_model(Some(MODEL_PRIMARY)));
+        assert!(!sw.set_extra_npc_model(Some(MODEL_SECONDARY)));
+        assert!(!sw.set_extra_npc_model(Some(MODEL_PLACEHOLDER)));
+        assert!(sw.set_extra_npc_model(Some(npc_default)));
+
+        // Extra player starts on protagonist save -> automatically switches to verified safe NPC.
+        assert!(sw.wants_to_switch(true, ROLE_ANY, MODEL_PRIMARY));
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_ANY, MODEL_PRIMARY, ME, p0, 0.0, false, 0, 100.0),
+            SwitchEvent::Loading { role: ROLE_ANY, model: npc_default }
+        );
+        let ev1 = sw.step(&mut w, true, ROLE_ANY, MODEL_PRIMARY, ME, p0, 0.0, false, 0, 150.0);
+        let SwitchEvent::Switched { role: ROLE_ANY, model, orig_id: ME, borrowed_id: id1 } = ev1 else {
+            panic!("expected switch to extra NPC, got {ev1:?}");
+        };
+        assert_eq!(model, npc_default);
+
+        // Player dies on extra NPC -> temporarily restores original ped for safe hospital respawn,
+        // enters SwitchState::Respawn, and preserves extra_npc_model!
+        w.dead_ids.push(id1);
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_ANY, npc_default, id1, p0, 0.0, false, 0, 500.0),
+            SwitchEvent::Restored { reason: "borrowed ped died", orig_id: ME }
+        );
+        assert_eq!(w.current, ME);
+        assert!(matches!(sw.state(), SwitchState::Respawn { calm_since: None }));
+
+        // While hospital respawn is busy/faded, waits safely.
+        assert_eq!(sw.step(&mut w, true, ROLE_ANY, MODEL_PRIMARY, ME, p0, 0.0, true, 0, 700.0), SwitchEvent::Nothing);
+        // Once respawn settles for SWITCH_RESPAWN_MS, automatically switches RIGHT BACK to safe NPC!
+        assert_eq!(sw.step(&mut w, true, ROLE_ANY, MODEL_PRIMARY, ME, p0, 0.0, false, 0, 1_000.0), SwitchEvent::Nothing);
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_ANY, MODEL_PRIMARY, ME, p0, 0.0, false, 0, 1_600.0),
+            SwitchEvent::Loading { role: ROLE_ANY, model: npc_default }
+        );
+        let ev2 = sw.step(&mut w, true, ROLE_ANY, MODEL_PRIMARY, ME, p0, 0.0, false, 0, 1_650.0);
+        let SwitchEvent::Switched { role: ROLE_ANY, model: m2, orig_id: ME, borrowed_id: id2 } = ev2 else {
+            panic!("expected post-respawn switch back to extra NPC, got {ev2:?}");
+        };
+        assert_eq!(m2, npc_default);
+
+        // Choosing another non-protagonist NPC also persists across death!
+        assert!(sw.set_custom_model(Some(npc_custom)));
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_ANY, npc_default, id2, p0, 0.0, false, 0, 2_000.0),
+            SwitchEvent::Restored { reason: "switching character", orig_id: ME }
+        );
+        assert_eq!(
+            sw.step(&mut w, true, ROLE_ANY, MODEL_PRIMARY, ME, p0, 0.0, false, 0, 2_050.0),
+            SwitchEvent::Loading { role: ROLE_ANY, model: npc_custom }
+        );
+        let ev3 = sw.step(&mut w, true, ROLE_ANY, MODEL_PRIMARY, ME, p0, 0.0, false, 0, 2_100.0);
+        let SwitchEvent::Switched { model: m3, borrowed_id: id3, .. } = ev3 else {
+            panic!("expected custom extra NPC, got {ev3:?}");
+        };
+        assert_eq!(m3, npc_custom);
+        w.dead_ids.push(id3);
+        let _ = sw.step(&mut w, true, ROLE_ANY, npc_custom, id3, p0, 0.0, false, 0, 2_500.0);
+        assert!(matches!(sw.state(), SwitchState::Respawn { .. }));
+        assert_eq!(sw.custom_model(), Some(npc_custom));
+
+        // Disconnecting (enabled=false + clearing extra_npc_model) cleanly yields real protagonist.
+        sw.set_extra_npc_model(None);
+        let _ = sw.restore(&mut w, Some(p0), "session ended");
+        assert!(!sw.is_active());
+        assert_eq!(w.current, ME);
     }
 }

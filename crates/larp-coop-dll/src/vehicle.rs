@@ -119,6 +119,15 @@ pub const BOAT_WAVE_VZ_MAX: f32 = 6.0;
 /// vehicle (parked or moving city traffic up to ~54 km/h) for ground vehicles and bikes.
 pub const ADOPT_NPC_WITHIN_M: f32 = 8.0;
 pub const ADOPT_NPC_MAX_SPEED_MS: f32 = 15.0;
+/// Minimum normalized engine health (`0.0..=1.0` in build `1.0.2.1`) required to adopt an
+/// existing world/mirror vehicle as a live shared proxy (blocks adopting burning/wrecked cars).
+pub const ADOPT_MIN_ENGINE_HP: f32 = 0.15;
+/// Tie-break distance margin (m) favoring a still-listed world mirror over a street scan match
+/// when both are at nearly the same location; a clearly closer promoted street vehicle wins.
+pub const ADOPT_MIRROR_TIE_MARGIN_M: f32 = 1.0;
+/// Maximum duration (ms) to ignore stale same-tick `VehicleSlot` echoes after a locally owned
+/// vehicle disappears and queues `VehicleDespawn` (cleared immediately once the slot disappears).
+pub const RECENT_DESPAWN_GUARD_MS: f64 = 5_000.0;
 /// Maximum distance (m) within which an unbound vehicle the local player enters or sits in binds in place.
 pub const LOCAL_BIND_WITHIN_M: f32 = 8.0;
 /// Heuristic height tolerance (m) treating a level wheeled proxy as grounded over curbs/bumps.
@@ -1859,6 +1868,100 @@ impl Nearby {
             npc_driver: Some(driver),
             planar_speed,
         }
+    }
+}
+
+/// Returns `true` when an existing world vehicle is healthy enough to adopt as a live proxy
+/// (rejects dead, burning, or destroyed wrecks).
+pub fn is_adoptable_health(dead: bool, engine_hp: Option<f32>) -> bool {
+    !dead && engine_hp.is_none_or(|hp| hp.is_finite() && hp > ADOPT_MIN_ENGINE_HP)
+}
+
+/// An open-world mirrored vehicle candidate considered for in-place shared promotion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MirrorCandidate {
+    pub record: usize,
+    pub id: Entity,
+    pub model: u64,
+    pub at: Vec3,
+    pub alive: bool,
+}
+
+/// Unified adoption winner chosen between live open-world mirrors and nearby street vehicles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AdoptionPick {
+    Mirror { record: usize, id: Entity, dist: f32 },
+    Street(Nearby),
+}
+
+/// Chooses the single closest eligible alive vehicle to adopt for a shared proxy slot:
+/// - Both open-world mirrors and street vehicles are strictly bounded by [`adopt_within`]
+///   (`12 m` ground/bike, `24 m` boat/air — never grabbing an unrelated car `17+ m` away).
+/// - Compares the nearest alive mirror against [`adoptable`] street vehicles by true 3D distance
+///   so a vehicle just removed from `mirror_vehs` by `PopDespawn(PROMOTED_SHARED)` sitting at
+///   `~0 m` always beats a different remaining mirror car parked farther down the block.
+pub fn select_proxy_adoption(
+    mirrors: &[MirrorCandidate],
+    near: &[Nearby],
+    model: u64,
+    at: Vec3,
+    kind: VehicleKind,
+) -> Option<AdoptionPick> {
+    let max_r = adopt_within(kind);
+    let best_mirror = mirrors
+        .iter()
+        .filter(|m| m.alive && m.model == model && m.at.iter().all(|c| c.is_finite()))
+        .map(|m| (far(m.at, at), *m))
+        .filter(|(d, _)| d.is_finite() && *d < max_r)
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    let best_street = adoptable(near, model, at, kind).map(|n| (far(n.at, at), n));
+    match (best_mirror, best_street) {
+        (Some((dm, m)), Some((ds, n))) => {
+            if ds + ADOPT_MIRROR_TIE_MARGIN_M < dm {
+                Some(AdoptionPick::Street(n))
+            } else {
+                Some(AdoptionPick::Mirror { record: m.record, id: m.id, dist: dm })
+            }
+        }
+        (Some((dm, m)), None) => Some(AdoptionPick::Mirror { record: m.record, id: m.id, dist: dm }),
+        (None, Some((_, n))) => Some(AdoptionPick::Street(n)),
+        (None, None) => None,
+    }
+}
+
+/// Tracks shared vehicle `net_id`s that just disappeared locally and emitted `VehicleDespawn`
+/// so `run_proxies` on the same tick does not read the stale IPC `VehicleSlot` snapshot and
+/// re-adopt a different nearby street car as a ghost owned vehicle.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecentDespawns {
+    entries: Vec<(u32, f64)>,
+}
+
+impl RecentDespawns {
+    pub fn record(&mut self, net_id: u32, now: f64) {
+        if net_id == 0 {
+            return;
+        }
+        if let Some(e) = self.entries.iter_mut().find(|e| e.0 == net_id) {
+            e.1 = now;
+        } else {
+            self.entries.push((net_id, now));
+        }
+    }
+
+    /// Drops entries once the server's `VehicleSlot` table no longer lists `net_id` (so future
+    /// recycled `net_id`s work immediately) or after [`RECENT_DESPAWN_GUARD_MS`].
+    pub fn prune(&mut self, slot_still_active: impl Fn(u32) -> bool, now: f64) {
+        self.entries
+            .retain(|&(id, at)| slot_still_active(id) && now - at < RECENT_DESPAWN_GUARD_MS);
+    }
+
+    pub fn contains(&self, net_id: u32) -> bool {
+        net_id != 0 && self.entries.iter().any(|&(id, _)| id == net_id)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -3809,5 +3912,69 @@ mod tests {
         assert_eq!(p_boat.burnout, None, "non-wheeled vehicle must fail closed for SetVehicleBurnout");
         assert_eq!(p_boat.horn_play_ms, Some(HORN_PLAY_MS));
         assert!(!boat_vis.burnout_asserted());
+    }
+
+    #[test]
+    fn select_proxy_adoption_prefers_closer_promoted_street_car_and_rejects_wrecked() {
+        // Reproduces incident veh #6: promoted mirror #390 was removed from `c.mirrors` by
+        // `PopDespawn(PROMOTED_SHARED)` and sits at 0.4 m in `nearby_vehicles`, while a different
+        // police car #389 remains in `c.mirrors` at 17.4 m (and another mirror #388 sits at 7.5 m).
+        let model = 0x90032e09079f6feu64;
+        let slot_pos = [100.0, 200.0, 10.0];
+        let mirrors = [
+            MirrorCandidate { record: 389, id: [389, 1], model, at: [117.4, 200.0, 10.0], alive: true },
+            MirrorCandidate { record: 388, id: [388, 1], model, at: [107.5, 200.0, 10.0], alive: true },
+        ];
+        let promoted_street = Nearby::empty(390, [390, 1], model, [100.4, 200.0, 10.0], true);
+        let pick = select_proxy_adoption(&mirrors, &[promoted_street], model, slot_pos, VehicleKind::Ground)
+            .expect("promoted street car at 0.4 m must win");
+        assert_eq!(pick, AdoptionPick::Street(promoted_street));
+
+        // Mirror #389 at 17.4 m alone (beyond adopt_within(Ground) = 12 m) MUST NOT be grabbed!
+        assert_eq!(
+            select_proxy_adoption(&mirrors[..1], &[], model, slot_pos, VehicleKind::Ground),
+            None,
+            "unrelated mirror 17.4 m away must never be promoted in place"
+        );
+
+        // Wrecked/dead mirrors or burning cars (engine_hp <= 0.15) are rejected.
+        assert!(!is_adoptable_health(true, Some(1.0)));
+        assert!(!is_adoptable_health(false, Some(0.0)));
+        assert!(!is_adoptable_health(false, Some(0.15)));
+        assert!(is_adoptable_health(false, Some(0.50)));
+        assert!(is_adoptable_health(false, None));
+
+        let dead_mirror = [MirrorCandidate {
+            record: 400,
+            id: [400, 1],
+            model,
+            at: [100.2, 200.0, 10.0],
+            alive: false,
+        }];
+        assert_eq!(
+            select_proxy_adoption(&dead_mirror, &[], model, slot_pos, VehicleKind::Ground),
+            None,
+            "dead/burning mirror must never be adopted"
+        );
+    }
+
+    #[test]
+    fn recent_despawns_blocks_same_tick_stale_slot_until_server_clears_or_ttl() {
+        let mut guard = RecentDespawns::default();
+        guard.record(4, 10_000.0);
+        // Same tick: stale IPC slot still lists net_id 4 -> stays blocked!
+        guard.prune(|id| id == 4, 10_016.0);
+        assert!(guard.contains(4));
+
+        // Server processes VehicleDespawn and removes slot #4 -> immediately unblocked for future reuse!
+        guard.prune(|_| false, 10_100.0);
+        assert!(!guard.contains(4));
+
+        // If slot remains stuck past RECENT_DESPAWN_GUARD_MS, TTL expires cleanly.
+        guard.record(9, 20_000.0);
+        guard.prune(|id| id == 9, 24_999.0);
+        assert!(guard.contains(9));
+        guard.prune(|id| id == 9, 25_000.0);
+        assert!(!guard.contains(9));
     }
 }

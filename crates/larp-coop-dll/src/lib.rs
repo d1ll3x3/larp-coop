@@ -49,6 +49,7 @@ pub mod veh_damage;
 pub mod veh_look;
 pub mod vehicle;
 pub mod walk;
+pub mod wardrobe;
 
 #[cfg(windows)]
 mod win;

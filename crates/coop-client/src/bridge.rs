@@ -41,6 +41,10 @@ pub enum BridgeAction {
     },
     /// Restore original story protagonist.
     RestoreChar,
+    /// Opt-in local co-op wardrobe control (`save`, `restore`, `clear`, `auto-on`, `auto-off`, or `status`).
+    Wardrobe {
+        action: String,
+    },
     /// Apply deterministic test damage to the current/nearby owned vehicle (`mask` default 15 = tyres+windows+doors+body).
     DamageVeh {
         #[arg(default_value_t = 0x0f)]
@@ -189,6 +193,11 @@ pub fn run(ipc_path: &Path, action: BridgeAction, stop: &AtomicBool) -> Result<(
             stop,
         );
     }
+    if let BridgeAction::Wardrobe { ref action } = action
+        && action.eq_ignore_ascii_case("status")
+    {
+        return print_wardrobe_status(ipc_path);
+    }
     let ipc = Ipc::open_existing(ipc_path).with_context(|| format!("opening IPC {}", ipc_path.display()))?;
     match action {
         BridgeAction::SpawnVeh { model } => {
@@ -225,11 +234,25 @@ pub fn run(ipc_path: &Path, action: BridgeAction, stop: &AtomicBool) -> Result<(
                 _ => parse_u64_hex_or_dec(&target)?,
             };
             ipc.submit_sandbox_cmd(sandbox::CMD_SET_CHARACTER, arg);
-            println!("{{\"ok\":true,\"cmd\":\"set-char\",\"arg\":\"{arg:#x}\"}}");
+            println!(
+                "{{\"ok\":true,\"cmd\":\"set-char\",\"arg\":\"{arg:#x}\",\"experimental_warning\":\"full NPC avatar on Primary/Secondary suspends in-game phone and live wallet while active; saves, cash, and logical role are untouched\"}}"
+            );
         }
         BridgeAction::RestoreChar => {
             ipc.submit_sandbox_cmd(sandbox::CMD_RESTORE_CHARACTER, 0);
             println!("{{\"ok\":true,\"cmd\":\"restore-char\"}}");
+        }
+        BridgeAction::Wardrobe { action } => {
+            let arg = match action.to_ascii_lowercase().as_str() {
+                "save" => sandbox::WARDROBE_SAVE,
+                "restore" => sandbox::WARDROBE_RESTORE,
+                "clear" => sandbox::WARDROBE_CLEAR,
+                "auto-on" => sandbox::WARDROBE_AUTO_ON,
+                "auto-off" => sandbox::WARDROBE_AUTO_OFF,
+                other => bail!("invalid wardrobe action '{other}': expected save, restore, clear, auto-on, auto-off, or status"),
+            };
+            ipc.submit_sandbox_cmd(sandbox::CMD_WARDROBE, arg);
+            println!("{{\"ok\":true,\"cmd\":\"wardrobe\",\"action\":\"{}\"}}", action.to_ascii_lowercase());
         }
         BridgeAction::DamageVeh { mask } => {
             ipc.submit_sandbox_cmd(sandbox::CMD_DAMAGE_VEHICLE, mask);
@@ -271,6 +294,64 @@ pub fn run(ipc_path: &Path, action: BridgeAction, stop: &AtomicBool) -> Result<(
         }
         BridgeAction::QaPeer { .. } | BridgeAction::FullPopReplay { .. } => unreachable!(),
     }
+    Ok(())
+}
+
+/// Parsed read-only summary of the sidecar opt-in wardrobe file (`larp-coop-wardrobe.txt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WardrobeFileStatus {
+    exists: bool,
+    valid_header: bool,
+    auto_restore: bool,
+    entries: usize,
+}
+
+fn read_wardrobe_status(ipc_path: &Path) -> Result<WardrobeFileStatus> {
+    let path = coop_ipc::wardrobe_path(ipc_path);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WardrobeFileStatus {
+                exists: false,
+                valid_header: false,
+                auto_restore: false,
+                entries: 0,
+            });
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading wardrobe file {}", path.display())),
+    };
+    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let valid_header = lines.next().is_some_and(|h| h == "# larp-coop wardrobe v1");
+    if !valid_header {
+        return Ok(WardrobeFileStatus {
+            exists: true,
+            valid_header: false,
+            auto_restore: false,
+            entries: 0,
+        });
+    }
+    let mut auto_restore = false;
+    let mut entries = 0usize;
+    for line in lines {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("auto_restore=") {
+            auto_restore = matches!(v.trim(), "1" | "true");
+        } else if line.starts_with("entry ") {
+            entries += 1;
+        }
+    }
+    Ok(WardrobeFileStatus { exists: true, valid_header: true, auto_restore, entries })
+}
+
+/// Prints a read-only JSON summary of the sidecar opt-in wardrobe file beside `ipc_path`.
+fn print_wardrobe_status(ipc_path: &Path) -> Result<()> {
+    let st = read_wardrobe_status(ipc_path)?;
+    println!(
+        "{{\"ok\":true,\"cmd\":\"wardrobe\",\"action\":\"status\",\"exists\":{},\"valid_header\":{},\"auto_restore\":{},\"entries\":{}}}",
+        st.exists, st.valid_header, st.auto_restore, st.entries
+    );
     Ok(())
 }
 
@@ -1030,4 +1111,75 @@ fn run_qa_peer(
     evidence.verify(scenario, follow_ipc.is_some())?;
     eprintln!("[qa-peer] completed scenario='{scenario}' (guest_dmg_received={guest_dmg_received})");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-coop-bridge-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn bridge_wardrobe_status_and_mailbox_dispatch_fail_closed() {
+        let dir = temp_dir("wardrobe");
+        let ipc_path = dir.join("test.ipc");
+        let wb_path = coop_ipc::wardrobe_path(&ipc_path);
+
+        // Missing file -> exists=false, auto_restore=false, entries=0.
+        assert_eq!(
+            read_wardrobe_status(&ipc_path).expect("missing status"),
+            WardrobeFileStatus { exists: false, valid_header: false, auto_restore: false, entries: 0 }
+        );
+
+        // Corrupt header -> valid_header=false, entries=0 (fail closed).
+        std::fs::write(&wb_path, "# wrong header\nauto_restore=1\nentry foo\n").expect("write corrupt");
+        assert_eq!(
+            read_wardrobe_status(&ipc_path).expect("corrupt status"),
+            WardrobeFileStatus { exists: true, valid_header: false, auto_restore: false, entries: 0 }
+        );
+
+        // Valid v1 file -> exact counts.
+        std::fs::write(
+            &wb_path,
+            "# larp-coop wardrobe v1\nauto_restore=1\nentry default primary 0x1 0x2 0x3:0x0\nentry default secondary 0x4 0x5 0x6:0x0\n",
+        )
+        .expect("write valid");
+        assert_eq!(
+            read_wardrobe_status(&ipc_path).expect("valid status"),
+            WardrobeFileStatus { exists: true, valid_header: true, auto_restore: true, entries: 2 }
+        );
+
+        // IPC mailbox dispatch for all supported actions and rejection of unknown actions.
+        let ipc = Ipc::open(&ipc_path).expect("create IPC");
+        let stop = AtomicBool::new(false);
+        let mut seq = 0u32;
+        for (act, expected_arg) in [
+            ("save", sandbox::WARDROBE_SAVE),
+            ("restore", sandbox::WARDROBE_RESTORE),
+            ("clear", sandbox::WARDROBE_CLEAR),
+            ("auto-on", sandbox::WARDROBE_AUTO_ON),
+            ("auto-off", sandbox::WARDROBE_AUTO_OFF),
+        ] {
+            run(&ipc_path, BridgeAction::Wardrobe { action: act.to_owned() }, &stop).expect("dispatch wardrobe");
+            let (next_seq, cmd, arg) = ipc.poll_sandbox_cmd(seq).expect("polled wardrobe cmd");
+            assert_eq!((cmd, arg), (sandbox::CMD_WARDROBE, expected_arg));
+            seq = next_seq;
+        }
+        assert!(run(&ipc_path, BridgeAction::Wardrobe { action: "buy-free".to_owned() }, &stop).is_err());
+        assert_eq!(ipc.poll_sandbox_cmd(seq), None);
+
+        drop(ipc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

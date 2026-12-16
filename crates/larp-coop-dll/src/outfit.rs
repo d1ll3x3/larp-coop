@@ -37,6 +37,12 @@ pub const BATCH_ITEMS: usize = 4;
 pub const BATCH_EVERY_MS: f64 = 60.0;
 /// How long after the last batch the stand-in is read back.
 pub const VERIFY_AFTER_MS: f64 = 1000.0;
+/// Cooldown before scheduling a bounded retry pass when layers remain below cap.
+pub const RETRY_COOLDOWN_MS: f64 = 1500.0;
+/// Bounded read-only settle re-check delay when an applied pass hits the 23/24 layer cap.
+pub const CAPPED_RECHECK_MS: f64 = 2000.0;
+/// Maximum bounded read-only re-checks at the 23/24 layer cap per appearance hash.
+pub const MAX_CAPPED_RECHECKS: u8 = 1;
 /// Passes per remote appearance (the second one retries what did not take).
 pub const MAX_PASSES: u8 = 2;
 /// The most entries read from a person's item list (43 chunks of 3 = 129 seen as the engine's ceiling).
@@ -44,6 +50,65 @@ pub const READ_ITEMS_LIMIT: usize = 192;
 
 /// `(item, palette)` pairs.
 pub type Item = (u32, u32);
+
+/// Engine-verified applicability of a remote `(item, palette)` pair on a stand-in's model
+/// (`Site::ItemHandlePalette` / `Site::ItemHandle` in build `1.0.2.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    /// Handle lookup returned 0: cannot be layered and must never consume a layer-budget slot.
+    Unapplicable,
+    /// Single drawable garment/hair/accessory with a verified palette swatch.
+    DrawableWithPalette,
+    /// Single drawable garment/hair/accessory without a palette swatch (`flags & 0xf == 1`).
+    Drawable,
+    /// Composite/tag/bundle handle (`flags & 0xf == 0`).
+    Composite,
+}
+
+/// Result of filtering and prioritizing missing remote items before slicing to `layer_budget`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrioritizedMissing {
+    /// Applicable missing items sorted highest visual impact first (deterministic tie-break).
+    pub applicable: Vec<Item>,
+    /// Distinct missing items that cannot resolve on this model (dropped before budgeting).
+    pub skipped_unapplicable: usize,
+}
+
+/// Visual priority tier for an applicable missing item (lower value = applied first):
+/// completely absent visible garments/hair ahead of composite tags and colour-only tweaks.
+fn visual_priority_rank(kind: ItemKind, already_worn_wrong_colour: bool) -> u8 {
+    match (already_worn_wrong_colour, kind) {
+        (false, ItemKind::DrawableWithPalette) => 0,
+        (false, ItemKind::Drawable) => 1,
+        (false, ItemKind::Composite) => 2,
+        (true, ItemKind::DrawableWithPalette) => 3,
+        (true, ItemKind::Drawable) => 4,
+        (true, ItemKind::Composite) => 5,
+        (_, ItemKind::Unapplicable) => u8::MAX,
+    }
+}
+
+/// Filters unapplicable remote items and orders remaining missing items by visual impact
+/// so reaching the 23/24 layer cap drops the least-impactful items instead of arbitrary high hashes.
+pub fn prioritize_missing(remote: &[Item], here: &[Item], mut classify: impl FnMut(Item) -> ItemKind) -> PrioritizedMissing {
+    let lacking = missing(remote, here);
+    let mut ranked: Vec<(u8, usize, Item)> = Vec::with_capacity(lacking.len());
+    let mut skipped_unapplicable = 0usize;
+    for (idx, item) in lacking.into_iter().enumerate() {
+        let kind = classify(item);
+        if kind == ItemKind::Unapplicable {
+            skipped_unapplicable += 1;
+            continue;
+        }
+        let already_worn_wrong_colour = here.iter().any(|&(h_item, _)| h_item == item.0);
+        ranked.push((visual_priority_rank(kind, already_worn_wrong_colour), idx, item));
+    }
+    ranked.sort_by_key(|&(rank, idx, _)| (rank, idx));
+    PrioritizedMissing {
+        applicable: ranked.into_iter().map(|(_, _, it)| it).collect(),
+        skipped_unapplicable,
+    }
+}
 
 /// Remote items the stand-in lacks: not there at all, or there in another
 /// colour (a remote palette of 0 accepts any). In the remote order, no item twice.
@@ -98,9 +163,67 @@ pub struct Plan {
     pub wanted: usize,
     pub already: usize,
     pub to_apply: usize,
-    /// Lacking items left out because of the layer cap.
+    /// Missing items skipped up-front because the model cannot resolve a handle for them.
+    pub skipped_unapplicable: usize,
+    /// Applicable lacking items left out because of the 23/24 layer cap.
     pub over_budget: usize,
     pub layers: u32,
+}
+
+/// Honest outcome of a read-back check (`OutfitSync::verified`).
+/// Only [`VerifyOutcome::Verified`] means every wanted remote item matched in the right colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyOutcome {
+    /// Every distinct remote item is present on the stand-in in the right palette.
+    Verified,
+    /// Incomplete with layers and passes remaining: a bounded retry pass is scheduled after cooldown.
+    RetryScheduled {
+        pass: u8,
+        next_pass: u8,
+        present: usize,
+        wanted: usize,
+        missing: usize,
+        wrong_colour: usize,
+        layers: u32,
+    },
+    /// Hit the 23/24 layer cap right after applying a batch: one bounded read-only settle check scheduled
+    /// (zero extra `ApplyOutfit` calls).
+    CappedRecheckScheduled {
+        pass: u8,
+        present: usize,
+        wanted: usize,
+        missing: usize,
+        wrong_colour: usize,
+        layers: u32,
+    },
+    /// Settled incomplete at the 23/24 layer cap (never falsely reported as verified).
+    CappedIncomplete {
+        present: usize,
+        wanted: usize,
+        missing: usize,
+        wrong_colour: usize,
+        skipped_unapplicable: usize,
+        layers: u32,
+    },
+    /// Settled incomplete after exhausting bounded retry passes or with only unapplicable items left.
+    IncompleteExhausted {
+        present: usize,
+        wanted: usize,
+        missing: usize,
+        wrong_colour: usize,
+        skipped_unapplicable: usize,
+        layers: u32,
+    },
+}
+
+impl VerifyOutcome {
+    pub fn is_verified(self) -> bool {
+        matches!(self, VerifyOutcome::Verified)
+    }
+
+    pub fn will_retry_or_recheck(self) -> bool {
+        matches!(self, VerifyOutcome::RetryScheduled { .. } | VerifyOutcome::CappedRecheckScheduled { .. })
+    }
 }
 
 /// What [`OutfitSync::step`] asks the caller to do now.
@@ -113,7 +236,8 @@ pub enum OutfitStep {
     Verify,
 }
 
-/// One stand-in's outfit sync: plan, a few items per tick, read back.
+/// One stand-in's outfit sync: prioritize applicable items, apply a few per tick,
+/// read back honestly, and bound all retries without ever raising [`MAX_PED_LAYERS`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OutfitSync {
     /// The remote appearance hash being (or last) applied; 0 none.
@@ -122,8 +246,13 @@ pub struct OutfitSync {
     queue: Vec<Item>,
     cursor: usize,
     next_ms: f64,
+    retry_after_ms: f64,
     verify_at: Option<f64>,
-    /// The remote appearance is settled (verified, or nothing more can be done).
+    applied_this_pass: usize,
+    capped_rechecks: u8,
+    last_skipped_unapplicable: usize,
+    last_applicable_missing: usize,
+    /// The remote appearance is settled (verified, layer-capped, or bounded retries exhausted).
     done: bool,
 }
 
@@ -133,32 +262,67 @@ impl OutfitSync {
         *self = OutfitSync::default();
     }
 
-    /// Whether `hash` needs planning (a new remote appearance, or a retry pass).
-    pub fn wants_plan(&self, hash: u32) -> bool {
-        hash != 0 && (hash != self.hash || (!self.done && self.queue.is_empty() && self.verify_at.is_none()))
+    /// Whether `hash` needs planning now (a new remote appearance, or a bounded retry whose cooldown elapsed).
+    pub fn wants_plan(&self, hash: u32, now: f64) -> bool {
+        if hash == 0 {
+            return false;
+        }
+        hash != self.hash || (!self.done && self.queue.is_empty() && self.verify_at.is_none() && now >= self.retry_after_ms)
     }
 
     pub fn is_busy(&self) -> bool {
         self.cursor < self.queue.len() || self.verify_at.is_some()
     }
 
-    /// Plans remote appearance `hash` against what the stand-in wears now.
+    /// Plans remote appearance `hash` against what the stand-in wears now (treating all
+    /// non-zero remote items as [`ItemKind::Drawable`]).
     pub fn plan(&mut self, hash: u32, remote: &[Item], here: &[Item], layers: u32, now: f64) -> Plan {
+        self.plan_with_kinds(hash, remote, here, layers, now, |(_, pal)| {
+            if pal != 0 { ItemKind::DrawableWithPalette } else { ItemKind::Drawable }
+        })
+    }
+
+    /// Plans remote appearance `hash` using engine-probed [`ItemKind`] classification:
+    /// excludes unapplicable items, prioritizes visible missing garments ahead of colour-only
+    /// swaps, and strictly respects `layer_budget(layers)` (`<= 23/24` layers).
+    pub fn plan_with_kinds(
+        &mut self,
+        hash: u32,
+        remote: &[Item],
+        here: &[Item],
+        layers: u32,
+        now: f64,
+        classify: impl FnMut(Item) -> ItemKind,
+    ) -> Plan {
         if hash != self.hash {
             self.hash = hash;
             self.pass = 0;
+            self.capped_rechecks = 0;
+            self.retry_after_ms = f64::MIN;
         }
         self.pass = self.pass.saturating_add(1);
-        let lacking = missing(remote, here);
+        let prioritized = prioritize_missing(remote, here, classify);
         let budget = layer_budget(layers);
-        let to_apply = lacking.len().min(budget);
+        let to_apply = prioritized.applicable.len().min(budget);
+        let over_budget = prioritized.applicable.len().saturating_sub(to_apply);
         let v = verify(remote, here);
-        self.queue = lacking[..to_apply].to_vec();
+        self.queue = prioritized.applicable[..to_apply].to_vec();
         self.cursor = 0;
         self.next_ms = now;
+        self.applied_this_pass = to_apply;
+        self.last_skipped_unapplicable = prioritized.skipped_unapplicable;
+        self.last_applicable_missing = prioritized.applicable.len();
         self.done = false;
         self.verify_at = (to_apply == 0).then_some(now);
-        Plan { pass: self.pass, wanted: v.wanted, already: v.present, to_apply, over_budget: lacking.len() - to_apply, layers }
+        Plan {
+            pass: self.pass,
+            wanted: v.wanted,
+            already: v.present,
+            to_apply,
+            skipped_unapplicable: prioritized.skipped_unapplicable,
+            over_budget,
+            layers,
+        }
     }
 
     /// The next thing to do at `now`.
@@ -193,14 +357,88 @@ impl OutfitSync {
         }
     }
 
-    /// The read-back result: whether another pass is wanted (items still
-    /// lacking, layers left, passes left).
-    pub fn verified(&mut self, v: Verified, layers: u32) -> bool {
+    /// Evaluates the read-back result honestly:
+    /// - Returns [`VerifyOutcome::Verified`] ONLY when every wanted item matched in the right colour.
+    /// - Schedules at most one bounded read-only settle re-check at the 23/24 layer cap after an applied pass,
+    ///   then settles in [`VerifyOutcome::CappedIncomplete`] (never falsely verified, zero extra `ApplyOutfit` calls).
+    /// - Schedules bounded cooldown retries only while layers and passes remain and applicable items exist.
+    pub fn verified(&mut self, v: Verified, layers: u32, now: f64) -> VerifyOutcome {
         self.queue.clear();
         self.cursor = 0;
-        let again = v.present < v.wanted && layer_budget(layers) > 0 && self.pass < MAX_PASSES;
-        self.done = !again;
-        again
+        let missing = v.wanted.saturating_sub(v.present);
+        if missing == 0 && v.wrong_colour == 0 {
+            self.done = true;
+            return VerifyOutcome::Verified;
+        }
+        if self.last_applicable_missing == 0 {
+            self.done = true;
+            return if layer_budget(layers) == 0 {
+                VerifyOutcome::CappedIncomplete {
+                    present: v.present,
+                    wanted: v.wanted,
+                    missing,
+                    wrong_colour: v.wrong_colour,
+                    skipped_unapplicable: self.last_skipped_unapplicable,
+                    layers,
+                }
+            } else {
+                VerifyOutcome::IncompleteExhausted {
+                    present: v.present,
+                    wanted: v.wanted,
+                    missing,
+                    wrong_colour: v.wrong_colour,
+                    skipped_unapplicable: self.last_skipped_unapplicable,
+                    layers,
+                }
+            };
+        }
+        if layer_budget(layers) == 0 {
+            if self.applied_this_pass > 0 && self.capped_rechecks < MAX_CAPPED_RECHECKS {
+                self.capped_rechecks = self.capped_rechecks.saturating_add(1);
+                self.applied_this_pass = 0;
+                self.verify_at = Some(now + CAPPED_RECHECK_MS);
+                self.done = false;
+                return VerifyOutcome::CappedRecheckScheduled {
+                    pass: self.pass,
+                    present: v.present,
+                    wanted: v.wanted,
+                    missing,
+                    wrong_colour: v.wrong_colour,
+                    layers,
+                };
+            }
+            self.done = true;
+            return VerifyOutcome::CappedIncomplete {
+                present: v.present,
+                wanted: v.wanted,
+                missing,
+                wrong_colour: v.wrong_colour,
+                skipped_unapplicable: self.last_skipped_unapplicable,
+                layers,
+            };
+        }
+        if self.pass < MAX_PASSES {
+            self.done = false;
+            self.retry_after_ms = now + RETRY_COOLDOWN_MS;
+            return VerifyOutcome::RetryScheduled {
+                pass: self.pass,
+                next_pass: self.pass.saturating_add(1),
+                present: v.present,
+                wanted: v.wanted,
+                missing,
+                wrong_colour: v.wrong_colour,
+                layers,
+            };
+        }
+        self.done = true;
+        VerifyOutcome::IncompleteExhausted {
+            present: v.present,
+            wanted: v.wanted,
+            missing,
+            wrong_colour: v.wrong_colour,
+            skipped_unapplicable: self.last_skipped_unapplicable,
+            layers,
+        }
     }
 }
 
@@ -254,11 +492,17 @@ mod tests {
         b
     }
 
-    fn run(sync: &mut OutfitSync, ped: &mut Ped, hash: u32, remote: &[Item], mut now: f64) -> (Vec<Plan>, Vec<Verified>, f64) {
+    fn run(
+        sync: &mut OutfitSync,
+        ped: &mut Ped,
+        hash: u32,
+        remote: &[Item],
+        mut now: f64,
+    ) -> (Vec<Plan>, Vec<(Verified, VerifyOutcome)>, f64) {
         let mut plans = Vec::new();
         let mut checks = Vec::new();
         for _ in 0..2000 {
-            if sync.wants_plan(hash) {
+            if sync.wants_plan(hash, now) {
                 plans.push(sync.plan(hash, remote, &ped.items, ped.layers, now));
             }
             match sync.step(now) {
@@ -269,11 +513,11 @@ mod tests {
                 }
                 OutfitStep::Verify => {
                     let v = verify(remote, &ped.items);
-                    checks.push(v);
-                    sync.verified(v, ped.layers);
+                    let outcome = sync.verified(v, ped.layers, now);
+                    checks.push((v, outcome));
                 }
             }
-            if !sync.wants_plan(hash) && !sync.is_busy() && !checks.is_empty() {
+            if !sync.wants_plan(hash, now) && !sync.is_busy() && !checks.is_empty() && !checks.last().unwrap().1.will_retry_or_recheck() {
                 break;
             }
             now += 10.0;
@@ -292,9 +536,9 @@ mod tests {
         assert_eq!((p.wanted, p.already, p.to_apply, p.over_budget), (40, 37, 3, 0), "{p:?}");
         assert_eq!(ped.refused, 0);
         assert_eq!(ped.layers, 4);
-        assert_eq!(checks, vec![Verified { present: 40, wanted: 40, wrong_colour: 0 }]);
+        assert_eq!(checks, vec![(Verified { present: 40, wanted: 40, wrong_colour: 0 }, VerifyOutcome::Verified)]);
         // Settled: nothing more for the same appearance.
-        assert!(!sync.wants_plan(0x6941_4742));
+        assert!(!sync.wants_plan(0x6941_4742, 1e9));
         assert_eq!(sync.step(1e9), OutfitStep::Nothing);
     }
 
@@ -329,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn the_layer_cap_bounds_the_plan_and_a_second_pass_retries_once() {
+    fn the_layer_cap_bounds_the_plan_and_a_second_pass_retries_once_after_cooldown() {
         let r: Vec<Item> = (1..=30u32).map(|i| (i, 0)).collect();
         let mut sync = OutfitSync::default();
         let p = sync.plan(9, &r, &[], 20, 0.0);
@@ -337,31 +581,173 @@ mod tests {
         assert_eq!((p.to_apply, p.over_budget), (3, 27));
         assert_eq!(layer_budget(23), 0);
         assert_eq!(layer_budget(40), 0);
-        // Nothing fits: no batch, straight to the read-back.
+        // Nothing fits at 23/24 cap: no batch, straight to read-back, reports CappedIncomplete (never Verified!).
         let mut full = OutfitSync::default();
         let p = full.plan(9, &r, &[], 23, 0.0);
         assert_eq!(p.to_apply, 0);
         assert_eq!(full.step(0.0), OutfitStep::Verify);
-        assert!(!full.verified(verify(&r, &[]), 23), "no layers left: settled");
-        assert!(!full.wants_plan(9));
-        // Streaming was slow: what did not take is tried once more, then left.
+        let outcome = full.verified(verify(&r, &[]), 23, 0.0);
+        assert!(matches!(outcome, VerifyOutcome::CappedIncomplete { present: 0, wanted: 30, missing: 30, layers: 23, .. }));
+        assert!(!outcome.is_verified());
+        assert!(!full.wants_plan(9, 10_000.0));
+
+        // Streaming was slow: bounded retry runs only after RETRY_COOLDOWN_MS, then stops in IncompleteExhausted.
         let mut slow = OutfitSync::default();
         slow.plan(5, &r[..4], &[], 1, 0.0);
-        assert!(slow.verified(verify(&r[..4], &r[..2]), 3), "two missing, room left: again");
-        assert!(slow.wants_plan(5));
-        let p = slow.plan(5, &r[..4], &r[..2], 3, 0.0);
+        let o1 = slow.verified(verify(&r[..4], &r[..2]), 3, 1_000.0);
+        assert!(matches!(o1, VerifyOutcome::RetryScheduled { pass: 1, next_pass: 2, missing: 2, .. }));
+        assert!(!slow.wants_plan(5, 1_000.0 + RETRY_COOLDOWN_MS - 1.0), "must respect retry cooldown");
+        assert!(slow.wants_plan(5, 1_000.0 + RETRY_COOLDOWN_MS));
+        let p = slow.plan(5, &r[..4], &r[..2], 3, 1_000.0 + RETRY_COOLDOWN_MS);
         assert_eq!((p.pass, p.to_apply), (2, 2));
-        assert!(!slow.verified(verify(&r[..4], &r[..3]), 4), "the last pass");
-        assert!(!slow.wants_plan(5));
-        // A new remote appearance starts over.
-        assert!(slow.wants_plan(6));
-        assert_eq!(slow.plan(6, &r[..1], &[], 4, 0.0).pass, 1);
+        let o2 = slow.verified(verify(&r[..4], &r[..3]), 4, 4_000.0);
+        assert!(matches!(o2, VerifyOutcome::IncompleteExhausted { present: 3, wanted: 4, missing: 1, .. }));
+        assert!(!o2.is_verified());
+        assert!(!slow.wants_plan(5, 100_000.0));
+        // A new remote appearance starts over immediately.
+        assert!(slow.wants_plan(6, 4_001.0));
+        assert_eq!(slow.plan(6, &r[..1], &[], 4, 4_001.0).pass, 1);
         // stop() ends the queue early and still reads back.
         let mut s = OutfitSync::default();
         s.plan(8, &r, &[], 1, 0.0);
         assert!(matches!(s.step(0.0), OutfitStep::Apply(_)));
         s.stop(0.0);
         assert_eq!(s.step(VERIFY_AFTER_MS), OutfitStep::Verify);
+    }
+
+    #[test]
+    fn secondary_23_layer_cap_prioritizes_applicable_visuals_and_never_falsely_verifies() {
+        // Reproduces real RC1 secondary protagonist case: 24 base items already worn, 54 total remote items
+        // (30 lacking: 4 unapplicable, 18 missing palette garments, 4 missing plain garments, 4 colour-only tweaks).
+        let base_items: Vec<Item> = (1..=24u32).map(|i| (i * 10, WHITE)).collect();
+        let mut here = base_items.clone();
+        // Put 4 colour-only mismatches at the LOWEST hashes (which naive hash order used to pick first!).
+        for i in 1..=4u32 {
+            here.push((i, WHITE));
+        }
+        let mut remote_items: Vec<Item> = Vec::new();
+        // Low-hash colour-only tweaks (4)
+        for i in 1..=4u32 {
+            remote_items.push((i, RED));
+        }
+        // Low-hash unapplicable items (4) that must NOT steal layer slots
+        for i in 5..=8u32 {
+            remote_items.push((i, RED));
+        }
+        // Shared base items (24)
+        remote_items.extend_from_slice(&base_items);
+        // High-hash missing plain drawables (4)
+        for i in 1000..1004u32 {
+            remote_items.push((i, 0));
+        }
+        // Highest-hash missing outer garments with explicit palettes (18) — previously clipped at 23/24!
+        for i in 2000..2018u32 {
+            remote_items.push((i, RED));
+        }
+        assert_eq!(remote_items.len(), 54);
+
+        let classify = |(id, pal): Item| match id {
+            5..=8 => ItemKind::Unapplicable,
+            _ if pal != 0 => ItemKind::DrawableWithPalette,
+            _ => ItemKind::Drawable,
+        };
+
+        let mut ped = Ped::new(&here);
+        let mut sync = OutfitSync::default();
+        let plan = sync.plan_with_kinds(0x1b87_0a63, &remote_items, &ped.items, ped.layers, 0.0, classify);
+        // Hard engine limit stays strictly 23/24 (layer_budget(1) == 22, never raised).
+        assert_eq!(MAX_PED_LAYERS, 24);
+        assert_eq!(LAYER_HEADROOM, 1);
+        assert_eq!(plan.wanted, 54);
+        assert_eq!(plan.already, 24);
+        assert_eq!(plan.skipped_unapplicable, 4);
+        assert_eq!(plan.to_apply, 22);
+        assert_eq!(plan.over_budget, 4);
+
+        // Drain all batches and verify every single high-priority missing garment landed!
+        let mut now = 0.0;
+        let mut outcomes = Vec::new();
+        for _ in 0..1000 {
+            match sync.step(now) {
+                OutfitStep::Nothing => {}
+                OutfitStep::Apply(batch) => ped.apply(&batch),
+                OutfitStep::Verify => {
+                    let v = verify(&remote_items, &ped.items);
+                    outcomes.push((v, sync.verified(v, ped.layers, now)));
+                }
+            }
+            if !sync.is_busy() && !outcomes.is_empty() && !outcomes.last().unwrap().1.will_retry_or_recheck() {
+                break;
+            }
+            now += 10.0;
+        }
+        assert_eq!(ped.layers, 23, "must never exceed 23/24 layers");
+        assert_eq!(ped.refused, 0);
+        // All 18 high-hash palette garments + 4 missing plain garments landed (0 slots wasted on unapplicable or colour tweaks).
+        for i in 2000..2018u32 {
+            assert!(ped.items.contains(&(i, RED)), "missing prioritized garment {i}");
+        }
+        for i in 1000..1004u32 {
+            assert!(ped.items.contains(&(i, 0)), "missing prioritized plain drawable {i}");
+        }
+        // First read-back schedules at most 1 bounded read-only settle re-check; second settles in CappedIncomplete (NEVER Verified!).
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(outcomes[0].1, VerifyOutcome::CappedRecheckScheduled { present: 46, wanted: 54, missing: 8, wrong_colour: 4, layers: 23, .. }));
+        assert!(matches!(outcomes[1].1, VerifyOutcome::CappedIncomplete { present: 46, wanted: 54, missing: 8, wrong_colour: 4, skipped_unapplicable: 4, layers: 23 }));
+        assert!(!outcomes[1].1.is_verified());
+        // Bounded: no further plan or apply churn after settling.
+        assert!(!sync.wants_plan(0x1b87_0a63, now + 60_000.0));
+        assert_eq!(sync.step(now + 60_000.0), OutfitStep::Nothing);
+
+        // New remote hash while already at 23/24 cap: zero Apply calls, zero recheck loop, honest CappedIncomplete immediately.
+        assert!(sync.wants_plan(0xed4a_01f4, now + 100.0));
+        let p2 = sync.plan_with_kinds(0xed4a_01f4, &remote_items, &ped.items, ped.layers, now + 100.0, classify);
+        assert_eq!(p2.to_apply, 0);
+        assert_eq!(sync.step(now + 100.0), OutfitStep::Verify);
+        let o_new = sync.verified(verify(&remote_items, &ped.items), ped.layers, now + 100.0);
+        assert!(matches!(o_new, VerifyOutcome::CappedIncomplete { present: 46, wanted: 54, layers: 23, .. }));
+        assert!(!sync.wants_plan(0xed4a_01f4, now + 60_000.0));
+    }
+
+    #[test]
+    fn unapplicable_only_missing_items_never_retry_or_falsely_verify() {
+        let remote = [(1, RED), (2, RED), (3, RED)];
+        let here = [(1, RED)];
+        let mut sync = OutfitSync::default();
+        let p = sync.plan_with_kinds(0xaaaa, &remote, &here, 5, 0.0, |_| ItemKind::Unapplicable);
+        assert_eq!((p.to_apply, p.skipped_unapplicable, p.over_budget), (0, 2, 0));
+        assert_eq!(sync.step(0.0), OutfitStep::Verify);
+        let o = sync.verified(verify(&remote, &here), 5, 0.0);
+        assert!(matches!(
+            o,
+            VerifyOutcome::IncompleteExhausted { present: 1, wanted: 3, missing: 2, skipped_unapplicable: 2, layers: 5, .. }
+        ));
+        assert!(!o.is_verified());
+        assert!(!sync.wants_plan(0xaaaa, 60_000.0));
+    }
+
+    #[test]
+    fn bounded_recheck_recovers_once_if_layers_drop_below_cap_and_stays_under_limit() {
+        let r: Vec<Item> = (1..=25u32).map(|i| (i, RED)).collect();
+        let mut sync = OutfitSync::default();
+        let p1 = sync.plan(0xbbbb, &r, &[], 1, 0.0);
+        assert_eq!((p1.pass, p1.to_apply, p1.over_budget), (1, 22, 3));
+        // After pass 1 settles at 23/24 with 22/25 present, first verify schedules 1 read-only re-check.
+        let o1 = sync.verified(verify(&r, &r[..22]), 23, 1_500.0);
+        assert!(matches!(o1, VerifyOutcome::CappedRecheckScheduled { present: 22, wanted: 25, layers: 23, .. }));
+        assert_eq!(sync.step(1_500.0 + CAPPED_RECHECK_MS - 1.0), OutfitStep::Nothing);
+        assert_eq!(sync.step(1_500.0 + CAPPED_RECHECK_MS), OutfitStep::Verify);
+        // Suppose engine freed 1 layer (layers dropped to 22): bounded pass 2 runs once after cooldown.
+        let o2 = sync.verified(verify(&r, &r[..22]), 22, 3_500.0);
+        assert!(matches!(o2, VerifyOutcome::RetryScheduled { pass: 1, next_pass: 2, layers: 22, .. }));
+        assert!(!sync.wants_plan(0xbbbb, 3_500.0 + RETRY_COOLDOWN_MS - 1.0));
+        let p2 = sync.plan(0xbbbb, &r, &r[..22], 22, 3_500.0 + RETRY_COOLDOWN_MS);
+        assert_eq!((p2.pass, p2.to_apply, p2.over_budget), (2, 1, 2));
+        // Pass 2 reaches 23/24 again with 23/25 present -> bounded cap re-check already spent, settles honestly!
+        let o3 = sync.verified(verify(&r, &r[..23]), 23, 6_500.0);
+        assert!(matches!(o3, VerifyOutcome::CappedIncomplete { present: 23, wanted: 25, missing: 2, layers: 23, .. }));
+        assert!(!o3.is_verified());
+        assert!(!sync.wants_plan(0xbbbb, 60_000.0));
     }
 
     #[test]
@@ -373,6 +759,6 @@ mod tests {
         assert_eq!(verify(&[], &here), Verified::default());
         let mut s = OutfitSync::default();
         s.reset();
-        assert!(!s.wants_plan(0), "no appearance: nothing to do");
+        assert!(!s.wants_plan(0, 0.0), "no appearance: nothing to do");
     }
 }

@@ -4793,5 +4793,65 @@ mod tests {
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn client_extra_any_role_syncs_ipc_and_blocks_story_commands() {
+        let (mut client, dir, key) = make_test_client("extra-any-role");
+        let srv_run = 888u32;
+
+        // 3rd player connects and receives `assigned_role: Protagonist::Any`, plus Primary #1, Secondary #2, and Extra #4.
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 10, 1, 1, 0,
+            &ReliableMsg::Welcome { player_id: 3, assigned_role: Protagonist::Any, max_players: 4, tick_hz: 30, server_time_ms: 1_000 },
+        ));
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 11, 2, 1, 0,
+            &ReliableMsg::PlayerJoined { player_id: 1, role: Protagonist::Primary, name: "Host".into() },
+        ));
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 12, 3, 1, 0,
+            &ReliableMsg::PlayerJoined { player_id: 2, role: Protagonist::Secondary, name: "Guest".into() },
+        ));
+        client.handle_datagram(&seal_srv_rel(
+            &key, srv_run, 13, 4, 1, 0,
+            &ReliableMsg::PlayerJoined { player_id: 4, role: Protagonist::Any, name: "Extra4".into() },
+        ));
+        let active_story = coop_proto::StoryState {
+            session_id: 5,
+            mission_seq: 1,
+            attempt_seq: 1,
+            revision: 2,
+            host_id: 1,
+            phase: coop_proto::StoryPhase::Active,
+            last_outcome: coop_proto::StoryOutcome::None,
+            flags: coop_proto::story_flag::HOST_CONNECTED,
+            last_outcome_mission_seq: 0,
+            last_outcome_attempt_seq: 0,
+            objective_pos: None,
+        };
+        client.handle_datagram(&seal_srv_rel(&key, srv_run, 14, 5, 1, 0, &ReliableMsg::StoryState(active_story)));
+        client.write_ipc(1_050);
+
+        let hdr = client.ipc.header();
+        assert_eq!(hdr.local_player_id, 3);
+        assert_eq!(hdr.assigned_role, Protagonist::Any as u8);
+        assert_eq!(client.peers[&1].role, Protagonist::Primary);
+        assert_eq!(client.peers[&2].role, Protagonist::Secondary);
+        assert_eq!(client.peers[&4].role, Protagonist::Any);
+
+        // Even if the local DLL pushed a StoryCmd event while assigned `Any`, coop-client MUST drop it!
+        let before_story_seq = client.story_cmd_seq;
+        let pending_before = client.reliable.pending_len();
+        // SAFETY: sole test producer.
+        unsafe {
+            assert!(client.ipc.game_to_client().push(IpcEvent::story_confirm_complete(5, 1, 1, 2)));
+        }
+        client.pump_game_outbound(1_100);
+        assert_eq!(client.story_cmd_seq, before_story_seq, "extra Any client must never emit StoryCmd");
+        assert_eq!(client.reliable.pending_len(), pending_before, "extra Any StoryCmd must not enter reliable queue");
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

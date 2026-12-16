@@ -92,6 +92,8 @@ sites! {
     PedLocoFromNumber = 0x4d9_f7c0, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x06, 0x00];
     // `(entity_num: u32) -> usize` (0: none): resolves Vehicle appearance component (type `0x40000`, slot `+0x1e`).
     VehAppearanceComp = 0x4e6_8150, [0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3a];
+    // `(entity_num: u32) -> usize` (0: none): resolves Ped health component `0x15` (`FUN_145049640`).
+    PedHealthComp = 0x504_9640, [0xb8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8d, 0x15, 0x64, 0x5d, 0xb7, 0x05];
 }
 
 /// Verified `CVehicleAppearanceComponent` read-only fitted recipe list offsets (build `1.0.2.1`, `FUN_141244dc0`).
@@ -120,9 +122,26 @@ pub const PED_MOTION_DATA: &[Site] = &[Site::ResolvePed, Site::GetPedMotionData]
 pub const ENTITY_KIND_MASK: u32 = 0x003e_0000;
 pub const ENTITY_KIND_VEH: u32 = 0x0004_0000;
 pub const ENTITY_KIND_PED: u32 = 0x0006_0000;
-/// Pending-destroy flag offsets inside `VehDestroyComp` (`bit 0`) and `PedDestroyComp` (`bits 0..=1`).
+/// Pending-destroy and deleting-state flag offsets verified in build `1.0.2.1`
+/// (`FUN_144ef4040` / `FUN_144ef3fe0` / `FUN_141852bb0`).
+pub const ENTITY_DELETING_OFF: usize = 0xb0;
+pub const ENTITY_DELETING_BIT: u8 = 0x1;
+pub const ENTITY_POP_TYPE_WORD: usize = 0xe8;
+pub const ENTITY_POP_TYPE_SHIFT: u32 = 18;
+pub const ENTITY_POP_TYPE_MASK: u32 = 0xf;
+pub const POP_TYPE_MISSION: u32 = 7;
+pub const VEH_DESTROY_STATE_OFF: usize = 0x6a0;
+pub const VEH_DESTROY_STATE_DELETING_BIT: u32 = 0x4;
 pub const VEH_DESTROY_FLAG_OFF: usize = 0x6a4;
+pub const PED_DESTROY_STATE_OFF: usize = 0x10;
+pub const PED_DESTROY_STATE_DELETING_BIT: u32 = 0x2;
 pub const PED_DESTROY_FLAG_OFF: usize = 0x14;
+/// Minimum readable prefix of `PedDestroyComp` (`FUN_144befae0` reads byte `+0x2b`).
+pub const PED_DESTROY_COMP_MIN_BYTES: usize = 0x2c;
+/// `PedHealthComp` (`0x15`) inner block pointer (`+0x20`) and stat field (`+0x68`)
+/// dereferenced without null checks in `FUN_141a448f0` (`+0x1a44954`) and `FUN_14191d9b0`.
+pub const PED_HEALTH_INNER_OFF: usize = 0x20;
+pub const PED_HEALTH_INNER_STAT_OFF: usize = 0x68;
 
 /// Which engine deferred-destroy queue owns an entity based on `[entity + 0x9c]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +369,12 @@ pub const PENDING_VEH_CAP: u32 = 100;
 pub const PENDING_VEH_GUARD: u32 = 60;
 /// Read-only global script entity reference pool header pointer (`+0x0c` cap u32, `+0x10` in-use u32).
 pub const SCRIPT_REF_POOL: usize = 0x98f_84a0;
+/// Read-only `CScriptEntityExtension` pool pointer (`DAT_147bc4fd8`, stride `0x78`, `Pool` layout)
+/// allocated by `Site::AddToWorld` / `SetEntityAsMissionEntity` (`FUN_140cb5900`).
+/// Exhausting its free list (`(_free as u32) == POOL_FREE_EMPTY`) triggers `int3` at `+0xcb5a5b`.
+pub const SCRIPT_ENTITY_EXT_POOL: usize = 0x7bc_4fd8;
+pub const SCRIPT_ENTITY_EXT_STRIDE: u32 = 0x78;
+pub const POOL_FREE_EMPTY: u32 = 0x1_fffe;
 /// Verified build `1.0.2.1` world object pool (`0x5ad_8f2c`, `0x1d3_2e49`, stride `0x110`).
 pub const OBJECT_POOL: usize = 0xabb_e2e8;
 pub const OBJECT_STRIDE: u32 = 0x110;
@@ -535,6 +560,7 @@ const _: () = {
     assert!(size_of::<OutfitHandle>() == 12);
     assert!(offset_of!(Pool, capacity) == 0x0c);
     assert!(offset_of!(Pool, used) == 0x10);
+    assert!(offset_of!(Pool, _free) == 0x20);
     assert!(offset_of!(Pool, slots) == 0x28);
     assert!(SITES.len() <= 64);
     assert!(size_of::<CashGrantEntry>() == 12);
@@ -583,6 +609,22 @@ impl Pool {
             && self.stride == OBJECT_STRIDE
             && (1..=32_768).contains(&self.capacity)
             && self.mask == 0x1_ffff
+    }
+
+    /// Whether this looks like the title's `CScriptEntityExtension` pool
+    /// (`SCRIPT_ENTITY_EXT_POOL`, stride `0x78`, mask `0x1ffff`).
+    pub fn sane_for_script_entity_ext(&self) -> bool {
+        self.storage != 0
+            && self.slots != 0
+            && self.stride == SCRIPT_ENTITY_EXT_STRIDE
+            && (1..=16_384).contains(&self.capacity)
+            && self.mask == 0x1_ffff
+    }
+
+    /// Whether the lock-free pool free list still holds at least one free slot.
+    /// Low 32 bits equal [`POOL_FREE_EMPTY`] (`0x1fffe`) when empty (`FUN_140cb5900` -> `int3`).
+    pub fn has_free_slot(&self) -> bool {
+        (self._free as u32) != POOL_FREE_EMPTY && self.used < self.capacity
     }
 
     /// The generation the title keeps in a slot's upper bits (its handles are
@@ -680,12 +722,17 @@ mod tests {
 
     #[test]
     fn every_site_is_listed_once_and_in_order() {
-        assert_eq!(SITES.len(), 48);
+        assert_eq!(SITES.len(), 49);
         assert_eq!(USER_PAUSE_HEAD.len(), 7);
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].1, 0x222_6a90);
         assert_eq!(SITES[Site::SetTimeScaleCombineMode as usize].2, &[0x89, 0x0d, 0x1a, 0x0e, 0x95, 0x08, 0xc3]);
         assert_eq!(SITES[Site::GetEntityCollider as usize].1, 0x50b_b780);
         assert_eq!(SITES[Site::GetEntityLocalInertia as usize].1, 0x57_7660);
+        assert_eq!(SITES[Site::PedHealthComp as usize].1, 0x504_9640);
+        assert_eq!(
+            SITES[Site::PedHealthComp as usize].2,
+            &[0xb8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8d, 0x15, 0x64, 0x5d, 0xb7, 0x05]
+        );
         for (i, (site, at, head)) in SITES.iter().enumerate() {
             assert_eq!(*site as usize, i);
             assert!(head.len() >= 5, "{site:?}");
@@ -857,5 +904,42 @@ mod tests {
         assert!((p[0] - (-2366.5)).abs() < 1e-4);
         assert!((p[1] - (-5508.25)).abs() < 1e-4);
         assert!((p[2] - 7.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn script_entity_ext_pool_and_crash_guard_offsets_match_build_1021() {
+        let pool = Pool {
+            storage: 0x1000,
+            stride: SCRIPT_ENTITY_EXT_STRIDE,
+            capacity: 600,
+            used: 120,
+            _reserved: 0,
+            _pages: 0,
+            _free: 0x0000_0005_0000_0042,
+            slots: 0x2000,
+            mask: 0x1_ffff,
+        };
+        assert!(pool.sane_for_script_entity_ext());
+        assert!(pool.has_free_slot());
+        // Exact ABA-tagged empty sentinel observed in live crash (`rax = 0x2580001fffe`).
+        assert!(!Pool { _free: 0x0000_0258_0001_fffe, ..pool }.has_free_slot());
+        assert!(!Pool { used: 600, ..pool }.has_free_slot());
+        assert!(!Pool { stride: 0x80, ..pool }.sane_for_script_entity_ext());
+        assert!(!Pool { capacity: 0, ..pool }.sane_for_script_entity_ext());
+        assert!(!Pool { mask: 0xffff, ..pool }.sane_for_script_entity_ext());
+        assert_eq!(
+            (
+                SCRIPT_ENTITY_EXT_POOL,
+                SCRIPT_ENTITY_EXT_STRIDE,
+                POOL_FREE_EMPTY,
+                ENTITY_DELETING_OFF,
+                ENTITY_POP_TYPE_WORD,
+                PED_DESTROY_STATE_OFF,
+                VEH_DESTROY_STATE_OFF,
+                PED_HEALTH_INNER_OFF,
+                PED_HEALTH_INNER_STAT_OFF,
+            ),
+            (0x7bc_4fd8, 0x78, 0x1_fffe, 0xb0, 0xe8, 0x10, 0x6a0, 0x20, 0x68)
+        );
     }
 }

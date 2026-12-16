@@ -34,14 +34,16 @@ use super::rt::{self, ModelHold, call};
 use crate::combat::{self, HitWatch};
 use crate::crash::{self, phase};
 use crate::full_pop::{
-    AdaptiveSpawnGate, FullPopFunnel, MigrationController, PedPriorityBand, PhysicalPoolState, RegPedCandidate,
-    RegVehCandidate, RoleTransitionAction, VehPriorityBand, ZoneRoleMode, active_slot_scan_len,
-    can_launch_mirror_veh_ask, classify_ped_band, classify_veh_band, is_hands_off_despawn_reason,
-    matches_spatial_adoption, owner_full_pressure_density, owner_scan_radii, partition_census_admission,
-    pick_headroom_ped_replacement, pick_headroom_veh_replacement, resolve_seated_ped_pos,
-    should_defer_despawn_for_session_reset, should_gate_model_budget, should_release_adopted_ped_mission_flag,
-    should_release_adopted_veh_mission_flag, should_retire_mirror, should_run_owner_surplus_sweep,
-    should_skip_parked_steer, should_unblock_adopted_ped_ai, slot_priority_tier_ped, slot_priority_tier_veh,
+    AdaptiveSpawnGate, DensePopMetrics, FULL_OWNER_CORRIDOR_MAX_M, FullPopFunnel, HeadroomDemoteGate,
+    HeadroomReplaceOutcome, MigrationController, ModelPreloadPlanner, PedPriorityBand, PhysicalPoolState,
+    RegPedCandidate, RoleTransitionAction, SmartRegVehCandidate, VehPriorityBand, VehSpatialEval, ViewerMotion,
+    ZoneRoleMode, active_slot_scan_len, can_launch_mirror_veh_ask, classify_ped_band, classify_veh_band,
+    eval_vehicle_spatial, is_hands_off_despawn_reason, matches_spatial_adoption, owner_full_pressure_density,
+    owner_scan_radii, owner_vehicle_within_scope, partition_census_admission, pick_headroom_ped_replacement,
+    resolve_seated_ped_pos, should_defer_despawn_for_session_reset, should_defer_face_pop, should_gate_model_budget,
+    should_release_adopted_ped_mission_flag, should_release_adopted_veh_mission_flag, should_retire_mirror,
+    should_run_owner_surplus_sweep, should_skip_parked_steer, should_unblock_adopted_ped_ai, slot_priority_tier_ped,
+    slot_priority_tier_veh,
 };
 use crate::mission::{
     MissionPedSignals, PedRelation, StoryProbePedSample, StoryProbeWorldSummary, classify_mission_ped,
@@ -53,7 +55,7 @@ use crate::pool::{
     DeleteLedger, DestroyOutcome, DestroyReadiness, DormantEntity, EntityRecyclePool, HealthGate,
     NEARBY_UNBOUND_VEH_RANGE_M, NEARBY_UNBOUND_VEH_SCAN_MS, OWNER_SURPLUS_MAX_PER_PASS, OWNER_SURPLUS_MIN_DIST_M,
     PopPedInput, PopPedPlan, PopPedSmoother, PopVehInput, PopVehPlan, PopVehSmoother, SweepEntityKey, SweepPassCounts,
-    SweepTotals, SweepTrackKind, ambient_sweep_due, can_sweep_ambient_occupant, can_sweep_ambient_ped,
+    SweepTotals, SweepTrackKind, ambient_sweep_due, can_sweep_ambient_occupant, can_sweep_ambient_ped_with_species,
     can_sweep_ambient_vehicle, holding_anchor, is_ambient_population, is_same_cell_owner_promotion, min_anchor_distance,
     owner_density_multiplier, owner_ped_density_with_pressure, owner_surplus_sweep_due, reserved_foot_ped_quota,
     should_poll_ambient_indicators, should_reassert_cop_suppression, should_run_ambient_sweep,
@@ -241,6 +243,8 @@ struct MirrorVeh {
     unanchored: bool,
     /// Timestamp (ms) of the last full steering pass (supports `500 ms` parked CPU skip).
     last_steer_ms: f64,
+    /// Timestamp (ms) when this mirror vehicle entered `MirrorVehStage::Here` (`0.0` before `Here`).
+    materialized_at_ms: f64,
     /// Last applied `(pos, vel, flags)` signature used to wake settled parked mirrors immediately.
     last_slot_sig: ([f32; 3], [f32; 3], u16),
 }
@@ -385,17 +389,26 @@ pub struct WorldPop {
     last_local_veh_count: usize,
     /// Reusable per-frame Mirror scratch buffers (0 heap allocations on steady-state 60 Hz ticks).
     scratch_veh_map: HashMap<u16, usize>,
-    scratch_veh_order: Vec<(VehPriorityBand, f32, usize)>,
+    scratch_veh_order: Vec<(VehPriorityBand, f32, usize, VehSpatialEval)>,
     scratch_ped_map: HashMap<u16, usize>,
     scratch_ped_order: Vec<MirrorPedOrderEntry>,
     scratch_gone: Vec<u16>,
-    scratch_reg_vehs: Vec<RegVehCandidate>,
+    scratch_reg_vehs: Vec<SmartRegVehCandidate>,
     scratch_reg_peds: Vec<RegPedCandidate>,
+    scratch_preload_models: Vec<u64>,
     scratch_bound_vehs: Vec<Entity>,
     scratch_bound_peds: Vec<Entity>,
     scratch_adopt_vehs: Vec<AdoptEntityEntry>,
     scratch_adopt_peds: Vec<AdoptEntityEntry>,
     scratch_asking_vehs: Vec<(usize, Entity, u64, Vec3)>,
+    /// Anti-cascade headroom replacement controller (`pending_veh_evictions == 0` + `350 ms` cooldown).
+    headroom_gate: HeadroomDemoteGate,
+    /// Bounded distant vehicle-model preloader (strictly inside `MAX_INFLIGHT_MODELS = 2`).
+    veh_preloader: ModelPreloadPlanner,
+    /// Active engine `ModelHold`s owned by `veh_preloader`.
+    veh_preload_holds: HashMap<u64, ModelHold>,
+    /// Verifiable Mirror dense-city distance, age, preload, rotation, and guard metrics.
+    dense_metrics: DensePopMetrics,
     /// Timestamp of the last shared-cell status log entry (ms).
     last_status_log_ms: f64,
     /// Debounces `Disable/EnableAmbientRoadPopulation` transitions across 128 m cell seams.
@@ -434,6 +447,43 @@ unsafe fn anchor_positions(c: &WorldCtx) -> Vec<Vec3> {
         }
     }
     anchors
+}
+
+/// Reads the local player's live kinematic snapshot `(pos, vel, heading)` for corridor
+/// velocity anticipation, approach urgency, and out-of-view rotation decisions.
+unsafe fn viewer_motion(c: &WorldCtx) -> Option<ViewerMotion> {
+    let pos = c.local_pos?;
+    let actor = c.local_veh.unwrap_or(c.me);
+    let vel = unsafe { world_velocity_of(actor) }.unwrap_or([0.0; 3]);
+    let heading_rad = unsafe { heading(actor) }.unwrap_or(0.0);
+    Some(ViewerMotion { pos, vel, heading_rad })
+}
+
+/// Collects bounded forward velocity lead-anchors (`<= 40 m` ahead when moving `>= 4 m/s`)
+/// for Owner-side early oncoming-traffic admission without inflating radial scope behind/beside.
+unsafe fn forward_lead_anchors(c: &WorldCtx) -> Vec<Vec3> {
+    let mut leads = Vec::with_capacity(1 + c.protected_peds.len());
+    if let Some(v) = unsafe { viewer_motion(c) }
+        && let Some(la) = v.lead_anchor()
+    {
+        leads.push(la);
+    }
+    for &p in c.protected_peds {
+        if p != [0, 0]
+            && p != c.me
+            && unsafe { exists(p) }
+            && let Some(pos) = unsafe { coords(p) }
+            && let Some(vel) = unsafe { world_velocity_of(p) }
+        {
+            let h = unsafe { heading(p) }.unwrap_or(0.0);
+            if let Some(la) = (ViewerMotion { pos, vel, heading_rad: h }).lead_anchor()
+                && !leads.iter().any(|a| far(*a, la) < 1.0)
+            {
+                leads.push(la);
+            }
+        }
+    }
+    leads
 }
 
 impl WorldPop {
@@ -721,7 +771,18 @@ impl WorldPop {
         self.sweep_window = SweepTotals::default();
         self.spawn_gate.reset();
         self.migration.reset();
+        self.headroom_gate.reset();
+        unsafe { self.clear_veh_preloads() };
+        self.dense_metrics.reset();
         self.last_mirror_tel_ms = 0.0;
+    }
+
+    /// Releases every active vehicle-model preload `ModelHold` cleanly (zero leaked refs).
+    unsafe fn clear_veh_preloads(&mut self) {
+        let _ = self.veh_preloader.clear();
+        for (_, mut hold) in self.veh_preload_holds.drain() {
+            unsafe { hold.release() };
+        }
     }
 
     /// Returns `(suppressed_duplicates, stale_record_skips)` from the 10 s teardown delete ledger.
@@ -1027,7 +1088,8 @@ impl WorldPop {
                         pass.redundant_skipped = pass.redundant_skipped.saturating_add(1);
                         continue;
                     }
-                    call(Native::SetEntityAsMissionEntity, Args::new().entity(occ).flag(true).flag(true));
+                    // Direct `rt::destroy_checked` (`Site::DestroyPed`) does not require
+                    // `SetEntityAsMissionEntity`; avoiding it prevents burning `DAT_147bc4fd8`.
                     pass.attempted = pass.attempted.saturating_add(1);
                     match rt::destroy_checked(prec) {
                         DestroyOutcome::Queued => {
@@ -1050,7 +1112,6 @@ impl WorldPop {
                     pass.redundant_skipped = pass.redundant_skipped.saturating_add(1);
                     continue;
                 }
-                call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
                 pass.attempted = pass.attempted.saturating_add(1);
                 match rt::destroy_checked(rec) {
                     DestroyOutcome::Queued => {
@@ -1097,6 +1158,7 @@ impl WorldPop {
                     peds.push((is_cop, d, rec, key, id));
                 });
                 peds.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+                let mut animals_spared: u16 = 0;
                 for (is_cop, dist_m, _rec, ped_key, id) in peds {
                     if budget == 0 {
                         break;
@@ -1104,13 +1166,19 @@ impl WorldPop {
                     if !exists(id) {
                         continue;
                     }
+                    let is_human = asks(Native::IsPedHuman, id);
+                    if !is_human {
+                        animals_spared = animals_spared.saturating_add(1);
+                        continue;
+                    }
                     let in_veh = call(Native::IsPedInAnyVehicle, Args::new().entity(id).flag(false).flag(false).flag(false))
                         .is_some_and(|r| r[0] as u8 != 0);
                     let ped_pop = population_type(id);
                     let is_mission = c.in_mission && asks(Native::IsEntityAMissionEntity, id);
-                    if !can_sweep_ambient_ped(
+                    if !can_sweep_ambient_ped_with_species(
                         protected_ped(id),
                         asks(Native::IsPedAPlayer, id),
+                        is_human,
                         ped_pop,
                         c.in_mission,
                         is_mission,
@@ -1140,7 +1208,6 @@ impl WorldPop {
                         pass.redundant_skipped = pass.redundant_skipped.saturating_add(1);
                         continue;
                     }
-                    call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
                     pass.attempted = pass.attempted.saturating_add(1);
                     match rt::destroy_checked(live_rec) {
                         DestroyOutcome::Queued => {
@@ -1158,6 +1225,7 @@ impl WorldPop {
                         }
                     }
                 }
+                self.dense_metrics.set_animals_preserved_pass(animals_spared);
             }
         }
         self.sweep_tracker.finish_pass(true, scanned_peds);
@@ -1565,10 +1633,31 @@ impl WorldPop {
                         rt::ped_of(evict.id).filter(|&r| r == evict.record)
                     };
                     if let Some(rec) = live_rec {
-                        let key = rt::entity_number(rec).map(|n| (rec, n));
-                        if self.delete_ledger.try_claim(key, Some(evict.id), c.now) {
-                            super::vehicles::release_mission_entity(evict.id);
-                            rt::destroy(rec);
+                        if rt::is_entity_being_destroyed(rec) {
+                            self.delete_ledger.record_stale_skip();
+                        } else {
+                            let key = rt::entity_number(rec).map(|n| (rec, n));
+                            if self.delete_ledger.try_claim(key, Some(evict.id), c.now) {
+                                super::vehicles::release_mission_entity(evict.id);
+                                let after_exists = exists(evict.id);
+                                let after_rec = if after_exists {
+                                    if evict.is_vehicle {
+                                        rt::live_vehicle_record(rec, evict.id)
+                                    } else {
+                                        rt::ped_of(evict.id)
+                                    }
+                                } else {
+                                    None
+                                };
+                                let after_deleting = after_rec.is_none_or(|r| rt::is_entity_being_destroyed(r));
+                                if let Some(live) =
+                                    crate::shield::can_destroy_after_release(Some(rec), after_exists, after_rec, after_deleting)
+                                {
+                                    let _ = rt::destroy_checked(live);
+                                } else {
+                                    self.delete_ledger.record_stale_skip();
+                                }
+                            }
                         }
                     } else {
                         self.delete_ledger.record_stale_skip();
@@ -1617,6 +1706,10 @@ impl WorldPop {
         // shared-cell Owner, scan either the full 640p/768v census (`Full`) or legacy profile cap.
         if solo || is_owner {
             unsafe { self.restore_local_cops(Some(c.me)) };
+            if !self.veh_preload_holds.is_empty() {
+                unsafe { self.clear_veh_preloads() };
+            }
+            self.headroom_gate.reset();
             if !self.mirror_peds.is_empty() || !self.mirror_vehs.is_empty() {
                 let vehs: Vec<u16> = self.mirror_vehs.keys().copied().collect();
                 for id in vehs {
@@ -1770,6 +1863,14 @@ impl WorldPop {
             self.last_status_log_ms = c.now;
             if is_full {
                 log!("{}", mirror_funnel.format_summary("mirror"));
+                log!(
+                    "{}",
+                    self.dense_metrics.format_summary(
+                        self.veh_preloader.requests_total(),
+                        self.veh_preloader.held_count(),
+                        self.pool.pending_veh_evictions(),
+                    )
+                );
             } else {
                 let loading_vehs = self.mirror_vehs.len().saturating_sub(usize::from(vehs_live));
                 log!(
@@ -2015,7 +2116,6 @@ impl WorldPop {
                     if !self.delete_ledger.try_claim(occ_key, Some(occ), c.now) {
                         continue;
                     }
-                    call(Native::SetEntityAsMissionEntity, Args::new().entity(occ).flag(true).flag(true));
                     if rt::destroy_checked(prec) == DestroyOutcome::Queued {
                         budget -= 1;
                     }
@@ -2024,7 +2124,6 @@ impl WorldPop {
                 if !self.delete_ledger.try_claim(veh_key, Some(id), c.now) {
                     continue;
                 }
-                call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
                 if rt::destroy_checked(rec) == DestroyOutcome::Queued {
                     budget -= 1;
                 }
@@ -2136,6 +2235,12 @@ impl WorldPop {
             return funnel;
         }
         let (scan_range_m, exit_range_m, sticky_bonus_m) = owner_scan_radii(is_full);
+        let lead_anchors = if is_full { unsafe { forward_lead_anchors(c) } } else { Vec::new() };
+        let fast_veh_cull_m = if is_full && !lead_anchors.is_empty() {
+            FULL_OWNER_CORRIDOR_MAX_M.max(exit_range_m) + 4.0
+        } else {
+            exit_range_m + 4.0
+        };
         let veh_limit = max_vehs.min(MAX_POP_VEHS);
         let ped_limit = max_peds.min(MAX_POP_PEDS);
 
@@ -2147,7 +2252,7 @@ impl WorldPop {
             rt::each_vehicle(|rec| {
                 funnel.vehs_detected = funnel.vehs_detected.saturating_add(1);
                 if let Some(fast_pos) = rt::entity_pos(rec)
-                    && min_anchor_distance(fast_pos, &anchors).is_some_and(|d| d > exit_range_m + 4.0)
+                    && min_anchor_distance(fast_pos, &anchors).is_some_and(|d| d > fast_veh_cull_m)
                 {
                     funnel.excl_out_of_scope = funnel.excl_out_of_scope.saturating_add(1);
                     return;
@@ -2172,13 +2277,17 @@ impl WorldPop {
                     funnel.excl_non_human_or_invalid = funnel.excl_non_human_or_invalid.saturating_add(1);
                     return;
                 };
-                let Some(d) = min_anchor_distance(pos, &anchors) else {
+                let Some(d_real) = min_anchor_distance(pos, &anchors) else {
                     funnel.excl_out_of_scope = funnel.excl_out_of_scope.saturating_add(1);
                     return;
                 };
                 let incumbent = self.owner_veh_ids.contains_key(&id);
                 let max_d = if incumbent { exit_range_m } else { scan_range_m };
-                if d > max_d {
+                let corridor_candidate = is_full
+                    && !lead_anchors.is_empty()
+                    && d_real <= FULL_OWNER_CORRIDOR_MAX_M
+                    && min_anchor_distance(pos, &lead_anchors).is_some_and(|dl| dl <= scan_range_m);
+                if d_real > max_d && !corridor_candidate {
                     funnel.excl_out_of_scope = funnel.excl_out_of_scope.saturating_add(1);
                     return;
                 }
@@ -2230,6 +2339,23 @@ impl WorldPop {
                 }
                 let vel = world_velocity_of(id).unwrap_or([0.0; 3]);
                 let speed_xy = vel[0].hypot(vel[1]);
+                let is_moving_or_critical = has_driver
+                    || speed_xy >= MOVING_TRAFFIC_SPEED_MPS
+                    || (known_police && c.police_ai_on)
+                    || (is_mission && c.mission_wingman_on && c.in_mission);
+                let Some(d) = owner_vehicle_within_scope(
+                    pos,
+                    &anchors,
+                    &lead_anchors,
+                    is_moving_or_critical,
+                    incumbent,
+                    scan_range_m,
+                    exit_range_m,
+                    is_full,
+                ) else {
+                    funnel.excl_out_of_scope = funnel.excl_out_of_scope.saturating_add(1);
+                    return;
+                };
                 let (kind, prio) = if is_mission && c.mission_wingman_on && c.in_mission {
                     (PopVehKind::MissionLocked, 0u8)
                 } else if known_police && c.police_ai_on {
@@ -2670,6 +2796,10 @@ impl WorldPop {
         veh_damages: &mut crate::veh_damage::VehDamageLedger,
     ) {
         let slots = &remote.vehs;
+        let viewer = unsafe { viewer_motion(c) };
+        let viewer_speed = viewer.map_or(0.0, ViewerMotion::speed_xy);
+        let in_adopt_grace = self.migration.in_adoption_grace(c.now);
+        self.dense_metrics.begin_veh_tick();
         // 0. Build O(1) lookup of active registered vehicles reusing persistent scratch buffers
         //    (0 heap allocations per 60 Hz frame, bounded by `active_slot_scan_len`).
         let scan_len = active_slot_scan_len(remote.zone.veh_count, slots[0].active != 0, MAX_POP_VEHS);
@@ -2680,11 +2810,16 @@ impl WorldPop {
                 continue;
             }
             self.scratch_veh_map.insert(slot.net_id, idx);
-            let dist = c.local_pos.map_or(0.0, |lp| far(slot.pos, lp));
+            self.dense_metrics.note_registered(slot.net_id, c.now);
             let speed_xy = slot.vel[0].hypot(slot.vel[1]);
             let band = classify_veh_band(slot.kind, slot.flags, speed_xy);
-            self.scratch_veh_order.push((band, dist, idx));
+            let spatial = match viewer {
+                Some(v) => eval_vehicle_spatial(v, slot.pos, slot.vel, band),
+                None => VehSpatialEval { in_forward_cone: true, ..VehSpatialEval::default() },
+            };
+            self.scratch_veh_order.push((band, spatial.urgency_dist_m, idx, spatial));
         }
+        self.dense_metrics.retain_registered(&self.scratch_veh_map);
 
         // 1. Release mirrors no longer present in census, generation-mismatched, model-mismatched,
         //    or far beyond despawn range. NEVER expires a mirror based on `age_ms` alone!
@@ -2717,50 +2852,66 @@ impl WorldPop {
         // Keep `self.promoted` for its full `PROMOTED_FORGET_MS` TTL (pruned in `detach_promoted`)
         // so delayed/reordered UDP packets after `PopDespawn(PROMOTED_SHARED)` never spawn duplicates.
 
-        // 2. Priority hysteresis replacement when at the `VEHICLE_SCRIPT_COUNT` ceiling (<= 1/tick):
-        //    demotes a distant (>= 80 m) empty parked ambient mirror back to `Deferred(ScriptVehHeadroom)`
-        //    so a closer or Police/Mission/ActiveTraffic vehicle can materialize safely.
+        // 2. Anti-cascade hysteresis replacement when at the `VEHICLE_SCRIPT_COUNT` ceiling:
+        //    strictly gated by `pending_veh_evictions == 0` + `350 ms` cooldown + `3-4 s` residency dwell,
+        //    preferring distant out-of-view/behind parked ambient mirrors (NEVER Mission/Police/occupied/promoted).
         if c.pools.script_veh_headroom() == 0 && !self.scratch_veh_order.is_empty() {
             self.scratch_reg_vehs.clear();
-            for &(band, dist_m, slot_idx) in &self.scratch_veh_order {
+            for &(band, _, slot_idx, spatial) in &self.scratch_veh_order {
                 let slot = &slots[slot_idx];
-                let (materialized, in_flight) = match self.mirror_vehs.get(&slot.net_id) {
+                let (materialized, in_flight, resident_ms) = match self.mirror_vehs.get(&slot.net_id) {
                     Some(mv) => match mv.stage {
-                        MirrorVehStage::Here { .. } => (true, false),
-                        MirrorVehStage::Loading { .. } | MirrorVehStage::Asking { .. } => (false, true),
+                        MirrorVehStage::Here { .. } => (true, false, (c.now - mv.materialized_at_ms).max(0.0)),
+                        MirrorVehStage::Loading { .. } | MirrorVehStage::Asking { .. } => (false, true, 0.0),
                     },
-                    None => (false, false),
+                    None => (false, false, 0.0),
                 };
                 let has_seated_peds = materialized
                     && self
                         .mirror_peds
                         .values()
                         .any(|mp| mp.seated_veh == Some((false, u32::from(slot.net_id))));
-                self.scratch_reg_vehs.push(RegVehCandidate {
+                let speed_xy = slot.vel[0].hypot(slot.vel[1]);
+                let face_pop_blocked = !materialized
+                    && !in_flight
+                    && should_defer_face_pop(band, spatial, speed_xy, viewer_speed, in_adopt_grace);
+                self.scratch_reg_vehs.push(SmartRegVehCandidate {
                     net_id: slot.net_id,
                     band,
-                    dist_m,
+                    spatial,
                     materialized,
                     in_flight,
                     promoted: self.promoted.contains_key(&slot.net_id),
                     has_seated_peds,
+                    face_pop_blocked,
+                    resident_ms,
                 });
             }
-            if let Some(decision) = pick_headroom_veh_replacement(&self.scratch_reg_vehs, c.pools)
-                && let Some(mv) = self.mirror_vehs.remove(&decision.demote_net_id)
-            {
-                unsafe { self.release_mirror_veh(mv, c.local_pos, c.now, 0, veh_damages) };
+            match self.headroom_gate.evaluate(
+                &self.scratch_reg_vehs,
+                c.pools,
+                self.pool.pending_veh_evictions(),
+                c.now,
+            ) {
+                HeadroomReplaceOutcome::None => {}
+                HeadroomReplaceOutcome::WaitingForEvictionOrCooldown => {
+                    self.dense_metrics.record_evict_wait();
+                }
+                HeadroomReplaceOutcome::Replace(decision) => {
+                    if let Some(mv) = self.mirror_vehs.remove(&decision.demote_net_id) {
+                        unsafe { self.release_mirror_veh(mv, c.local_pos, c.now, 0, veh_damages) };
+                        self.dense_metrics.record_demote(decision.reason);
+                    }
+                }
             }
         }
 
-        // 3. Sort registered vehicles nearest + priority first (Mission > Police > ActiveTraffic > Parked).
+        // 3. Sort registered vehicles by priority band then approach/corridor urgency (approaching & ahead first).
         self.scratch_veh_order.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.total_cmp(&b.1))
                 .then_with(|| slots[a.2].net_id.cmp(&slots[b.2].net_id))
         });
-
-        let in_adopt_grace = self.migration.in_adoption_grace(c.now);
         self.scratch_bound_vehs.clear();
         self.scratch_bound_vehs.extend(c.protected_vehs.iter().copied());
         for v in self.mirror_vehs.values() {
@@ -2778,6 +2929,9 @@ impl WorldPop {
             let adopt_out = &mut self.scratch_adopt_vehs;
             unsafe {
                 rt::each_vehicle(|rec| {
+                    if rt::is_entity_being_destroyed(rec) || rt::destroy_readiness(rec) != DestroyReadiness::Ready {
+                        return;
+                    }
                     let Some(model) = rt::model_key(rec) else { return };
                     let Some(id) = rt::script_id(rec) else { return };
                     if hands_off.contains(&id) || bound.contains(&id) || pool.is_dormant(id) || !exists(id) {
@@ -2814,8 +2968,9 @@ impl WorldPop {
 
         // 4. Spawn/adopt/recycle and steer each registered vehicle within verified physical ceilings.
         for order_i in 0..self.scratch_veh_order.len() {
-            let slot_idx = self.scratch_veh_order[order_i].2;
+            let (band, _, slot_idx, spatial) = self.scratch_veh_order[order_i];
             let slot = &slots[slot_idx];
+            let speed_xy = slot.vel[0].hypot(slot.vel[1]);
             funnel.vehs_registered = funnel.vehs_registered.saturating_add(1);
             let is_police = slot.kind == PopVehKind::Police as u8;
             let is_mission = slot.kind == PopVehKind::MissionLocked as u8;
@@ -2849,6 +3004,7 @@ impl WorldPop {
                     && unsafe { exists(prev_id) }
                     && let Some(&prev_rec) = self.owner_id_to_veh_rec.get(&slot.net_id)
                     && vehicle::record_matches_entity(prev_rec, unsafe { rt::script_id(prev_rec) }, prev_id)
+                    && unsafe { !rt::is_entity_being_destroyed(prev_rec) && rt::destroy_readiness(prev_rec) == DestroyReadiness::Ready }
                     && rt::model_key(prev_rec) == Some(slot.model_hash)
                 {
                     adopted = Some((prev_rec, prev_id));
@@ -2868,6 +3024,13 @@ impl WorldPop {
                     }
                 }
                 if let Some((record, id)) = adopted {
+                    if !crate::shield::script_ext_allows_alloc(
+                        rt::script_entity_ext_pool_usage(),
+                        crate::shield::SCRIPT_EXT_RESERVE_MIRROR,
+                    ) {
+                        funnel.defer_script_veh_headroom = funnel.defer_script_veh_headroom.saturating_add(1);
+                        continue;
+                    }
                     let want_siren = slot.flags & vflag::SIRENS != 0;
                     let want_engine = (slot.flags & vflag::ENGINE_ON != 0) || want_siren;
                     let local_kind = rt::vehicle_type_of_record(record).and_then(VehicleKind::from_vehicle_type);
@@ -2896,9 +3059,17 @@ impl WorldPop {
                             hits: HitWatch::default(),
                             unanchored: false,
                             last_steer_ms: 0.0,
+                            materialized_at_ms: c.now,
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
                         },
                     );
+                    self.dense_metrics.record_materialized(slot.net_id, spatial.dist_m, c.now);
+                } else if should_defer_face_pop(band, spatial, speed_xy, viewer_speed, in_adopt_grace) {
+                    // Anti-face-pop clearance guard: never materialize a brand-new ambient car
+                    // directly on top of the local player or right ahead of a fast bumper.
+                    self.dense_metrics.record_face_pop_defer();
+                    funnel.defer_spawn_rate_queued = funnel.defer_spawn_rate_queued.saturating_add(1);
+                    continue;
                 } else if let Some(d) = self.pool.acquire_veh(slot.model_hash)
                     && unsafe { exists(d.id) }
                     && let Some(live_rec) = unsafe { rt::live_vehicle_record(d.record, d.id) }
@@ -2946,16 +3117,26 @@ impl WorldPop {
                             hits: HitWatch::default(),
                             unanchored: false,
                             last_steer_ms: 0.0,
+                            materialized_at_ms: c.now,
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
                         },
                     );
+                    self.dense_metrics.record_spawn_warmth(true);
+                    self.dense_metrics.record_materialized(slot.net_id, spatial.dist_m, c.now);
                 } else {
                     // 4c. Cache miss: enforce verified physical ceilings, MAX_INFLIGHT_MODELS = 2, and adaptive warm/cold pacing!
                     if !rt::can_vehicles() || unsafe { !asks_model(Native::IsModelValid, slot.model_hash) } {
                         self.create_failures_total = self.create_failures_total.saturating_add(1);
                         continue;
                     }
-                    if c.pools.script_veh_headroom() == 0 || c.pools.veh_pool_blocked() || c.pools.alloc_blocked() {
+                    if c.pools.script_veh_headroom() == 0
+                        || c.pools.veh_pool_blocked()
+                        || c.pools.alloc_blocked()
+                        || !crate::shield::script_ext_allows_alloc(
+                            rt::script_entity_ext_pool_usage(),
+                            crate::shield::SCRIPT_EXT_RESERVE_MIRROR,
+                        )
+                    {
                         funnel.defer_script_veh_headroom = funnel.defer_script_veh_headroom.saturating_add(1);
                         continue;
                     }
@@ -2973,6 +3154,7 @@ impl WorldPop {
                         continue;
                     }
                     let hold = unsafe { ModelHold::ask(slot.model_hash) };
+                    self.dense_metrics.record_spawn_warmth(model_warm);
                     self.mirror_vehs.insert(
                         slot.net_id,
                         MirrorVeh {
@@ -2993,6 +3175,7 @@ impl WorldPop {
                             hits: HitWatch::default(),
                             unanchored: false,
                             last_steer_ms: 0.0,
+                            materialized_at_ms: 0.0,
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
                         },
                     );
@@ -3052,31 +3235,42 @@ impl WorldPop {
                                 (rec, id)
                             });
                             if let Some((record, id)) = found {
-                                let want_siren = slot.flags & vflag::SIRENS != 0;
-                                let want_engine = (slot.flags & vflag::ENGINE_ON != 0) || want_siren;
-                                hold.release();
-                                call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
-                                call(Native::SetVehicleEngineOn, Args::new().entity(id).flag(want_engine).flag(true).flag(!want_engine));
-                                call(Native::SetEntityLoadCollisionFlag, Args::new().entity(id).flag(true));
-                                self.scratch_bound_vehs.push(id);
-                                let local_kind = rt::vehicle_type_of_record(record).and_then(VehicleKind::from_vehicle_type);
-                                mv.local_kind = local_kind;
-                                if let Some(lk) = local_kind {
-                                    mv.veh_kind = lk;
-                                }
-                                mv.stage = MirrorVehStage::Here { record, id, model: target_model };
-                                mv.gate = CollisionGate::default();
-                                mv.smoother.reset();
-                                mv.engine_on = Some(want_engine);
-                                mv.seeded_motion = false;
-                                mv.unanchored = false;
-                                mv.last_steer_ms = 0.0;
-                                mv.last_slot_sig = (slot.pos, slot.vel, slot.flags);
-                                funnel.vehs_materialized = funnel.vehs_materialized.saturating_add(1);
-                                if is_police {
-                                    funnel.police_synced = funnel.police_synced.saturating_add(1);
-                                } else if is_mission {
-                                    funnel.mission_synced = funnel.mission_synced.saturating_add(1);
+                                if !crate::shield::script_ext_allows_alloc(
+                                    rt::script_entity_ext_pool_usage(),
+                                    crate::shield::SCRIPT_EXT_RESERVE_MIRROR,
+                                ) {
+                                    hold.release();
+                                    remove_this = true;
+                                    funnel.defer_script_veh_headroom = funnel.defer_script_veh_headroom.saturating_add(1);
+                                } else {
+                                    let want_siren = slot.flags & vflag::SIRENS != 0;
+                                    let want_engine = (slot.flags & vflag::ENGINE_ON != 0) || want_siren;
+                                    hold.release();
+                                    call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
+                                    call(Native::SetVehicleEngineOn, Args::new().entity(id).flag(want_engine).flag(true).flag(!want_engine));
+                                    call(Native::SetEntityLoadCollisionFlag, Args::new().entity(id).flag(true));
+                                    self.scratch_bound_vehs.push(id);
+                                    let local_kind = rt::vehicle_type_of_record(record).and_then(VehicleKind::from_vehicle_type);
+                                    mv.local_kind = local_kind;
+                                    if let Some(lk) = local_kind {
+                                        mv.veh_kind = lk;
+                                    }
+                                    mv.stage = MirrorVehStage::Here { record, id, model: target_model };
+                                    mv.gate = CollisionGate::default();
+                                    mv.smoother.reset();
+                                    mv.engine_on = Some(want_engine);
+                                    mv.seeded_motion = false;
+                                    mv.unanchored = false;
+                                    mv.last_steer_ms = 0.0;
+                                    mv.materialized_at_ms = c.now;
+                                    mv.last_slot_sig = (slot.pos, slot.vel, slot.flags);
+                                    self.dense_metrics.record_materialized(slot.net_id, spatial.dist_m, c.now);
+                                    funnel.vehs_materialized = funnel.vehs_materialized.saturating_add(1);
+                                    if is_police {
+                                        funnel.police_synced = funnel.police_synced.saturating_add(1);
+                                    } else if is_mission {
+                                        funnel.mission_synced = funnel.mission_synced.saturating_add(1);
+                                    }
                                 }
                             } else if c.now - *since > VEH_ASK_POLL_MS {
                                 hold.release();
@@ -3110,6 +3304,80 @@ impl WorldPop {
             }
             if remove_this {
                 self.mirror_vehs.remove(&slot.net_id);
+            }
+        }
+
+        // 5. Distant model preloader: warm upcoming distinct vehicle models while cars are queued
+        //    behind `sc_cap` or approaching along the corridor (uses <= 1 slot when idle, strictly
+        //    respecting `MAX_INFLIGHT_MODELS = 2`, allocator fragmentation < 50%, and <= 6 held models).
+        unsafe { self.step_veh_preloader(c, is_full, slots) };
+    }
+
+    unsafe fn step_veh_preloader(&mut self, c: &WorldCtx, is_full: bool, slots: &[PopVehSlot]) {
+        if !is_full || c.in_cutscene || !rt::can_vehicles() {
+            if !self.veh_preload_holds.is_empty() {
+                unsafe { self.clear_veh_preloads() };
+            }
+            return;
+        }
+        // Poll active preload holds first so completed models release their `ModelBudget` slot immediately.
+        for (&model, hold) in &mut self.veh_preload_holds {
+            if unsafe { hold.loaded() } {
+                self.veh_preloader.mark_loaded(model);
+            }
+        }
+        self.scratch_preload_models.clear();
+        for &(_, _, slot_idx, _) in &self.scratch_veh_order {
+            let slot = &slots[slot_idx];
+            if slot.model_hash == 0
+                || self.mirror_vehs.contains_key(&slot.net_id)
+                || self.promoted.contains_key(&slot.net_id)
+            {
+                continue;
+            }
+            let model = slot.model_hash;
+            if self.scratch_preload_models.contains(&model) {
+                continue;
+            }
+            // Keep already-held preloaded models in the desired list so active warm holds stay fresh,
+            // and queue cold models that are not resident yet.
+            let already_warm_externally = !self.veh_preload_holds.contains_key(&model)
+                && unsafe { asks_model(Native::HasModelLoaded, model) };
+            if already_warm_externally {
+                continue;
+            }
+            self.scratch_preload_models.push(model);
+            if self.scratch_preload_models.len() >= crate::full_pop::MAX_PRELOADED_VEH_MODELS * 2 {
+                break;
+            }
+        }
+        let active_loading = self
+            .mirror_vehs
+            .values()
+            .filter(|v| matches!(v.stage, MirrorVehStage::Loading { .. }))
+            .count()
+            + self
+                .mirror_peds
+                .values()
+                .filter(|p| matches!(p.stage, MirrorPedStage::Loading { .. }))
+                .count();
+        let step = self
+            .veh_preloader
+            .step(&self.scratch_preload_models, c.pools, active_loading, c.now);
+        for rel_m in step.release_models {
+            if let Some(mut hold) = self.veh_preload_holds.remove(&rel_m) {
+                unsafe { hold.release() };
+            }
+        }
+        if let Some(req_m) = step.request_model {
+            if unsafe { asks_model(Native::IsModelValid, req_m) } && rt::can_request_model(req_m) {
+                let mut hold = unsafe { ModelHold::ask(req_m) };
+                if unsafe { hold.loaded() } {
+                    self.veh_preloader.mark_loaded(req_m);
+                }
+                self.veh_preload_holds.insert(req_m, hold);
+            } else {
+                self.veh_preloader.cancel_model(req_m);
             }
         }
     }
@@ -3307,6 +3575,9 @@ impl WorldPop {
             let adopt_out = &mut self.scratch_adopt_peds;
             unsafe {
                 rt::each_ped(|rec| {
+                    if rt::is_entity_being_destroyed(rec) || rt::destroy_readiness(rec) != DestroyReadiness::Ready {
+                        return;
+                    }
                     let Some(model) = rt::model_key(rec) else { return };
                     let Some(id) = rt::script_id(rec) else { return };
                     if id == c.me
@@ -3363,6 +3634,7 @@ impl WorldPop {
                     && !self.pool.is_dormant(prev_id)
                     && unsafe { exists(prev_id) }
                     && let Some(prev_rec) = unsafe { rt::ped_of(prev_id) }
+                    && unsafe { !rt::is_entity_being_destroyed(prev_rec) && rt::destroy_readiness(prev_rec) == DestroyReadiness::Ready }
                     && rt::model_key(prev_rec) == Some(slot.model_hash)
                 {
                     adopted = Some((prev_rec, prev_id));
@@ -3382,6 +3654,13 @@ impl WorldPop {
                     }
                 }
                 if let Some((record, id)) = adopted {
+                    if !crate::shield::script_ext_allows_alloc(
+                        rt::script_entity_ext_pool_usage(),
+                        crate::shield::SCRIPT_EXT_RESERVE_MIRROR,
+                    ) {
+                        funnel.defer_ped_pool_watermark = funnel.defer_ped_pool_watermark.saturating_add(1);
+                        continue;
+                    }
                     unsafe {
                         call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
                         call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
@@ -3431,7 +3710,9 @@ impl WorldPop {
                             call(Native::SetPedLawBehaviour, Args::new().entity(d.id).int(1));
                             call(Native::SetDriverAggressiveness, Args::new().entity(d.id).float(1.0));
                         }
-                        call(Native::SetEntityHealth, Args::new().entity(d.id).int(200).entity([0, 0]).flag(false).int(0));
+                        if rt::can_set_ped_health(d.id, true) {
+                            call(Native::SetEntityHealth, Args::new().entity(d.id).int(200).entity([0, 0]).flag(false).int(0));
+                        }
                         place(d.id, spawn_pos, slot.heading);
                         freeze(d.id, false);
                         rt::set_visible(d.id, true);
@@ -3464,7 +3745,13 @@ impl WorldPop {
                     if !rt::can_people() {
                         continue;
                     }
-                    if c.pools.ped_pool_blocked() || c.pools.alloc_blocked() {
+                    if c.pools.ped_pool_blocked()
+                        || c.pools.alloc_blocked()
+                        || !crate::shield::script_ext_allows_alloc(
+                            rt::script_entity_ext_pool_usage(),
+                            crate::shield::SCRIPT_EXT_RESERVE_MIRROR,
+                        )
+                    {
                         funnel.defer_ped_pool_watermark = funnel.defer_ped_pool_watermark.saturating_add(1);
                         continue;
                     }
@@ -3510,42 +3797,51 @@ impl WorldPop {
                     match &mut mp.stage {
                         MirrorPedStage::Loading { number, model, since, hold } => {
                             if hold.loaded() {
-                                let m = *model;
-                                let n = *number;
-                                match rt::make_person(n, spawn_pos, slot.heading, 0, c.fallback_outfit)
-                                    .and_then(|(ped, _)| Some((ped, rt::script_id(ped)?)))
-                                {
-                                    Some((record, id)) => {
-                                        hold.release();
-                                        call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
-                                        call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
-                                        call(Native::SetPedKeepTask, Args::new().entity(id).flag(true));
-                                        if slot.kind == PopPedKind::Ambient as u8 {
-                                            calm_ambient_mirror(id);
+                                if !crate::shield::script_ext_allows_alloc(
+                                    rt::script_entity_ext_pool_usage(),
+                                    crate::shield::SCRIPT_EXT_RESERVE_MIRROR,
+                                ) {
+                                    hold.release();
+                                    remove_this = true;
+                                    funnel.defer_ped_pool_watermark = funnel.defer_ped_pool_watermark.saturating_add(1);
+                                } else {
+                                    let m = *model;
+                                    let n = *number;
+                                    match rt::make_person(n, spawn_pos, slot.heading, 0, c.fallback_outfit)
+                                        .and_then(|(ped, _)| Some((ped, rt::script_id(ped)?)))
+                                    {
+                                        Some((record, id)) => {
+                                            hold.release();
+                                            call(Native::SetEntityAsMissionEntity, Args::new().entity(id).flag(true).flag(true));
+                                            call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(id).flag(true));
+                                            call(Native::SetPedKeepTask, Args::new().entity(id).flag(true));
+                                            if slot.kind == PopPedKind::Ambient as u8 {
+                                                calm_ambient_mirror(id);
+                                            }
+                                            rt::set_visible(id, true);
+                                            if is_police {
+                                                call(Native::SetPedLawBehaviour, Args::new().entity(id).int(1));
+                                                call(Native::SetDriverAggressiveness, Args::new().entity(id).float(1.0));
+                                            }
+                                            if let Some(vid) = parent_veh {
+                                                call(Native::SetPedIntoVehicle, Args::new().entity(id).entity(vid).int(i32::from(slot.seat)));
+                                                call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(id).int(1));
+                                                mp.seated_veh = Some((is_shared_parent, slot.veh_net_id));
+                                            }
+                                            self.scratch_bound_peds.push(id);
+                                            mp.stage = MirrorPedStage::Here { record, id, model: m };
+                                            funnel.peds_materialized = funnel.peds_materialized.saturating_add(1);
+                                            if is_police {
+                                                funnel.police_synced = funnel.police_synced.saturating_add(1);
+                                            } else if is_mission {
+                                                funnel.mission_synced = funnel.mission_synced.saturating_add(1);
+                                            }
                                         }
-                                        rt::set_visible(id, true);
-                                        if is_police {
-                                            call(Native::SetPedLawBehaviour, Args::new().entity(id).int(1));
-                                            call(Native::SetDriverAggressiveness, Args::new().entity(id).float(1.0));
+                                        None => {
+                                            hold.release();
+                                            remove_this = true;
+                                            self.create_failures_total = self.create_failures_total.saturating_add(1);
                                         }
-                                        if let Some(vid) = parent_veh {
-                                            call(Native::SetPedIntoVehicle, Args::new().entity(id).entity(vid).int(i32::from(slot.seat)));
-                                            call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(id).int(1));
-                                            mp.seated_veh = Some((is_shared_parent, slot.veh_net_id));
-                                        }
-                                        self.scratch_bound_peds.push(id);
-                                        mp.stage = MirrorPedStage::Here { record, id, model: m };
-                                        funnel.peds_materialized = funnel.peds_materialized.saturating_add(1);
-                                        if is_police {
-                                            funnel.police_synced = funnel.police_synced.saturating_add(1);
-                                        } else if is_mission {
-                                            funnel.mission_synced = funnel.mission_synced.saturating_add(1);
-                                        }
-                                    }
-                                    None => {
-                                        hold.release();
-                                        remove_this = true;
-                                        self.create_failures_total = self.create_failures_total.saturating_add(1);
                                     }
                                 }
                             } else if c.now - *since > MODEL_WAIT_MS {
@@ -3586,7 +3882,7 @@ impl WorldPop {
             match &mut mp.stage {
                 MirrorPedStage::Loading { hold, .. } => hold.release(),
                 MirrorPedStage::Here { record, id, model } => {
-                    if exists(*id) && *record >= 0x1_0000 {
+                    if exists(*id) && *record >= 0x1_0000 && !rt::is_entity_being_destroyed(*record) {
                         call(Native::ClearPedTasksImmediately, Args::new().entity(*id).flag(false).flag(true));
                         rt::set_visible(*id, false);
                         freeze(*id, true);
@@ -3609,7 +3905,7 @@ impl WorldPop {
             match &mut mp.stage {
                 MirrorPedStage::Loading { hold, .. } => hold.release(),
                 MirrorPedStage::Here { record, id, model } => {
-                    if exists(*id) && *record >= 0x1_0000 {
+                    if exists(*id) && *record >= 0x1_0000 && !rt::is_entity_being_destroyed(*record) {
                         let dead = mp.was_dead || asks(Native::IsEntityDead, *id);
                         let dormant = DormantEntity {
                             record: *record,
@@ -3865,7 +4161,9 @@ unsafe fn drive_mirror_ped(
         if is_dead && !mp.was_dead {
             mp.was_dead = true;
             call(Native::SetEntityInvincible, Args::new().entity(pid).flag(false));
-            call(Native::SetEntityHealth, Args::new().entity(pid).int(0).entity([0, 0]).flag(false).int(0));
+            if rt::can_set_ped_health(pid, false) {
+                call(Native::SetEntityHealth, Args::new().entity(pid).int(0).entity([0, 0]).flag(false).int(0));
+            }
             return;
         }
         if is_dead {
@@ -3888,7 +4186,12 @@ unsafe fn drive_mirror_ped(
             push_game_event(IpcEvent::pop_entity_impact(false, mp.net_id, seen.damage, held_weapon(c.me), bone, at));
         }
         if let Some(h) = seen.restore_to {
-            call(Native::SetEntityHealth, Args::new().entity(pid).int(h).entity([0, 0]).flag(false).int(0));
+            // Untouched ambient/mirror peds do not own ECS Component `0x15` (`PedHealthComp`)
+            // until damaged; never force `0x15` allocation onto an untouched mirror ped (`!by_me`),
+            // which crashes at `+0x1a44954` when `FUN_14052a0c0` rejects attachment.
+            if rt::can_set_ped_health(pid, !by_me) {
+                call(Native::SetEntityHealth, Args::new().entity(pid).int(h).entity([0, 0]).flag(false).int(0));
+            }
         }
         if by_me || seen.restore_to.is_some() {
             call(Native::ClearEntityLastDamageEntity, Args::new().entity(pid));

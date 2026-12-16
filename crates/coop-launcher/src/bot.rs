@@ -48,6 +48,8 @@ pub const DEFAULT_BOT_VEHICLE_MODEL: u64 = 0x3d45_e1e6_9ec0_9232;
 const SECONDARY_MODEL_KEY: u64 = 0x6b13_b6b4_3f95_9856;
 /// Default primary protagonist model key.
 const PRIMARY_MODEL_KEY: u64 = 0xfbf1_dae4_1545_b75d;
+/// Verified build `1.0.2.1` non-protagonist civilian human NPC model used if TestBot is assigned `Any`.
+const EXTRA_NPC_MODEL_KEY: u64 = 0x8a7a_70e9_6c6f_56a8;
 /// Pistol weapon hash for visual gunfire testing.
 /// Verified live build `1.0.2.1` pistol hash (`0x362c_337e`).
 const WEAPON_PISTOL: u32 = 0x362c_337e;
@@ -4871,7 +4873,8 @@ fn run_bot_loop(
             } else {
                 match role {
                     Protagonist::Primary => PRIMARY_MODEL_KEY,
-                    _ => SECONDARY_MODEL_KEY,
+                    Protagonist::Secondary => SECONDARY_MODEL_KEY,
+                    Protagonist::Any => EXTRA_NPC_MODEL_KEY,
                 }
             };
 

@@ -2461,3 +2461,440 @@ fn two_synthetic_coop_missions_end_to_end_with_retry_abandon_reconnect_and_inspe
     drop((host, guest, a, b));
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn four_real_clients_any_extra_role_change_and_reconnect_never_duplicate_protagonists() {
+    use coop_ipc::{StoryOutcome, StoryPhase};
+
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("four-any-clients-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+
+    let link = Arc::new(Mutex::new(Link::default()));
+    let endpoint = |port| Endpoint(SocketAddr::from(([127, 0, 0, 1], port)), link.clone());
+    let server_ep = endpoint(12000);
+    let bind = server_ep.0;
+    let mut srv = Server::with_transport(
+        &ServerConfig {
+            bind,
+            secret: "test".into(),
+            max_players: 4,
+            clock_hour: 12,
+            clock_min: 0,
+            clock_scale: 1.0,
+            weather: "CLEAR".into(),
+            pop_profile: PopProfile::Full,
+            log_path: None,
+        },
+        server_ep,
+        bind,
+    )
+    .unwrap();
+
+    struct LivePeer {
+        name: String,
+        port: u16,
+        ipc: Ipc,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+        flags: u16,
+        model_key: u64,
+        pos: [f32; 3],
+    }
+
+    impl LivePeer {
+        fn stop_clean(&mut self) {
+            self.stop.store(true, Relaxed);
+            if let Some(h) = self.handle.take() {
+                h.join().unwrap();
+            }
+        }
+
+        fn stop_abrupt_drop_goodbye(&mut self, link: &Arc<Mutex<Link>>) {
+            let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+            link.lock().unwrap().isolated = Some(addr);
+            self.stop.store(true, Relaxed);
+            if let Some(h) = self.handle.take() {
+                h.join().unwrap();
+            }
+            link.lock().unwrap().isolated = None;
+        }
+    }
+
+    let spawn_peer = |name: &str, ipc_tag: &str, role: Protagonist, port: u16, model_key: u64, pos: [f32; 3]| -> LivePeer {
+        let ipc_path = path.join(format!("{ipc_tag}.ipc"));
+        let mut client = Client::with_transport(
+            ClientConfig {
+                server: bind.to_string(),
+                secret: "test".into(),
+                name: name.into(),
+                role,
+                ipc_path: ipc_path.clone(),
+                log_path: None,
+                fake_pos: None,
+                fake_waypoint: None,
+                feature_flags: coop_ipc::feature::DEFAULT,
+                interp_delay_ms: None,
+                duration_secs: None,
+            },
+            endpoint(port),
+            bind,
+        )
+        .unwrap();
+        let ipc = Ipc::open_existing(&ipc_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || client.run(&stop_bg));
+        LivePeer {
+            name: name.into(),
+            port,
+            ipc,
+            stop,
+            handle: Some(handle),
+            flags: 0,
+            model_key,
+            pos,
+        }
+    };
+
+    let stop_srv = AtomicBool::new(false);
+    let _srv_guard = Stop(&stop_srv);
+    thread::scope(|scope| {
+        scope.spawn(|| srv.run(&stop_srv, Some(60)));
+        let start = Instant::now();
+
+        let push_ev = |ipc: &Ipc, ev: IpcEvent| {
+            // SAFETY: this test is the sole game producer for each client IPC file.
+            assert!(unsafe { ipc.game_to_client().push(ev) });
+        };
+
+        let pump = |peers: &[&LivePeer], seconds: u64, label: &str, ready: &dyn Fn(&[&LivePeer]) -> bool| {
+            let since = Instant::now();
+            loop {
+                let now_ms = start.elapsed().as_millis() as u32 + 1;
+                for peer in peers {
+                    let hdr = peer.ipc.header();
+                    let sample = LocalSnapshot {
+                        valid: 1,
+                        role: hdr.assigned_role,
+                        engine_ok: 1,
+                        time_ms: now_ms,
+                        flags: peer.flags,
+                        model_key: peer.model_key,
+                        pos: peer.pos,
+                        health: 200,
+                        max_health: 200,
+                        ..Default::default()
+                    };
+                    peer.ipc.write_local(&sample);
+                    peer.ipc.header_raw().game_heartbeat.fetch_add(1, Relaxed);
+                    // SAFETY: this test is the sole game consumer on each client IPC file.
+                    while unsafe { peer.ipc.client_to_game().pop() }.is_some() {}
+                }
+                if ready(peers) {
+                    return;
+                }
+                assert!(
+                    since.elapsed() < Duration::from_secs(seconds),
+                    "timed out: {label}; states={:?}",
+                    peers
+                        .iter()
+                        .map(|p| {
+                            let h = p.ipc.header();
+                            let c = read_client_consistent(&p.ipc);
+                            let r: Vec<(u8, u8)> = c
+                                .remotes
+                                .iter()
+                                .filter(|s| s.active != 0)
+                                .map(|s| (s.player_id, s.role))
+                                .collect();
+                            (p.name.as_str(), h.server_connected, h.local_player_id, h.assigned_role, r)
+                        })
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // Checks every live client's own IPC header AND remote table so NO view ever observes
+        // a duplicated Primary or Secondary protagonist.
+        let roster_matches = |peers: &[&LivePeer], expected: &[(&str, Protagonist)]| -> bool {
+            if peers.len() != expected.len() {
+                return false;
+            }
+            let mut own_ids = Vec::with_capacity(peers.len());
+            let mut own_p = 0usize;
+            let mut own_s = 0usize;
+            let mut own_a = 0usize;
+            for (peer, &(exp_name, exp_role)) in peers.iter().zip(expected.iter()) {
+                assert_eq!(peer.name, exp_name);
+                let h = peer.ipc.header();
+                if !h.server_connected || h.local_player_id == 0 || h.assigned_role != exp_role as u8 {
+                    return false;
+                }
+                own_ids.push(h.local_player_id);
+                match exp_role {
+                    Protagonist::Primary => own_p += 1,
+                    Protagonist::Secondary => own_s += 1,
+                    Protagonist::Any => own_a += 1,
+                }
+            }
+            assert!(own_p <= 1 && own_s <= 1, "duplicate protagonist in expected set");
+            // Distinct player IDs across all live peers.
+            let mut sorted_ids = own_ids.clone();
+            sorted_ids.sort_unstable();
+            sorted_ids.dedup();
+            if sorted_ids.len() != peers.len() {
+                return false;
+            }
+            for peer in peers {
+                let h = peer.ipc.header();
+                let cs = read_client_consistent(&peer.ipc);
+                let active: Vec<_> = cs.remotes.iter().filter(|r| r.active != 0 && r.player_id != 0).collect();
+                if active.len() != peers.len() - 1 || usize::from(h.remote_count) != peers.len() - 1 {
+                    return false;
+                }
+                let mut seen_ids = vec![h.local_player_id];
+                let mut p_n = usize::from(h.assigned_role == Protagonist::Primary as u8);
+                let mut s_n = usize::from(h.assigned_role == Protagonist::Secondary as u8);
+                let mut a_n = usize::from(h.assigned_role == Protagonist::Any as u8);
+                for r in active {
+                    if seen_ids.contains(&r.player_id) {
+                        return false;
+                    }
+                    seen_ids.push(r.player_id);
+                    match r.role {
+                        1 => p_n += 1,
+                        2 => s_n += 1,
+                        0 => a_n += 1,
+                        _ => return false,
+                    }
+                }
+                assert!(p_n <= 1, "client '{}' saw duplicate Primary ({p_n})!", peer.name);
+                assert!(s_n <= 1, "client '{}' saw duplicate Secondary ({s_n})!", peer.name);
+                if (p_n, s_n, a_n) != (own_p, own_s, own_a) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // 1. Four real clients join sequentially: Host(auto->Primary), Guest(auto->Secondary),
+        //    Extra3(requests Primary->Any!), Extra4(requests Secondary->Any!).
+        let mut host = spawn_peer("Host", "host-1", Protagonist::Any, 12001, 0xfbf1_dae4_1545_b75d, [10.0, 20.0, 3.0]);
+        pump(&[&host], 5, "Host joins as Primary", &|ps| {
+            roster_matches(ps, &[("Host", Protagonist::Primary)])
+        });
+
+        let mut guest = spawn_peer("Guest", "guest-1", Protagonist::Any, 12002, 0x6b13_b6b4_3f95_9856, [14.0, 20.0, 3.0]);
+        pump(&[&host, &guest], 5, "Guest joins as Secondary", &|ps| {
+            roster_matches(ps, &[("Host", Protagonist::Primary), ("Guest", Protagonist::Secondary)])
+        });
+
+        let mut extra3 = spawn_peer("Extra3", "extra3-1", Protagonist::Primary, 12003, 0x8a7a_70e9_6c6f_56a8, [18.0, 20.0, 3.0]);
+        let mut extra4 = spawn_peer("Extra4", "extra4-1", Protagonist::Secondary, 12004, 0xe6cb_a91c_740f_aa34, [22.0, 20.0, 3.0]);
+        pump(
+            &[&host, &guest, &extra3, &extra4],
+            6,
+            "3rd/4th real clients requesting Primary/Secondary both land on Any with zero protagonist duplication",
+            &|ps| {
+                roster_matches(
+                    ps,
+                    &[
+                        ("Host", Protagonist::Primary),
+                        ("Guest", Protagonist::Secondary),
+                        ("Extra3", Protagonist::Any),
+                        ("Extra4", Protagonist::Any),
+                    ],
+                )
+            },
+        );
+        let host_id = host.ipc.header().local_player_id;
+
+        // 2. Story isolation: Primary starts a live mission + objective; Extra3 (Any) raises
+        //    IN_MISSION and injects StoryCmd -> neither hijacks host authority nor touches StorySnapshot.
+        host.flags = pflag::IN_MISSION;
+        pump(&[&host, &guest, &extra3, &extra4], 5, "all 4 clients observe Primary's live mission", &|ps| {
+            ps.iter().all(|p| {
+                p.ipc
+                    .read_story()
+                    .is_some_and(|s| s.is_valid() && s.host_id == host_id && s.story_phase() == StoryPhase::Active && s.mission_seq == 1)
+            })
+        });
+        let host_obj = [250.0, -110.0, 15.0];
+        let snap_m1 = read_story_consistent(&host.ipc);
+        push_ev(&host.ipc, IpcEvent::story_cmd_for(&snap_m1, coop_ipc::StoryAction::SetObjective, Some(host_obj)));
+        pump(&[&host, &guest, &extra3, &extra4], 5, "all 4 clients replicate Primary's objective", &|ps| {
+            ps.iter().all(|p| p.ipc.read_story().is_some_and(|s| s.objective() == Some(host_obj)))
+        });
+
+        let extra_snap = read_story_consistent(&extra3.ipc);
+        extra3.flags = pflag::IN_MISSION;
+        push_ev(&extra3.ipc, IpcEvent::story_cmd_for(&extra_snap, coop_ipc::StoryAction::ConfirmAbandon, None));
+        push_ev(&extra3.ipc, IpcEvent::story_cmd_for(&extra_snap, coop_ipc::StoryAction::SetObjective, Some([1.0, 2.0, 3.0])));
+        let hold_until = Instant::now() + Duration::from_millis(450);
+        pump(&[&host, &guest, &extra3, &extra4], 3, "hold while verifying Extra3 cannot mutate StorySnapshot", &|_| {
+            Instant::now() >= hold_until
+        });
+        for p in [&host, &guest, &extra3, &extra4] {
+            let s = read_story_consistent(&p.ipc);
+            assert_eq!(s.host_id, host_id, "Extra3 must never hijack story host on '{}'", p.name);
+            assert_eq!(s.story_phase(), StoryPhase::Active);
+            assert_eq!(s.mission_seq, 1);
+            assert_eq!(s.objective(), Some(host_obj));
+            assert_eq!(s.story_outcome(), StoryOutcome::None);
+        }
+        extra3.flags = 0;
+
+        // 3. Role-change attempts by real Extra3 client:
+        //    (a) Clean stop + reconnect on new port requesting Primary -> stays Any.
+        extra3.stop_clean();
+        extra3 = spawn_peer("Extra3", "extra3-2", Protagonist::Primary, 12005, 0x8a7a_70e9_6c6f_56a8, [18.0, 20.0, 3.0]);
+        pump(&[&host, &guest, &extra3, &extra4], 6, "Extra3 clean role-change to Primary stays Any", &|ps| {
+            roster_matches(
+                ps,
+                &[
+                    ("Host", Protagonist::Primary),
+                    ("Guest", Protagonist::Secondary),
+                    ("Extra3", Protagonist::Any),
+                    ("Extra4", Protagonist::Any),
+                ],
+            )
+        });
+        //    (b) Abrupt crash + port-rebind requesting Secondary (evicts live Extra3 via dup_ids!) -> stays Any.
+        extra3.stop_abrupt_drop_goodbye(&link);
+        extra3 = spawn_peer("Extra3", "extra3-3", Protagonist::Secondary, 12006, 0x8a7a_70e9_6c6f_56a8, [18.0, 20.0, 3.0]);
+        pump(&[&host, &guest, &extra3, &extra4], 6, "Extra3 abrupt port-rebind requesting Secondary stays Any", &|ps| {
+            roster_matches(
+                ps,
+                &[
+                    ("Host", Protagonist::Primary),
+                    ("Guest", Protagonist::Secondary),
+                    ("Extra3", Protagonist::Any),
+                    ("Extra4", Protagonist::Any),
+                ],
+            )
+        });
+
+        // 4a. Same-endpoint link outage & resume of Extra3 (Any) recovers role Any + live StorySnapshot.
+        let extra3_addr = SocketAddr::from(([127, 0, 0, 1], extra3.port));
+        link.lock().unwrap().drop_reliable_from = Some(extra3_addr);
+        pump(&[&host, &guest, &extra3, &extra4], 8, "Extra3 same-endpoint outage disconnects cleanly", &|ps| {
+            !ps[2].ipc.header().server_connected
+        });
+        link.lock().unwrap().drop_reliable_from = None;
+        pump(
+            &[&host, &guest, &extra3, &extra4],
+            8,
+            "Extra3 same-endpoint reconnect resumes as Any with live StorySnapshot",
+            &|ps| {
+                roster_matches(
+                    ps,
+                    &[
+                        ("Host", Protagonist::Primary),
+                        ("Guest", Protagonist::Secondary),
+                        ("Extra3", Protagonist::Any),
+                        ("Extra4", Protagonist::Any),
+                    ],
+                ) && ps[2]
+                    .ipc
+                    .read_story()
+                    .is_some_and(|s| s.is_valid() && s.host_id == host_id && s.mission_seq == 1 && s.objective() == Some(host_obj))
+            },
+        );
+
+        // 4b. Abrupt crash + port-rebind of Host (Primary) requesting auto (Any) while Guest/Extra3/Extra4 live:
+        //     Host reclaims Primary without duplicating Secondary or promoting Any extras.
+        host.stop_abrupt_drop_goodbye(&link);
+        host = spawn_peer("Host", "host-2", Protagonist::Any, 12007, 0xfbf1_dae4_1545_b75d, [10.0, 20.0, 3.0]);
+        pump(&[&host, &guest, &extra3, &extra4], 6, "Host port-rebind with auto reclaims Primary with zero duplicates", &|ps| {
+            roster_matches(
+                ps,
+                &[
+                    ("Host", Protagonist::Primary),
+                    ("Guest", Protagonist::Secondary),
+                    ("Extra3", Protagonist::Any),
+                    ("Extra4", Protagonist::Any),
+                ],
+            )
+        });
+
+        // 4c. Guest (Secondary) leaves cleanly -> Extra3 abrupt reconnect with auto (Any) stays Any
+        //     (never hijacks vacant Secondary unexpectedly); then Extra3 explicitly requesting Secondary
+        //     takes vacant Secondary cleanly; finally Guest rejoins requesting Secondary -> gets Any!
+        guest.stop_clean();
+        pump(&[&host, &extra3, &extra4], 6, "Guest clean leave shrinks roster cleanly", &|ps| {
+            roster_matches(
+                ps,
+                &[
+                    ("Host", Protagonist::Primary),
+                    ("Extra3", Protagonist::Any),
+                    ("Extra4", Protagonist::Any),
+                ],
+            )
+        });
+
+        extra3.stop_abrupt_drop_goodbye(&link);
+        extra3 = spawn_peer("Extra3", "extra3-4", Protagonist::Any, 12008, 0x8a7a_70e9_6c6f_56a8, [18.0, 20.0, 3.0]);
+        pump(
+            &[&host, &extra3, &extra4],
+            6,
+            "Extra3 port-rebind with auto stays Any even while Secondary is temporarily vacant",
+            &|ps| {
+                roster_matches(
+                    ps,
+                    &[
+                        ("Host", Protagonist::Primary),
+                        ("Extra3", Protagonist::Any),
+                        ("Extra4", Protagonist::Any),
+                    ],
+                )
+            },
+        );
+
+        extra3.stop_clean();
+        extra3 = spawn_peer("Extra3", "extra3-5", Protagonist::Secondary, 12009, 0x6b13_b6b4_3f95_9856, [18.0, 20.0, 3.0]);
+        pump(
+            &[&host, &extra3, &extra4],
+            6,
+            "Extra3 explicitly requesting vacant Secondary acquires Secondary cleanly",
+            &|ps| {
+                roster_matches(
+                    ps,
+                    &[
+                        ("Host", Protagonist::Primary),
+                        ("Extra3", Protagonist::Secondary),
+                        ("Extra4", Protagonist::Any),
+                    ],
+                )
+            },
+        );
+
+        guest = spawn_peer("Guest", "guest-2", Protagonist::Secondary, 12010, 0x1ac3_3233_2a7e_7c3f, [14.0, 20.0, 3.0]);
+        pump(
+            &[&host, &extra3, &extra4, &guest],
+            6,
+            "Guest rejoining requesting now-occupied Secondary lands on Any with zero duplicate protagonists",
+            &|ps| {
+                roster_matches(
+                    ps,
+                    &[
+                        ("Host", Protagonist::Primary),
+                        ("Extra3", Protagonist::Secondary),
+                        ("Extra4", Protagonist::Any),
+                        ("Guest", Protagonist::Any),
+                    ],
+                )
+            },
+        );
+
+        host.stop_clean();
+        guest.stop_clean();
+        extra3.stop_clean();
+        extra4.stop_clean();
+        stop_srv.store(true, Relaxed);
+    });
+
+    std::fs::remove_dir_all(path).unwrap();
+}

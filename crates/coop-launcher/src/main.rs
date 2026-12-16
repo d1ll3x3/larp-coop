@@ -272,23 +272,28 @@ fn filter_log_lines(raw: &str, needle: &str) -> String {
     }
 }
 
+/// Human-readable release candidate suffix shown in the launcher title/header
+/// so RC2 local builds cannot be confused with RC1 (`2.0.0-beta.4`).
+const RELEASE_CANDIDATE_TAG: &str = "RC2";
+
 fn launcher_version_label() -> String {
-    format!("v{}", env!("CARGO_PKG_VERSION"))
+    format!("v{} ({RELEASE_CANDIDATE_TAG})", env!("CARGO_PKG_VERSION"))
 }
 
 fn main() -> eframe::Result {
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
-        println!("coop-launcher {}", env!("CARGO_PKG_VERSION"));
+        println!("coop-launcher {} ({RELEASE_CANDIDATE_TAG})", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    let title = format!("larp-coop v2 Launcher — {}", launcher_version_label());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("larp-coop v2 Launcher")
+            .with_title(&title)
             .with_inner_size(WINDOW_DEFAULT_SIZE)
             .with_min_inner_size(WINDOW_MIN_SIZE),
         ..Default::default()
     };
-    eframe::run_native("larp-coop v2 Launcher", options, Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))))
+    eframe::run_native(&title, options, Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -607,6 +612,7 @@ struct LauncherApp {
     ped_rand_nonce: u64,
     recent_characters: Vec<u64>,
     last_observed_model: u64,
+    exp_npc_opt_in: bool,
 }
 
 impl LauncherApp {
@@ -696,6 +702,7 @@ impl LauncherApp {
             ped_rand_nonce: 1,
             recent_characters: Vec::new(),
             last_observed_model: 0,
+            exp_npc_opt_in: false,
         };
         if !app.cfg.favorites.is_empty() {
             app.ped_filter = PedFilter::Favorites;
@@ -2150,6 +2157,9 @@ impl LauncherApp {
             active_name = format!("NPC #{}", ce.index);
         }
 
+        let is_extra_role = st.server_connected && st.local_role == "Extra (NPC)";
+        let can_npc_swap = can_switch_live && (is_extra_role || self.exp_npc_opt_in);
+
         // 1. Active Character Hero Card
         theme::card_frame().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -2176,11 +2186,25 @@ impl LauncherApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_enabled_ui(can_switch_live, |ui| {
-                        if theme::tinted_button(ui, "Restore Protagonist", ACCENT_AMBER, Vec2::new(0.0, 34.0))
-                            .on_hover_text("Returns immediately to your original story protagonist ped (also automatic when a story mission starts)")
+                        let restore_lbl = if is_extra_role { "Default Extra NPC" } else { "Restore Protagonist" };
+                        let restore_tip = if is_extra_role {
+                            "Returns to your assigned verified safe non-protagonist NPC for this 3rd/4th player slot"
+                        } else {
+                            "Returns immediately to your original story protagonist ped with full phone & wallet (also automatic when a story mission starts)"
+                        };
+                        if theme::tinted_button(ui, restore_lbl, ACCENT_AMBER, Vec2::new(0.0, 34.0))
+                            .on_hover_text(restore_tip)
                             .clicked()
                         {
-                            self.send_sandbox_cmd(ipc_sandbox::CMD_RESTORE_CHARACTER, 0, "Restoring original story protagonist...");
+                            if !is_extra_role {
+                                self.exp_npc_opt_in = false;
+                            }
+                            let msg = if is_extra_role {
+                                "Returning to default verified extra NPC..."
+                            } else {
+                                "Restoring original story protagonist..."
+                            };
+                            self.send_sandbox_cmd(ipc_sandbox::CMD_RESTORE_CHARACTER, 0, msg);
                         }
                     });
                     if st.local_model_key != 0 {
@@ -2293,10 +2317,35 @@ impl LauncherApp {
             });
             ui.add_space(8.0);
 
+            // 2.0 Identity & Experimental Full-NPC Avatar Notice (never touches saves, money, or logical role).
+            theme::subcard_frame().show(ui, |ui| {
+                if is_extra_role {
+                    ui.label(
+                        RichText::new("3rd/4th Extra Player Slot (Any): automatically uses a verified non-protagonist NPC (protected after death) so Primary & Secondary are never duplicated. Phone is blocked on NPCs to prevent engine crashes.")
+                            .small()
+                            .color(ACCENT_BLUE),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Primary/Secondary keep their real story protagonist identity by default (100% Phone, Wallet & Missions). For clothing & hair without losing Phone/Wallet, use the in-game F1 -> LOOK Co-op Wardrobe.")
+                            .small()
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.exp_npc_opt_in,
+                        RichText::new("[Experimental] Enable full NPC avatar swap (suspends in-game Phone & live Wallet while active; saves, money & logical role are never modified)")
+                            .small()
+                            .color(ACCENT_AMBER),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+
             // 2a. Backward / Forward / +/-10 / Random / Adopt Nearby Navigation Bar
             theme::subcard_frame().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled_ui(can_switch_live, |ui| {
+                    ui.add_enabled_ui(can_npc_swap, |ui| {
                         if ui
                             .add_sized([0.0, 32.0], egui::Button::new("« -10"))
                             .on_hover_text("Jump 10 characters backward in the current list")
@@ -2353,6 +2402,8 @@ impl LauncherApp {
                     });
                     if !can_switch_live {
                         ui.label(RichText::new("Attach to a live session for instant switching.").small().color(TEXT_MUTED));
+                    } else if !can_npc_swap {
+                        ui.label(RichText::new("Tick Experimental opt-in above to unlock full NPC avatar swap.").small().color(ACCENT_AMBER));
                     }
                 });
             });
@@ -2394,7 +2445,9 @@ impl LauncherApp {
                             .or_else(|| self.ped_catalog.iter().find(|e| e.model_key == key).map(|e| format!("#{}", e.index)))
                             .unwrap_or_else(|| format!("{:#06x}", (key & 0xffff) as u16));
                         let is_cur = st.local_model_key == key;
-                        ui.add_enabled_ui(can_switch_live, |ui| {
+                        let is_story = key == PRIMARY_MODEL_KEY || key == SECONDARY_MODEL_KEY;
+                        let recent_ok = can_switch_live && if is_extra_role { !is_story } else { is_story || self.exp_npc_opt_in };
+                        ui.add_enabled_ui(recent_ok, |ui| {
                             if ui.selectable_label(is_cur, RichText::new(&lbl).small()).clicked() {
                                 self.record_recent_character(key);
                                 self.send_sandbox_cmd(ipc_sandbox::CMD_SET_CHARACTER, key, format!("Switching to {lbl}..."));
@@ -2471,6 +2524,9 @@ impl LauncherApp {
                                                 if sex != PedSex::Unknown {
                                                     theme::status_pill(ui, sex.tag(), sex.color(), false);
                                                 }
+                                                let row_is_story = model_key == PRIMARY_MODEL_KEY || model_key == SECONDARY_MODEL_KEY;
+                                                let row_play_ok = can_switch_live
+                                                    && if is_extra_role { !row_is_story } else { row_is_story || self.exp_npc_opt_in };
                                                 let name_resp = ui.add(
                                                     egui::Label::new(
                                                         RichText::new(display_name)
@@ -2479,7 +2535,7 @@ impl LauncherApp {
                                                     )
                                                     .sense(egui::Sense::click()),
                                                 );
-                                                if name_resp.clicked() && can_switch_live {
+                                                if name_resp.clicked() && row_play_ok {
                                                     click_play = Some(vis_i);
                                                 }
                                                 ui.label(
@@ -2510,7 +2566,7 @@ impl LauncherApp {
                                                     if ui.small_button("Bot").on_hover_text("Assign this character to the Test Bot").clicked() {
                                                         click_bot = Some((model_key, display_name.clone()));
                                                     }
-                                                    ui.add_enabled_ui(can_switch_live, |ui| {
+                                                    ui.add_enabled_ui(row_play_ok, |ui| {
                                                         if theme::tinted_button(ui, "Play", ACCENT_BLUE, Vec2::ZERO).clicked() {
                                                             click_play = Some(vis_i);
                                                         }
@@ -2582,8 +2638,12 @@ impl LauncherApp {
                                     }
                                 });
                                 if let Some(key) = live_key {
-                                    ui.add_enabled_ui(can_switch_live, |ui| {
-                                        if theme::tinted_button(ui, "Play Now", accent, Vec2::ZERO).clicked() {
+                                    ui.add_enabled_ui(can_switch_live && !is_extra_role, |ui| {
+                                        if theme::tinted_button(ui, "Play Now", accent, Vec2::ZERO)
+                                            .on_disabled_hover_text("Extra (3rd/4th) player slots use verified non-protagonist NPCs")
+                                            .clicked()
+                                        {
+                                            self.exp_npc_opt_in = false;
                                             self.send_sandbox_cmd(
                                                 ipc_sandbox::CMD_SET_CHARACTER,
                                                 key,
@@ -2660,7 +2720,11 @@ impl LauncherApp {
                             };
                             self.apply_bot_character(key, &lbl);
                         }
-                        ui.add_enabled_ui(can_switch_live && parsed_key.is_some(), |ui| {
+                        let custom_is_story = parsed_key.is_some_and(|k| k == PRIMARY_MODEL_KEY || k == SECONDARY_MODEL_KEY);
+                        let apply_me_ok = can_switch_live
+                            && parsed_key.is_some()
+                            && if is_extra_role { !custom_is_story } else { custom_is_story || self.exp_npc_opt_in };
+                        ui.add_enabled_ui(apply_me_ok, |ui| {
                             if theme::tinted_button(ui, "Apply to Me", ACCENT_GREEN, Vec2::ZERO).clicked()
                                 && let Some(key) = parsed_key
                             {
@@ -2748,7 +2812,10 @@ impl LauncherApp {
                                     if ui.small_button("Set Bot").clicked() {
                                         self.apply_bot_character(fav.model_key, &fav.name);
                                     }
-                                    ui.add_enabled_ui(can_switch_live, |ui| {
+                                    let fav_is_story = fav.model_key == PRIMARY_MODEL_KEY || fav.model_key == SECONDARY_MODEL_KEY;
+                                    let fav_play_ok = can_switch_live
+                                        && if is_extra_role { !fav_is_story } else { fav_is_story || self.exp_npc_opt_in };
+                                    ui.add_enabled_ui(fav_play_ok, |ui| {
                                         if theme::tinted_button(ui, "Play As", ACCENT_VIOLET, Vec2::ZERO).clicked() {
                                             self.send_sandbox_cmd(
                                                 ipc_sandbox::CMD_SET_CHARACTER,
@@ -4730,6 +4797,7 @@ mod tests {
             ped_rand_nonce: 1,
             recent_characters: Vec::new(),
             last_observed_model: 0,
+            exp_npc_opt_in: false,
         };
         app.refresh_dll_status();
         app
@@ -5047,9 +5115,9 @@ mod tests {
     }
 
     #[test]
-    fn launcher_version_label_displays_beta4() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.0-beta.4");
-        assert_eq!(crate::updater::CURRENT_VERSION, "2.0.0-beta.4");
-        assert_eq!(launcher_version_label(), "v2.0.0-beta.4");
+    fn launcher_version_label_displays_beta4_rc2() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.0-beta.4.2");
+        assert_eq!(crate::updater::CURRENT_VERSION, "2.0.0-beta.4.2");
+        assert_eq!(launcher_version_label(), "v2.0.0-beta.4.2 (RC2)");
     }
 }

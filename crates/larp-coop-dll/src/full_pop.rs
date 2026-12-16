@@ -19,11 +19,13 @@
 //!    distance, with hysteresis priority replacement of distant parked cars back to
 //!    `Deferred(ScriptVehHeadroom)` (never deleted from census).
 
+use std::collections::HashMap;
+
 use crate::health::{ENGINE_PED_CAP, ENGINE_SCRIPT_VEH_CAP};
 use crate::layout::{PENDING_VEH_CAP, PENDING_VEH_GUARD};
 use crate::pool::{
     HealthGate, MAX_DORMANT_VEHS, POP_EVICT_EARLY_PCT, POP_PED_SPAWN_MIN_MS, POP_VEH_SPAWN_MIN_MS,
-    POP_WATERMARK_HALT_PCT,
+    POP_WATERMARK_HALT_PCT, min_anchor_distance,
 };
 use crate::shield::{MAX_INFLIGHT_MODELS, RateGate};
 use crate::walk::{Vec3, far};
@@ -975,6 +977,724 @@ pub fn should_retire_mirror(
     dist_from_local_m.is_some_and(|d| d > despawn_range_m)
 }
 
+// ---- Dense-City Velocity Anticipation, Distant Model Preload, Safe Hysteresis Rotation & Face-Pop Guard ----
+
+/// Minimum horizontal travel speed (m/s) before velocity-projected forward lead-anchor activates.
+pub const CORRIDOR_LEAD_MIN_SPEED_MPS: f32 = 4.0;
+/// Lookahead horizon (s) projected along horizontal velocity when moving (`<= CORRIDOR_LEAD_MAX_M`).
+pub const CORRIDOR_LEAD_TIME_S: f32 = 2.0;
+/// Maximum forward velocity projection (m) so driving shifts scope ahead along the road corridor
+/// without blindly inflating the radial circle behind/beside the player.
+pub const CORRIDOR_LEAD_MAX_M: f32 = 40.0;
+/// Maximum physical distance (m) from a real player anchor at which Owner may admit forward
+/// moving/police/mission traffic via the velocity lead anchor (`<= SCOPE_EXIT_DIST_M - 5 m`).
+pub const FULL_OWNER_CORRIDOR_MAX_M: f32 = 185.0;
+/// Maximum urgency-distance reduction (m) awarded to actively closing/approaching vehicles.
+pub const APPROACH_URGENCY_MAX_BONUS_M: f32 = 55.0;
+/// Forward-cone cosine threshold (`~70 deg` half-angle) for prioritization and view checks.
+pub const FORWARD_CONE_DOT_MIN: f32 = 0.35;
+/// Behind-view cosine threshold (`~99 deg` off travel/heading axis) for safe parked recycling.
+pub const BEHIND_VIEW_DOT_MAX: f32 = -0.15;
+/// Narrow nose-cone cosine threshold (`~45 deg` half-angle) directly ahead of a moving bumper.
+pub const NOSE_CONE_DOT_MIN: f32 = 0.70;
+
+/// Hard minimum spawn clearance (m) for ANY newly spawned (non-adopted) mirror vehicle so no
+/// new spawn ever materializes inside the local player's vehicle or body.
+pub const HARD_OVERLAP_CLEARANCE_M: f32 = 6.5;
+/// Minimum distance (m) before a newly spawning moving ambient mirror vehicle may materialize
+/// (prevents late moving traffic from popping right beside or in front of the player).
+pub const FACE_POP_MOVING_AMBIENT_M: f32 = 16.0;
+/// Minimum nose-cone clearance (m) for newly spawning moving ambient traffic ahead of a fast viewer.
+pub const FACE_POP_NOSE_MOVING_M: f32 = 28.0;
+/// Minimum nose-cone clearance (m) for newly spawning parked ambient cars directly in a fast lane.
+pub const FACE_POP_NOSE_PARKED_M: f32 = 18.0;
+/// Viewer horizontal speed (m/s) above which nose-cone face-pop protection engages.
+pub const FACE_POP_FAST_VIEWER_MPS: f32 = 8.0;
+/// Vehicle speed (m/s) classifying an ambient vehicle as moving for face-pop protection.
+pub const FACE_POP_MOVING_VEH_MPS: f32 = 1.5;
+
+/// Minimum distance (m) before an empty parked ambient mirror **behind** the viewer's travel
+/// direction may be safely demoted when blocked at `VEHICLE_SCRIPT_COUNT` ceiling.
+pub const FAR_BEHIND_PARKED_DEMOTE_MIN_M: f32 = 65.0;
+/// Minimum distance (m) before an empty receding/behind `ActiveTraffic` mirror may be demoted
+/// as a Tier-B fallback when no distant parked cars remain and urgent closer traffic is blocked.
+pub const FAR_RECEDING_TRAFFIC_DEMOTE_MIN_M: f32 = 110.0;
+/// Clear distance advantage (m) required for Tier-B receding-traffic replacement.
+pub const RECEDING_REPLACE_HYSTERESIS_M: f32 = 40.0;
+/// Minimum materialized residency time (ms) before a parked mirror may be demoted (prevents flicker).
+pub const MIN_MIRROR_DWELL_MS: f64 = 3_000.0;
+/// Minimum materialized residency time (ms) before a far receding traffic mirror may be demoted.
+pub const MIN_TRAFFIC_DWELL_MS: f64 = 4_000.0;
+/// Minimum cooldown (ms) between headroom demotions (`> POP_DESTROY_MIN_MS = 250 ms`), ensuring
+/// Mirror never drains multiple live cars into `evict_queue` before the previous slot frees.
+pub const HEADROOM_DEMOTE_COOLDOWN_MS: f64 = 350.0;
+
+/// Maximum distinct upcoming vehicle models held warm in the distant preloader cache.
+pub const MAX_PRELOADED_VEH_MODELS: usize = 6;
+/// Maximum lifetime (ms) of a preloaded model hold without refresh (prevents stale streaming holds).
+pub const PRELOAD_HOLD_TTL_MS: f64 = 12_000.0;
+/// Timeout (ms) for an unfinished preload `RequestModel` before releasing its slot.
+pub const PRELOAD_LOAD_TIMEOUT_MS: f64 = 5_000.0;
+/// Grace window (ms) after a preloaded model leaves the upcoming queue before releasing it.
+pub const PRELOAD_ABSENT_RELEASE_MS: f64 = 4_000.0;
+/// Allocator fragmentation (%) ceiling above which distant model preloading pauses & releases.
+pub const PRELOAD_MAX_ALLOC_FRAG_PCT: u8 = 50;
+
+/// Local viewer kinematic snapshot (zero FFI, used by both Owner lead-anchor and Mirror scoring).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ViewerMotion {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    /// World heading in radians (title convention: forward XY = `[-sin(h), cos(h)]`).
+    pub heading_rad: f32,
+}
+
+impl ViewerMotion {
+    pub fn speed_xy(self) -> f32 {
+        let s = self.vel[0].hypot(self.vel[1]);
+        if s.is_finite() { s } else { 0.0 }
+    }
+
+    /// Unit 2D forward vector: horizontal velocity when moving `>= CORRIDOR_LEAD_MIN_SPEED_MPS`,
+    /// otherwise heading direction.
+    pub fn forward_xy(self) -> [f32; 2] {
+        let speed = self.speed_xy();
+        if speed >= CORRIDOR_LEAD_MIN_SPEED_MPS {
+            [self.vel[0] / speed, self.vel[1] / speed]
+        } else if self.heading_rad.is_finite() {
+            [-self.heading_rad.sin(), self.heading_rad.cos()]
+        } else {
+            [0.0, 1.0]
+        }
+    }
+
+    /// Clamped forward velocity anchor (`pos + vel_xy * 2.0 s`, max `40 m`) active only when
+    /// moving `>= 4 m/s`, shifting road-traffic anticipation ahead without expanding behind/sides.
+    pub fn lead_anchor(self) -> Option<Vec3> {
+        let speed = self.speed_xy();
+        if speed < CORRIDOR_LEAD_MIN_SPEED_MPS || !self.pos.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let fwd = self.forward_xy();
+        let lead = (speed * CORRIDOR_LEAD_TIME_S).min(CORRIDOR_LEAD_MAX_M);
+        Some([self.pos[0] + fwd[0] * lead, self.pos[1] + fwd[1] * lead, self.pos[2]])
+    }
+}
+
+/// Spatial and approach evaluation of one vehicle relative to the local viewer.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VehSpatialEval {
+    /// True 3D distance (m) from the local viewer.
+    pub dist_m: f32,
+    /// Horizontal closing speed (m/s); positive when the gap between viewer and vehicle is shrinking.
+    pub closing_mps: f32,
+    /// Cosine alignment (`-1.0..=1.0`) between viewer forward direction and vector to vehicle.
+    pub forward_dot: f32,
+    /// `true` when vehicle lies inside the viewer's forward cone (`>= FORWARD_CONE_DOT_MIN`).
+    pub in_forward_cone: bool,
+    /// `true` when vehicle lies behind the viewer's travel/heading plane (`<= BEHIND_VIEW_DOT_MAX`).
+    pub behind_view: bool,
+    /// Effective urgency distance (m; lower = higher materialization priority).
+    pub urgency_dist_m: f32,
+}
+
+/// Evaluates distance, closing speed, view-cone alignment, and materialization urgency for a vehicle.
+pub fn eval_vehicle_spatial(
+    viewer: ViewerMotion,
+    veh_pos: Vec3,
+    veh_vel: Vec3,
+    band: VehPriorityBand,
+) -> VehSpatialEval {
+    let dist_m = far(veh_pos, viewer.pos);
+    let dx = veh_pos[0] - viewer.pos[0];
+    let dy = veh_pos[1] - viewer.pos[1];
+    let dxy = dx.hypot(dy);
+    let fwd = viewer.forward_xy();
+    let (forward_dot, closing_mps) = if dxy > 0.05 && dxy.is_finite() {
+        let ux = dx / dxy;
+        let uy = dy / dxy;
+        let fdot = (ux * fwd[0] + uy * fwd[1]).clamp(-1.0, 1.0);
+        let rvx = if viewer.vel[0].is_finite() { viewer.vel[0] } else { 0.0 }
+            - if veh_vel[0].is_finite() { veh_vel[0] } else { 0.0 };
+        let rvy = if viewer.vel[1].is_finite() { viewer.vel[1] } else { 0.0 }
+            - if veh_vel[1].is_finite() { veh_vel[1] } else { 0.0 };
+        let close = rvx * ux + rvy * uy;
+        (fdot, if close.is_finite() { close } else { 0.0 })
+    } else {
+        (1.0, 0.0)
+    };
+    let in_forward_cone = dxy <= 0.05 || forward_dot >= FORWARD_CONE_DOT_MIN;
+    let behind_view = dxy > 0.05 && forward_dot <= BEHIND_VIEW_DOT_MAX;
+
+    let mut urgency = if dist_m.is_finite() { dist_m } else { f32::MAX };
+    if closing_mps > 2.0 {
+        urgency -= (closing_mps * 1.6).min(APPROACH_URGENCY_MAX_BONUS_M);
+    }
+    if in_forward_cone && band != VehPriorityBand::ParkedAmbient {
+        urgency -= 12.0;
+    }
+    if behind_view && band == VehPriorityBand::ParkedAmbient {
+        urgency += 30.0;
+    } else if behind_view && closing_mps < -2.0 && band == VehPriorityBand::ActiveTraffic {
+        urgency += 20.0;
+    }
+    VehSpatialEval {
+        dist_m,
+        closing_mps,
+        forward_dot,
+        in_forward_cone,
+        behind_view,
+        urgency_dist_m: urgency.max(0.0),
+    }
+}
+
+/// Evaluates whether an Owner vehicle lies within scope, admitting forward moving/police/mission
+/// traffic early along bounded `lead_anchors` (up to `FULL_OWNER_CORRIDOR_MAX_M = 185 m` under
+/// `Full`) while keeping stationary parked ambient cars strictly within `scan_range_m` (`145 m`).
+#[allow(clippy::too_many_arguments)]
+pub fn owner_vehicle_within_scope(
+    pos: Vec3,
+    real_anchors: &[Vec3],
+    lead_anchors: &[Vec3],
+    is_moving_or_critical: bool,
+    incumbent: bool,
+    scan_range_m: f32,
+    exit_range_m: f32,
+    is_full: bool,
+) -> Option<f32> {
+    let d_real = min_anchor_distance(pos, real_anchors)?;
+    let max_real = if incumbent { exit_range_m } else { scan_range_m };
+    if d_real <= max_real {
+        return Some(d_real);
+    }
+    if is_full && is_moving_or_critical && !lead_anchors.is_empty() && d_real <= FULL_OWNER_CORRIDOR_MAX_M {
+        let d_lead = min_anchor_distance(pos, lead_anchors)?;
+        if d_lead <= scan_range_m {
+            return Some(d_lead);
+        }
+    }
+    None
+}
+
+/// Anti-face-pop clearance guard for newly spawning (non-adopted) mirrored vehicles:
+/// - Always allows in-place adoption during `Owner -> Mirror` handover grace (`in_adopt_grace`).
+/// - Always blocks direct physical overlap (`< 6.5 m`, even for Police/Mission).
+/// - Blocks late moving ambient traffic popping inside `16 m` (or inside `28 m` directly ahead
+///   of a fast-moving player's bumper) and parked ambient obstacles popping inside `18 m` directly
+///   ahead of a fast-moving player.
+pub fn should_defer_face_pop(
+    band: VehPriorityBand,
+    spatial: VehSpatialEval,
+    veh_speed_xy: f32,
+    viewer_speed_xy: f32,
+    in_adopt_grace: bool,
+) -> bool {
+    if in_adopt_grace {
+        return false;
+    }
+    if spatial.dist_m < HARD_OVERLAP_CLEARANCE_M {
+        return true;
+    }
+    if matches!(band, VehPriorityBand::Mission | VehPriorityBand::Police) {
+        return false;
+    }
+    let veh_moving = veh_speed_xy.is_finite() && veh_speed_xy >= FACE_POP_MOVING_VEH_MPS;
+    let viewer_fast = viewer_speed_xy.is_finite() && viewer_speed_xy >= FACE_POP_FAST_VIEWER_MPS;
+    if veh_moving {
+        if spatial.dist_m < FACE_POP_MOVING_AMBIENT_M {
+            return true;
+        }
+        if viewer_fast
+            && spatial.forward_dot >= NOSE_CONE_DOT_MIN
+            && spatial.closing_mps > 1.0
+            && spatial.dist_m < FACE_POP_NOSE_MOVING_M
+        {
+            return true;
+        }
+    } else if viewer_fast && spatial.forward_dot >= NOSE_CONE_DOT_MIN && spatial.dist_m < FACE_POP_NOSE_PARKED_M {
+        return true;
+    }
+    false
+}
+
+/// Reason a settled distant mirror vehicle was safely demoted back to `Deferred(ScriptVehHeadroom)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemoteReason {
+    /// Empty parked ambient mirror behind the viewer's travel direction (`>= 65 m`).
+    ParkedBehind,
+    /// Empty parked ambient mirror far from the viewer (`>= 80 m`).
+    ParkedFar,
+    /// Empty unpromoted receding/behind `ActiveTraffic` mirror (`>= 110 m`) yielding to urgent closer traffic.
+    RecedingTraffic,
+}
+
+/// Direction-, dwell-, and face-pop-aware vehicle candidate for safe headroom rotation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmartRegVehCandidate {
+    pub net_id: u16,
+    pub band: VehPriorityBand,
+    pub spatial: VehSpatialEval,
+    pub materialized: bool,
+    pub in_flight: bool,
+    pub promoted: bool,
+    pub has_seated_peds: bool,
+    pub face_pop_blocked: bool,
+    pub resident_ms: f64,
+}
+
+/// Safe hysteresis replacement selected by [`HeadroomDemoteGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmartVehReplacement {
+    pub demote_net_id: u16,
+    pub admit_net_id: u16,
+    pub reason: DemoteReason,
+}
+
+/// Outcome of one [`HeadroomDemoteGate::evaluate`] tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadroomReplaceOutcome {
+    /// No headroom replacement needed or no safe demotable candidate qualifies.
+    None,
+    /// A waiting vehicle needs a slot, but Mirror is waiting for an in-flight vehicle eviction
+    /// (`pending_veh_evictions > 0`) or the `350 ms` cooldown so it never cascades `61 -> 44`.
+    WaitingForEvictionOrCooldown,
+    /// Safe 1-for-1 demotion approved.
+    Replace(SmartVehReplacement),
+}
+
+/// Anti-cascade headroom replacement controller enforcing `pending_veh_evictions == 0`,
+/// `350 ms` cooldown, minimum residency dwell (`3-4 s`), out-of-view preference, and strict
+/// immunity for Mission, Police, promoted, occupied, and nearby vehicles.
+#[derive(Debug, Default)]
+pub struct HeadroomDemoteGate {
+    last_demote_ms: Option<f64>,
+}
+
+impl HeadroomDemoteGate {
+    pub fn reset(&mut self) {
+        self.last_demote_ms = None;
+    }
+
+    pub fn evaluate(
+        &mut self,
+        candidates: &[SmartRegVehCandidate],
+        pools: PhysicalPoolState,
+        pending_veh_evictions: usize,
+        now_ms: f64,
+    ) -> HeadroomReplaceOutcome {
+        if pools.script_veh_headroom() > 0
+            || pools.pending_veh_blocked()
+            || pools.veh_pool_blocked()
+            || pools.alloc_blocked()
+        {
+            return HeadroomReplaceOutcome::None;
+        }
+        let Some(best_waiting) = candidates
+            .iter()
+            .filter(|c| !c.materialized && !c.in_flight && !c.promoted && !c.face_pop_blocked)
+            .min_by(|a, b| {
+                a.band
+                    .cmp(&b.band)
+                    .then_with(|| a.spatial.urgency_dist_m.total_cmp(&b.spatial.urgency_dist_m))
+                    .then_with(|| a.net_id.cmp(&b.net_id))
+            })
+        else {
+            return HeadroomReplaceOutcome::None;
+        };
+
+        let in_cooldown = self
+            .last_demote_ms
+            .is_some_and(|prev| now_ms >= prev && now_ms - prev < HEADROOM_DEMOTE_COOLDOWN_MS);
+        if pending_veh_evictions > 0 || in_cooldown {
+            return HeadroomReplaceOutcome::WaitingForEvictionOrCooldown;
+        }
+
+        // Tier A (preferred): empty, unpromoted, settled ParkedAmbient behind view (>= 65 m) or far (>= 80 m).
+        let tier_a = candidates
+            .iter()
+            .filter(|c| {
+                c.materialized
+                    && !c.promoted
+                    && !c.has_seated_peds
+                    && c.resident_ms >= MIN_MIRROR_DWELL_MS
+                    && c.band == VehPriorityBand::ParkedAmbient
+                    && ((c.spatial.behind_view && c.spatial.dist_m >= FAR_BEHIND_PARKED_DEMOTE_MIN_M)
+                        || c.spatial.dist_m >= FAR_PARKED_DEMOTE_MIN_M)
+            })
+            .max_by(|a, b| {
+                let score = |x: &SmartRegVehCandidate| {
+                    x.spatial.dist_m
+                        + if x.spatial.behind_view {
+                            40.0
+                        } else if !x.spatial.in_forward_cone {
+                            15.0
+                        } else {
+                            0.0
+                        }
+                };
+                score(a)
+                    .total_cmp(&score(b))
+                    .then_with(|| a.net_id.cmp(&b.net_id))
+            });
+
+        if let Some(worst) = tier_a {
+            let wins = if best_waiting.band < worst.band {
+                best_waiting.spatial.urgency_dist_m <= worst.spatial.dist_m + 30.0
+                    || (best_waiting.spatial.closing_mps >= 4.0 && best_waiting.spatial.dist_m <= FULL_OWNER_SCAN_RANGE_M)
+            } else if worst.spatial.behind_view && best_waiting.spatial.in_forward_cone {
+                best_waiting.spatial.dist_m + 15.0 < worst.spatial.dist_m
+            } else {
+                best_waiting.spatial.dist_m + REPLACE_HYSTERESIS_M < worst.spatial.dist_m
+            };
+            if wins {
+                self.last_demote_ms = Some(now_ms);
+                let reason = if worst.spatial.behind_view {
+                    DemoteReason::ParkedBehind
+                } else {
+                    DemoteReason::ParkedFar
+                };
+                return HeadroomReplaceOutcome::Replace(SmartVehReplacement {
+                    demote_net_id: worst.net_id,
+                    admit_net_id: best_waiting.net_id,
+                    reason,
+                });
+            }
+        }
+
+        // Tier B (strict fallback): empty, unpromoted, settled (>= 4 s) far receding/behind ActiveTraffic
+        // (>= 110 m) ONLY when Mission/Police or close/approaching ActiveTraffic is starved at `sc_cap`.
+        let urgent_waiting = matches!(best_waiting.band, VehPriorityBand::Mission | VehPriorityBand::Police)
+            || (best_waiting.band == VehPriorityBand::ActiveTraffic
+                && (best_waiting.spatial.dist_m <= 70.0
+                    || (best_waiting.spatial.closing_mps >= 5.0 && best_waiting.spatial.dist_m <= 110.0)));
+        if urgent_waiting {
+            let tier_b = candidates
+                .iter()
+                .filter(|c| {
+                    c.materialized
+                        && !c.promoted
+                        && !c.has_seated_peds
+                        && c.resident_ms >= MIN_TRAFFIC_DWELL_MS
+                        && c.band == VehPriorityBand::ActiveTraffic
+                        && c.spatial.dist_m >= FAR_RECEDING_TRAFFIC_DEMOTE_MIN_M
+                        && (c.spatial.behind_view || c.spatial.closing_mps <= -2.0)
+                })
+                .max_by(|a, b| {
+                    let score = |x: &SmartRegVehCandidate| {
+                        x.spatial.dist_m + if x.spatial.behind_view { 35.0 } else { 0.0 }
+                    };
+                    score(a)
+                        .total_cmp(&score(b))
+                        .then_with(|| a.net_id.cmp(&b.net_id))
+                });
+            if let Some(worst) = tier_b {
+                let wins = matches!(best_waiting.band, VehPriorityBand::Mission | VehPriorityBand::Police)
+                    || (best_waiting.spatial.dist_m + RECEDING_REPLACE_HYSTERESIS_M < worst.spatial.dist_m);
+                if wins {
+                    self.last_demote_ms = Some(now_ms);
+                    return HeadroomReplaceOutcome::Replace(SmartVehReplacement {
+                        demote_net_id: worst.net_id,
+                        admit_net_id: best_waiting.net_id,
+                        reason: DemoteReason::RecedingTraffic,
+                    });
+                }
+            }
+        }
+
+        HeadroomReplaceOutcome::None
+    }
+}
+
+/// Entry tracked by [`ModelPreloadPlanner`] (zero engine FFI).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PreloadSlot {
+    model: u64,
+    requested_at_ms: f64,
+    last_needed_ms: f64,
+    loaded: bool,
+}
+
+/// Action plan emitted by [`ModelPreloadPlanner::step`] for `WorldPop` to execute via `ModelHold`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PreloadStep {
+    pub release_models: Vec<u64>,
+    pub request_model: Option<u64>,
+}
+
+/// Bounded distant vehicle-model preloader strictly honoring `MAX_INFLIGHT_MODELS = 2`:
+/// - Uses at most **1** streaming request at a time, and ONLY while `active_loading_models == 0`,
+///   leaving at least 1 slot of `MAX_INFLIGHT_MODELS = 2` unconditionally free for immediate spawns.
+/// - Holds at most [`MAX_PRELOADED_VEH_MODELS`] (`6`) upcoming models warm in memory so cars
+///   queued behind `sc_cap` or approaching at `70..185 m` spawn warm (`HasModelLoaded == true`).
+/// - Pauses and releases everything when allocator fragmentation `>= 50%` or blocked.
+#[derive(Debug, Default)]
+pub struct ModelPreloadPlanner {
+    entries: Vec<PreloadSlot>,
+    requests_total: u32,
+    evictions_total: u32,
+}
+
+impl ModelPreloadPlanner {
+    pub fn held_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn inflight_count(&self) -> usize {
+        self.entries.iter().filter(|e| !e.loaded).count()
+    }
+
+    pub fn requests_total(&self) -> u32 {
+        self.requests_total
+    }
+
+    pub fn evictions_total(&self) -> u32 {
+        self.evictions_total
+    }
+
+    pub fn is_tracked(&self, model: u64) -> bool {
+        self.entries.iter().any(|e| e.model == model)
+    }
+
+    pub fn is_warm(&self, model: u64) -> bool {
+        self.entries.iter().any(|e| e.model == model && e.loaded)
+    }
+
+    pub fn mark_loaded(&mut self, model: u64) {
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.model == model) {
+            slot.loaded = true;
+        }
+    }
+
+    pub fn cancel_model(&mut self, model: u64) {
+        self.entries.retain(|e| e.model != model);
+    }
+
+    pub fn clear(&mut self) -> Vec<u64> {
+        self.entries.drain(..).map(|e| e.model).collect()
+    }
+
+    /// Evaluates desired upcoming vehicle models (ordered highest-urgency first) and returns
+    /// which stale models to release and at most 1 model to pre-request this tick.
+    pub fn step(
+        &mut self,
+        desired_models: &[u64],
+        pools: PhysicalPoolState,
+        active_loading_models: usize,
+        now_ms: f64,
+    ) -> PreloadStep {
+        let mut out = PreloadStep::default();
+        let frag_blocked = pools.alloc_blocked()
+            || (pools.health.alloc_frag_pct != POOL_PCT_UNKNOWN
+                && pools.health.alloc_frag_pct >= PRELOAD_MAX_ALLOC_FRAG_PCT);
+        if frag_blocked {
+            out.release_models = self.clear();
+            return out;
+        }
+
+        // Refresh `last_needed_ms` for models still desired by queued/approaching vehicles.
+        for e in &mut self.entries {
+            if desired_models.contains(&e.model) {
+                e.last_needed_ms = now_ms;
+            }
+        }
+
+        // Release timed-out cold loads or stale/absent warm holds.
+        let mut keep = Vec::with_capacity(self.entries.len());
+        for e in self.entries.drain(..) {
+            let expired = if !e.loaded {
+                now_ms >= e.requested_at_ms && now_ms - e.requested_at_ms >= PRELOAD_LOAD_TIMEOUT_MS
+            } else {
+                (now_ms >= e.last_needed_ms && now_ms - e.last_needed_ms >= PRELOAD_ABSENT_RELEASE_MS)
+                    || (now_ms >= e.requested_at_ms && now_ms - e.requested_at_ms >= PRELOAD_HOLD_TTL_MS)
+            };
+            if expired {
+                out.release_models.push(e.model);
+                self.evictions_total = self.evictions_total.saturating_add(1);
+            } else {
+                keep.push(e);
+            }
+        }
+        self.entries = keep;
+
+        // Only launch a new preload when no immediate spawn is loading AND no other preload is in flight.
+        if active_loading_models > 0 || self.inflight_count() > 0 {
+            return out;
+        }
+        let Some(&next_model) = desired_models
+            .iter()
+            .take(MAX_PRELOADED_VEH_MODELS)
+            .find(|&&m| m != 0 && !self.is_tracked(m))
+        else {
+            return out;
+        };
+
+        if self.entries.len() >= MAX_PRELOADED_VEH_MODELS {
+            // Evict the least-recently-needed loaded entry that is NOT in the top desired set.
+            let top_desired = &desired_models[..desired_models.len().min(MAX_PRELOADED_VEH_MODELS)];
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.loaded && !top_desired.contains(&e.model))
+                .min_by(|(_, a), (_, b)| a.last_needed_ms.total_cmp(&b.last_needed_ms))
+                .map(|(idx, _)| idx);
+            let Some(vidx) = victim else {
+                return out;
+            };
+            let old = self.entries.remove(vidx);
+            out.release_models.push(old.model);
+            self.evictions_total = self.evictions_total.saturating_add(1);
+        }
+
+        self.entries.push(PreloadSlot {
+            model: next_model,
+            requested_at_ms: now_ms,
+            last_needed_ms: now_ms,
+            loaded: false,
+        });
+        self.requests_total = self.requests_total.saturating_add(1);
+        out.request_model = Some(next_model);
+        out
+    }
+}
+
+/// Verifiable Mirror dense-city quality telemetry: materialization distance buckets,
+/// registration-to-materialization age, preload warm hits, safe rotations, face-pop guards,
+/// and non-human animal preservation counts.
+#[derive(Debug, Default, Clone)]
+pub struct DensePopMetrics {
+    first_seen_ms: HashMap<u16, f64>,
+    pub mat_dist_lt20: u32,
+    pub mat_dist_20_50: u32,
+    pub mat_dist_50_100: u32,
+    pub mat_dist_ge100: u32,
+    pub mat_age_samples: u32,
+    pub mat_age_sum_ms: f64,
+    pub mat_age_max_ms: f64,
+    pub spawn_warm_hits: u32,
+    pub spawn_cold_misses: u32,
+    pub defer_face_pop_tick: u16,
+    pub defer_face_pop_total: u32,
+    pub defer_evict_wait_total: u32,
+    pub demotes_behind: u32,
+    pub demotes_far: u32,
+    pub demotes_receding: u32,
+    pub animals_preserved_last_pass: u16,
+    pub animals_preserved_total: u32,
+}
+
+impl DensePopMetrics {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn begin_veh_tick(&mut self) {
+        self.defer_face_pop_tick = 0;
+    }
+
+    /// Notes a registered census vehicle `net_id` at `now_ms` (retaining its earliest seen timestamp).
+    pub fn note_registered(&mut self, net_id: u16, now_ms: f64) {
+        if net_id != 0 {
+            self.first_seen_ms.entry(net_id).or_insert(now_ms);
+        }
+    }
+
+    /// Prunes `first_seen_ms` entries no longer present in the active census.
+    pub fn retain_registered(&mut self, active: &HashMap<u16, usize>) {
+        self.first_seen_ms.retain(|id, _| active.contains_key(id));
+    }
+
+    /// Prunes `first_seen_ms` against a `HashSet` (helper for pure offline tests).
+    #[cfg(test)]
+    pub fn retain_registered_set(&mut self, active: &std::collections::HashSet<u16>) {
+        self.first_seen_ms.retain(|id, _| active.contains(id));
+    }
+
+    /// Records a Mirror vehicle transitioning to physically materialized (`Here`).
+    pub fn record_materialized(&mut self, net_id: u16, dist_m: f32, now_ms: f64) {
+        if dist_m < 20.0 {
+            self.mat_dist_lt20 = self.mat_dist_lt20.saturating_add(1);
+        } else if dist_m < 50.0 {
+            self.mat_dist_20_50 = self.mat_dist_20_50.saturating_add(1);
+        } else if dist_m < 100.0 {
+            self.mat_dist_50_100 = self.mat_dist_50_100.saturating_add(1);
+        } else {
+            self.mat_dist_ge100 = self.mat_dist_ge100.saturating_add(1);
+        }
+        if let Some(seen) = self.first_seen_ms.get(&net_id).copied() {
+            let age = (now_ms - seen).max(0.0);
+            self.mat_age_samples = self.mat_age_samples.saturating_add(1);
+            self.mat_age_sum_ms += age;
+            if age > self.mat_age_max_ms {
+                self.mat_age_max_ms = age;
+            }
+        }
+    }
+
+    pub fn record_spawn_warmth(&mut self, warm: bool) {
+        if warm {
+            self.spawn_warm_hits = self.spawn_warm_hits.saturating_add(1);
+        } else {
+            self.spawn_cold_misses = self.spawn_cold_misses.saturating_add(1);
+        }
+    }
+
+    pub fn record_face_pop_defer(&mut self) {
+        self.defer_face_pop_tick = self.defer_face_pop_tick.saturating_add(1);
+        self.defer_face_pop_total = self.defer_face_pop_total.saturating_add(1);
+    }
+
+    pub fn record_evict_wait(&mut self) {
+        self.defer_evict_wait_total = self.defer_evict_wait_total.saturating_add(1);
+    }
+
+    pub fn record_demote(&mut self, reason: DemoteReason) {
+        match reason {
+            DemoteReason::ParkedBehind => self.demotes_behind = self.demotes_behind.saturating_add(1),
+            DemoteReason::ParkedFar => self.demotes_far = self.demotes_far.saturating_add(1),
+            DemoteReason::RecedingTraffic => self.demotes_receding = self.demotes_receding.saturating_add(1),
+        }
+    }
+
+    pub fn set_animals_preserved_pass(&mut self, count: u16) {
+        self.animals_preserved_last_pass = count;
+        self.animals_preserved_total = self.animals_preserved_total.saturating_add(u32::from(count));
+    }
+
+    pub fn avg_mat_age_ms(&self) -> f64 {
+        if self.mat_age_samples == 0 {
+            0.0
+        } else {
+            self.mat_age_sum_ms / f64::from(self.mat_age_samples)
+        }
+    }
+
+    pub fn format_summary(&self, preload_reqs: u32, preload_held: usize, pending_veh_evict: usize) -> String {
+        format!(
+            "full_pop (mirror-qual): mat_dist(<20m={} 20-50m={} 50-100m={} 100m+={}) mat_age(avg={:.0}ms max={:.0}ms n={}) preload(req={} held={} warm={} cold={}) rot(behind={} far={} reced={} wait={} evict_q_veh={}) guard(face_pop_now={} face_pop_tot={} animal_keep={})",
+            self.mat_dist_lt20,
+            self.mat_dist_20_50,
+            self.mat_dist_50_100,
+            self.mat_dist_ge100,
+            self.avg_mat_age_ms(),
+            self.mat_age_max_ms,
+            self.mat_age_samples,
+            preload_reqs,
+            preload_held,
+            self.spawn_warm_hits,
+            self.spawn_cold_misses,
+            self.demotes_behind,
+            self.demotes_far,
+            self.demotes_receding,
+            self.defer_evict_wait_total,
+            pending_veh_evict,
+            self.defer_face_pop_tick,
+            self.defer_face_pop_total,
+            self.animals_preserved_last_pass,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1414,5 +2134,981 @@ mod tests {
         assert_eq!(AdaptiveSpawnGate::veh_interval_ms(true, true, pools), WARM_VEH_SPAWN_HEALTHY_MS);
         pools.health.alloc_frag_pct = WARM_SPAWN_MAX_ALLOC_FRAG_PCT;
         assert_eq!(AdaptiveSpawnGate::veh_interval_ms(true, true, pools), POP_VEH_SPAWN_MIN_MS);
+    }
+
+    #[test]
+    fn dense_city_anticipation_preloader_face_pop_and_safe_rotation_invariants() {
+        // 1. Velocity lead-anchor: 0 lead when slow/walking, clamped 40 m ahead when driving fast.
+        let walking = ViewerMotion { pos: [0.0, 0.0, 0.0], vel: [2.0, 0.0, 0.0], heading_rad: 0.0 };
+        assert_eq!(walking.lead_anchor(), None);
+        let driving = ViewerMotion { pos: [0.0, 0.0, 0.0], vel: [25.0, 0.0, 0.0], heading_rad: 0.0 };
+        assert_eq!(driving.lead_anchor(), Some([40.0, 0.0, 0.0]));
+
+        // Owner corridor admission: admits oncoming traffic at 175 m ahead via lead anchor,
+        // while keeping parked ambient strictly within 145 m radial scan (zero rear bloat).
+        let real_anchors = [driving.pos];
+        let lead_anchors = [driving.lead_anchor().unwrap()];
+        assert!(
+            owner_vehicle_within_scope(
+                [175.0, 0.0, 0.0],
+                &real_anchors,
+                &lead_anchors,
+                true,
+                false,
+                FULL_OWNER_SCAN_RANGE_M,
+                FULL_OWNER_EXIT_RANGE_M,
+                true
+            )
+            .is_some(),
+            "approaching moving vehicle 175 m ahead must admit early via 40 m lead anchor"
+        );
+        assert!(
+            owner_vehicle_within_scope(
+                [175.0, 0.0, 0.0],
+                &real_anchors,
+                &lead_anchors,
+                false,
+                false,
+                FULL_OWNER_SCAN_RANGE_M,
+                FULL_OWNER_EXIT_RANGE_M,
+                true
+            )
+            .is_none(),
+            "parked ambient at 175 m must NOT inflate scope"
+        );
+        assert!(
+            owner_vehicle_within_scope(
+                [-160.0, 0.0, 0.0],
+                &real_anchors,
+                &lead_anchors,
+                true,
+                false,
+                FULL_OWNER_SCAN_RANGE_M,
+                FULL_OWNER_EXIT_RANGE_M,
+                true
+            )
+            .is_none(),
+            "moving car 160 m behind must NOT be admitted via forward lead anchor"
+        );
+
+        // 2. Approach urgency: oncoming car 100 m ahead closing at 40 m/s outranks rear parked car at 50 m.
+        let oncoming = eval_vehicle_spatial(driving, [100.0, 0.0, 0.0], [-15.0, 0.0, 0.0], VehPriorityBand::ActiveTraffic);
+        let rear_parked = eval_vehicle_spatial(driving, [-50.0, 0.0, 0.0], [0.0, 0.0, 0.0], VehPriorityBand::ParkedAmbient);
+        assert!(oncoming.in_forward_cone && oncoming.closing_mps >= 39.0);
+        assert!(rear_parked.behind_view);
+        assert!(
+            oncoming.urgency_dist_m < rear_parked.urgency_dist_m,
+            "oncoming car ({:.1}) must outrank rear parked car ({:.1})",
+            oncoming.urgency_dist_m,
+            rear_parked.urgency_dist_m
+        );
+
+        // 3. Anti-face-pop guard: protects direct overlap (< 6.5 m) for ALL bands, blocks late moving ambient
+        //    (< 16 m or < 28 m nose-cone) and fast-lane parked nose-cone (< 18 m), while allowing walking beside
+        //    parked cars (9 m), Police/Mission outside 6.5 m, and in-place handover adoption!
+        let overlap = eval_vehicle_spatial(driving, [4.0, 0.0, 0.0], [0.0; 3], VehPriorityBand::Police);
+        assert!(should_defer_face_pop(VehPriorityBand::Police, overlap, 0.0, 25.0, false));
+        assert!(!should_defer_face_pop(VehPriorityBand::Police, overlap, 0.0, 25.0, true), "adoption grace exempt");
+
+        let police_10m = eval_vehicle_spatial(driving, [10.0, 0.0, 0.0], [-10.0, 0.0, 0.0], VehPriorityBand::Police);
+        assert!(!should_defer_face_pop(VehPriorityBand::Police, police_10m, 10.0, 25.0, false));
+
+        let nose_moving = eval_vehicle_spatial(driving, [24.0, 0.0, 0.0], [-10.0, 0.0, 0.0], VehPriorityBand::ActiveTraffic);
+        assert!(should_defer_face_pop(VehPriorityBand::ActiveTraffic, nose_moving, 10.0, 25.0, false));
+        let nose_parked = eval_vehicle_spatial(driving, [15.0, 0.0, 0.0], [0.0; 3], VehPriorityBand::ParkedAmbient);
+        assert!(should_defer_face_pop(VehPriorityBand::ParkedAmbient, nose_parked, 0.0, 25.0, false));
+        let walking_parked = eval_vehicle_spatial(walking, [9.0, 0.0, 0.0], [0.0; 3], VehPriorityBand::ParkedAmbient);
+        assert!(!should_defer_face_pop(VehPriorityBand::ParkedAmbient, walking_parked, 0.0, 2.0, false));
+
+        // 4. Safe headroom rotation: NEVER cascades while eviction pending or in 350 ms cooldown;
+        //    NEVER demotes Mission, Police, occupied, promoted, or < 3 s fresh mirrors; prefers behind-view parked.
+        let mut pools = healthy_pools();
+        pools.script_veh_used = 80;
+        let mut gate = HeadroomDemoteGate::default();
+        let make_cand = |net_id, band, pos: Vec3, vel: Vec3, mat, occ, prom, res_ms| SmartRegVehCandidate {
+            net_id,
+            band,
+            spatial: eval_vehicle_spatial(driving, pos, vel, band),
+            materialized: mat,
+            in_flight: false,
+            promoted: prom,
+            has_seated_peds: occ,
+            face_pop_blocked: false,
+            resident_ms: res_ms,
+        };
+        let cands = vec![
+            make_cand(1, VehPriorityBand::ActiveTraffic, [55.0, 0.0, 0.0], [-15.0, 0.0, 0.0], false, false, false, 0.0),
+            // Protected/ineligible materialized vehicles (must NEVER be chosen):
+            make_cand(2, VehPriorityBand::Mission, [-130.0, 0.0, 0.0], [0.0; 3], true, false, false, 10_000.0),
+            make_cand(3, VehPriorityBand::Police, [-130.0, 0.0, 0.0], [0.0; 3], true, false, false, 10_000.0),
+            make_cand(4, VehPriorityBand::ParkedAmbient, [-130.0, 0.0, 0.0], [0.0; 3], true, true, false, 10_000.0),
+            make_cand(5, VehPriorityBand::ParkedAmbient, [-130.0, 0.0, 0.0], [0.0; 3], true, false, true, 10_000.0),
+            make_cand(6, VehPriorityBand::ParkedAmbient, [-130.0, 0.0, 0.0], [0.0; 3], true, false, false, 1_500.0),
+            // Eligible: far parked ahead (95 m) vs parked behind (75 m) -> behind wins (75 + 40 = 115 > 95)!
+            make_cand(7, VehPriorityBand::ParkedAmbient, [95.0, 0.0, 0.0], [0.0; 3], true, false, false, 5_000.0),
+            make_cand(8, VehPriorityBand::ParkedAmbient, [-75.0, 0.0, 0.0], [0.0; 3], true, false, false, 5_000.0),
+        ];
+        // Blocked when a vehicle eviction is already pending (eliminates 60 Hz cascade!).
+        assert_eq!(
+            gate.evaluate(&cands, pools, 1, 10_000.0),
+            HeadroomReplaceOutcome::WaitingForEvictionOrCooldown
+        );
+        // Approved once queue is clear: picks #8 (parked behind) over #7 (ahead) and never touches #2..#6.
+        let picked = gate.evaluate(&cands, pools, 0, 10_000.0);
+        assert_eq!(
+            picked,
+            HeadroomReplaceOutcome::Replace(SmartVehReplacement {
+                demote_net_id: 8,
+                admit_net_id: 1,
+                reason: DemoteReason::ParkedBehind,
+            })
+        );
+        // Cooldown holds for 350 ms even if eviction cleared immediately.
+        assert_eq!(
+            gate.evaluate(&cands, pools, 0, 10_200.0),
+            HeadroomReplaceOutcome::WaitingForEvictionOrCooldown
+        );
+
+        // 5. Distant model preloader: strictly <= 1 inflight ONLY when active_loading == 0,
+        //    respects MAX_PRELOADED_VEH_MODELS = 6, and clears immediately when alloc_frag >= 50%.
+        let mut pre = ModelPreloadPlanner::default();
+        let desired = [0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7];
+        // Active immediate spawn loading -> preloader stays hands-off (never competes with MAX_INFLIGHT_MODELS = 2).
+        let s0 = pre.step(&desired, healthy_pools(), 1, 1_000.0);
+        assert_eq!(s0.request_model, None);
+        // Idle -> requests 1 model.
+        let s1 = pre.step(&desired, healthy_pools(), 0, 1_016.0);
+        assert_eq!(s1.request_model, Some(0xA1));
+        assert_eq!(pre.inflight_count(), 1);
+        // Still loading -> will NOT launch a 2nd concurrent preload.
+        let s2 = pre.step(&desired, healthy_pools(), 0, 1_050.0);
+        assert_eq!(s2.request_model, None);
+        // Once loaded, advances sequentially up to 6 distinct warm models.
+        pre.mark_loaded(0xA1);
+        for (i, &m) in desired[1..6].iter().enumerate() {
+            let st = pre.step(&desired, healthy_pools(), 0, 1_200.0 + i as f64 * 100.0);
+            assert_eq!(st.request_model, Some(m));
+            pre.mark_loaded(m);
+        }
+        assert_eq!(pre.held_count(), MAX_PRELOADED_VEH_MODELS);
+        // Allocator pressure >= 50% clears all preloads immediately.
+        let mut pressured = healthy_pools();
+        pressured.health.alloc_frag_pct = PRELOAD_MAX_ALLOC_FRAG_PCT;
+        let cleared = pre.step(&desired, pressured, 0, 2_000.0);
+        assert_eq!(cleared.release_models.len(), MAX_PRELOADED_VEH_MODELS);
+        assert_eq!(pre.held_count(), 0);
+    }
+
+    #[test]
+    fn dense_city_120_vehs_240_peds_44_slot_pressure_fast_traffic_before_vs_after() {
+        use crate::pool::{DormantEntity, EntityRecyclePool, POP_DESTROY_MIN_MS};
+        use std::collections::{HashSet, VecDeque};
+
+        #[derive(Clone)]
+        struct SimVeh {
+            net_id: u16,
+            band: VehPriorityBand,
+            model: u64,
+            pos: Vec3,
+            vel: Vec3,
+            occupied: bool,
+            is_fast_oncoming: bool,
+        }
+
+        #[derive(Clone, Copy)]
+        struct SimResult {
+            min_live_mirrors: usize,
+            max_pending_veh_evict: usize,
+            demotes_total: usize,
+            oncoming_entered: usize,
+            oncoming_materialized: usize,
+            oncoming_avg_mat_dist_m: f32,
+            oncoming_avg_age_ms: f64,
+            face_pop_ambient_spawns: usize,
+            warm_spawn_hits: u32,
+            cold_spawn_misses: u32,
+            protected_demotes: usize,
+            flicker_demotes: usize,
+            max_inflight_models_seen: usize,
+            peds_processed: usize,
+        }
+
+        // Build identical dense-city world: 120 vehicles + 240 peds (25 ped evictions constantly clogging
+        // the destroy queue) + 36 non-mirror script vehicles (exactly 44 mirror slots available under the
+        // hard 80/100 script-vehicle cap, matching the RC1 114 reg / 44 mat / 70 defer sc_cap incident!).
+        let build_world = || -> Vec<SimVeh> {
+            let mut v = Vec::with_capacity(120);
+            let mut id = 1u16;
+            // 4 Mission + 6 Police (must NEVER be demoted).
+            for i in 0..4 {
+                v.push(SimVeh {
+                    net_id: id,
+                    band: VehPriorityBand::Mission,
+                    model: 0x100 + i as u64,
+                    pos: [35.0 + i as f32 * 12.0, 8.0, 0.0],
+                    vel: [0.0; 3],
+                    occupied: false,
+                    is_fast_oncoming: false,
+                });
+                id += 1;
+            }
+            for i in 0..6 {
+                v.push(SimVeh {
+                    net_id: id,
+                    band: VehPriorityBand::Police,
+                    model: 0x200 + (i % 2) as u64,
+                    pos: [50.0 + i as f32 * 10.0, -10.0, 0.0],
+                    vel: [12.0, 0.0, 0.0],
+                    occupied: true,
+                    is_fast_oncoming: false,
+                });
+                id += 1;
+            }
+            // 8 occupied moving ambient cars (must NEVER be demoted).
+            for i in 0..8 {
+                v.push(SimVeh {
+                    net_id: id,
+                    band: VehPriorityBand::ActiveTraffic,
+                    model: 0x300 + (i % 4) as u64,
+                    pos: [45.0 + i as f32 * 12.0, 14.0, 0.0],
+                    vel: [18.0, 0.0, 0.0],
+                    occupied: true,
+                    is_fast_oncoming: false,
+                });
+                id += 1;
+            }
+            // 82 parked ambient cars (mix of behind, side, and far-ahead city street parking —
+            // 26 of them start already materialized at t=0, filling the 44 slots along with Mission/Police/Occupied!).
+            for i in 0..82 {
+                let behind = i < 42;
+                let x = if behind {
+                    -68.0 - (i as f32) * 1.8
+                } else {
+                    25.0 + ((i - 42) as f32) * 3.0
+                };
+                let y = if i % 2 == 0 { 16.0 } else { -16.0 };
+                v.push(SimVeh {
+                    net_id: id,
+                    band: VehPriorityBand::ParkedAmbient,
+                    model: 0x400 + (i % 8) as u64,
+                    pos: [x, y, 0.0],
+                    vel: [0.0; 3],
+                    occupied: false,
+                    is_fast_oncoming: false,
+                });
+                id += 1;
+            }
+            // 20 fast oncoming city vehicles staggered down the avenue ahead (175..555 m -> all 20
+            // sweep into scope and cross the fast-driving viewer at 36 m/s closing over 15 seconds!).
+            for i in 0..20 {
+                let start_x = 175.0 + i as f32 * 20.0;
+                v.push(SimVeh {
+                    net_id: id,
+                    band: VehPriorityBand::ActiveTraffic,
+                    model: 0x500 + (i % 5) as u64,
+                    pos: [start_x, 3.0, 0.0],
+                    vel: [-14.0, 0.0, 0.0],
+                    occupied: false,
+                    is_fast_oncoming: true,
+                });
+                id += 1;
+            }
+            assert_eq!(v.len(), 120);
+            v
+        };
+
+        let run_sim = |smart: bool| -> SimResult {
+            let mut vehs = build_world();
+            // 240 dense-city peds (modelled as steady active count + 25 retired ped churn in evict queue).
+            let total_peds = 240usize;
+            let non_mirror_script_vehs: u16 = 36; // 80 - 36 = 44 available mirror slots (exact RC1 incident ratio!)
+            let mut viewer = ViewerMotion { pos: [0.0, 0.0, 0.0], vel: [22.0, 0.0, 0.0], heading_rad: 0.0 };
+
+            // Mirror live state: net_id -> materialized_at_ms
+            let mut live: HashMap<u16, f64> = HashMap::new();
+            // Pre-populate 44 live mirrors at t=0: 4 Mission + 6 Police + 8 Occupied + 26 Parked (behind/far).
+            for sv in &vehs {
+                if live.len() >= 44 {
+                    break;
+                }
+                if !sv.is_fast_oncoming && (sv.band != VehPriorityBand::ParkedAmbient || sv.pos[0] < -65.0) {
+                    live.insert(sv.net_id, -10_000.0);
+                }
+            }
+            assert_eq!(live.len(), 44);
+
+            // Loading & Asking stages: net_id -> (model, ready_at_ms, is_cold_streaming)
+            let mut loading: HashMap<u16, (u64, f64, bool)> = HashMap::new();
+            let mut asking: HashMap<u16, (u64, f64)> = HashMap::new();
+
+            // Eviction queues: legacy uses mixed FIFO (25 peds ahead of vehicles); smart uses EntityRecyclePool
+            // (vehicle-first paced destroy at exact POP_DESTROY_MIN_MS = 250 ms).
+            let mut legacy_evict_q: VecDeque<(bool, u16)> = VecDeque::new();
+            let mut legacy_destroy_last = -1_000.0;
+            let mut smart_pool = EntityRecyclePool::default();
+            for p in 1..=25u64 {
+                legacy_evict_q.push_back((false, p as u16));
+                smart_pool.schedule_destroy(DormantEntity {
+                    record: p as usize,
+                    id: [p, p],
+                    model_hash: 0x9000 + p,
+                    kind_code: 0,
+                    is_vehicle: false,
+                    parked_at_ms: 0.0,
+                });
+            }
+
+            let mut spawn_gate = AdaptiveSpawnGate::default();
+            let mut headroom_gate = HeadroomDemoteGate::default();
+            let mut preloader = ModelPreloadPlanner::default();
+            let mut preload_ready_at: HashMap<u64, f64> = HashMap::new();
+            let mut warm_models: HashSet<u64> = HashSet::new();
+            let mut metrics = DensePopMetrics::default();
+
+            let mut oncoming_first_seen: HashMap<u16, f64> = HashMap::new();
+            let mut oncoming_mat_dists: Vec<f32> = Vec::new();
+            let mut oncoming_mat_ages: Vec<f64> = Vec::new();
+            let mut face_pop_ambient_spawns = 0usize;
+            let mut demotes_total = 0usize;
+            let mut protected_demotes = 0usize;
+            let mut flicker_demotes = 0usize;
+            let mut min_live_mirrors = live.len();
+            let mut max_pending_veh_evict = 0usize;
+            let mut max_inflight_models_seen = 0usize;
+
+            // Simulate 15 seconds at 60 Hz (900 ticks, dt = 16.667 ms).
+            let dt_s = 1.0f32 / 60.0;
+            let dt_ms = 1_000.0 / 60.0;
+            for tick in 0..900usize {
+                let now = tick as f64 * dt_ms;
+                // Advance viewer & moving vehicles along city avenue.
+                viewer.pos[0] += viewer.vel[0] * dt_s;
+                for sv in &mut vehs {
+                    sv.pos[0] += sv.vel[0] * dt_s;
+                    // Keep non-oncoming background parked/mission/police/occupied ring moving around the city avenue
+                    // so realistic city density stays >= 114 vehicles throughout the 15 s drive.
+                    if !sv.is_fast_oncoming && sv.band == VehPriorityBand::ParkedAmbient {
+                        if sv.pos[0] < viewer.pos[0] - 185.0 {
+                            sv.pos[0] = viewer.pos[0] + 135.0;
+                            live.remove(&sv.net_id);
+                        }
+                    } else if !sv.is_fast_oncoming && sv.band != VehPriorityBand::ParkedAmbient {
+                        sv.pos[0] += (viewer.vel[0] - sv.vel[0]) * dt_s;
+                    }
+                }
+                // Steady dense-city ped churn (1 retired ped every 300 ms -> 240-ped city pressure).
+                if tick > 0 && tick % 18 == 0 {
+                    let tag = 1000 + tick as u64;
+                    if smart {
+                        smart_pool.schedule_destroy(DormantEntity {
+                            record: tag as usize,
+                            id: [tag, tag],
+                            model_hash: 0x9500,
+                            kind_code: 0,
+                            is_vehicle: false,
+                            parked_at_ms: now,
+                        });
+                    } else {
+                        legacy_evict_q.push_back((false, (tag % 60_000) as u16));
+                    }
+                }
+
+                // 1. Pump paced destroy queue (exact 250 ms engine pace for BOTH policies!).
+                if smart {
+                    let _ = smart_pool.poll_next_destroy(HealthGate::default(), now);
+                } else if !legacy_evict_q.is_empty() && now - legacy_destroy_last >= POP_DESTROY_MIN_MS {
+                    legacy_destroy_last = now;
+                    legacy_evict_q.pop_front();
+                }
+
+                let pending_veh_evict = if smart {
+                    smart_pool.pending_veh_evictions()
+                } else {
+                    legacy_evict_q.iter().filter(|&&(is_v, _)| is_v).count()
+                };
+                max_pending_veh_evict = max_pending_veh_evict.max(pending_veh_evict);
+
+                // Count live physical script vehicles (non-mirror + materialized + asking + still-queued evictions).
+                let script_veh_used = non_mirror_script_vehs
+                    + live.len() as u16
+                    + asking.len() as u16
+                    + pending_veh_evict as u16;
+                let pools = PhysicalPoolState {
+                    health: HealthGate {
+                        ped_pool_pct: 40, // 240 / 600 = 40%
+                        veh_pool_pct: 32,
+                        alloc_frag_pct: 12,
+                        alloc_list_ok: true,
+                    },
+                    script_veh_used,
+                    script_veh_cap: 100,
+                    pending_veh_used: asking.len() as u16,
+                    pending_veh_cap: 100,
+                    ped_pool_used: total_peds as u16,
+                    ped_pool_cap: 600,
+                    veh_pool_used: 120,
+                    veh_pool_cap: 700,
+                    in_mission: false,
+                };
+
+                // 2. Scope census: legacy uses 145 m radial; smart uses 145 m radial + 40 m forward lead anchor
+                //    for moving/critical traffic (up to 185 m ahead).
+                let real_anchors = [viewer.pos];
+                let lead_anchors: Vec<Vec3> = if smart { viewer.lead_anchor().into_iter().collect() } else { Vec::new() };
+                let mut registered_idxs = Vec::new();
+                let mut reg_set = HashSet::new();
+                for (idx, sv) in vehs.iter().enumerate() {
+                    let is_mov_or_crit = sv.band != VehPriorityBand::ParkedAmbient;
+                    let inc = reg_set.contains(&sv.net_id) || live.contains_key(&sv.net_id);
+                    let in_scope = if smart {
+                        owner_vehicle_within_scope(
+                            sv.pos,
+                            &real_anchors,
+                            &lead_anchors,
+                            is_mov_or_crit,
+                            inc,
+                            FULL_OWNER_SCAN_RANGE_M,
+                            FULL_OWNER_EXIT_RANGE_M,
+                            true,
+                        )
+                        .is_some()
+                    } else {
+                        far(sv.pos, viewer.pos) <= if inc { FULL_OWNER_EXIT_RANGE_M } else { FULL_OWNER_SCAN_RANGE_M }
+                    };
+                    if in_scope {
+                        registered_idxs.push(idx);
+                        reg_set.insert(sv.net_id);
+                        metrics.note_registered(sv.net_id, now);
+                        if sv.is_fast_oncoming {
+                            oncoming_first_seen.entry(sv.net_id).or_insert(now);
+                        }
+                    }
+                }
+                metrics.retain_registered_set(&reg_set);
+
+                // Retire live mirrors that exited > 190 m scope.
+                let gone: Vec<u16> = live
+                    .keys()
+                    .copied()
+                    .filter(|nid| {
+                        !reg_set.contains(nid)
+                            || vehs
+                                .iter()
+                                .find(|s| s.net_id == *nid)
+                                .is_some_and(|s| far(s.pos, viewer.pos) > 195.0)
+                    })
+                    .collect();
+                for nid in gone {
+                    live.remove(&nid);
+                    if smart {
+                        smart_pool.park_veh_with_cap(
+                            DormantEntity {
+                                record: usize::from(nid) + 10_000,
+                                id: [u64::from(nid), tick as u64],
+                                model_hash: 0x400,
+                                kind_code: 0,
+                                is_vehicle: true,
+                                parked_at_ms: now,
+                            },
+                            0,
+                        );
+                    } else {
+                        legacy_evict_q.push_back((true, nid));
+                    }
+                }
+
+                // 3. Headroom replacement at script_veh_headroom() == 0.
+                if pools.script_veh_headroom() == 0 {
+                    if smart {
+                        let cands: Vec<SmartRegVehCandidate> = registered_idxs
+                            .iter()
+                            .map(|&idx| {
+                                let sv = &vehs[idx];
+                                let spatial = eval_vehicle_spatial(viewer, sv.pos, sv.vel, sv.band);
+                                let mat_at = live.get(&sv.net_id).copied();
+                                let materialized = mat_at.is_some();
+                                let in_flight = loading.contains_key(&sv.net_id) || asking.contains_key(&sv.net_id);
+                                let speed_xy = sv.vel[0].hypot(sv.vel[1]);
+                                SmartRegVehCandidate {
+                                    net_id: sv.net_id,
+                                    band: sv.band,
+                                    spatial,
+                                    materialized,
+                                    in_flight,
+                                    promoted: false,
+                                    has_seated_peds: sv.occupied,
+                                    face_pop_blocked: !materialized
+                                        && !in_flight
+                                        && should_defer_face_pop(sv.band, spatial, speed_xy, viewer.speed_xy(), false),
+                                    resident_ms: mat_at.map_or(0.0, |t| (now - t).max(0.0)),
+                                }
+                            })
+                            .collect();
+                        if let HeadroomReplaceOutcome::Replace(dec) =
+                            headroom_gate.evaluate(&cands, pools, pending_veh_evict, now)
+                            && let Some(mat_at) = live.remove(&dec.demote_net_id)
+                        {
+                            demotes_total += 1;
+                            if now - mat_at < MIN_MIRROR_DWELL_MS {
+                                flicker_demotes += 1;
+                            }
+                            let sv = vehs.iter().find(|x| x.net_id == dec.demote_net_id).unwrap();
+                            if matches!(sv.band, VehPriorityBand::Mission | VehPriorityBand::Police) || sv.occupied {
+                                protected_demotes += 1;
+                            }
+                            metrics.record_demote(dec.reason);
+                            smart_pool.park_veh_with_cap(
+                                DormantEntity {
+                                    record: usize::from(dec.demote_net_id) + 20_000,
+                                    id: [u64::from(dec.demote_net_id), tick as u64 + 1000],
+                                    model_hash: sv.model,
+                                    kind_code: 0,
+                                    is_vehicle: true,
+                                    parked_at_ms: now,
+                                },
+                                0,
+                            );
+                        }
+                    } else {
+                        let cands: Vec<RegVehCandidate> = registered_idxs
+                            .iter()
+                            .map(|&idx| {
+                                let sv = &vehs[idx];
+                                RegVehCandidate {
+                                    net_id: sv.net_id,
+                                    band: sv.band,
+                                    dist_m: far(sv.pos, viewer.pos),
+                                    materialized: live.contains_key(&sv.net_id),
+                                    in_flight: loading.contains_key(&sv.net_id) || asking.contains_key(&sv.net_id),
+                                    promoted: false,
+                                    has_seated_peds: sv.occupied,
+                                }
+                            })
+                            .collect();
+                        if let Some(dec) = pick_headroom_veh_replacement(&cands, pools)
+                            && live.remove(&dec.demote_net_id).is_some()
+                        {
+                            demotes_total += 1;
+                            legacy_evict_q.push_back((true, dec.demote_net_id));
+                        }
+                    }
+                }
+
+                // 4. Advance Loading (400 ms cold / 0 ms warm) and Asking (100 ms async engine vehicle ask).
+                let done_load: Vec<(u16, u64)> = loading
+                    .iter()
+                    .filter(|&(_, &(_, ready_at, _))| now >= ready_at)
+                    .map(|(&nid, &(m, _, _))| (nid, m))
+                    .collect();
+                for (nid, m) in done_load {
+                    loading.remove(&nid);
+                    warm_models.insert(m);
+                    if can_launch_mirror_veh_ask(asking.len(), pools) {
+                        asking.insert(nid, (m, now + 100.0));
+                    }
+                }
+                let done_ask: Vec<u16> = asking
+                    .iter()
+                    .filter(|&(_, &(_, ready_at))| now >= ready_at)
+                    .map(|(&nid, _)| nid)
+                    .collect();
+                for nid in done_ask {
+                    asking.remove(&nid);
+                    if let Some(sv) = vehs.iter().find(|x| x.net_id == nid) {
+                        let spatial = eval_vehicle_spatial(viewer, sv.pos, sv.vel, sv.band);
+                        live.insert(nid, now);
+                        metrics.record_materialized(nid, spatial.dist_m, now);
+                        if sv.is_fast_oncoming {
+                            oncoming_mat_dists.push(spatial.dist_m);
+                            if let Some(&seen) = oncoming_first_seen.get(&nid) {
+                                oncoming_mat_ages.push((now - seen).max(0.0));
+                            }
+                        }
+                        if sv.band == VehPriorityBand::ActiveTraffic && spatial.dist_m < FACE_POP_MOVING_AMBIENT_M {
+                            face_pop_ambient_spawns += 1;
+                        }
+                    }
+                }
+
+                // 5. Sort registered candidates & spawn within exact engine caps.
+                let mut order: Vec<(VehPriorityBand, f32, usize, VehSpatialEval)> = registered_idxs
+                    .iter()
+                    .map(|&idx| {
+                        let sv = &vehs[idx];
+                        let spatial = eval_vehicle_spatial(viewer, sv.pos, sv.vel, sv.band);
+                        let key_d = if smart { spatial.urgency_dist_m } else { spatial.dist_m };
+                        (sv.band, key_d, idx, spatial)
+                    })
+                    .collect();
+                order.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.total_cmp(&b.1))
+                        .then_with(|| vehs[a.2].net_id.cmp(&vehs[b.2].net_id))
+                });
+
+                // Poll preloader finishes (400 ms streaming time).
+                if smart {
+                    let finished_pre: Vec<u64> = preload_ready_at
+                        .iter()
+                        .filter(|&(_, &ready_at)| now >= ready_at)
+                        .map(|(&m, _)| m)
+                        .collect();
+                    for m in finished_pre {
+                        preload_ready_at.remove(&m);
+                        preloader.mark_loaded(m);
+                        warm_models.insert(m);
+                    }
+                }
+
+                let cold_loading_now = |ld: &HashMap<u16, (u64, f64, bool)>| {
+                    ld.values().filter(|&&(_, _, is_cold)| is_cold).count()
+                };
+                max_inflight_models_seen =
+                    max_inflight_models_seen.max(cold_loading_now(&loading) + preload_ready_at.len());
+
+                for &(band, _, idx, spatial) in &order {
+                    let sv = &vehs[idx];
+                    if live.contains_key(&sv.net_id)
+                        || loading.contains_key(&sv.net_id)
+                        || asking.contains_key(&sv.net_id)
+                    {
+                        continue;
+                    }
+                    let speed_xy = sv.vel[0].hypot(sv.vel[1]);
+                    if smart && should_defer_face_pop(band, spatial, speed_xy, viewer.speed_xy(), false) {
+                        metrics.record_face_pop_defer();
+                        continue;
+                    }
+                    if pools.script_veh_headroom() == 0 || pools.pending_veh_blocked() {
+                        continue;
+                    }
+                    let model_warm = warm_models.contains(&sv.model);
+                    let inflight_now = cold_loading_now(&loading) + preload_ready_at.len();
+                    if should_gate_model_budget(model_warm) && inflight_now >= MAX_INFLIGHT_MODELS {
+                        continue;
+                    }
+                    if !spawn_gate.take_veh(true, model_warm, pools, now) {
+                        continue;
+                    }
+                    metrics.record_spawn_warmth(model_warm);
+                    if model_warm {
+                        // Warm model transitions immediately Loading -> Asking on the same tick (0 ModelBudget slots!).
+                        if can_launch_mirror_veh_ask(asking.len(), pools) {
+                            asking.insert(sv.net_id, (sv.model, now + 100.0));
+                        }
+                    } else {
+                        loading.insert(sv.net_id, (sv.model, now + 400.0, true));
+                    }
+                    break;
+                }
+
+                // 6. Distant model preloader (smart only; runs ONLY when zero cold spawns are loading).
+                if smart {
+                    let mut desired = Vec::new();
+                    for &(_, _, idx, _) in &order {
+                        let sv = &vehs[idx];
+                        if live.contains_key(&sv.net_id) || loading.contains_key(&sv.net_id) || asking.contains_key(&sv.net_id) {
+                            continue;
+                        }
+                        if !desired.contains(&sv.model)
+                            && (preloader.is_tracked(sv.model) || !warm_models.contains(&sv.model))
+                        {
+                            desired.push(sv.model);
+                        }
+                        if desired.len() >= MAX_PRELOADED_VEH_MODELS * 2 {
+                            break;
+                        }
+                    }
+                    let step = preloader.step(&desired, pools, cold_loading_now(&loading), now);
+                    for rel in step.release_models {
+                        preload_ready_at.remove(&rel);
+                    }
+                    if let Some(req) = step.request_model {
+                        preload_ready_at.insert(req, now + 400.0);
+                    }
+                }
+
+                let inflight_after = cold_loading_now(&loading) + preload_ready_at.len();
+                max_inflight_models_seen = max_inflight_models_seen.max(inflight_after);
+                min_live_mirrors = min_live_mirrors.min(live.len());
+            }
+
+            let oncoming_avg_mat_dist_m = if oncoming_mat_dists.is_empty() {
+                0.0
+            } else {
+                oncoming_mat_dists.iter().sum::<f32>() / oncoming_mat_dists.len() as f32
+            };
+            let oncoming_avg_age_ms = if oncoming_mat_ages.is_empty() {
+                0.0
+            } else {
+                oncoming_mat_ages.iter().sum::<f64>() / oncoming_mat_ages.len() as f64
+            };
+            SimResult {
+                min_live_mirrors,
+                max_pending_veh_evict,
+                demotes_total,
+                oncoming_entered: oncoming_first_seen.len(),
+                oncoming_materialized: oncoming_mat_dists.len(),
+                oncoming_avg_mat_dist_m,
+                oncoming_avg_age_ms,
+                face_pop_ambient_spawns,
+                warm_spawn_hits: metrics.spawn_warm_hits,
+                cold_spawn_misses: metrics.spawn_cold_misses,
+                protected_demotes,
+                flicker_demotes,
+                max_inflight_models_seen,
+                peds_processed: total_peds,
+            }
+        };
+
+        let before = run_sim(false);
+        let after = run_sim(true);
+        eprintln!(
+            "DENSE_CITY_BENCH (120v/240p, 44 slots @ 80/100, 15s @ 22m/s):\n  BEFORE: min_live={} max_evict_q_veh={} demotes={} oncoming={}/{} avg_dist={:.1}m avg_age={:.0}ms face_pop={} warm={} cold={} max_inflight={}\n  AFTER:  min_live={} max_evict_q_veh={} demotes={} oncoming={}/{} avg_dist={:.1}m avg_age={:.0}ms face_pop={} warm={} cold={} max_inflight={}",
+            before.min_live_mirrors,
+            before.max_pending_veh_evict,
+            before.demotes_total,
+            before.oncoming_materialized,
+            before.oncoming_entered,
+            before.oncoming_avg_mat_dist_m,
+            before.oncoming_avg_age_ms,
+            before.face_pop_ambient_spawns,
+            before.warm_spawn_hits,
+            before.cold_spawn_misses,
+            before.max_inflight_models_seen,
+            after.min_live_mirrors,
+            after.max_pending_veh_evict,
+            after.demotes_total,
+            after.oncoming_materialized,
+            after.oncoming_entered,
+            after.oncoming_avg_mat_dist_m,
+            after.oncoming_avg_age_ms,
+            after.face_pop_ambient_spawns,
+            after.warm_spawn_hits,
+            after.cold_spawn_misses,
+            after.max_inflight_models_seen,
+        );
+
+        // Hard safety invariants (NEVER relaxed):
+        assert_eq!(after.peds_processed, 240);
+        assert_eq!(after.oncoming_entered, 20, "all 20 oncoming city vehicles must enter scope over 15 s");
+        assert!(after.max_inflight_models_seen <= MAX_INFLIGHT_MODELS);
+        assert_eq!(after.protected_demotes, 0, "Mission/Police/Occupied cars must NEVER be demoted");
+        assert_eq!(after.flicker_demotes, 0, "No mirror car younger than MIN_MIRROR_DWELL_MS may be demoted");
+        assert_eq!(after.face_pop_ambient_spawns, 0, "Smart Full must achieve 0 moving ambient face-pops");
+
+        // Quantitative Before-vs-After improvements:
+        assert!(
+            before.max_pending_veh_evict >= 20,
+            "Before must reproduce the RC1 60 Hz eviction cascade ({})",
+            before.max_pending_veh_evict
+        );
+        assert!(
+            after.max_pending_veh_evict < before.max_pending_veh_evict / 2,
+            "After must slash evict-queue vehicle backlog by >50% (before {}, after {})",
+            before.max_pending_veh_evict,
+            after.max_pending_veh_evict
+        );
+        assert!(
+            after.min_live_mirrors > before.min_live_mirrors + 10,
+            "After must preserve live mirror floor under 44-slot pressure (before {}, after {})",
+            before.min_live_mirrors,
+            after.min_live_mirrors
+        );
+        assert!(
+            after.oncoming_materialized > before.oncoming_materialized,
+            "After must materialize strictly more fast oncoming cars (before {}/{}, after {}/{})",
+            before.oncoming_materialized,
+            before.oncoming_entered,
+            after.oncoming_materialized,
+            after.oncoming_entered
+        );
+        assert!(
+            after.oncoming_avg_mat_dist_m > before.oncoming_avg_mat_dist_m + 35.0,
+            "After must materialize oncoming traffic dramatically earlier along the road (before {:.1}m, after {:.1}m)",
+            before.oncoming_avg_mat_dist_m,
+            after.oncoming_avg_mat_dist_m
+        );
+        assert!(
+            after.oncoming_avg_age_ms < before.oncoming_avg_age_ms * 0.5,
+            "After must cut registration-to-materialization age by >50% (before {:.0}ms, after {:.0}ms)",
+            before.oncoming_avg_age_ms,
+            after.oncoming_avg_age_ms
+        );
+        assert!(
+            after.warm_spawn_hits > before.warm_spawn_hits,
+            "Distant model preloader must raise warm-model spawn hits (before {}, after {})",
+            before.warm_spawn_hits,
+            after.warm_spawn_hits
+        );
+    }
+
+    #[test]
+    fn rc1_sc_cap_spike_61_to_44_cascade_eliminated_under_25_ped_eviction_backlog() {
+        use crate::pool::{DormantEntity, EntityRecyclePool, POP_DESTROY_MIN_MS};
+        use std::collections::VecDeque;
+
+        // Reproduces exact RC1 log incident (`114 reg / 44 mat / 70 defer sc_cap at 80/100`):
+        // Mirror starts stationary with 44 materialized vehicles (`script_veh = 80/100`, 36 non-mirror)
+        // and 25 retired peds already sitting in the destroy queue while 12 closer cars wait at `sc_cap`.
+        let viewer = ViewerMotion { pos: [0.0, 0.0, 0.0], vel: [0.0, 0.0, 0.0], heading_rad: 0.0 };
+        let run_spike = |smart: bool| -> (usize, usize, usize) {
+            // 26 distant parked mirrors (90..140 m, 18 behind / 8 ahead) + 18 close/protected mirrors = 44 live.
+            let mut live: HashMap<u16, (VehPriorityBand, Vec3, bool)> = HashMap::new();
+            for i in 1..=18u16 {
+                live.insert(i, (VehPriorityBand::Police, [20.0 + f32::from(i), 0.0, 0.0], true));
+            }
+            for i in 19..=44u16 {
+                let x = if i < 37 { -90.0 - f32::from(i - 19) * 2.0 } else { 95.0 + f32::from(i - 37) * 4.0 };
+                live.insert(i, (VehPriorityBand::ParkedAmbient, [x, 5.0, 0.0], false));
+            }
+            // 12 waiting closer active traffic cars (30..52 m ahead) + 58 more waiting parked cars = 114 total registered.
+            let mut waiting: Vec<(u16, VehPriorityBand, Vec3)> = Vec::new();
+            for i in 45..=56u16 {
+                waiting.push((i, VehPriorityBand::ActiveTraffic, [30.0 + f32::from(i - 45) * 2.0, 0.0, 0.0]));
+            }
+            for i in 57..=114u16 {
+                waiting.push((i, VehPriorityBand::ParkedAmbient, [65.0 + f32::from(i - 57) * 1.2, 8.0, 0.0]));
+            }
+            assert_eq!(live.len() + waiting.len(), 114);
+
+            let mut legacy_q: VecDeque<(bool, u16)> = (1..=25u16).map(|p| (false, p)).collect();
+            let mut legacy_last_destroy = -1_000.0;
+            let mut smart_pool = EntityRecyclePool::default();
+            for p in 1..=25u64 {
+                smart_pool.schedule_destroy(DormantEntity {
+                    record: p as usize,
+                    id: [p, p],
+                    model_hash: 0x9000 + p,
+                    kind_code: 0,
+                    is_vehicle: false,
+                    parked_at_ms: 0.0,
+                });
+            }
+            let mut hgate = HeadroomDemoteGate::default();
+            let mut min_live = live.len();
+            let mut max_veh_q = 0usize;
+            let mut admitted_urgent = 0usize;
+
+            // Run 3 seconds at 60 Hz (180 ticks).
+            for tick in 0..180usize {
+                let now = tick as f64 * (1_000.0 / 60.0);
+                if smart {
+                    let _ = smart_pool.poll_next_destroy(HealthGate::default(), now);
+                } else if !legacy_q.is_empty() && now - legacy_last_destroy >= POP_DESTROY_MIN_MS {
+                    legacy_last_destroy = now;
+                    legacy_q.pop_front();
+                }
+                let pend_v = if smart {
+                    smart_pool.pending_veh_evictions()
+                } else {
+                    legacy_q.iter().filter(|&&(is_v, _)| is_v).count()
+                };
+                max_veh_q = max_veh_q.max(pend_v);
+                let pools = PhysicalPoolState {
+                    script_veh_used: 36 + live.len() as u16 + pend_v as u16,
+                    script_veh_cap: 100,
+                    ..healthy_pools()
+                };
+                if pools.script_veh_headroom() > 0 && !waiting.is_empty() {
+                    let (nid, band, pos) = waiting.remove(0);
+                    if band == VehPriorityBand::ActiveTraffic {
+                        admitted_urgent += 1;
+                    }
+                    live.insert(nid, (band, pos, false));
+                } else if pools.script_veh_headroom() == 0 {
+                    if smart {
+                        let mut cands = Vec::with_capacity(live.len() + waiting.len());
+                        for (&nid, &(band, pos, occ)) in &live {
+                            cands.push(SmartRegVehCandidate {
+                                net_id: nid,
+                                band,
+                                spatial: eval_vehicle_spatial(viewer, pos, [0.0; 3], band),
+                                materialized: true,
+                                in_flight: false,
+                                promoted: false,
+                                has_seated_peds: occ,
+                                face_pop_blocked: false,
+                                resident_ms: 10_000.0,
+                            });
+                        }
+                        for &(nid, band, pos) in &waiting {
+                            cands.push(SmartRegVehCandidate {
+                                net_id: nid,
+                                band,
+                                spatial: eval_vehicle_spatial(viewer, pos, [0.0; 3], band),
+                                materialized: false,
+                                in_flight: false,
+                                promoted: false,
+                                has_seated_peds: false,
+                                face_pop_blocked: false,
+                                resident_ms: 0.0,
+                            });
+                        }
+                        if let HeadroomReplaceOutcome::Replace(dec) = hgate.evaluate(&cands, pools, pend_v, now)
+                            && live.remove(&dec.demote_net_id).is_some()
+                        {
+                            smart_pool.park_veh_with_cap(
+                                DormantEntity {
+                                    record: usize::from(dec.demote_net_id) + 5000,
+                                    id: [u64::from(dec.demote_net_id), tick as u64],
+                                    model_hash: 0x400,
+                                    kind_code: 0,
+                                    is_vehicle: true,
+                                    parked_at_ms: now,
+                                },
+                                0,
+                            );
+                        }
+                    } else {
+                        let mut cands = Vec::with_capacity(live.len() + waiting.len());
+                        for (&nid, &(band, pos, occ)) in &live {
+                            cands.push(RegVehCandidate {
+                                net_id: nid,
+                                band,
+                                dist_m: far(pos, viewer.pos),
+                                materialized: true,
+                                in_flight: false,
+                                promoted: false,
+                                has_seated_peds: occ,
+                            });
+                        }
+                        for &(nid, band, pos) in &waiting {
+                            cands.push(RegVehCandidate {
+                                net_id: nid,
+                                band,
+                                dist_m: far(pos, viewer.pos),
+                                materialized: false,
+                                in_flight: false,
+                                promoted: false,
+                                has_seated_peds: false,
+                            });
+                        }
+                        if let Some(dec) = pick_headroom_veh_replacement(&cands, pools)
+                            && live.remove(&dec.demote_net_id).is_some()
+                        {
+                            legacy_q.push_back((true, dec.demote_net_id));
+                        }
+                    }
+                }
+                min_live = min_live.min(live.len());
+            }
+            (min_live, max_veh_q, admitted_urgent)
+        };
+
+        let (b_min, b_q, b_adm) = run_spike(false);
+        let (a_min, a_q, a_adm) = run_spike(true);
+        eprintln!(
+            "RC1_SC_CAP_SPIKE (114 reg, 44 slots @ 80/100, 25 ped backlog, 3s):\n  BEFORE: min_live={} max_veh_evict_q={} urgent_admitted={}/12\n  AFTER:  min_live={} max_veh_evict_q={} urgent_admitted={}/12",
+            b_min, b_q, b_adm, a_min, a_q, a_adm
+        );
+        // Before: dumps ALL 26 parked cars in 0.43 s behind 25 peds -> min_live collapses to 18, 0 urgent admitted in 3 s!
+        assert_eq!(b_min, 18, "Before must reproduce total 44 -> 18 cascade collapse");
+        assert_eq!(b_q, 26, "Before must trap all 26 evicted cars behind 25 peds");
+        assert_eq!(b_adm, 0, "Before starves all 12 closer urgent cars for the entire 3 s");
+        // After: at most 1 car in eviction queue, holds 43/44 live continuously, and rotates >= 8 urgent cars in 3 s!
+        assert_eq!(a_min, 43, "After holds 43/44 live slots continuously (zero cascade!)");
+        assert_eq!(a_q, 1, "After never stacks more than 1 pending vehicle eviction");
+        assert!(a_adm >= 8, "After safely rotates >= 8 closer urgent cars into slots in 3 s (got {a_adm})");
     }
 }

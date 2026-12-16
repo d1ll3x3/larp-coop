@@ -89,6 +89,16 @@ pub const fn should_unlock_on_vehicle_release(
 pub const DAMAGE_POLL_MS: f64 = 250.0;
 /// Minimum interval (ms) between proxy re-apply checks when already matching (1.5 s).
 pub const DAMAGE_VERIFY_MS: f64 = 1_500.0;
+/// Settle window (ms) after proxy entity bind/adoption or ownership handoff during which
+/// spurious mechanical HP drops (and post-handoff bounces) are suppressed on the guest side.
+pub const PROXY_DAMAGE_GRACE_MS: f64 = 2_000.0;
+/// Non-lethal mechanical HP floor (`0.35`, safely above the engine's `<= 300` smoke/fire
+/// threshold) enforced on Guest -> Owner damage relay so a remote proxy can NEVER remotely
+/// ignite or detonate an owner's live vehicle.
+pub const GUEST_MIN_SAFE_HP: i16 = 350;
+/// Maximum mechanical HP drop a guest proxy poll may forward in a single tick so a local
+/// proxy collision/adoption glitch cannot instantaneously wipe an owner's vehicle.
+pub const GUEST_MAX_HP_DROP_PER_POLL: i16 = 200;
 /// Maximum owner captures processed per script tick.
 pub const MAX_CAPTURES_PER_TICK: usize = 3;
 /// Maximum proxy applies processed per script tick.
@@ -97,6 +107,29 @@ pub const MAX_APPLIES_PER_TICK: usize = 3;
 pub const HP_DELTA_THRESHOLD: i16 = 15;
 /// Dirt change threshold (in tenths of a unit, `0..=150`).
 pub const DIRT_DELTA_THRESHOLD: u8 = 5;
+
+/// Bounds a guest-reported signed vehicle HP (`engine_hp` / `body_hp`) monotonically against
+/// `prev` while keeping it at or above [`GUEST_MIN_SAFE_HP`] (or `prev` if the owner's car
+/// was already below that floor), optionally capping the per-poll drop to `max_drop`.
+pub fn clamp_guest_hp(prev: i16, incoming: i16, max_drop: Option<i16>) -> i16 {
+    let safe_floor = GUEST_MIN_SAFE_HP.min(prev);
+    let mut clamped = incoming.max(safe_floor);
+    if let Some(step) = max_drop {
+        clamped = clamped.max(prev.saturating_sub(step.max(0)));
+    }
+    prev.min(clamped)
+}
+
+/// Bounds a guest-reported unsigned `entity_hp` monotonically against `prev` while keeping
+/// it at or above [`GUEST_MIN_SAFE_HP`] (or `prev` if already lower).
+pub fn clamp_guest_entity_hp(prev: u16, incoming: u16, max_drop: Option<u16>) -> u16 {
+    let safe_floor = (GUEST_MIN_SAFE_HP as u16).min(prev);
+    let mut clamped = incoming.max(safe_floor);
+    if let Some(step) = max_drop {
+        clamped = clamped.max(prev.saturating_sub(step));
+    }
+    prev.min(clamped)
+}
 
 /// Quantizes raw normalized engine/body/petrol health floats (`0.0..=1.0` in build 1.0.2.1,
 /// verified against `DAT_145fc6ed8 = 1.0`) into wire milli-units (`i16`, `0..=1000`).
@@ -286,6 +319,11 @@ struct RemoteTrack {
     /// Timestamp of the last guest->owner proxy damage poll so unchanged shared proxies are
     /// never sampled at 60 FPS.
     last_proxy_poll_ms: f64,
+    /// Timestamp when `applied_entity` became a proxy here (gates post-adoption mechanical HP settle).
+    proxy_since_ms: f64,
+    /// Until this timestamp (ms), all guest->owner proxy damage forwarding is suppressed
+    /// (set on `Owner -> Proxy` handoff so outgoing owners never bounce stale state back).
+    handoff_grace_until_ms: f64,
     /// Non-existent window bits captured on first pristine proxy observation for `applied_entity`.
     baseline_missing_windows: Option<u8>,
 }
@@ -428,12 +466,14 @@ impl VehDamageLedger {
     }
 
     /// Returns `true` when a shared proxy vehicle is due for a 4 Hz guest->owner damage poll
-    /// (prevents sampling ~47 native getters per shared proxy at 60 FPS).
+    /// (prevents sampling ~47 native getters per shared proxy at 60 FPS and stays quiet during
+    /// post-handoff settle).
     pub fn should_poll_proxy(&self, net_id: u32, entity: Entity, now_ms: f64) -> bool {
         match self.remote.get(&(false, net_id)) {
             None => true,
             Some(tr) => {
                 tr.applied_entity == Some(entity)
+                    && now_ms >= tr.handoff_grace_until_ms
                     && now_ms - tr.last_apply_ms >= DAMAGE_POLL_MS
                     && now_ms - tr.last_proxy_poll_ms >= DAMAGE_POLL_MS
             }
@@ -517,6 +557,8 @@ impl VehDamageLedger {
                         applied_state: None,
                         last_apply_ms: f64::MIN,
                         last_proxy_poll_ms: f64::MIN,
+                        proxy_since_ms: f64::MIN,
+                        handoff_grace_until_ms: f64::MIN,
                         baseline_missing_windows: None,
                     },
                 );
@@ -620,6 +662,7 @@ impl VehDamageLedger {
             if tr.applied_entity != Some(entity) {
                 tr.baseline_missing_windows = None;
                 tr.last_proxy_poll_ms = f64::MIN;
+                tr.proxy_since_ms = now_ms;
             }
             tr.applied_entity = Some(entity);
             tr.applied_state = Some(applied);
@@ -682,6 +725,8 @@ impl VehDamageLedger {
                 applied_state: Some(owner.last_sent),
                 last_apply_ms: now,
                 last_proxy_poll_ms: now,
+                proxy_since_ms: now,
+                handoff_grace_until_ms: now + PROXY_DAMAGE_GRACE_MS,
                 baseline_missing_windows: Some(owner.baseline_missing_windows),
             });
         }
@@ -699,9 +744,19 @@ impl VehDamageLedger {
         self.retain_sets(is_pop, active_ids, active_ids);
     }
 
-    /// Detects strictly worse local damage inflicted by a guest onto a shared proxy vehicle
-    /// (burst tyres, smashed windows, broken doors, or substantial HP drop) and returns the
-    /// merged monotonic state to forward to the server/owner.
+    /// Detects strictly worse non-lethal local damage inflicted by a guest onto a shared proxy
+    /// vehicle (burst tyres, smashed windows, broken doors, or bounded HP drop above
+    /// [`GUEST_MIN_SAFE_HP`]) and returns the merged monotonic state to forward to the server/owner.
+    ///
+    /// Safety invariants:
+    /// - When no owner damage snapshot has been received yet, the first proxy observation seeds
+    ///   the track from the live vehicle baseline instead of synthetic pristine `1000` defaults,
+    ///   so pre-existing wear on an adopted street car is never blamed on the guest.
+    /// - Post-handoff (`Owner -> Proxy`) suppresses all proxy reports for [`PROXY_DAMAGE_GRACE_MS`].
+    /// - Post-bind/adoption suppresses mechanical HP drops for [`PROXY_DAMAGE_GRACE_MS`].
+    /// - `petrol_hp` is NEVER lowered from a guest proxy, and `engine_hp`/`body_hp`/`entity_hp`
+    ///   are strictly bounded above [`GUEST_MIN_SAFE_HP`] and capped per poll so a remote proxy
+    ///   can never remotely ignite or detonate an owner's live vehicle.
     pub fn observe_proxy_damage(
         &mut self,
         net_id: u32,
@@ -710,16 +765,29 @@ impl VehDamageLedger {
         now_ms: f64,
     ) -> Option<VehicleDamageState> {
         let key = (false, net_id);
-        let tr = self.remote.entry(key).or_insert_with(|| RemoteTrack {
-            absent_since: None,
-            target: VehicleDamageState::default(),
-            applied_entity: Some(entity),
-            applied_state: Some(VehicleDamageState::default()),
-            last_apply_ms: now_ms,
-            last_proxy_poll_ms: now_ms,
-            baseline_missing_windows: None,
-        });
+        let Some(tr) = self.remote.get_mut(&key) else {
+            let baseline = if structurally_pristine(sampled) { sampled.window_broken_mask } else { 0 };
+            sampled.window_broken_mask &= !baseline;
+            sampled.door_open_mask = 0;
+            sampled.door_lock_status = 0;
+            self.remote.insert(
+                key,
+                RemoteTrack {
+                    absent_since: None,
+                    target: sampled,
+                    applied_entity: Some(entity),
+                    applied_state: Some(sampled),
+                    last_apply_ms: now_ms,
+                    last_proxy_poll_ms: now_ms,
+                    proxy_since_ms: now_ms,
+                    handoff_grace_until_ms: f64::MIN,
+                    baseline_missing_windows: Some(baseline),
+                },
+            );
+            return None;
+        };
         if tr.applied_entity != Some(entity)
+            || now_ms < tr.handoff_grace_until_ms
             || now_ms - tr.last_apply_ms < DAMAGE_POLL_MS
             || now_ms - tr.last_proxy_poll_ms < DAMAGE_POLL_MS
         {
@@ -740,21 +808,38 @@ impl VehDamageLedger {
         };
         sampled.window_broken_mask &= !baseline;
         let base = tr.target;
+        let in_hp_grace = now_ms - tr.proxy_since_ms < PROXY_DAMAGE_GRACE_MS;
+        let next_engine_hp = if in_hp_grace {
+            base.engine_hp
+        } else {
+            clamp_guest_hp(base.engine_hp, sampled.engine_hp, Some(GUEST_MAX_HP_DROP_PER_POLL))
+        };
+        let next_body_hp = if in_hp_grace {
+            base.body_hp
+        } else {
+            clamp_guest_hp(base.body_hp, sampled.body_hp, Some(GUEST_MAX_HP_DROP_PER_POLL))
+        };
+        let next_entity_hp = if in_hp_grace {
+            base.entity_hp
+        } else {
+            clamp_guest_entity_hp(base.entity_hp, sampled.entity_hp, Some(GUEST_MAX_HP_DROP_PER_POLL as u16))
+        };
         let worse_masks = (sampled.tyre_burst_mask & !base.tyre_burst_mask) != 0
             || (sampled.window_broken_mask & !base.window_broken_mask) != 0
             || (sampled.door_broken_mask & !base.door_broken_mask) != 0;
-        let worse_hp = (base.engine_hp - sampled.engine_hp) >= HP_DELTA_THRESHOLD * 2
-            || (base.body_hp - sampled.body_hp) >= HP_DELTA_THRESHOLD * 2
-            || base.entity_hp.saturating_sub(sampled.entity_hp) >= (HP_DELTA_THRESHOLD as u16) * 2;
+        let worse_hp = (base.engine_hp - next_engine_hp) >= HP_DELTA_THRESHOLD * 2
+            || (base.body_hp - next_body_hp) >= HP_DELTA_THRESHOLD * 2
+            || base.entity_hp.saturating_sub(next_entity_hp) >= (HP_DELTA_THRESHOLD as u16) * 2;
         if !worse_masks && !worse_hp {
             return None;
         }
         let broken = base.door_broken_mask | sampled.door_broken_mask;
         let merged = VehicleDamageState {
-            engine_hp: base.engine_hp.min(sampled.engine_hp),
-            body_hp: base.body_hp.min(sampled.body_hp),
-            petrol_hp: base.petrol_hp.min(sampled.petrol_hp),
-            entity_hp: base.entity_hp.min(sampled.entity_hp),
+            engine_hp: next_engine_hp,
+            body_hp: next_body_hp,
+            // Guest proxy sampling NEVER lowers petrol tank health (prevents fire/explosion echoes).
+            petrol_hp: base.petrol_hp,
+            entity_hp: next_entity_hp,
             tyre_burst_mask: base.tyre_burst_mask | sampled.tyre_burst_mask,
             window_broken_mask: base.window_broken_mask | sampled.window_broken_mask,
             door_broken_mask: broken,
@@ -813,10 +898,12 @@ impl VehDamageLedger {
         };
         let deferred = door_busy && incoming_new_broken != 0;
         let merged = VehicleDamageState {
-            engine_hp: prev.engine_hp.min(incoming.engine_hp),
-            body_hp: prev.body_hp.min(incoming.body_hp),
-            petrol_hp: prev.petrol_hp.min(incoming.petrol_hp),
-            entity_hp: prev.entity_hp.min(incoming.entity_hp),
+            engine_hp: clamp_guest_hp(prev.engine_hp, incoming.engine_hp, None),
+            body_hp: clamp_guest_hp(prev.body_hp, incoming.body_hp, None),
+            // Fail-closed owner authority: a guest relay may NEVER lower petrol tank health
+            // or drive engine/entity HP into fire/explosion territory.
+            petrol_hp: prev.petrol_hp,
+            entity_hp: clamp_guest_entity_hp(prev.entity_hp, incoming.entity_hp, None),
             tyre_burst_mask: prev.tyre_burst_mask | incoming.tyre_burst_mask,
             window_broken_mask: prev.window_broken_mask | incoming.window_broken_mask,
             door_broken_mask: apply_broken,
@@ -832,7 +919,11 @@ impl VehDamageLedger {
         tr.last_sent = merged;
         tr.sent_once = true;
         tr.last_poll_ms = now_ms;
-        let plan = plan_damage_apply(Some(prev), merged);
+        let mut plan = plan_damage_apply(Some(prev), merged);
+        // Hard invariant: incoming guest damage NEVER invokes `ExplodeVehicle` or lowers petrol tank HP
+        // on the authoritative owner's live vehicle.
+        plan.explode_vehicle = false;
+        plan.set_petrol_hp = None;
         let out = if plan.is_empty() { None } else { Some(plan) };
         (out, deferred)
     }
@@ -1385,5 +1476,150 @@ mod tests {
             None,
             "old deferred guest door break must not survive full owner repair"
         );
+    }
+
+    #[test]
+    fn guest_damage_never_ignites_or_explodes_owner_and_blocks_petrol_or_handoff_bounce() {
+        let mut owner_ledger = VehDamageLedger::default();
+        let owner_ent: Entity = [0x4444, 1];
+        let _ = owner_ledger.observe_owner(false, 6, owner_ent, VehicleDamageState::default(), 1_000.0);
+
+        // 1. Even if a peer sends a completely destroyed / zeroed vehicle state (e.g., adopted wreck),
+        //    owner applies visual damage + safe floor HP, NEVER petrol_hp drop and NEVER ExplodeVehicle!
+        let wrecked_guest = VehicleDamageState {
+            engine_hp: 0,
+            body_hp: 0,
+            petrol_hp: 0,
+            entity_hp: 0,
+            tyre_burst_mask: 0x03,
+            window_broken_mask: 0x01,
+            door_broken_mask: 0x02,
+            ..VehicleDamageState::default()
+        };
+        let plan = owner_ledger
+            .apply_guest_damage_on_owner(6, owner_ent, wrecked_guest, 1_300.0)
+            .expect("safe bounded visual/HP damage still applies");
+        assert!(!plan.explode_vehicle, "guest damage must NEVER explode owner vehicle");
+        assert_eq!(plan.set_petrol_hp, None, "guest damage must NEVER lower owner petrol tank HP");
+        assert_eq!(plan.set_engine_hp, Some(GUEST_MIN_SAFE_HP));
+        assert_eq!(plan.set_body_hp, Some(GUEST_MIN_SAFE_HP));
+        assert_eq!(plan.set_entity_hp, Some(GUEST_MIN_SAFE_HP as u16));
+        assert_eq!(plan.burst_tyres, 0x03);
+        assert_eq!(plan.smash_windows, 0x01);
+        assert_eq!(plan.break_doors, 0x02);
+
+        // 2. If owner's car was ALREADY below GUEST_MIN_SAFE_HP (200), guest neither heals nor zeros it.
+        let low_owner = VehicleDamageState {
+            engine_hp: 200,
+            body_hp: 250,
+            petrol_hp: 400,
+            entity_hp: 210,
+            ..VehicleDamageState::default()
+        };
+        let _ = owner_ledger.observe_owner(false, 9, owner_ent, low_owner, 2_000.0);
+        let plan_low = owner_ledger.apply_guest_damage_on_owner(
+            9,
+            owner_ent,
+            VehicleDamageState {
+                engine_hp: 0,
+                body_hp: 0,
+                petrol_hp: 0,
+                entity_hp: 0,
+                window_broken_mask: 0x04,
+                ..VehicleDamageState::default()
+            },
+            2_300.0,
+        ).expect("window smash still applies");
+        assert!(!plan_low.explode_vehicle);
+        assert_eq!(plan_low.set_engine_hp, None);
+        assert_eq!(plan_low.set_body_hp, None);
+        assert_eq!(plan_low.set_petrol_hp, None);
+        assert_eq!(plan_low.set_entity_hp, None);
+        assert_eq!(plan_low.smash_windows, 0x04);
+
+        // 3. Outgoing owner after handoff (`Owner -> Proxy`) stays completely silent for PROXY_DAMAGE_GRACE_MS.
+        let mut handoff_ledger = VehDamageLedger::default();
+        let ent: Entity = [0x5555, 2];
+        let _ = handoff_ledger.observe_owner(false, 1, ent, VehicleDamageState::default(), 1_000.0);
+        handoff_ledger.change_owner(1, false, 2_000.0);
+        assert!(!handoff_ledger.should_poll_proxy(1, ent, 2_500.0));
+        assert_eq!(
+            handoff_ledger.observe_proxy_damage(
+                1,
+                ent,
+                VehicleDamageState { engine_hp: 0, petrol_hp: 0, entity_hp: 0, tyre_burst_mask: 0x01, ..Default::default() },
+                3_999.0,
+            ),
+            None,
+            "handoff bounce must be suppressed during PROXY_DAMAGE_GRACE_MS"
+        );
+        assert!(handoff_ledger.should_poll_proxy(1, ent, 4_000.0));
+        let after_grace = handoff_ledger
+            .observe_proxy_damage(
+                1,
+                ent,
+                VehicleDamageState { engine_hp: 0, petrol_hp: 0, entity_hp: 0, tyre_burst_mask: 0x01, ..Default::default() },
+                4_000.0,
+            )
+            .expect("post-grace guest damage is bounded and safe");
+        assert_eq!(after_grace.petrol_hp, 1000, "guest never lowers petrol_hp");
+        assert_eq!(after_grace.engine_hp, 1000 - GUEST_MAX_HP_DROP_PER_POLL, "per-poll HP drop capped");
+        assert_eq!(after_grace.entity_hp, 1000 - GUEST_MAX_HP_DROP_PER_POLL as u16);
+        assert_eq!(after_grace.tyre_burst_mask, 0x01);
+    }
+
+    #[test]
+    fn fresh_proxy_seeds_adopted_baseline_and_defers_mechanical_hp_during_settle() {
+        let mut ledger = VehDamageLedger::default();
+        let proxy: Entity = [0x6666, 3];
+
+        // Adopted street car already has pre-existing body dent (820), petrol_hp=0, and 1 broken window.
+        let pre_worn = VehicleDamageState {
+            engine_hp: 900,
+            body_hp: 820,
+            petrol_hp: 0,
+            entity_hp: 900,
+            window_broken_mask: 0x10,
+            ..VehicleDamageState::default()
+        };
+        // First observation seeds baseline; second poll with same worn state emits NOTHING!
+        assert_eq!(ledger.observe_proxy_damage(20, proxy, pre_worn, 1_000.0), None);
+        assert_eq!(ledger.observe_proxy_damage(20, proxy, pre_worn, 1_400.0), None);
+
+        // During the 2 s settle window, a spurious mechanical HP drop + petrol_hp=0 is suppressed,
+        // while a genuine guest window smash still relays WITHOUT dragging engine/petrol down.
+        let bump_and_window = VehicleDamageState {
+            engine_hp: 100,
+            body_hp: 100,
+            petrol_hp: 0,
+            entity_hp: 100,
+            window_broken_mask: 0x11,
+            ..pre_worn
+        };
+        let during_grace = ledger
+            .observe_proxy_damage(20, proxy, bump_and_window, 1_800.0)
+            .expect("new window smash relays even during settle");
+        assert_eq!(during_grace.window_broken_mask, 0x11);
+        assert_eq!(during_grace.engine_hp, 900, "mechanical HP drop suppressed during 2 s settle");
+        assert_eq!(during_grace.body_hp, 820, "body HP drop suppressed during 2 s settle");
+        assert_eq!(during_grace.entity_hp, 900);
+        assert_eq!(during_grace.petrol_hp, 0, "petrol_hp stays at baseline without lowering");
+
+        // After 2 s settle expires, repeated extreme readings stay bounded above GUEST_MIN_SAFE_HP.
+        let mut last = during_grace;
+        for step in 1..=6 {
+            let now = 3_100.0 + f64::from(step) * 300.0;
+            if let Some(next) = ledger.observe_proxy_damage(
+                20,
+                proxy,
+                VehicleDamageState { engine_hp: 0, body_hp: 0, petrol_hp: 0, entity_hp: 0, ..during_grace },
+                now,
+            ) {
+                last = next;
+            }
+        }
+        assert_eq!(last.engine_hp, GUEST_MIN_SAFE_HP);
+        assert_eq!(last.body_hp, GUEST_MIN_SAFE_HP);
+        assert_eq!(last.entity_hp, GUEST_MIN_SAFE_HP as u16);
     }
 }

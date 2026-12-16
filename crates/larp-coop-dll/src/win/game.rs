@@ -359,6 +359,31 @@ pub(super) unsafe fn keep(e: Entity) {
     }
 }
 
+/// Releases mission-entity ownership (`CScriptEntityExtension`) and destroys `id`
+/// only after re-verifying that the live ped pool record still matches `cached_ped`
+/// and has not already entered engine deletion.
+unsafe fn release_and_destroy_ped(cached_ped: usize, id: Entity) {
+    // SAFETY: script thread; strictly re-validates pointer identity before and after release.
+    unsafe {
+        if id == [0, 0] || cached_ped < 0x1_0000 || !exists(id) {
+            return;
+        }
+        let Some(rec) = rt::ped_of(id).filter(|&r| r == cached_ped) else {
+            return;
+        };
+        if rt::is_entity_being_destroyed(rec) {
+            return;
+        }
+        super::vehicles::release_mission_entity(id);
+        let after_exists = exists(id);
+        let after_rec = if after_exists { rt::ped_of(id) } else { None };
+        let after_deleting = after_rec.is_none_or(|r| rt::is_entity_being_destroyed(r));
+        if let Some(live) = crate::shield::can_destroy_after_release(Some(rec), after_exists, after_rec, after_deleting) {
+            let _ = rt::destroy_checked(live);
+        }
+    }
+}
+
 pub(super) unsafe fn collision_loaded(e: Entity) -> bool {
     // SAFETY: script thread.
     unsafe { call(Native::HasCollisionLoadedAroundEntity, Args::new().entity(e)).is_some_and(|r| r[0] & 1 != 0) }
@@ -453,7 +478,7 @@ impl SwitchWorld for Live {
             let vis = rt::is_visible(id);
             if matches!(dress, rt::DressOutcome::NoOutfitHandle) || vis == Some(false) {
                 log!("character switch: rejecting model {number:#x} with unusable outfit/visibility (dress {dress:?}, vis {vis:?})");
-                rt::destroy(ped);
+                release_and_destroy_ped(ped, id);
                 return None;
             }
             log!("character switch: spawned ped (dress {dress:?}, vis {vis:?}) at {pos:.1?}");
@@ -536,9 +561,7 @@ impl SwitchWorld for Live {
     }
     fn destroy_ped(&mut self, ped: usize, id: Entity) {
         unsafe {
-            if exists(id) {
-                rt::destroy(ped);
-            }
+            release_and_destroy_ped(ped, id);
         }
     }
 }
@@ -887,10 +910,8 @@ impl Avatar {
         self.reload.reset();
         unsafe {
             self.release_driver_door_lock(&[]);
-            if let Stage::Here { ped, id } = self.stage
-                && exists(id)
-            {
-                rt::destroy(ped);
+            if let Stage::Here { ped, id } = self.stage {
+                release_and_destroy_ped(ped, id);
             }
             self.hold.release();
         }
@@ -3712,21 +3733,30 @@ impl Avatar {
         }
         let remote: Vec<(u32, u32)> = app.items[..count].iter().map(|it| (it.item, it.palette)).collect();
         unsafe {
-            if self.dressing.wants_plan(app.hash) {
+            if self.dressing.wants_plan(app.hash, now) {
                 let here = if rt::has_metaped_layers(ped) { rt::metaped_items(ped) } else { None };
                 let Some(here) = here else {
                     self.appearance_next_ms = now + 250.0;
                     return;
                 };
-                let p = self.dressing.plan(app.hash, &remote, &here.items, here.layers, now);
+                let kinds = rt::probe_outfit_item_kinds(self.model, &remote);
+                let p = self.dressing.plan_with_kinds(app.hash, &remote, &here.items, here.layers, now, |item| {
+                    remote
+                        .iter()
+                        .position(|&r| r == item)
+                        .and_then(|i| kinds.get(i).copied())
+                        .unwrap_or(outfit::ItemKind::Unapplicable)
+                });
                 log!(
-                    "{}: outfit sync (hash {:#x}, pass {}): {} remote, {} present, {} to layer (layers {}/{})",
+                    "{}: outfit sync (hash {:#x}, pass {}): {} remote, {} present, {} to layer, {} over budget, {} unapplicable (layers {}/{})",
                     self.name,
                     app.hash,
                     p.pass,
                     p.wanted,
                     p.already,
                     p.to_apply,
+                    p.over_budget,
+                    p.skipped_unapplicable,
                     p.layers,
                     outfit::MAX_PED_LAYERS
                 );
@@ -3742,12 +3772,58 @@ impl Avatar {
                 }
                 OutfitStep::Verify => {
                     let Some(here) = rt::metaped_items(ped) else {
-                        self.dressing.verified(outfit::Verified::default(), outfit::MAX_PED_LAYERS);
+                        let _ = self.dressing.verified(outfit::Verified::default(), outfit::MAX_PED_LAYERS, now);
                         return;
                     };
                     let v = outfit::verify(&remote, &here.items);
-                    let _ = self.dressing.verified(v, here.layers);
-                    log!("{}: outfit verified {}/{} items ({} layers)", self.name, v.present, v.wanted, here.layers);
+                    match self.dressing.verified(v, here.layers, now) {
+                        outfit::VerifyOutcome::Verified => {
+                            log!("{}: outfit verified {}/{} items ({} layers)", self.name, v.present, v.wanted, here.layers);
+                        }
+                        outfit::VerifyOutcome::RetryScheduled { next_pass, present, wanted, missing, wrong_colour, layers, .. } => {
+                            log!(
+                                "{}: outfit partial {present}/{wanted} items ({missing} missing, {wrong_colour} wrong colour, {layers}/{} layers); scheduling bounded retry pass {next_pass}/{}",
+                                self.name,
+                                outfit::MAX_PED_LAYERS,
+                                outfit::MAX_PASSES
+                            );
+                        }
+                        outfit::VerifyOutcome::CappedRecheckScheduled { present, wanted, missing, wrong_colour, layers, .. } => {
+                            log!(
+                                "{}: outfit capped at {layers}/{} layers ({present}/{wanted} items, {missing} missing, {wrong_colour} wrong colour); scheduling 1 read-only settle recheck",
+                                self.name,
+                                outfit::MAX_PED_LAYERS
+                            );
+                        }
+                        outfit::VerifyOutcome::CappedIncomplete {
+                            present,
+                            wanted,
+                            missing,
+                            wrong_colour,
+                            skipped_unapplicable,
+                            layers,
+                        } => {
+                            log!(
+                                "{}: outfit incomplete (layer-capped {layers}/{}): {present}/{wanted} items ({missing} missing, {wrong_colour} wrong colour, {skipped_unapplicable} unapplicable)",
+                                self.name,
+                                outfit::MAX_PED_LAYERS
+                            );
+                        }
+                        outfit::VerifyOutcome::IncompleteExhausted {
+                            present,
+                            wanted,
+                            missing,
+                            wrong_colour,
+                            skipped_unapplicable,
+                            layers,
+                        } => {
+                            log!(
+                                "{}: outfit incomplete (bounded retries exhausted): {present}/{wanted} items ({missing} missing, {wrong_colour} wrong colour, {skipped_unapplicable} unapplicable, {layers}/{} layers)",
+                                self.name,
+                                outfit::MAX_PED_LAYERS
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -4593,6 +4669,20 @@ struct Game {
     sync_diag: crate::health::SyncDiagnostics,
     /// Single-slot per-tick scheduler for `RequestCollisionAtCoord` across proxies & mirrors.
     col_scheduler: crate::vehicle::CollisionRequestScheduler,
+    /// Opt-in local persistent co-op wardrobe (stored beside IPC, never inside game saves).
+    wardrobe_init: bool,
+    wardrobe_profile: String,
+    wardrobe_store: crate::wardrobe::WardrobeStore,
+    wardrobe_writer: Option<crate::wardrobe::WardrobeWriter>,
+    wardrobe_job: crate::wardrobe::LocalRestoreJob,
+    /// Stability latch confirming an authoritative connected 3rd/4th extra (`ROLE_ANY`) assignment.
+    extra_role_gate: protagonist::ExtraRoleGate,
+    /// Candidate rotation counter if an extra-role NPC model fails spawn/outfit validation.
+    extra_npc_attempt: usize,
+    /// Rate-limiter for extra-role phone-block log/toast warnings (ms).
+    extra_phone_warn_ms: f64,
+    /// Explicit opt-in for experimental full-NPC avatar mode on Primary/Secondary (`false` by default).
+    exp_npc_opt_in: bool,
 }
 
 impl Default for Game {
@@ -4694,6 +4784,15 @@ impl Default for Game {
             door_hold: crate::veh_damage::BoardingDoorHold::default(),
             sync_diag: crate::health::SyncDiagnostics::default(),
             col_scheduler: crate::vehicle::CollisionRequestScheduler::default(),
+            wardrobe_init: false,
+            wardrobe_profile: "default".to_owned(),
+            wardrobe_store: crate::wardrobe::WardrobeStore::default(),
+            wardrobe_writer: None,
+            wardrobe_job: crate::wardrobe::LocalRestoreJob::default(),
+            extra_role_gate: protagonist::ExtraRoleGate::default(),
+            extra_npc_attempt: 0,
+            extra_phone_warn_ms: f64::MIN,
+            exp_npc_opt_in: false,
         }
     }
 }
@@ -4942,6 +5041,14 @@ pub unsafe fn emergency_teardown_on_script_thread() {
         g.bot_cam_logged = false;
         g.story_guide.reset();
         g.story_probe.reset();
+        g.wardrobe_job.cancel();
+        if let Some(mut w) = g.wardrobe_writer.take() {
+            w.shutdown();
+        }
+        g.extra_role_gate.reset();
+        g.extra_npc_attempt = 0;
+        g.exp_npc_opt_in = false;
+        g.role_switch.set_extra_npc_model(None);
         g.last_story_snap = None;
         g.deferred_seat.clear();
         g.sandbox_spawn.cancel(&mut LiveSandboxSpawn);
@@ -5052,6 +5159,14 @@ pub fn clear_mute_state_on_stop() {
         g.bot_cam_logged = false;
         g.story_guide.reset();
         g.story_probe.reset();
+        g.wardrobe_job.cancel();
+        if let Some(mut w) = g.wardrobe_writer.take() {
+            w.shutdown();
+        }
+        g.extra_role_gate.reset();
+        g.extra_npc_attempt = 0;
+        g.exp_npc_opt_in = false;
+        g.role_switch.set_extra_npc_model(None);
         g.last_story_snap = None;
         g.deferred_seat.clear();
         g.input_mute.reset();
@@ -5311,6 +5426,15 @@ unsafe fn tick_inner() {
                                         g.sync_diag.veh_door_holds_deferred.saturating_add(1);
                                 }
                                 if let Some(plan) = plan {
+                                    log!(
+                                        "vehicle #{net_id}: applied bounded guest damage on owner (eng={:?} body={:?} ent={:?} tyres={:#x} win={:#x} door={:#x})",
+                                        plan.set_engine_hp,
+                                        plan.set_body_hp,
+                                        plan.set_entity_hp,
+                                        plan.burst_tyres,
+                                        plan.smash_windows,
+                                        plan.break_doors
+                                    );
                                     let ops = unsafe { apply_vehicle_damage_plan(vid, plan) };
                                     g.sync_diag.veh_door_ops = g.sync_diag.veh_door_ops.saturating_add(ops);
                                 }
@@ -5672,11 +5796,41 @@ unsafe fn tick_inner() {
         }
     }
 
-    // 7. Equal client role switch & custom character selector (CHANGE_PLAYER_PED).
-    // Phone safety guard: non-protagonist custom NPCs lack `PlayerCharacterComponent`, which causes
-    // the title's Phone -> Contacts script (`0x17ca1d94`) to null-deref at `0x3de5770`. If the player
-    // pulls out the phone (`IsPedInItemInteraction`, task 0x162) while on a custom NPC, restore the
-    // real story protagonist cleanly before Contacts can run.
+    // 7. Equal client role switch, 3rd/4th extra (`ROLE_ANY`) safe NPC assignment, & explicit experimental NPC swap.
+    let is_extra_role = g.extra_role_gate.is_extra_active(server_connected, local_id, assigned_role, now);
+    if !server_connected {
+        g.extra_npc_attempt = 0;
+        g.role_switch.set_extra_npc_model(None);
+    } else if is_extra_role {
+        if g.role_switch.extra_npc_model().is_none() && world_settled && !signals.loading {
+            let mut valid_fn = |m: u64| unsafe { asks_model(Native::IsModelValid, m) && rt::model_number(m).is_some() };
+            let chosen = protagonist::pick_verified_extra_npc(local_id, g.extra_npc_attempt, &mut valid_fn, &[])
+                .or_else(|| {
+                    let catalog = unsafe { rt::discovered_ped_models() };
+                    protagonist::pick_verified_extra_npc(local_id, g.extra_npc_attempt, &mut valid_fn, &catalog)
+                });
+            if let Some(model) = chosen {
+                if g.role_switch.set_extra_npc_model(Some(model)) {
+                    log!(
+                        "extra role (any): assigned verified non-protagonist NPC {model:#018x} for player #{local_id} (attempt {})",
+                        g.extra_npc_attempt
+                    );
+                }
+            } else if now - g.extra_phone_warn_ms > 10_000.0 {
+                g.extra_phone_warn_ms = now;
+                log!("extra role (any): no verified non-protagonist NPC model available yet (refusing protagonist fallback)");
+            }
+        }
+    } else {
+        g.extra_npc_attempt = 0;
+        g.role_switch.set_extra_npc_model(None);
+    }
+
+    // Phone safety guard: non-protagonist NPCs lack `PlayerCharacterComponent`, which causes
+    // the title's Phone -> Contacts script (`0x17ca1d94`) to null-deref at `0x3de5770`.
+    // Always cancel secondary item interaction immediately; for Primary/Secondary experimental NPC
+    // restore the real story protagonist, while for connected extra (`ROLE_ANY`) players keep them
+    // on their safe non-protagonist NPC without dropping back to a duplicate protagonist.
     if protagonist::known_role_for_model(local_model).is_none()
         && unsafe {
             call(Native::IsPedInItemInteraction, Args::new().entity(me).flag(false))
@@ -5686,16 +5840,24 @@ unsafe fn tick_inner() {
         unsafe {
             call(Native::ClearPedSecondaryTask, Args::new().entity(me));
         }
-        if g.role_switch.has_custom_model() {
+        if is_extra_role {
+            if now - g.extra_phone_warn_ms > 2_500.0 {
+                g.extra_phone_warn_ms = now;
+                g.coop_menu.set_toast("EXTRA NPC: NO PHONE", now);
+                log!("phone guard: blocked phone on extra-role NPC ({local_model:#018x}) without restoring protagonist");
+            }
+        } else if g.role_switch.has_custom_model() {
             g.role_switch.clear_custom_model();
+            g.exp_npc_opt_in = false;
             g.coop_menu.set_toast(if in_veh { "EXIT CAR FOR PHONE" } else { "STORY PED FOR PHONE" }, now);
-            log!("phone guard: blocked phone on custom NPC ({local_model:#018x}, in_veh={in_veh}) to prevent Contacts script crash");
+            log!("phone guard: blocked phone on experimental NPC ({local_model:#018x}, in_veh={in_veh}); restoring real story protagonist");
         }
     }
     let role_switch_auto = server_connected
         && feature_flags & feature::ROLE_SWITCH != 0
         && AUTO_ROLE_SWITCH_OFF.load(Ordering::Relaxed) == 0;
-    let switch_enabled = world_settled && (role_switch_auto || g.role_switch.has_custom_model());
+    let switch_enabled =
+        world_settled && (role_switch_auto || g.role_switch.has_custom_model() || (is_extra_role && g.role_switch.has_extra_npc()));
     let role_gate = mission::role_switch_gate(switch_enabled, story, g.role_switch.is_active());
     if let (Some(pos), Some(h)) = (local_pos, unsafe { heading(me) }) {
         crash::push(now as u32, phase::ROLE_SWITCH, u64::from(assigned_role), local_model);
@@ -5718,10 +5880,18 @@ unsafe fn tick_inner() {
             unsettled: !world_settled,
             moving,
         });
-        let fallback_outfit = g.secondary.map_or(0, |s| s.1);
+        let fallback_outfit = if is_extra_role || g.role_switch.has_custom_model() {
+            0
+        } else {
+            g.secondary.map_or(0, |s| s.1)
+        };
         match role_gate {
             RoleGate::Run { enabled } => {
                 let ev = g.role_switch.step(&mut Live, enabled, assigned_role, local_model, me, pos, h, busy, fallback_outfit, now);
+                if is_extra_role && matches!(ev, protagonist::SwitchEvent::Failed { .. }) {
+                    g.extra_npc_attempt = g.extra_npc_attempt.wrapping_add(1);
+                    g.role_switch.set_extra_npc_model(None);
+                }
                 log_switch(ev);
             }
             RoleGate::Hold => {}
@@ -5884,9 +6054,15 @@ unsafe fn tick_inner() {
                 .collect();
             if let Some(av) = g.avatars.iter_mut().find(|a| a.player_id == slot.player_id) {
                 crash::push(now as u32, phase::AVATAR_UPDATE, slot.model_key, u64::from(slot.player_id));
-                let wanted = walk::choose_model(
+                let extra_fallback = if slot.role == protagonist::ROLE_ANY {
+                    protagonist::fallback_extra_npc_for_peer(slot.player_id)
+                } else {
+                    0
+                };
+                let wanted = walk::choose_model_with_extra(
                     (slot.model_key, slot.outfit_hash),
                     slot.role,
+                    extra_fallback,
                     g.secondary,
                     local_pair,
                     assigned_role,
@@ -6468,7 +6644,42 @@ unsafe fn tick_inner() {
     let waypoints_on = world_settled && server_connected && feature_flags & feature::WAYPOINTS != 0;
     unsafe { show_on_map(&mut g.map, &active_slots, blips_on, waypoints_on, now) };
 
-    // 10b. Export discovered playable ped catalog once for the launcher list, and tick `F7` menu + HUD.
+    // 10b. Export discovered playable ped catalog once for the launcher list, load opt-in co-op wardrobe, and tick `F7` menu + HUD.
+    if !g.wardrobe_init
+        && let Some(ipc) = IPC.get()
+    {
+        g.wardrobe_init = true;
+        let env_profile = std::env::var("LARP_COOP_WARDROBE_PROFILE").ok();
+        g.wardrobe_profile = crate::wardrobe::stable_profile_id(env_profile.as_deref(), Some(ipc.path()));
+        let wpath = coop_ipc::wardrobe_path(ipc.path());
+        match crate::wardrobe::WardrobeStore::load_file(&wpath) {
+            Ok((store, rejected)) => {
+                log!(
+                    "wardrobe: loaded {} saved looks (profile={}, auto_restore={}, rejected_lines={rejected})",
+                    store.len(),
+                    g.wardrobe_profile,
+                    store.auto_restore
+                );
+                g.wardrobe_store = store;
+            }
+            Err(err) => {
+                log!("wardrobe: starting clean (could not load sidecar file: {err})");
+            }
+        }
+        g.wardrobe_writer = Some(crate::wardrobe::WardrobeWriter::spawn(wpath));
+    }
+    if let Some(writer) = &g.wardrobe_writer
+        && let Some(err) = writer.take_last_error()
+    {
+        log!("wardrobe: off-thread atomic write failed: {err}");
+        g.coop_menu.set_toast("WARDROBE SAVE ERR", now);
+    }
+    let wardrobe_role = crate::wardrobe::effective_wardrobe_role_in_session(server_connected, assigned_role, local_model);
+    let wardrobe_key = crate::wardrobe::WardrobeKey::new(&g.wardrobe_profile, wardrobe_role, local_model);
+    g.coop_menu
+        .sync_wardrobe(g.wardrobe_store.has_saved(&wardrobe_key), g.wardrobe_store.auto_restore);
+    g.coop_menu.sync_identity_mode(is_extra_role, g.exp_npc_opt_in);
+
     if world_settled && !g.ped_catalog_exported && !signals.loading {
         g.ped_catalog_exported = true;
         if let Some(ipc) = IPC.get() {
@@ -6574,6 +6785,13 @@ unsafe fn tick_inner() {
                 }
             }
             crate::menu::MenuAction::SpawnVehicle(model) => sandbox_cmds.push((ipc_sandbox::CMD_SPAWN_VEHICLE, model)),
+            crate::menu::MenuAction::EnableExperimentalNpc => {
+                g.exp_npc_opt_in = true;
+                log!(
+                    "experimental full-NPC avatar opted in for role={} (suspends phone & live wallet while active; logical role, saves & cash untouched)",
+                    protagonist::role_name(assigned_role)
+                );
+            }
             crate::menu::MenuAction::PrevCharacter => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_PREV_CHARACTER)),
             crate::menu::MenuAction::NextCharacter => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_ANY_CHARACTER)),
             crate::menu::MenuAction::RandomCharacter => sandbox_cmds.push((ipc_sandbox::CMD_SET_CHARACTER, ipc_sandbox::MODEL_RANDOM_CHARACTER)),
@@ -6606,6 +6824,23 @@ unsafe fn tick_inner() {
                 }
             }
             crate::menu::MenuAction::Resync => sandbox_cmds.push((ipc_sandbox::CMD_RESYNC, 0)),
+            crate::menu::MenuAction::WardrobeSave => {
+                sandbox_cmds.push((ipc_sandbox::CMD_WARDROBE, ipc_sandbox::WARDROBE_SAVE));
+            }
+            crate::menu::MenuAction::WardrobeRestore => {
+                sandbox_cmds.push((ipc_sandbox::CMD_WARDROBE, ipc_sandbox::WARDROBE_RESTORE));
+            }
+            crate::menu::MenuAction::WardrobeToggleAuto => {
+                let arg = if g.wardrobe_store.auto_restore {
+                    ipc_sandbox::WARDROBE_AUTO_OFF
+                } else {
+                    ipc_sandbox::WARDROBE_AUTO_ON
+                };
+                sandbox_cmds.push((ipc_sandbox::CMD_WARDROBE, arg));
+            }
+            crate::menu::MenuAction::WardrobeClear => {
+                sandbox_cmds.push((ipc_sandbox::CMD_WARDROBE, ipc_sandbox::WARDROBE_CLEAR));
+            }
             crate::menu::MenuAction::Story(action) => {
                 let host_wp = if action == coop_ipc::StoryAction::SetObjective {
                     unsafe { rt::waypoint() }
@@ -7024,29 +7259,75 @@ unsafe fn tick_inner() {
                             1
                         };
                         let seed = (now.to_bits()).wrapping_add(u64::from(g.shots)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                        match unsafe { rt::step_discovered_ped_model(step, seed) } {
-                            Some((model, num, total)) => {
-                                if g.role_switch.set_custom_model(Some(model)) {
-                                    log!("sandbox: catalog character #{num}/{total} ({model:#018x})");
-                                    g.coop_menu.set_toast(&format!("NPC #{num}/{total}"), now);
-                                }
+                        let mut picked = None;
+                        for retry in 0..8u64 {
+                            let Some((model, num, total)) =
+                                (unsafe { rt::step_discovered_ped_model(step, seed.wrapping_add(retry)) })
+                            else {
+                                break;
+                            };
+                            if is_extra_role && !protagonist::is_non_protagonist_playable_model(model) {
+                                continue;
                             }
+                            picked = Some((model, num, total));
+                            break;
+                        }
+                        match picked {
+                            Some((model, num, total)) => match protagonist::check_character_swap_policy(is_extra_role, true, model) {
+                                Ok(decision) => {
+                                    if g.role_switch.set_custom_model(Some(model)) {
+                                        if decision == protagonist::SwapDecision::AllowExperimentalNpc {
+                                            g.exp_npc_opt_in = true;
+                                            log!(
+                                                "sandbox: experimental full-NPC avatar #{num}/{total} ({model:#018x}) for role={} (phone & live wallet suspended; saves/cash/role untouched)",
+                                                protagonist::role_name(assigned_role)
+                                            );
+                                            g.coop_menu.set_toast(&format!("EXP NPC #{num}/{total} (NO PHONE)"), now);
+                                        } else {
+                                            log!("sandbox: catalog character #{num}/{total} ({model:#018x})");
+                                            g.coop_menu.set_toast(&format!("NPC #{num}/{total}"), now);
+                                        }
+                                    }
+                                }
+                                Err(denial) => {
+                                    log!("sandbox: character {model:#018x} denied ({denial:?})");
+                                    g.coop_menu.set_toast(denial.toast(), now);
+                                }
+                            },
                             None => {
-                                log!("sandbox: no verified ped models found in engine registry");
-                                g.coop_menu.set_toast("NO PED MODELS FOUND", now);
+                                log!("sandbox: no verified eligible NPC models found in engine registry");
+                                g.coop_menu.set_toast(
+                                    if is_extra_role { "EXTRA ROLE: NPC ONLY" } else { "NO PED MODELS FOUND" },
+                                    now,
+                                );
                             }
                         }
                     } else if arg == ipc_sandbox::MODEL_CAPTURE_NEAREST {
                         if let Some(pos) = local_pos {
                             let exclude: Vec<Entity> = g.avatars.iter().filter_map(|a| a.id()).collect();
                             match unsafe { rt::nearest_other_ped_model(me, pos, &exclude, 25.0) } {
-                                Some((model, dist)) => {
-                                    let _ = rt::sync_discovered_ped_cursor(model);
-                                    if g.role_switch.set_custom_model(Some(model)) {
-                                        log!("sandbox: adopting nearby NPC character {model:#018x} ({dist:.1} m away)");
-                                        g.coop_menu.set_toast(&format!("ADOPTED NPC ({dist:.0}M)"), now);
+                                Some((model, dist)) => match protagonist::check_character_swap_policy(is_extra_role, true, model) {
+                                    Ok(decision) => {
+                                        let _ = rt::sync_discovered_ped_cursor(model);
+                                        if g.role_switch.set_custom_model(Some(model)) {
+                                            if decision == protagonist::SwapDecision::AllowExperimentalNpc {
+                                                g.exp_npc_opt_in = true;
+                                                log!(
+                                                    "sandbox: experimental full-NPC adopt {model:#018x} ({dist:.1} m) for role={} (phone & live wallet suspended; saves/cash/role untouched)",
+                                                    protagonist::role_name(assigned_role)
+                                                );
+                                                g.coop_menu.set_toast("EXP NPC: NO PHONE/WALLET", now);
+                                            } else {
+                                                log!("sandbox: adopting nearby NPC character {model:#018x} ({dist:.1} m away)");
+                                                g.coop_menu.set_toast(&format!("ADOPTED NPC ({dist:.0}M)"), now);
+                                            }
+                                        }
                                     }
-                                }
+                                    Err(denial) => {
+                                        log!("sandbox: nearby ped {model:#018x} denied ({denial:?})");
+                                        g.coop_menu.set_toast(denial.toast(), now);
+                                    }
+                                },
                                 None => {
                                     log!("sandbox: no living human NPC found within 25 m to adopt");
                                     g.coop_menu.set_toast("NO NPC WITHIN 25M", now);
@@ -7056,14 +7337,29 @@ unsafe fn tick_inner() {
                     } else if protagonist::is_playable_model(arg)
                         && unsafe { asks_model(Native::IsModelValid, arg) }
                     {
-                        let pos_tag = rt::sync_discovered_ped_cursor(arg);
-                        if g.role_switch.set_custom_model(Some(arg)) {
-                            if let Some((num, total)) = pos_tag {
-                                log!("sandbox: switching to catalog character #{num}/{total} ({arg:#018x})");
-                                g.coop_menu.set_toast(&format!("NPC #{num}/{total}"), now);
-                            } else {
-                                log!("sandbox: switching to character {arg:#018x}");
-                                g.coop_menu.set_toast("SWITCHING CHARACTER", now);
+                        match protagonist::check_character_swap_policy(is_extra_role, true, arg) {
+                            Ok(decision) => {
+                                let pos_tag = rt::sync_discovered_ped_cursor(arg);
+                                if g.role_switch.set_custom_model(Some(arg)) {
+                                    if decision == protagonist::SwapDecision::AllowExperimentalNpc {
+                                        g.exp_npc_opt_in = true;
+                                        log!(
+                                            "sandbox: experimental full-NPC switch {arg:#018x} for role={} (phone & live wallet suspended; saves/cash/role untouched)",
+                                            protagonist::role_name(assigned_role)
+                                        );
+                                        g.coop_menu.set_toast("EXP NPC: NO PHONE/WALLET", now);
+                                    } else if let Some((num, total)) = pos_tag {
+                                        log!("sandbox: switching to catalog character #{num}/{total} ({arg:#018x})");
+                                        g.coop_menu.set_toast(&format!("NPC #{num}/{total}"), now);
+                                    } else {
+                                        log!("sandbox: switching to character {arg:#018x}");
+                                        g.coop_menu.set_toast("SWITCHING CHARACTER", now);
+                                    }
+                                }
+                            }
+                            Err(denial) => {
+                                log!("sandbox: character {arg:#018x} denied ({denial:?})");
+                                g.coop_menu.set_toast(denial.toast(), now);
                             }
                         }
                     } else {
@@ -7073,8 +7369,14 @@ unsafe fn tick_inner() {
                 }
                 ipc_sandbox::CMD_RESTORE_CHARACTER => {
                     g.role_switch.clear_custom_model();
-                    log!("sandbox: restoring original story protagonist");
-                    g.coop_menu.set_toast("PROTAGONIST RESTORED", now);
+                    if is_extra_role {
+                        log!("sandbox: returning extra-role player to default verified non-protagonist NPC");
+                        g.coop_menu.set_toast("DEFAULT EXTRA NPC", now);
+                    } else {
+                        g.exp_npc_opt_in = false;
+                        log!("sandbox: restoring original story protagonist");
+                        g.coop_menu.set_toast("PROTAGONIST RESTORED", now);
+                    }
                 }
                 ipc_sandbox::CMD_DAMAGE_VEHICLE => unsafe {
                     let target_veh = g
@@ -7140,7 +7442,268 @@ unsafe fn tick_inner() {
                         .name("coop-qa-key".into())
                         .spawn(move || super::qa_hold_vk(vk, hold_ms));
                 }
+                ipc_sandbox::CMD_WARDROBE => {
+                    let ped_rec = unsafe { rt::ped_of(me) };
+                    let ped_deleting = ped_rec.is_none_or(|r| unsafe { rt::is_entity_being_destroyed(r) });
+                    let has_layers = ped_rec.is_some_and(|r| unsafe { rt::has_metaped_layers(r) });
+                    let wctx = crate::wardrobe::WardrobeContext {
+                        world_settled,
+                        has_ped: ped_rec.is_some(),
+                        ped_deleting,
+                        has_metaped_layers: has_layers,
+                        model: local_model,
+                        in_mission: story.in_mission || mission_flag,
+                        in_cutscene: story.in_cutscene,
+                        loading: signals.loading,
+                        faded: signals.faded_out || signals.fading_out,
+                        player_switching,
+                        role_switch_loading: g.role_switch.is_loading(),
+                        gameplay_cam_raw,
+                        pause_or_frontend,
+                        in_item_interaction: phone_active,
+                        in_vehicle: in_veh,
+                        dead_or_downed: me_dead || g.fight.is_downed(),
+                        ragdoll: unsafe { asks(Native::IsPedRagdoll, me) },
+                    };
+                    match arg {
+                        ipc_sandbox::WARDROBE_SAVE => {
+                            let items_opt = ped_rec.and_then(|r| unsafe { rt::metaped_items(r) });
+                            let raw_items: Vec<(u32, u32)> = items_opt.map(|m| m.items).unwrap_or_default();
+                            match g.wardrobe_store.save_explicit(wctx, wardrobe_key.clone(), &raw_items) {
+                                Ok(entry) => {
+                                    let count = entry.items.len();
+                                    let hash = entry.hash;
+                                    let queued = g
+                                        .wardrobe_writer
+                                        .as_ref()
+                                        .is_some_and(|w| w.try_enqueue(g.wardrobe_store.serialize()));
+                                    log!(
+                                        "wardrobe: saved {count} items (hash {hash:#x}) for profile={} role={} model={:#018x} (disk_queued={queued})",
+                                        wardrobe_key.profile,
+                                        protagonist::role_name(wardrobe_key.role),
+                                        wardrobe_key.model
+                                    );
+                                    g.coop_menu.set_toast(if queued { "LOOK SAVED" } else { "SAVED (MEM ONLY)" }, now);
+                                }
+                                Err(err) => {
+                                    log!("wardrobe: save declined ({err:?})");
+                                    g.coop_menu.set_toast(err.toast(), now);
+                                }
+                            }
+                        }
+                        ipc_sandbox::WARDROBE_RESTORE => {
+                            if !rt::can_outfit_items() {
+                                log!("wardrobe: restore unavailable (outfit item sites missing)");
+                                g.coop_menu.set_toast("RESTORE UNAVAIL", now);
+                            } else {
+                                match g.wardrobe_store.lookup_for_restore(wctx, &wardrobe_key).cloned() {
+                                    Ok(entry) => {
+                                        match g.wardrobe_job.begin(me, wctx, &entry) {
+                                            Ok(()) => {
+                                                log!(
+                                                    "wardrobe: explicit restore started ({} items, hash {:#x}, model {:#018x})",
+                                                    entry.items.len(),
+                                                    entry.hash,
+                                                    entry.key.model
+                                                );
+                                                g.coop_menu.set_toast("RESTORING LOOK...", now);
+                                            }
+                                            Err(err) => {
+                                                log!("wardrobe: restore declined ({err:?})");
+                                                g.coop_menu.set_toast(err.toast(), now);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        log!("wardrobe: restore declined ({err:?})");
+                                        g.coop_menu.set_toast(err.toast(), now);
+                                    }
+                                }
+                            }
+                        }
+                        ipc_sandbox::WARDROBE_CLEAR => {
+                            g.wardrobe_job.cancel();
+                            g.wardrobe_job.reset_auto_latch();
+                            if g.wardrobe_store.clear_entry(&wardrobe_key) {
+                                let queued = g
+                                    .wardrobe_writer
+                                    .as_ref()
+                                    .is_some_and(|w| w.try_enqueue(g.wardrobe_store.serialize()));
+                                log!(
+                                    "wardrobe: cleared saved look for profile={} role={} model={:#018x} (disk_queued={queued})",
+                                    wardrobe_key.profile,
+                                    protagonist::role_name(wardrobe_key.role),
+                                    wardrobe_key.model
+                                );
+                                g.coop_menu.set_toast("SAVED LOOK CLEARED", now);
+                            } else {
+                                g.coop_menu.set_toast("NO SAVED LOOK", now);
+                            }
+                        }
+                        ipc_sandbox::WARDROBE_AUTO_ON | ipc_sandbox::WARDROBE_AUTO_OFF => {
+                            let want = arg == ipc_sandbox::WARDROBE_AUTO_ON;
+                            g.wardrobe_store.auto_restore = want;
+                            if !want {
+                                g.wardrobe_job.reset_auto_latch();
+                            }
+                            let queued = g
+                                .wardrobe_writer
+                                .as_ref()
+                                .is_some_and(|w| w.try_enqueue(g.wardrobe_store.serialize()));
+                            log!("wardrobe: opt-in auto_restore={want} (disk_queued={queued})");
+                            g.coop_menu.set_toast(if want { "AUTO LOOK ON" } else { "AUTO LOOK OFF" }, now);
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {}
+            }
+        }
+        // 11c. Advance opt-in local co-op wardrobe restore job (reuses bounded 23/24 layer OutfitSync;
+        // aborts immediately on mission, cutscene, shop/wardrobe preview, phone, vehicle, or model change).
+        if rt::can_outfit_items() && (g.wardrobe_job.is_active() || (g.wardrobe_init && g.wardrobe_store.auto_restore)) {
+            let ped_rec = unsafe { rt::ped_of(me) };
+            let ped_deleting = ped_rec.is_none_or(|r| unsafe { rt::is_entity_being_destroyed(r) });
+            let has_layers = ped_rec.is_some_and(|r| unsafe { rt::has_metaped_layers(r) });
+            let wctx = crate::wardrobe::WardrobeContext {
+                world_settled,
+                has_ped: ped_rec.is_some(),
+                ped_deleting,
+                has_metaped_layers: has_layers,
+                model: local_model,
+                in_mission: story.in_mission || mission_flag,
+                in_cutscene: story.in_cutscene,
+                loading: signals.loading,
+                faded: signals.faded_out || signals.fading_out,
+                player_switching,
+                role_switch_loading: g.role_switch.is_loading(),
+                gameplay_cam_raw,
+                pause_or_frontend,
+                in_item_interaction: phone_active,
+                in_vehicle: in_veh,
+                dead_or_downed: me_dead || g.fight.is_downed(),
+                ragdoll: unsafe { asks(Native::IsPedRagdoll, me) },
+            };
+            if !g.wardrobe_job.is_active()
+                && g.wardrobe_job.maybe_begin_auto(me, wctx, &g.wardrobe_store, &wardrobe_key)
+            {
+                log!(
+                    "wardrobe: opt-in auto-restore started ({} items, model {:#018x})",
+                    g.wardrobe_job.items().len(),
+                    local_model
+                );
+            }
+            match g.wardrobe_job.step(me, wctx, now) {
+                crate::wardrobe::LocalRestoreStep::Idle => {}
+                crate::wardrobe::LocalRestoreStep::Aborted(reason) => {
+                    log!("wardrobe: local restore aborted ({reason:?})");
+                }
+                crate::wardrobe::LocalRestoreStep::NeedPlan { model, hash } => {
+                    if let Some(rec) = ped_rec
+                        && let Some(here) = unsafe { rt::metaped_items(rec) }
+                    {
+                        let target_items: Vec<(u32, u32)> = g.wardrobe_job.items().to_vec();
+                        let kinds = unsafe { rt::probe_outfit_item_kinds(model, &target_items) };
+                        let was_explicit = g.wardrobe_job.is_explicit();
+                        let p = g.wardrobe_job.plan(&here.items, here.layers, now, |item| {
+                            target_items
+                                .iter()
+                                .position(|&r| r == item)
+                                .and_then(|i| kinds.get(i).copied())
+                                .unwrap_or(crate::outfit::ItemKind::Unapplicable)
+                        });
+                        log!(
+                            "wardrobe: restore plan (hash {hash:#x}, pass {}): {} saved, {} present, {} to layer, {} over budget, {} unapplicable (layers {}/{})",
+                            p.pass,
+                            p.wanted,
+                            p.already,
+                            p.to_apply,
+                            p.over_budget,
+                            p.skipped_unapplicable,
+                            p.layers,
+                            outfit::MAX_PED_LAYERS
+                        );
+                        if p.to_apply == 0 && was_explicit {
+                            let toast = if p.over_budget > 0 {
+                                "LOOK CAPPED 23/24"
+                            } else if p.skipped_unapplicable > 0 && p.already < p.wanted {
+                                "LOOK PARTIAL"
+                            } else {
+                                "LOOK ALREADY SET"
+                            };
+                            g.coop_menu.set_toast(toast, now);
+                        }
+                    } else {
+                        g.wardrobe_job.cancel();
+                    }
+                }
+                crate::wardrobe::LocalRestoreStep::Apply(batch) => {
+                    if let Some(rec) = ped_rec {
+                        let (handed, _skipped, capped) = unsafe { rt::apply_appearance_items(rec, g.wardrobe_job.model(), &batch) };
+                        if capped {
+                            g.wardrobe_job.stop_at_cap(now);
+                            log!("wardrobe: local restore stopped at {}-layer cap ({handed} applied)", outfit::MAX_PED_LAYERS);
+                        }
+                    } else {
+                        g.wardrobe_job.cancel();
+                    }
+                }
+                crate::wardrobe::LocalRestoreStep::Verify => {
+                    if let Some(rec) = ped_rec
+                        && let Some(here) = unsafe { rt::metaped_items(rec) }
+                    {
+                        let (v, outcome) = g.wardrobe_job.verified(&here.items, here.layers, now);
+                        match outcome {
+                            crate::outfit::VerifyOutcome::Verified => {
+                                log!("wardrobe: local look verified {}/{} items ({} layers)", v.present, v.wanted, here.layers);
+                                g.coop_menu.set_toast("LOOK RESTORED", now);
+                            }
+                            crate::outfit::VerifyOutcome::RetryScheduled { next_pass, present, wanted, missing, wrong_colour, layers, .. } => {
+                                log!(
+                                    "wardrobe: local look partial {present}/{wanted} ({missing} missing, {wrong_colour} wrong colour, {layers}/{} layers); bounded retry {next_pass}/{}",
+                                    outfit::MAX_PED_LAYERS,
+                                    outfit::MAX_PASSES
+                                );
+                            }
+                            crate::outfit::VerifyOutcome::CappedRecheckScheduled { present, wanted, missing, wrong_colour, layers, .. } => {
+                                log!(
+                                    "wardrobe: local look capped at {layers}/{} ({present}/{wanted}, {missing} missing, {wrong_colour} wrong colour); 1 read-only recheck",
+                                    outfit::MAX_PED_LAYERS
+                                );
+                            }
+                            crate::outfit::VerifyOutcome::CappedIncomplete {
+                                present,
+                                wanted,
+                                missing,
+                                wrong_colour,
+                                skipped_unapplicable,
+                                layers,
+                            } => {
+                                log!(
+                                    "wardrobe: local look incomplete (layer-capped {layers}/{}): {present}/{wanted} ({missing} missing, {wrong_colour} wrong colour, {skipped_unapplicable} unapplicable)",
+                                    outfit::MAX_PED_LAYERS
+                                );
+                                g.coop_menu.set_toast("LOOK PARTIAL (CAP)", now);
+                            }
+                            crate::outfit::VerifyOutcome::IncompleteExhausted {
+                                present,
+                                wanted,
+                                missing,
+                                wrong_colour,
+                                skipped_unapplicable,
+                                layers,
+                            } => {
+                                log!(
+                                    "wardrobe: local look incomplete (bounded retries exhausted): {present}/{wanted} ({missing} missing, {wrong_colour} wrong colour, {skipped_unapplicable} unapplicable, {layers}/{} layers)",
+                                    outfit::MAX_PED_LAYERS
+                                );
+                                g.coop_menu.set_toast("LOOK PARTIAL", now);
+                            }
+                        }
+                    } else {
+                        g.wardrobe_job.cancel();
+                    }
+                }
             }
         }
         match g.sandbox_spawn.tick(&mut LiveSandboxSpawn, now) {
@@ -7239,7 +7802,7 @@ unsafe fn tick_inner() {
                 snap.flags |= pflag::JUMPING;
             }
             let remote_roles: Vec<(u8, u64)> = active_slots.iter().map(|s| (s.role, s.model_key)).collect();
-            let role_warn = protagonist::role_warning(assigned_role, snap.model_key, &remote_roles);
+            let role_warn = protagonist::role_warning_in_session(server_connected, assigned_role, snap.model_key, &remote_roles);
 
             snap.role = assigned_role;
             snap.stand_ins = live_stand_ins.min(255) as u8;
@@ -7622,6 +8185,7 @@ unsafe fn apply_vehicle_damage_plan(vid: Entity, plan: crate::veh_damage::VehDam
             call(Native::SetVehicleDirtLevel, Args::new().entity(vid).float(f32::from(dirt) * 0.1));
         }
         if plan.explode_vehicle {
+            log!("vehicle: remote damage sync invoking ExplodeVehicle on handle {:#x}", vid[0]);
             // Verified 6-cell EXPLODE_VEHICLE (`0x4a8_1600`): (veh[2], p1: u64, audible: bool, owner[2]).
             call(Native::ExplodeVehicle, Args::new().entity(vid).cell(0).flag(true).entity([0, 0]));
         }
@@ -7752,6 +8316,16 @@ unsafe fn step_vehicle_damages(g: &mut Game, zone_owner_shared: bool, now: f64) 
             captures += 1;
             let sampled = unsafe { sample_vehicle_damage_for_proxy(id) };
             if let Some(worse) = g.veh_damages.observe_proxy_damage(nid, id, sampled, now) {
+                log!(
+                    "vehicle #{nid}: proxy reported bounded guest damage (eng={} body={} petrol={} ent={} tyres={:#x} win={:#x} door={:#x})",
+                    worse.engine_hp,
+                    worse.body_hp,
+                    worse.petrol_hp,
+                    worse.entity_hp,
+                    worse.tyre_burst_mask,
+                    worse.window_broken_mask,
+                    worse.door_broken_mask
+                );
                 push_game_event(IpcEvent::vehicle_damage(
                     false,
                     nid,

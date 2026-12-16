@@ -377,13 +377,16 @@ pub fn check_host_health(slot: &RemotePlayerSlot) -> HostHealth {
 }
 
 fn host_priority_key(role: u8, player_id: u8) -> (u8, u8) {
-    (u8::from(role != Protagonist::Primary as u8), player_id)
+    let rank = Protagonist::from_u8(role).unwrap_or(Protagonist::Any).host_priority_rank();
+    (rank, player_id)
 }
 
 /// Identifies the current remote story/session host from the local player's perspective,
 /// mirroring `coop-server`'s designated-host rules:
-/// 1. Any fresh peer currently flagged `IN_MISSION` has priority (tie-broken by Primary role, then lowest ID).
-/// 2. Otherwise, the designated host is the player minimizing `(role != Primary, player_id)` among fresh peers + local.
+/// 1. Any fresh protagonist peer (`Primary`/`Secondary`, never extra `Any`) currently flagged
+///    `IN_MISSION` has priority (tie-broken by `Primary < Secondary`, then lowest ID).
+/// 2. Otherwise, the designated host is the player minimizing `(host_priority_rank, player_id)`
+///    (`Primary < Secondary < Any`) among fresh peers + local.
 /// 3. If no fresh remote has higher host priority than local, a stale remote with higher priority is still returned
 ///    so voluntary regroup reports `HostStale` instead of silently redirecting to another guest.
 ///
@@ -398,23 +401,28 @@ pub fn select_current_host(
         return None;
     }
     let local_key = host_priority_key(local_role, local_id);
+    let local_is_protagonist = Protagonist::from_u8(local_role).is_some_and(Protagonist::is_protagonist);
     let active = |r: &&RemotePlayerSlot| {
         r.active != 0 && r.player_id != 0 && r.player_id != local_id && r.age_ms < u32::MAX
     };
     let is_fresh = |r: &&RemotePlayerSlot| active(r) && r.age_ms <= HOST_FRESH_MS;
 
-    // 1. Active story mission host (fresh telemetry).
+    // 1. Active story mission host (fresh telemetry, strictly protagonist roles — never extra `Any`).
     let fresh_mission_remote = remotes
         .iter()
-        .filter(|r| is_fresh(r) && r.flags & pflag::IN_MISSION != 0)
+        .filter(|r| {
+            is_fresh(r)
+                && r.flags & pflag::IN_MISSION != 0
+                && Protagonist::from_u8(r.role).is_some_and(Protagonist::is_protagonist)
+        })
         .min_by_key(|r| host_priority_key(r.role, r.player_id));
     if let Some(m) = fresh_mission_remote {
-        if !local_in_mission || host_priority_key(m.role, m.player_id) < local_key {
+        if !(local_in_mission && local_is_protagonist) || host_priority_key(m.role, m.player_id) < local_key {
             return Some(m);
         }
         return None;
     }
-    if local_in_mission {
+    if local_in_mission && local_is_protagonist {
         return None;
     }
 
@@ -3880,5 +3888,33 @@ mod tests {
             assert_eq!(res.toast(), expected_toast);
             assert!(!called, "invalid waypoint must never enqueue StoryCmd");
         }
+    }
+
+    #[test]
+    fn select_current_host_ranks_primary_over_secondary_over_any_and_ignores_extra_mission_flag() {
+        // 1. When Primary is absent and Extra (`Any`) has a lower player_id (#1) than Secondary (#2),
+        //    Secondary MUST outrank Extra (`Any`) as designated host, even if Extra flags `IN_MISSION`.
+        let extra_id1_mission = remote_slot(1, Protagonist::Any, [50.0, 0.0, 10.0], pflag::IN_MISSION);
+        let secondary_id2 = remote_slot(2, Protagonist::Secondary, [60.0, 0.0, 10.0], 0);
+        let remotes = [extra_id1_mission, secondary_id2];
+        let extra_id4_local_host = select_current_host(4, Protagonist::Any as u8, false, &remotes);
+        assert_eq!(
+            extra_id4_local_host.map(|r| r.player_id),
+            Some(2),
+            "Secondary (id=2) must outrank Extra Any (id=1) even when Extra has IN_MISSION"
+        );
+        // From Secondary's perspective, Extra Any (id=1, IN_MISSION) is NOT host (Secondary is host -> None).
+        assert!(
+            select_current_host(2, Protagonist::Secondary as u8, false, &[extra_id1_mission]).is_none(),
+            "Secondary must not yield host priority to an Extra Any peer"
+        );
+
+        // 2. When Primary (#1) is present, Extra Any (#3) with `local_in_mission == true` still follows Primary (#1).
+        let primary_id1 = remote_slot(1, Protagonist::Primary, [100.0, 0.0, 10.0], 0);
+        assert_eq!(
+            select_current_host(3, Protagonist::Any as u8, true, &[primary_id1, secondary_id2]).map(|r| r.player_id),
+            Some(1),
+            "Extra Any with local IN_MISSION must never hijack mission-host priority from Primary"
+        );
     }
 }

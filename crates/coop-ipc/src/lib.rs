@@ -177,6 +177,14 @@ pub mod sandbox {
     pub const CMD_TOGGLE_MENU: u8 = 10;
     /// Automated QA bridge (opt-in `LARP_COOP_QA_AUTOBOOT=1` only): synthesize a short virtual-key tap (`u64_a` = Win32 VK code).
     pub const CMD_QA_TAP_KEY: u8 = 11;
+    /// Opt-in local co-op wardrobe action (`u64_a` in [`WARDROBE_SAVE`]..=[`WARDROBE_AUTO_OFF`];
+    /// zero save/inventory/money modification, strictly matching `(profile, role, model)`).
+    pub const CMD_WARDROBE: u8 = 12;
+    pub const WARDROBE_SAVE: u64 = 1;
+    pub const WARDROBE_RESTORE: u64 = 2;
+    pub const WARDROBE_CLEAR: u64 = 3;
+    pub const WARDROBE_AUTO_ON: u64 = 4;
+    pub const WARDROBE_AUTO_OFF: u64 = 5;
     /// Special `u64_a` sentinel for [`CMD_SET_CHARACTER`]: dynamically discover and cycle forward
     /// through verified playable ped models from the title's live model registry.
     pub const MODEL_ANY_CHARACTER: u64 = 1;
@@ -193,6 +201,8 @@ pub mod sandbox {
     pub const PED_CATALOG_FILE: &str = "larp-coop-peds.txt";
     /// Sidecar user-roster file written by the launcher beside the IPC file for in-game F1 browsing.
     pub const PED_ROSTER_FILE: &str = "larp-coop-roster.txt";
+    /// Sidecar opt-in co-op wardrobe file stored beside the IPC file (never inside game saves).
+    pub const WARDROBE_FILE: &str = "larp-coop-wardrobe.txt";
 }
 
 /// Returns the sidecar ped-catalog path stored beside `ipc_path`.
@@ -203,6 +213,11 @@ pub fn ped_catalog_path(ipc_path: &Path) -> PathBuf {
 /// Returns the sidecar user-roster path stored beside `ipc_path`.
 pub fn ped_roster_path(ipc_path: &Path) -> PathBuf {
     ipc_path.with_file_name(sandbox::PED_ROSTER_FILE)
+}
+
+/// Returns the sidecar opt-in co-op wardrobe path stored beside `ipc_path`.
+pub fn wardrobe_path(ipc_path: &Path) -> PathBuf {
+    ipc_path.with_file_name(sandbox::WARDROBE_FILE)
 }
 
 /// Returns the exclusive OS single-instance lockfile path for `coop-client` beside `ipc_path`.
@@ -3699,6 +3714,31 @@ mod tests {
         assert!(ipc.read_pop_remote_boxed().is_none());
         assert_eq!(last_valid.zone.pop_epoch, prev_epoch);
         assert_eq!(last_valid.vehs[MAX_POP_VEHS - 1].net_id, prev_epoch as u16);
+
+        drop(ipc);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wardrobe_sidecar_path_and_sandbox_mailbox_preserve_v28_abi() {
+        assert_eq!(VERSION, 28);
+        let path = std::env::temp_dir().join(format!("coop-ipc-wardrobe-cmd-{}.ipc", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(wardrobe_path(&path), path.with_file_name(sandbox::WARDROBE_FILE));
+
+        let ipc = Ipc::open(&path).expect("create IPC");
+        let mut seq = 0u32;
+        assert_eq!(ipc.poll_sandbox_cmd(seq), None);
+        ipc.submit_sandbox_cmd(sandbox::CMD_WARDROBE, sandbox::WARDROBE_SAVE);
+        let (s1, cmd1, arg1) = ipc.poll_sandbox_cmd(seq).expect("poll save");
+        assert_eq!((cmd1, arg1), (sandbox::CMD_WARDROBE, sandbox::WARDROBE_SAVE));
+        seq = s1;
+        assert_eq!(ipc.poll_sandbox_cmd(seq), None);
+
+        ipc.submit_sandbox_cmd(sandbox::CMD_WARDROBE, sandbox::WARDROBE_RESTORE);
+        let (s2, cmd2, arg2) = ipc.poll_sandbox_cmd(seq).expect("poll restore");
+        assert!(s2 > seq);
+        assert_eq!((cmd2, arg2), (sandbox::CMD_WARDROBE, sandbox::WARDROBE_RESTORE));
 
         drop(ipc);
         let _ = std::fs::remove_file(&path);

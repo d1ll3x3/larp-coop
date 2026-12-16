@@ -1843,6 +1843,12 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             })
             .map(|p| p.id)
             .collect();
+        let evicted_role = dup_ids
+            .iter()
+            .filter_map(|old_id| self.peers.get(old_id))
+            .find(|p| p.addr.ip() == addr.ip())
+            .or_else(|| dup_ids.first().and_then(|old_id| self.peers.get(old_id)))
+            .map(|p| p.role);
         for old_id in dup_ids {
             self.logger.log(&format!(
                 "evicting duplicate/stale player #{old_id} '{name}' before admitting reconnect from {addr}"
@@ -1857,7 +1863,14 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
         };
 
         let taken_roles: Vec<Protagonist> = self.peers.values().map(|p| p.role).collect();
-        let assigned_role = assign_role(requested, &taken_roles);
+        let assigned_role = match (requested, evicted_role) {
+            // Preserve the player's prior role across a same-player port-rebind reconnect when
+            // they requested `auto` (`Any`), matching same-endpoint resume so a 3rd/4th extra
+            // never hijacks a briefly vacant protagonist slot while teammates remain connected.
+            (Protagonist::Any, Some(Protagonist::Any)) if !self.peers.is_empty() => Protagonist::Any,
+            (Protagonist::Any, Some(prev)) if prev.is_protagonist() => assign_role(prev, &taken_roles),
+            _ => assign_role(requested, &taken_roles),
+        };
 
         self.retired_runs.supersede_unacked(addr, &name, run);
         self.peers.insert(
@@ -2291,7 +2304,8 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
         // and far-apart players (> SOLO_DISJOINT_DIST_M) keep their own independent solo bubbles.
         let has_explicit_prio = self.peers.values().any(|p| {
             let live = p.latest_state.is_some() && now_ms.saturating_sub(p.last_state_ms) <= 5_000;
-            live && p.can_own_world() && (p.sim_owner || p.latest_state.is_some_and(|s| s.has(pflag::IN_MISSION)))
+            let mission_prio = p.role.is_protagonist() && p.latest_state.is_some_and(|s| s.has(pflag::IN_MISSION));
+            live && p.can_own_world() && (p.sim_owner || mission_prio)
         });
         let has_any_capable = self.peers.values().any(|p| {
             let live = p.latest_state.is_some() && now_ms.saturating_sub(p.last_state_ms) <= 5_000;
@@ -2333,14 +2347,16 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                         && now_ms.saturating_sub(p.last_state_ms) <= 5_000
                         && (!has_any_capable || p.can_own_world())
                 })
-                .min_by_key(|p| (u8::from(p.role != Protagonist::Primary), p.id))
+                .min_by_key(|p| (p.role.host_priority_rank(), p.id))
                 .map(|p| p.id)
         };
         let prios: Vec<(u8, bool)> = self
             .peers
             .values()
             .map(|p| {
-                let in_mission = p.can_own_world() && p.latest_state.is_some_and(|s| s.has(pflag::IN_MISSION));
+                let in_mission = p.can_own_world()
+                    && p.role.is_protagonist()
+                    && p.latest_state.is_some_and(|s| s.has(pflag::IN_MISSION));
                 let is_host = designated_host == Some(p.id);
                 (p.id, p.sim_owner || in_mission || is_host)
             })
@@ -2392,6 +2408,7 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                 Some(PlayerZoneInput {
                     player_id: p.id,
                     pos: st.pos,
+                    vel: st.vel,
                     ped_pool_pct: eff_ped,
                     veh_pool_pct: p.veh_pool_pct,
                     fps_ok: p.fps_ok,
@@ -2585,9 +2602,10 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                 let prev = self.shared_veh_damage.insert(net_id, damage);
                 if prev != Some(damage) {
                     self.logger.log(&format!(
-                        "vehicle #{net_id} damage from owner #{sender_id}: eng={} body={} ent={} tyres={:#x} win={:#x} door={:#x} open={:#x} lock={} ep={}",
+                        "vehicle #{net_id} damage from owner #{sender_id}: eng={} body={} petrol={} ent={} tyres={:#x} win={:#x} door={:#x} open={:#x} lock={} ep={}",
                         damage.engine_hp,
                         damage.body_hp,
+                        damage.petrol_hp,
                         damage.entity_hp,
                         damage.tyre_burst_mask,
                         damage.window_broken_mask,
@@ -2600,19 +2618,24 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                 self.broadcast_reliable_except(sender_id, &ReliableMsg::VehicleDamage { is_pop: false, net_id, damage });
                 return;
             }
-            // Guest -> Owner monotonic damage merge: a non-owner shooting or ramming a shared
-            // proxy vehicle may only add worse damage within the current `fixed_epoch` (never
-            // reverting an owner repair). Relayed to the owner and all other peers.
+            // Guest -> Owner monotonic non-lethal damage merge: a non-owner shooting or ramming a
+            // shared proxy vehicle may add visual/tactical damage and bounded HP drops above the
+            // safe non-fire floor (350) within the current `fixed_epoch`, but NEVER lowers
+            // `petrol_hp` or drives `engine_hp`/`body_hp`/`entity_hp` into fire/explosion territory.
+            const GUEST_MIN_SAFE_HP: i16 = 350;
             let prev = self.shared_veh_damage.get(&net_id).copied().unwrap_or_default();
             if damage.fixed_epoch != prev.fixed_epoch {
                 return;
             }
             let broken = prev.door_broken_mask | damage.door_broken_mask;
+            let min_eng = GUEST_MIN_SAFE_HP.min(prev.engine_hp);
+            let min_body = GUEST_MIN_SAFE_HP.min(prev.body_hp);
+            let min_ent = (GUEST_MIN_SAFE_HP as u16).min(prev.entity_hp);
             let merged = VehicleDamageState {
-                engine_hp: prev.engine_hp.min(damage.engine_hp),
-                body_hp: prev.body_hp.min(damage.body_hp),
-                petrol_hp: prev.petrol_hp.min(damage.petrol_hp),
-                entity_hp: prev.entity_hp.min(damage.entity_hp),
+                engine_hp: prev.engine_hp.min(damage.engine_hp.max(min_eng)),
+                body_hp: prev.body_hp.min(damage.body_hp.max(min_body)),
+                petrol_hp: prev.petrol_hp,
+                entity_hp: prev.entity_hp.min(damage.entity_hp.max(min_ent)),
                 tyre_burst_mask: prev.tyre_burst_mask | damage.tyre_burst_mask,
                 window_broken_mask: prev.window_broken_mask | damage.window_broken_mask,
                 door_broken_mask: broken,
@@ -2624,6 +2647,17 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             };
             if merged != prev {
                 self.shared_veh_damage.insert(net_id, merged);
+                self.logger.log(&format!(
+                    "vehicle #{net_id} guest damage from #{sender_id} (owner #{owner_id}): eng={} body={} petrol={} ent={} tyres={:#x} win={:#x} door={:#x} ep={}",
+                    merged.engine_hp,
+                    merged.body_hp,
+                    merged.petrol_hp,
+                    merged.entity_hp,
+                    merged.tyre_burst_mask,
+                    merged.window_broken_mask,
+                    merged.door_broken_mask,
+                    merged.fixed_epoch
+                ));
                 self.broadcast_reliable_except(
                     sender_id,
                     &ReliableMsg::VehicleDamage { is_pop: false, net_id, damage: merged },
@@ -6748,5 +6782,246 @@ mod tests {
             model_frames.len() <= 10,
             "Medium model_hash resend must stay bandwidth-bounded (not every tick), got {model_frames:?}"
         );
+    }
+
+    #[test]
+    fn guest_vehicle_damage_never_zeros_engine_petrol_or_entity_hp_while_preserving_visual_hits() {
+        let (mut server, key) = test_server(2);
+        let a1 = SocketAddr::from(([127, 0, 0, 1], 41201));
+        let a2 = SocketAddr::from(([127, 0, 0, 1], 41202));
+        server.handle_datagram(a1, &sealed_hello(&key, 30, 1, "Host", Protagonist::Primary));
+        server.handle_datagram(a2, &sealed_hello(&key, 31, 1, "Guest", Protagonist::Secondary));
+        let (id1, id2) = (server.addr_to_id[&a1], server.addr_to_id[&a2]);
+        server.handle_register(id1, 88, 0x90032e09079f6fe, VehicleKind::Ground, [10.0, 20.0, 3.0], 0.0, 100);
+        let net_id = server.vehicles.iter().next().unwrap().net_id;
+        server.socket.0.borrow_mut().clear();
+
+        // Guest sends a zeroed/wrecked damage state with tyre + window damage: server MUST floor
+        // engine/body/entity HP at 350 and keep petrol_hp=1000 while relaying tyres & windows.
+        let guest_wreck = VehicleDamageState {
+            engine_hp: 0,
+            body_hp: 0,
+            petrol_hp: 0,
+            entity_hp: 0,
+            tyre_burst_mask: 0x05,
+            window_broken_mask: 0x03,
+            ..VehicleDamageState::default()
+        };
+        server.handle_vehicle_damage(id2, false, net_id, guest_wreck);
+        let stored = server.shared_veh_damage.get(&net_id).copied().unwrap();
+        assert_eq!(stored.engine_hp, 350);
+        assert_eq!(stored.body_hp, 350);
+        assert_eq!(stored.petrol_hp, 1000, "guest must never lower petrol_hp");
+        assert_eq!(stored.entity_hp, 350);
+        assert_eq!(stored.tyre_burst_mask, 0x05);
+        assert_eq!(stored.window_broken_mask, 0x03);
+
+        server.flush_reliable(server.now_ms());
+        let to_owner = decode_sent_for(&server, &key, a1);
+        assert!(to_owner.iter().any(|(_, pkt)| matches!(
+            pkt,
+            Packet::Reliable { msg: ReliableMsg::VehicleDamage { is_pop: false, net_id: nid, damage }, .. }
+            if *nid == net_id && damage.engine_hp == 350 && damage.petrol_hp == 1000 && damage.entity_hp == 350 && damage.tyre_burst_mask == 0x05
+        )));
+
+        // Owner CAN still legitimately destroy its own vehicle to 0/0/0/0.
+        let owner_boom = VehicleDamageState {
+            engine_hp: 0,
+            body_hp: 150,
+            petrol_hp: 0,
+            entity_hp: 0,
+            tyre_burst_mask: 0xf3,
+            window_broken_mask: 0xff,
+            ..VehicleDamageState::default()
+        };
+        server.handle_vehicle_damage(id1, false, net_id, owner_boom);
+        assert_eq!(server.shared_veh_damage.get(&net_id).copied(), Some(owner_boom));
+    }
+
+    #[test]
+    fn four_players_never_duplicate_protagonists_block_extra_story_privileges_and_preserve_reconnects() {
+        use coop_proto::{PRIMARY_MODEL_KEY, SECONDARY_MODEL_KEY, StoryAction, StoryCmd, StoryPhase};
+
+        let (mut server, key) = test_server(4);
+
+        let a1: SocketAddr = "127.0.0.1:43101".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:43102".parse().unwrap();
+        let a3: SocketAddr = "127.0.0.1:43103".parse().unwrap();
+        let a4: SocketAddr = "127.0.0.1:43104".parse().unwrap();
+
+        // 1. 4 players join: #1 (auto) -> Primary, #2 (auto) -> Secondary,
+        //    #3 (explicit Primary!) -> Any, #4 (explicit Secondary!) -> Any.
+        server.handle_datagram_at(a1, &sealed_hello(&key, 10, 1, "Host", Protagonist::Any), 1_000);
+        server.handle_datagram_at(a2, &sealed_hello(&key, 20, 1, "Guest", Protagonist::Any), 1_050);
+        let id1 = server.addr_to_id[&a1];
+        let id2 = server.addr_to_id[&a2];
+        assert_eq!(server.peers[&id1].role, Protagonist::Primary);
+        assert_eq!(server.peers[&id2].role, Protagonist::Secondary);
+        assert_eq!(server.story.host_id(), id1);
+
+        // Start a live story mission on Primary (#1) BEFORE 3rd & 4th join to prove newcomers never hijack it!
+        let send_state = |srv: &mut Server<TestCapture>, addr: SocketAddr, pid: u8, run: u32, pkt: u32, model: u64, pos: [f32; 3], flags: u16, now_ms: u64| {
+            let ps = PlayerState {
+                player_id: pid,
+                seq: pkt,
+                time_ms: now_ms as u32,
+                pos,
+                flags,
+                model_key: model,
+                ..PlayerState::default()
+            };
+            srv.handle_datagram_at(addr, &seal_unreliable(&key, pid, run, pkt, &UnreliableMsg::PlayerState(ps)), now_ms);
+        };
+        let send_health = |srv: &mut Server<TestCapture>, addr: SocketAddr, pid: u8, run: u32, pkt: u32, rel: u32, now_ms: u64| {
+            srv.handle_datagram_at(
+                addr,
+                &sealed_reliable_msg(
+                    &key, pid, run, pkt, rel, 16,
+                    &ReliableMsg::ClientHealthReport {
+                        ped_pool_pct: 25,
+                        veh_pool_pct: 20,
+                        alloc_frag_pct: 10,
+                        fps_ok: true,
+                        script_veh_used: 4,
+                        script_veh_cap: 100,
+                        pending_veh_used: 0,
+                        ped_pool_used: 50,
+                    },
+                ),
+                now_ms,
+            );
+        };
+        for id in [id1, id2] {
+            server.peers.get_mut(&id).unwrap().welcome_acked = true;
+        }
+        send_health(&mut server, a1, id1, 10, 2, 2, 1_100);
+        send_health(&mut server, a2, id2, 20, 2, 2, 1_100);
+        send_state(&mut server, a1, id1, 10, 3, PRIMARY_MODEL_KEY, [40.0, 40.0, 5.0], pflag::IN_MISSION, 1_150);
+        send_state(&mut server, a2, id2, 20, 3, SECONDARY_MODEL_KEY, [45.0, 40.0, 5.0], 0, 1_150);
+        assert_eq!(server.story.phase(), StoryPhase::Active);
+        assert_eq!(server.story.host_id(), id1);
+        let active_story_before = server.story.snapshot();
+
+        // 3rd & 4th players join requesting Primary & Secondary explicitly: BOTH must get `Protagonist::Any`!
+        server.socket.0.borrow_mut().clear();
+        server.handle_datagram_at(a3, &sealed_hello(&key, 30, 1, "Extra3", Protagonist::Primary), 1_200);
+        server.handle_datagram_at(a4, &sealed_hello(&key, 40, 1, "Extra4", Protagonist::Secondary), 1_250);
+        let id3 = server.addr_to_id[&a3];
+        let id4 = server.addr_to_id[&a4];
+        assert_eq!(server.peers[&id3].role, Protagonist::Any, "3rd player must never duplicate Primary");
+        assert_eq!(server.peers[&id4].role, Protagonist::Any, "4th player must never duplicate Secondary");
+        assert_eq!(server.story.snapshot(), active_story_before, "3rd/4th join must never disturb Primary's story session");
+
+        // Verify Welcome & PlayerJoined frames on the wire carry `Protagonist::Any` cleanly.
+        server.flush_reliable(1_260);
+        let to_p3 = decode_sent_for(&server, &key, a3);
+        assert!(to_p3.iter().any(|(_, pkt)| matches!(
+            pkt,
+            Packet::Reliable { msg: ReliableMsg::Welcome { player_id, assigned_role: Protagonist::Any, .. }, .. }
+            if *player_id == id3
+        )));
+        let to_p1 = decode_sent_for(&server, &key, a1);
+        assert!(to_p1.iter().any(|(_, pkt)| matches!(
+            pkt,
+            Packet::Reliable { msg: ReliableMsg::PlayerJoined { player_id, role: Protagonist::Any, .. }, .. }
+            if *player_id == id3
+        )));
+        assert!(to_p1.iter().any(|(_, pkt)| matches!(
+            pkt,
+            Packet::Reliable { msg: ReliableMsg::PlayerJoined { player_id, role: Protagonist::Any, .. }, .. }
+            if *player_id == id4
+        )));
+
+        // Strict uniqueness invariant: 1 Primary, 1 Secondary, 2 Any.
+        let count_role = |srv: &Server<TestCapture>, r: Protagonist| srv.peers.values().filter(|p| p.role == r).count();
+        assert_eq!(count_role(&server, Protagonist::Primary), 1);
+        assert_eq!(count_role(&server, Protagonist::Secondary), 1);
+        assert_eq!(count_role(&server, Protagonist::Any), 2);
+
+        // 2. Story privilege isolation: extra (`Any`) sending `IN_MISSION` + `StoryCmd` MUST be ignored
+        //    and MUST NOT steal mission-host world authority from Primary (#1)!
+        for id in [id3, id4] {
+            server.peers.get_mut(&id).unwrap().welcome_acked = true;
+        }
+        send_health(&mut server, a3, id3, 30, 2, 2, 1_300);
+        send_health(&mut server, a4, id4, 40, 2, 2, 1_300);
+        send_state(&mut server, a3, id3, 30, 3, 0x1234_5678, [48.0, 40.0, 5.0], pflag::IN_MISSION, 1_350);
+        send_state(&mut server, a4, id4, 40, 3, 0x8765_4321, [50.0, 40.0, 5.0], 0, 1_350);
+        let bad_cmd = StoryCmd {
+            action: StoryAction::SetObjective,
+            session_id: active_story_before.session_id,
+            mission_seq: active_story_before.mission_seq,
+            attempt_seq: active_story_before.attempt_seq,
+            expected_revision: active_story_before.revision,
+            cmd_seq: 1,
+            objective_pos: Some([100.0, 200.0, 10.0]),
+        };
+        server.handle_datagram_at(a3, &sealed_reliable_msg(&key, id3, 30, 4, 3, 16, &ReliableMsg::StoryCmd(bad_cmd)), 1_400);
+        assert_eq!(server.story.snapshot(), active_story_before, "extra Any must have zero StoryCmd privileges");
+
+        // World authority: Primary (#1) stays cell owner even when Extra3 (#3) has IN_MISSION!
+        let cell = CellId::from_pos([40.0, 40.0, 5.0]);
+        send_state(&mut server, a1, id1, 10, 4, PRIMARY_MODEL_KEY, [40.0, 40.0, 5.0], 0, 1_500);
+        server.step_zones(1_500);
+        assert_eq!(
+            server.zones.assignment(cell).unwrap().owner_id,
+            id1,
+            "Primary must remain designated world owner even when an extra Any peer flags IN_MISSION"
+        );
+
+        // 3. Reconnects & host election when Primary (#1) drops temporarily:
+        //    - Same-endpoint resume of Extra3 (#3) keeps `Any`.
+        //    - Primary (#1) leaves -> Secondary (#2) beats Extra3 (#3) and Extra4 (#4) for designated world owner,
+        //      even if Extra3 flags `IN_MISSION`!
+        server.handle_datagram_at(a3, &sealed_hello(&key, 31, 1, "Extra3", Protagonist::Any), 2_000);
+        assert_eq!(server.peers[&id3].role, Protagonist::Any, "same-endpoint resume preserves Any");
+
+        server.remove_peer(id1, LeaveReason::Quit);
+        assert_eq!(server.story.host_id(), 0);
+        assert_eq!(server.story.phase(), StoryPhase::Idle);
+
+        // Extra3 reconnects from a NEW UDP port (dup_ids eviction) requesting `auto` while Primary is vacant:
+        // must stay `Any` (never hijacks Primary slot while teammates are live), and Secondary (#2) stays host!
+        let a3_rebind: SocketAddr = "127.0.0.1:43203".parse().unwrap();
+        server.handle_datagram_at(a3_rebind, &sealed_hello(&key, 32, 1, "Extra3", Protagonist::Any), 2_500);
+        let id3_new = server.addr_to_id[&a3_rebind];
+        assert_eq!(
+            server.peers[&id3_new].role,
+            Protagonist::Any,
+            "port-rebind reconnect of an existing extra peer must stay Any instead of hijacking vacant Primary"
+        );
+        // Even though `id3_new` received freed player_id #1 (< id2 = #2!), Secondary (#2) MUST outrank Any (#1)!
+        assert_eq!(id3_new, 1, "freed lowest player_id reused by rebinding Extra3");
+        server.peers.get_mut(&id3_new).unwrap().welcome_acked = true;
+        send_health(&mut server, a3_rebind, id3_new, 32, 2, 2, 2_600);
+        send_state(&mut server, a3_rebind, id3_new, 32, 3, 0x1234_5678, [48.0, 40.0, 5.0], pflag::IN_MISSION, 2_650);
+        send_state(&mut server, a2, id2, 20, 4, SECONDARY_MODEL_KEY, [45.0, 40.0, 5.0], 0, 2_650);
+        assert_eq!(server.story.host_id(), 0, "Any peer with id=1 and IN_MISSION must NEVER become story host");
+        server.step_zones(2_700);
+        assert_eq!(
+            server.zones.assignment(cell).unwrap().owner_id,
+            id2,
+            "Secondary (id=2) must strictly outrank Any (id=1) as designated world owner even if Any has IN_MISSION"
+        );
+
+        // Secondary (#2) port-rebinds requesting `auto` while Primary is still vacant -> keeps `Secondary`!
+        let a2_rebind: SocketAddr = "127.0.0.1:43202".parse().unwrap();
+        server.handle_datagram_at(a2_rebind, &sealed_hello(&key, 21, 1, "Guest", Protagonist::Any), 2_900);
+        let id2_new = server.addr_to_id[&a2_rebind];
+        assert_eq!(
+            server.peers[&id2_new].role,
+            Protagonist::Secondary,
+            "port-rebind reconnect of Secondary requesting auto preserves Secondary"
+        );
+
+        // Original Host rejoins fresh requesting `auto` -> cleanly reclaims Primary & story host, zero duplicates!
+        let a1_new: SocketAddr = "127.0.0.1:43201".parse().unwrap();
+        server.handle_datagram_at(a1_new, &sealed_hello(&key, 11, 1, "Host", Protagonist::Any), 3_100);
+        let id1_new = server.addr_to_id[&a1_new];
+        assert_eq!(server.peers[&id1_new].role, Protagonist::Primary);
+        assert_eq!(server.story.host_id(), id1_new);
+        assert_eq!(count_role(&server, Protagonist::Primary), 1);
+        assert_eq!(count_role(&server, Protagonist::Secondary), 1);
+        assert_eq!(count_role(&server, Protagonist::Any), 2);
     }
 }

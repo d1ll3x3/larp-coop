@@ -16,7 +16,7 @@ use crate::mission::{RegroupMenuHint, StoryMenuState};
 
 /// Number of selectable rows in the in-game `F1` Co-op Menu (`hud.rs` renders a 4-row
 /// scrollable window, so HUD rect budget stays bounded inside `MAX_RECTS_PER_FRAME`).
-pub const MENU_ROWS: usize = 14;
+pub const MENU_ROWS: usize = 15;
 /// Initial hold delay before directional key auto-repeat starts (ms).
 pub const KEY_REPEAT_DELAY_MS: f64 = 320.0;
 /// Repeat cadence while holding a directional key (ms).
@@ -86,6 +86,9 @@ pub enum MenuAction {
     TeleportWaypoint,
     HealClearWanted,
     SpawnVehicle(u64),
+    /// Explicit opt-in enabling experimental full-NPC avatar browsing for Primary/Secondary
+    /// (suspends in-game Phone and live Wallet while active; preserves logical role, saves & cash).
+    EnableExperimentalNpc,
     PrevCharacter,
     NextCharacter,
     RandomCharacter,
@@ -100,6 +103,11 @@ pub enum MenuAction {
     /// Primary Host explicit story confirmation or waypoint objective command
     /// (verified against `qa/STORY_CONTRACT.md` permissions before IPC push).
     Story(StoryAction),
+    /// Explicit local co-op wardrobe confirmation actions (Row 14, opt-in, never touches saves/money).
+    WardrobeSave,
+    WardrobeRestore,
+    WardrobeToggleAuto,
+    WardrobeClear,
 }
 
 /// Zero-allocation render snapshot passed to [`crate::hud::HudEngine`].
@@ -176,6 +184,14 @@ pub struct CoopMenu {
     story_confirm_idx: usize,
     /// Row 13 cycle index: `0` Mark Waypoint, `1` Clear Objective.
     story_obj_idx: usize,
+    /// Row 14 cycle index: `0` Save Look, `1` Restore Look, `2` Auto-Restore toggle, `3` Clear Saved.
+    wardrobe_idx: usize,
+    wardrobe_has_saved: bool,
+    wardrobe_auto: bool,
+    /// `true` when connected as a 3rd/4th extra (`ROLE_ANY`) player (non-protagonist NPC role).
+    is_extra_role: bool,
+    /// Explicit opt-in for experimental full-NPC avatar mode on Primary/Secondary (`false` by default).
+    exp_npc_opt_in: bool,
 }
 
 impl Default for CoopMenu {
@@ -205,6 +221,11 @@ impl Default for CoopMenu {
             story: StoryMenuState::default(),
             story_confirm_idx: 0,
             story_obj_idx: 0,
+            wardrobe_idx: 0,
+            wardrobe_has_saved: false,
+            wardrobe_auto: false,
+            is_extra_role: false,
+            exp_npc_opt_in: false,
         }
     }
 }
@@ -235,6 +256,25 @@ impl CoopMenu {
     /// Updates Row 0's voluntary host-regroup label from live session host health.
     pub fn sync_regroup(&mut self, hint: RegroupMenuHint) {
         self.regroup_hint = hint;
+    }
+
+    /// Updates Row 14's co-op wardrobe indicator (`has_saved` for current `(profile, role, model)`,
+    /// and whether opt-in auto-restore is currently enabled).
+    pub fn sync_wardrobe(&mut self, has_saved: bool, auto_restore: bool) {
+        self.wardrobe_has_saved = has_saved;
+        self.wardrobe_auto = auto_restore;
+    }
+
+    /// Synchronizes co-op identity mode so Primary/Secondary keep real protagonist identity
+    /// unless experimental full-NPC avatar mode is explicitly enabled, while connected extra
+    /// (`ROLE_ANY`) players browse non-protagonist NPCs directly.
+    pub fn sync_identity_mode(&mut self, is_extra_role: bool, exp_npc_opt_in: bool) {
+        self.is_extra_role = is_extra_role;
+        self.exp_npc_opt_in = exp_npc_opt_in;
+    }
+
+    pub fn exp_npc_opt_in(&self) -> bool {
+        self.exp_npc_opt_in
     }
 
     /// Updates Rows 12-13 with live authoritative story contract state and smart defaults
@@ -324,6 +364,10 @@ impl CoopMenu {
                     return MenuAction::None;
                 }
                 4 => {
+                    if !self.is_extra_role && !self.exp_npc_opt_in {
+                        self.set_toast("EXP NPC: NO PHONE/WALLET (ENTER)", now_ms);
+                        return MenuAction::None;
+                    }
                     return if right { MenuAction::NextCharacter } else { MenuAction::PrevCharacter };
                 }
                 5 => {
@@ -373,6 +417,14 @@ impl CoopMenu {
                     }
                     return MenuAction::None;
                 }
+                14 => {
+                    self.wardrobe_idx = if delta == 1 {
+                        (self.wardrobe_idx + 1) % 4
+                    } else {
+                        (self.wardrobe_idx + 3) % 4
+                    };
+                    return MenuAction::None;
+                }
                 _ => {}
             }
         }
@@ -408,11 +460,27 @@ impl CoopMenu {
                 self.toast_until_ms = now_ms + MENU_TOAST_MS;
                 MenuAction::SpawnVehicle(model)
             }
-            4 => MenuAction::RandomCharacter,
+            4 => {
+                if !self.is_extra_role && !self.exp_npc_opt_in {
+                    self.exp_npc_opt_in = true;
+                    self.set_toast("EXP NPC ON: NO PHONE/WALLET", now_ms);
+                    MenuAction::EnableExperimentalNpc
+                } else {
+                    MenuAction::RandomCharacter
+                }
+            }
             5 => {
                 if self.char_action_idx == 0 {
-                    MenuAction::AdoptNearbyNpc
+                    if !self.is_extra_role && !self.exp_npc_opt_in {
+                        self.set_toast("OPT IN ON EXP NPC ROW FIRST", now_ms);
+                        MenuAction::None
+                    } else {
+                        MenuAction::AdoptNearbyNpc
+                    }
                 } else {
+                    if !self.is_extra_role {
+                        self.exp_npc_opt_in = false;
+                    }
                     MenuAction::RestoreCharacter
                 }
             }
@@ -455,6 +523,12 @@ impl CoopMenu {
             }
             12 => self.activate_story_confirm(now_ms),
             13 => self.activate_story_objective(now_ms),
+            14 => match self.wardrobe_idx {
+                0 => MenuAction::WardrobeSave,
+                1 => MenuAction::WardrobeRestore,
+                2 => MenuAction::WardrobeToggleAuto,
+                _ => MenuAction::WardrobeClear,
+            },
             _ => MenuAction::None,
         }
     }
@@ -553,14 +627,28 @@ impl CoopMenu {
         let _ = write!(rows[1], "TP TO WAYPOINT");
         let _ = write!(rows[2], "HEAL + CLEAR STARS");
         let _ = write!(rows[3], "SPAWN: <{}>", MENU_VEHICLES[self.veh_idx].0);
-        if self.char_total > 0 && self.char_idx > 0 {
-            let _ = write!(rows[4], "NPC: <{}/{}>", self.char_idx, self.char_total);
-        } else if self.char_total > 0 {
-            let _ = write!(rows[4], "NPC: <BROWSE {}>", self.char_total);
+        if self.is_extra_role {
+            if self.char_total > 0 && self.char_idx > 0 {
+                let _ = write!(rows[4], "EXTRA NPC: <{}/{}>", self.char_idx, self.char_total);
+            } else if self.char_total > 0 {
+                let _ = write!(rows[4], "EXTRA NPC: <BROWSE {}>", self.char_total);
+            } else {
+                let _ = write!(rows[4], "EXTRA NPC: <PREV/NEXT>");
+            }
+            let _ = write!(rows[5], "CHAR: <{}>", if self.char_action_idx == 0 { "ADOPT NEARBY" } else { "DEFAULT NPC" });
+        } else if !self.exp_npc_opt_in {
+            let _ = write!(rows[4], "EXP NPC: <OFF>");
+            let _ = write!(rows[5], "CHAR: <{}>", if self.char_action_idx == 0 { "ADOPT NEARBY" } else { "PROTAGONIST" });
         } else {
-            let _ = write!(rows[4], "NPC: <PREV / NEXT>");
+            if self.char_total > 0 && self.char_idx > 0 {
+                let _ = write!(rows[4], "EXP NPC: <{}/{}>", self.char_idx, self.char_total);
+            } else if self.char_total > 0 {
+                let _ = write!(rows[4], "EXP NPC: <BROWSE {}>", self.char_total);
+            } else {
+                let _ = write!(rows[4], "EXP NPC: <PREV/NEXT>");
+            }
+            let _ = write!(rows[5], "CHAR: <{}>", if self.char_action_idx == 0 { "ADOPT NEARBY" } else { "PROTAGONIST" });
         }
-        let _ = write!(rows[5], "CHAR: <{}>", if self.char_action_idx == 0 { "ADOPT NEARBY" } else { "PROTAGONIST" });
         let _ = write!(rows[6], "TIME: <{}>", MENU_TIMES[self.time_idx].0);
         let _ = write!(rows[7], "CLOCK: <{}>", if self.clock_frozen { "FROZEN" } else { "LIVE" });
         let _ = write!(rows[8], "WEATHER: <{}>", MENU_WEATHERS[self.weather_idx].0);
@@ -607,6 +695,15 @@ impl CoopMenu {
             };
             let _ = write!(rows[13], "OBJ:<{obj_label}>");
         }
+        let look_label = match self.wardrobe_idx {
+            0 => "SAVE LOOK",
+            1 if self.wardrobe_has_saved => "RESTORE*",
+            1 => "RESTORE",
+            2 if self.wardrobe_auto => "AUTO:ON",
+            2 => "AUTO:OFF",
+            _ => "CLEAR",
+        };
+        let _ = write!(rows[14], "LOOK:<{look_label}>");
 
         let toast = if now_ms < self.toast_until_ms {
             self.toast
@@ -658,10 +755,21 @@ mod tests {
             MenuAction::SpawnVehicle(MENU_VEHICLES[1].1)
         );
 
-        // Row 4 (NPC browse): Left -> Prev, Right -> Next, Enter -> Random, synced counter shown.
+        // Row 4 (EXP NPC): default OFF blocks accidental Left/Right with Phone/Wallet warning;
+        // explicit Enter opts in -> then Left/Right/Enter browse normally and synced counter shows.
         assert_eq!(m.step(down, true, true, 580.0), MenuAction::None);
         assert_eq!(m.step(none, true, true, 600.0), MenuAction::None);
         assert_eq!(m.view(610.0).selected, 4);
+        assert_eq!(m.view(610.0).rows[4].as_str(), "EXP NPC: <OFF>");
+        assert_eq!(m.step(MenuKeys { left: true, ..MenuKeys::default() }, true, true, 612.0), MenuAction::None);
+        assert!(m.view(613.0).toast.as_str().contains("NO PHONE/WALLET"));
+        assert_eq!(m.step(none, true, true, 614.0), MenuAction::None);
+        assert_eq!(
+            m.step(MenuKeys { accept: true, ..MenuKeys::default() }, true, true, 616.0),
+            MenuAction::EnableExperimentalNpc
+        );
+        assert!(m.exp_npc_opt_in());
+        assert_eq!(m.step(none, true, true, 618.0), MenuAction::None);
         assert_eq!(m.step(MenuKeys { left: true, ..MenuKeys::default() }, true, true, 620.0), MenuAction::PrevCharacter);
         assert_eq!(m.step(none, true, true, 640.0), MenuAction::None);
         assert_eq!(m.step(MenuKeys { right: true, ..MenuKeys::default() }, true, true, 660.0), MenuAction::NextCharacter);
@@ -669,9 +777,9 @@ mod tests {
         assert_eq!(m.step(MenuKeys { accept: true, ..MenuKeys::default() }, true, true, 700.0), MenuAction::RandomCharacter);
         assert_eq!(m.step(none, true, true, 720.0), MenuAction::None);
         m.sync_catalog(14, 320);
-        assert_eq!(m.view(730.0).rows[4].as_str(), "NPC: <14/320>");
+        assert_eq!(m.view(730.0).rows[4].as_str(), "EXP NPC: <14/320>");
 
-        // Row 5 (CHAR action): Enter -> AdoptNearbyNpc; Right + Enter -> RestoreCharacter.
+        // Row 5 (CHAR action): Enter -> AdoptNearbyNpc (when opted in); Right + Enter -> RestoreCharacter (clears opt-in).
         assert_eq!(m.step(down, true, true, 740.0), MenuAction::None);
         assert_eq!(m.step(none, true, true, 760.0), MenuAction::None);
         assert_eq!(m.step(MenuKeys { accept: true, ..MenuKeys::default() }, true, true, 780.0), MenuAction::AdoptNearbyNpc);
@@ -679,6 +787,7 @@ mod tests {
         assert_eq!(m.step(MenuKeys { right: true, ..MenuKeys::default() }, true, true, 820.0), MenuAction::None);
         assert_eq!(m.step(none, true, true, 840.0), MenuAction::None);
         assert_eq!(m.step(MenuKeys { accept: true, ..MenuKeys::default() }, true, true, 860.0), MenuAction::RestoreCharacter);
+        assert!(!m.exp_npc_opt_in());
         assert_eq!(m.step(none, true, true, 880.0), MenuAction::None);
 
         // Move to Row 9 (FRIENDLY FIRE) and toggle OFF with Left.
@@ -888,5 +997,46 @@ mod tests {
         let _ = m.step(none, true, true, 1_300.0);
         assert_eq!(m.step(accept, true, true, 1_320.0), MenuAction::Story(StoryAction::ConfirmAbandon));
         assert_ne!(m.view(1_330.0).toast.as_str(), "ABANDONED", "success toast must wait for IPC push");
+    }
+
+    #[test]
+    fn coop_menu_wardrobe_row_requires_explicit_accept_and_never_triggers_on_browse() {
+        let mut m = CoopMenu::default();
+        let none = MenuKeys::default();
+        let down = MenuKeys { down: true, ..none };
+        let right = MenuKeys { right: true, ..none };
+        let accept = MenuKeys { accept: true, ..none };
+
+        let _ = m.step(MenuKeys { toggle: true, ..none }, true, true, 10.0);
+        for i in 0..14 {
+            let t = 20.0 + f64::from(i) * 50.0;
+            let _ = m.step(down, true, true, t);
+            let _ = m.step(none, true, true, t + 20.0);
+        }
+        assert_eq!(m.view(800.0).selected, 14);
+        m.sync_wardrobe(true, false);
+        assert_eq!(m.view(810.0).rows[14].as_str(), "LOOK:<SAVE LOOK>");
+        assert_eq!(m.step(accept, true, true, 820.0), MenuAction::WardrobeSave);
+        let _ = m.step(none, true, true, 840.0);
+
+        // Browsing with Right NEVER emits save/restore until Enter is pressed.
+        assert_eq!(m.step(right, true, true, 860.0), MenuAction::None);
+        let _ = m.step(none, true, true, 880.0);
+        assert_eq!(m.view(890.0).rows[14].as_str(), "LOOK:<RESTORE*>");
+        assert_eq!(m.step(accept, true, true, 900.0), MenuAction::WardrobeRestore);
+        let _ = m.step(none, true, true, 920.0);
+
+        assert_eq!(m.step(right, true, true, 940.0), MenuAction::None);
+        let _ = m.step(none, true, true, 960.0);
+        assert_eq!(m.view(970.0).rows[14].as_str(), "LOOK:<AUTO:OFF>");
+        assert_eq!(m.step(accept, true, true, 980.0), MenuAction::WardrobeToggleAuto);
+        let _ = m.step(none, true, true, 1_000.0);
+        m.sync_wardrobe(true, true);
+        assert_eq!(m.view(1_010.0).rows[14].as_str(), "LOOK:<AUTO:ON>");
+
+        assert_eq!(m.step(right, true, true, 1_020.0), MenuAction::None);
+        let _ = m.step(none, true, true, 1_040.0);
+        assert_eq!(m.view(1_050.0).rows[14].as_str(), "LOOK:<CLEAR>");
+        assert_eq!(m.step(accept, true, true, 1_060.0), MenuAction::WardrobeClear);
     }
 }

@@ -43,6 +43,14 @@ pub const SHARED_SCOPE_DIST_M: f32 = 150.0;
 pub const SOLO_DISJOINT_DIST_M: f32 = 180.0;
 /// Distance at which an already-spawned entity despawns on a recipient (m).
 pub const SCOPE_EXIT_DIST_M: f32 = 190.0;
+/// Minimum horizontal recipient speed (m/s) before bounded forward corridor anticipation engages.
+pub const CORRIDOR_LEAD_MIN_SPEED_MPS: f32 = 4.0;
+/// Lookahead horizon (s) projected along recipient velocity when driving (`<= CORRIDOR_LEAD_MAX_M`).
+pub const CORRIDOR_LEAD_TIME_S: f32 = 2.0;
+/// Maximum forward velocity projection (m) for corridor admission (keeps radial scope bounded).
+pub const CORRIDOR_LEAD_MAX_M: f32 = 40.0;
+/// Maximum raw distance (m) for forward-corridor moving/critical admission (`5 m` hysteresis below `SCOPE_EXIT_DIST_M`).
+pub const FULL_CORRIDOR_ADMIT_MAX_M: f32 = SCOPE_EXIT_DIST_M - 5.0;
 /// Hysteresis margin before migrating cell ownership on movement (m).
 pub const OWNER_HYSTERESIS_M: f32 = 20.0;
 /// Minimum dwell time (ms) a healthy cell owner holds a cell before a soft
@@ -238,6 +246,8 @@ impl PopulationProfile {
 pub struct PlayerZoneInput {
     pub player_id: u8,
     pub pos: [f32; 3],
+    /// Live world-space velocity (m/s) for bounded forward-corridor anticipation & approach priority.
+    pub vel: [f32; 3],
     /// Ped pool occupancy `0..=100`, or [`POOL_PCT_UNKNOWN`] (`255`).
     pub ped_pool_pct: u8,
     /// Vehicle pool occupancy `0..=100`, or [`POOL_PCT_UNKNOWN`] (`255`).
@@ -273,6 +283,7 @@ impl PlayerZoneInput {
         PlayerZoneInput {
             player_id,
             pos,
+            vel: [0.0; 3],
             ped_pool_pct: 25,
             veh_pool_pct: 25,
             fps_ok: true,
@@ -1819,7 +1830,9 @@ impl ZoneAuthority {
             .filter_map(|e| e.vehicle_net_id)
             .collect();
 
-        // 2. Vehicles FIRST via 4-tier Weighted Deficit Round-Robin.
+        // 2. Vehicles FIRST via 4-tier Weighted Deficit Round-Robin with bounded corridor anticipation
+        //    and closing-speed approach urgency (approaching traffic registers & updates before rear parked cars).
+        let lead_anchor = forward_lead_anchor(recip_player.pos, recip_player.vel);
         let mut cur_veh = recip_state.known.values().filter(|e| e.kind.is_vehicle()).count();
         let mut veh_cands = Vec::new();
         let mut pending_reg: u16 = 0;
@@ -1827,21 +1840,39 @@ impl ZoneAuthority {
         for ent in self.entities.values().filter(|e| e.kind.is_vehicle() && e.owner_id != recipient_id) {
             let known = recip_state.known.get(&ent.id);
             let d = dist_xy(ent.pos, recip_player.pos);
-            if known.is_none() && (d > SHARED_SCOPE_DIST_M || cur_veh >= MAX_POP_VEHS) {
-                continue;
-            }
             let speed = ent.speed_xy();
             let pop_kind = match ent.kind {
                 WorldEntityKind::PoliceVehicle => PopVehKind::Police,
                 WorldEntityKind::MissionVehicle => PopVehKind::MissionLocked,
                 _ => PopVehKind::Ambient,
             };
+            let is_moving_or_critical = speed >= MOVING_TRAFFIC_SPEED_MPS
+                || pop_kind != PopVehKind::Ambient
+                || (ent.flags & (vflag::POLICE_UNIT | vflag::SIRENS | vflag::MISSION_LOCKED)) != 0;
+            let in_forward_corridor = is_moving_or_critical
+                && d <= FULL_CORRIDOR_ADMIT_MAX_M
+                && lead_anchor.is_some_and(|la| dist_xy(ent.pos, la) <= SHARED_SCOPE_DIST_M);
+            if known.is_none() && ((d > SHARED_SCOPE_DIST_M && !in_forward_corridor) || cur_veh >= MAX_POP_VEHS) {
+                continue;
+            }
             let discrete_edge = known.is_some_and(|last| {
                 ((ent.flags ^ last.flags) & (vflag::SIRENS | vflag::POLICE_UNIT | vflag::MISSION_LOCKED)) != 0
             });
-            let base_tier = classify_veh_tier(d, speed, pop_kind, ent.flags, discrete_edge);
             let occupied = occupied_vehicles.contains(&ent.id);
-            let tier = prioritize_veh_tier(base_tier, d, speed, pop_kind, ent.flags, occupied, discrete_edge);
+            let is_parked = !is_moving_or_critical && !occupied && (ent.flags & vflag::ENGINE_ON) == 0;
+            let closing_mps = closing_speed_xy(recip_player.pos, recip_player.vel, ent.pos, ent.vel);
+            let eff_d = vehicle_corridor_urgency_m(recip_player.pos, recip_player.vel, ent.pos, ent.vel, is_parked);
+            let base_tier = classify_veh_tier(d, speed, pop_kind, ent.flags, discrete_edge);
+            let tier = prioritize_veh_tier_with_approach(
+                base_tier,
+                d,
+                speed,
+                closing_mps,
+                pop_kind,
+                ent.flags,
+                occupied,
+                discrete_edge,
+            );
             let est_bytes = if known.is_none_or(|k| k.model_sends < 2 || now_ms.saturating_sub(k.last_model_ms) >= 2_000) {
                 45
             } else {
@@ -1850,7 +1881,7 @@ impl ZoneAuthority {
             veh_cands.push(RotationCandidate {
                 net_id: ent.id as u16,
                 tier,
-                dist_m: d,
+                dist_m: eff_d,
                 urgent: discrete_edge,
                 est_bytes,
             });
@@ -1914,7 +1945,10 @@ impl ZoneAuthority {
         for ent in self.entities.values().filter(|e| e.kind.is_ped() && e.owner_id != recipient_id) {
             let known = recip_state.known.get(&ent.id);
             let d = dist_xy(ent.pos, recip_player.pos);
-            if known.is_none() && (d > SHARED_SCOPE_DIST_M || cur_ped >= MAX_POP_PEDS) {
+            let linked_corridor_occupant = !ent.parent_is_shared_veh
+                && ent.vehicle_net_id.is_some_and(|vid| recip_state.known.contains_key(&vid))
+                && d <= FULL_CORRIDOR_ADMIT_MAX_M;
+            if known.is_none() && ((d > SHARED_SCOPE_DIST_M && !linked_corridor_occupant) || cur_ped >= MAX_POP_PEDS) {
                 continue;
             }
             // Linked-occupant invariant: wait until parent PopVeh is registered on this recipient
@@ -2072,6 +2106,90 @@ pub fn prioritize_veh_tier(
     // Empty stationary parked ambient car: keep off 10 Hz Tier0 so moving traffic and police
     // hydrate and update first while parked cars remain retained via manifests and WDRR debt.
     if dist <= 35.0 { PopTier::Tier2 } else { PopTier::Tier3 }
+}
+
+/// Bounded velocity-projected lead anchor (`pos + vel_xy * 2.0 s`, max `40 m`) active only
+/// when moving `>= 4 m/s`, giving oncoming road traffic earlier registration without expanding
+/// radial scope behind/beside the player.
+pub fn forward_lead_anchor(pos: [f32; 3], vel: [f32; 3]) -> Option<[f32; 3]> {
+    let speed = vel[0].hypot(vel[1]);
+    if !speed.is_finite() || speed < CORRIDOR_LEAD_MIN_SPEED_MPS || !pos.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let lead = (speed * CORRIDOR_LEAD_TIME_S).min(CORRIDOR_LEAD_MAX_M);
+    Some([pos[0] + (vel[0] / speed) * lead, pos[1] + (vel[1] / speed) * lead, pos[2]])
+}
+
+/// Horizontal closing speed (m/s) between a recipient and a world entity (positive = closing).
+pub fn closing_speed_xy(recip_pos: [f32; 3], recip_vel: [f32; 3], ent_pos: [f32; 3], ent_vel: [f32; 3]) -> f32 {
+    let dx = ent_pos[0] - recip_pos[0];
+    let dy = ent_pos[1] - recip_pos[1];
+    let dxy = dx.hypot(dy);
+    if !dxy.is_finite() || dxy <= 0.05 {
+        return 0.0;
+    }
+    let ux = dx / dxy;
+    let uy = dy / dxy;
+    let rvx = if recip_vel[0].is_finite() { recip_vel[0] } else { 0.0 }
+        - if ent_vel[0].is_finite() { ent_vel[0] } else { 0.0 };
+    let rvy = if recip_vel[1].is_finite() { recip_vel[1] } else { 0.0 }
+        - if ent_vel[1].is_finite() { ent_vel[1] } else { 0.0 };
+    let c = rvx * ux + rvy * uy;
+    if c.is_finite() { c } else { 0.0 }
+}
+
+/// Effective scheduling urgency distance (m; lower = registered/updated earlier) that rewards
+/// actively closing oncoming traffic and mildly defers empty parked cars behind a moving player.
+pub fn vehicle_corridor_urgency_m(
+    recip_pos: [f32; 3],
+    recip_vel: [f32; 3],
+    ent_pos: [f32; 3],
+    ent_vel: [f32; 3],
+    is_parked: bool,
+) -> f32 {
+    let d = dist_xy(ent_pos, recip_pos);
+    if !d.is_finite() {
+        return f32::MAX;
+    }
+    let closing = closing_speed_xy(recip_pos, recip_vel, ent_pos, ent_vel);
+    let mut eff = d;
+    if closing > 2.0 {
+        eff -= (closing * 1.6).min(55.0);
+    }
+    let rspeed = recip_vel[0].hypot(recip_vel[1]);
+    if is_parked && rspeed.is_finite() && rspeed >= CORRIDOR_LEAD_MIN_SPEED_MPS && d > 0.05 {
+        let fwd_dot = ((ent_pos[0] - recip_pos[0]) * recip_vel[0] + (ent_pos[1] - recip_pos[1]) * recip_vel[1])
+            / (d * rspeed);
+        if fwd_dot <= -0.15 {
+            eff += 25.0;
+        }
+    }
+    eff.max(0.0)
+}
+
+/// Extends [`prioritize_veh_tier`] with closing-speed approach promotion so fast oncoming traffic
+/// entering the forward road corridor (`closing >= 10 m/s` inside `115 m`) immediately enters
+/// `Tier0` (10 Hz) instead of waiting on `Tier1`/`Tier2` cadence.
+#[allow(clippy::too_many_arguments)]
+pub fn prioritize_veh_tier_with_approach(
+    base: PopTier,
+    dist_m: f32,
+    speed_mps: f32,
+    closing_mps: f32,
+    kind: PopVehKind,
+    flags: u16,
+    occupied: bool,
+    discrete_edge: bool,
+) -> PopTier {
+    let tier = prioritize_veh_tier(base, dist_m, speed_mps, kind, flags, occupied, discrete_edge);
+    let moving = speed_mps.is_finite() && speed_mps >= MOVING_TRAFFIC_SPEED_MPS;
+    if moving && closing_mps.is_finite() && closing_mps >= 10.0 && dist_m.is_finite() && dist_m <= 115.0 {
+        return PopTier::Tier0;
+    }
+    if moving && closing_mps.is_finite() && closing_mps >= 5.0 && dist_m.is_finite() && dist_m <= FULL_CORRIDOR_ADMIT_MAX_M {
+        return tier.min(PopTier::Tier1);
+    }
+    tier
 }
 
 fn dist_xy(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -3702,5 +3820,133 @@ mod tests {
             }
         }
         assert!(parked_ids.iter().all(|id| all_seen.contains(id)), "all parked cars must still register without starvation");
+    }
+
+    #[test]
+    fn full_dense_city_120_vehs_240_peds_corridor_anticipation_and_approach_priority() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Full);
+        // Owner (#1) ahead of driving Guest (#2, driving +25 m/s east) in shared scope.
+        let owner = PlayerZoneInput {
+            vel: [25.0, 0.0, 0.0],
+            ..PlayerZoneInput::healthy(1, [120.0, 0.0, 0.0])
+        };
+        let guest = PlayerZoneInput {
+            vel: [25.0, 0.0, 0.0],
+            ..PlayerZoneInput::healthy(2, [0.0, 0.0, 0.0])
+        };
+        z.update_players(&[owner, guest], 1_000);
+
+        // 1. Register 120 dense-city vehicles:
+        //    - 80 parked ambient cars around/behind guest (including 10 parked at 165 m ahead -> MUST NOT admit!)
+        //    - 25 normal street cars around 30..130 m
+        //    - 10 fast oncoming cars at 158..180 m ahead (closing at 40 m/s -> MUST admit early via 40 m lead anchor!)
+        //    - 5 police cruisers
+        let mut rear_parked_ids = Vec::new();
+        let mut far_parked_ahead_ids = Vec::new();
+        for i in 0..70 {
+            let x = -110.0 + (i as f32) * 3.0;
+            let mut spec = veh_spec(WorldEntityKind::TrafficVehicle, [x, 12.0, 0.0], [0.0; 3]);
+            spec.flags = vflag::HANDBRAKE;
+            let id = z.register_entity(1, spec, 1_000).unwrap();
+            if x < -20.0 {
+                rear_parked_ids.push(id);
+            }
+        }
+        for i in 0..10 {
+            let mut spec = veh_spec(WorldEntityKind::TrafficVehicle, [160.0 + i as f32 * 2.0, 8.0, 0.0], [0.0; 3]);
+            spec.flags = vflag::HANDBRAKE;
+            far_parked_ahead_ids.push(z.register_entity(1, spec, 1_000).unwrap());
+        }
+        for i in 0..25 {
+            let mut spec = veh_spec(WorldEntityKind::TrafficVehicle, [25.0 + i as f32 * 4.0, -8.0, 0.0], [8.0, 0.0, 0.0]);
+            spec.flags = vflag::ENGINE_ON;
+            z.register_entity(1, spec, 1_000).unwrap();
+        }
+        let mut oncoming_corridor_ids = Vec::new();
+        let mut oncoming_driver_ids = Vec::new();
+        for i in 0..10 {
+            let x = 158.0 + i as f32 * 2.4; // 158..179.6 m (> 150 m radial, <= 185 m corridor!)
+            let mut spec = veh_spec(WorldEntityKind::TrafficVehicle, [x, 2.0, 0.0], [-15.0, 0.0, 0.0]);
+            spec.flags = vflag::ENGINE_ON;
+            let vid = z.register_entity(1, spec, 1_000).unwrap();
+            oncoming_corridor_ids.push(vid);
+            let mut drv = ped_spec(WorldEntityKind::Npc, [x, 2.0, 0.0], false);
+            drv.vehicle_net_id = Some(vid);
+            drv.seat_index = DRIVER_SEAT;
+            drv.flags = pop_pflag::IN_VEH;
+            oncoming_driver_ids.push(z.register_entity(1, drv, 1_000).unwrap());
+        }
+        for i in 0..5 {
+            let mut spec = veh_spec(WorldEntityKind::PoliceVehicle, [162.0 + i as f32 * 4.0, -4.0, 0.0], [-10.0, 0.0, 0.0]);
+            spec.flags = vflag::POLICE_UNIT | vflag::SIRENS;
+            z.register_entity(1, spec, 1_000).unwrap();
+        }
+        // Plus 230 additional pedestrians (240 total peds in dense city).
+        for i in 0..230 {
+            let x = -90.0 + (i as f32) * 0.9;
+            let spec = ped_spec(WorldEntityKind::Npc, [x, 18.0, 0.0], false);
+            z.register_entity(1, spec, 1_000).unwrap();
+        }
+
+        // First 2 planning ticks under strict MTU datagram caps:
+        let mut spawned_vehs = Vec::new();
+        let mut spawned_peds = BTreeSet::new();
+        for step in 0..4u64 {
+            for op in z.plan_recipient_ops(2, 1_100 + step * 66) {
+                if let WorldWireOp::Spawn(e) = op {
+                    if e.kind.is_vehicle() {
+                        spawned_vehs.push(e.id);
+                    } else {
+                        spawned_peds.insert(e.id);
+                    }
+                }
+            }
+        }
+
+        // All 10 oncoming corridor vehicles (158..180 m ahead) MUST be admitted early along the forward corridor!
+        for vid in &oncoming_corridor_ids {
+            assert!(
+                spawned_vehs.contains(vid),
+                "fast oncoming vehicle #{vid} at 158..180 m ahead must admit early via lead anchor"
+            );
+        }
+        // Parked cars at 160..178 m ahead MUST NOT bloat the scope!
+        for pid in &far_parked_ahead_ids {
+            assert!(
+                !spawned_vehs.contains(pid),
+                "empty parked car #{pid} at 160..178 m must NOT be admitted past 150 m radial cap"
+            );
+        }
+        // Linked drivers of corridor vehicles MUST also admit once their parent car registers!
+        let mut driver_seen = oncoming_driver_ids.iter().filter(|d| spawned_peds.contains(d)).count();
+        for step in 4..12u64 {
+            for op in z.plan_recipient_ops(2, 1_100 + step * 66) {
+                if let WorldWireOp::Spawn(e) = op && e.kind.is_ped() {
+                    spawned_peds.insert(e.id);
+                }
+            }
+        }
+        driver_seen = driver_seen.max(oncoming_driver_ids.iter().filter(|d| spawned_peds.contains(d)).count());
+        assert_eq!(driver_seen, oncoming_driver_ids.len(), "linked corridor drivers must admit with their vehicles");
+
+        // Oncoming fast cars must promote to Tier0 inside 115 m closing >= 10 m/s!
+        assert_eq!(
+            prioritize_veh_tier_with_approach(
+                PopTier::Tier2,
+                105.0,
+                15.0,
+                40.0,
+                PopVehKind::Ambient,
+                vflag::ENGINE_ON,
+                false,
+                false
+            ),
+            PopTier::Tier0
+        );
+        // Rear parked cars get deprioritized behind oncoming cars (higher effective urgency distance).
+        let eff_oncoming = vehicle_corridor_urgency_m([0.0; 3], [25.0, 0.0, 0.0], [110.0, 0.0, 0.0], [-15.0, 0.0, 0.0], false);
+        let eff_rear_parked = vehicle_corridor_urgency_m([0.0; 3], [25.0, 0.0, 0.0], [-70.0, 0.0, 0.0], [0.0; 3], true);
+        assert!(eff_oncoming < eff_rear_parked, "oncoming ({eff_oncoming}) must beat rear parked ({eff_rear_parked})");
+        assert!(!rear_parked_ids.is_empty());
     }
 }

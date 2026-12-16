@@ -203,7 +203,7 @@ pub unsafe fn call_at(handler: usize, cells: &[u64]) -> [u64; 4] {
     results
 }
 
-/// A script command; `None` if this build lacks it.
+/// A script command; `None` if this build lacks it or a crash shield blocked an unsafe entity state.
 ///
 /// # Safety
 /// On the title's script thread; `args` are the cells the handler reads.
@@ -213,6 +213,46 @@ pub unsafe fn call(n: Native, args: Args) -> Option<[u64; 4]> {
         return None;
     }
     let cells = args.cells();
+    match n {
+        Native::IsPedGettingIntoAVehicle | Native::GetVehiclePedIsEntering => {
+            let id = [cells.first().copied().unwrap_or(0), cells.get(1).copied().unwrap_or(0)];
+            // SAFETY: on the script thread; strictly read-only component validation.
+            if !unsafe { ped_vehicle_entry_query_safe(id) } {
+                static GUARDED: AtomicU32 = AtomicU32::new(0);
+                if GUARDED.fetch_add(1, Ordering::Relaxed) < 5 {
+                    log!("shield: skipped {n:?} on unready/deleting ped ({:#x})", id[0]);
+                }
+                return Some([0; 4]);
+            }
+        }
+        Native::SetEntityHealth => {
+            let id = [cells.first().copied().unwrap_or(0), cells.get(1).copied().unwrap_or(0)];
+            // SAFETY: on the script thread; guards ped targets only (`ResolvePed` returns `Some` solely for peds).
+            if unsafe { ped_health_guard_if_ped(id, false) } == Some(false) {
+                static GUARDED: AtomicU32 = AtomicU32::new(0);
+                if GUARDED.fetch_add(1, Ordering::Relaxed) < 5 {
+                    log!("shield: skipped SetEntityHealth on deleting/unready ped ({:#x})", id[0]);
+                }
+                return None;
+            }
+        }
+        Native::SetEntityAsMissionEntity => {
+            let usage = script_entity_ext_pool_usage();
+            if !crate::shield::script_ext_allows_alloc(usage, crate::shield::SCRIPT_EXT_RESERVE_CRITICAL) {
+                let id = [cells.first().copied().unwrap_or(0), cells.get(1).copied().unwrap_or(0)];
+                // SAFETY: on the script thread; read-only population-type inspection for critical-zone release handoffs.
+                let already_mission = unsafe { is_entity_already_mission(id) };
+                if !crate::shield::can_mark_mission_entity(usage, already_mission) {
+                    static GUARDED: AtomicU32 = AtomicU32::new(0);
+                    if GUARDED.fetch_add(1, Ordering::Relaxed) < 5 {
+                        log!("shield: skipped SetEntityAsMissionEntity ({:#x}) — script ext pool {:?}", id[0], usage);
+                    }
+                    return None;
+                }
+            }
+        }
+        _ => {}
+    }
     crash::push(super::clock_ms() as u32, crash::phase::NATIVE_CALL, NATIVES[n as usize].1, cells.first().copied().unwrap_or(0));
     // SAFETY: a verified handler; the rest as this function's.
     Some(unsafe { call_at(h, cells) })
@@ -407,30 +447,42 @@ unsafe fn at<T>(s: Site) -> T {
 }
 
 /// Runs `work` holding the title's script lock (if both lock sites were found).
+/// Acquires `SCRIPT_LOCK` only on the outermost entry for the calling thread
+/// (`SCRIPT_DEPTH == 0`), avoiding redundant recursive `LockEnter`/`LockLeave`
+/// FFI calls when nested helpers run inside a tick already holding the lock.
 ///
 /// # Safety
 /// On the script thread.
 pub unsafe fn locked<R>(work: impl FnOnce() -> R) -> R {
-    SCRIPT_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
-    struct ScriptGuard;
+    let outermost = SCRIPT_DEPTH.with(|d| {
+        let prev = d.get();
+        d.set(prev.saturating_add(1));
+        prev == 0
+    });
+    let base = BASE.load(Ordering::Relaxed);
+    let acquired = outermost && base != 0 && site(Site::LockEnter) && site(Site::LockLeave);
+    struct ScriptGuard {
+        lock: usize,
+        unlock: bool,
+    }
     impl Drop for ScriptGuard {
         fn drop(&mut self) {
+            if self.unlock {
+                type Lock = unsafe extern "system" fn(usize);
+                // SAFETY: releases the exact outer `SCRIPT_LOCK` acquired in `locked`.
+                unsafe { at::<Lock>(Site::LockLeave)(self.lock) };
+            }
             SCRIPT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         }
     }
-    let _depth = ScriptGuard;
-    if !site(Site::LockEnter) || !site(Site::LockLeave) {
-        return work();
+    let lock = base.wrapping_add(SCRIPT_LOCK);
+    if acquired {
+        type Lock = unsafe extern "system" fn(usize);
+        // SAFETY: acquired once on the outermost entry for this thread.
+        unsafe { at::<Lock>(Site::LockEnter)(lock) };
     }
-    type Lock = unsafe extern "system" fn(usize);
-    let lock = BASE.load(Ordering::Relaxed) + SCRIPT_LOCK;
-    // SAFETY: taken and given back as the title's own commands do.
-    unsafe {
-        at::<Lock>(Site::LockEnter)(lock);
-        let out = work();
-        at::<Lock>(Site::LockLeave)(lock);
-        out
-    }
+    let _guard = ScriptGuard { lock, unlock: acquired };
+    work()
 }
 
 /// The script id of the entity at `entity`.
@@ -589,6 +641,66 @@ pub fn appearance_of(model: u64, items: &[(u32, u32)]) -> OutfitSnapshot {
         *dst = OutfitItemSnapshot { item, palette };
     }
     out
+}
+
+/// Classifies each `(item, palette)` pair for `model` using the title's read-only
+/// handle lookups (`ModelSex`, `ItemHandlePalette`, `ItemHandle`) without applying
+/// any layer, so [`outfit::OutfitSync`] can drop unapplicable entries and prioritize
+/// visible missing garments before slicing to the 23/24 layer budget.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn probe_outfit_item_kinds(model: u64, items: &[(u32, u32)]) -> Vec<outfit::ItemKind> {
+    if model == 0 || items.is_empty() || !site(Site::ModelSex) || !site(Site::ItemHandle) || !site(Site::ItemHandlePalette) {
+        return items
+            .iter()
+            .map(|&(_, pal)| if pal != 0 { outfit::ItemKind::DrawableWithPalette } else { outfit::ItemKind::Drawable })
+            .collect();
+    }
+    // SAFETY: verified read-only handle lookup sites under `SCRIPT_LOCK`.
+    unsafe {
+        locked(|| {
+            let sex = at::<unsafe extern "system" fn(u64) -> u32>(Site::ModelSex)(model);
+            let mut out = Vec::with_capacity(items.len());
+            for &(item, palette) in items {
+                if item == 0 {
+                    out.push(outfit::ItemKind::Unapplicable);
+                    continue;
+                }
+                let mut handle = OutfitHandle::default();
+                let mut matched_palette = false;
+                if palette != 0 {
+                    at::<unsafe extern "system" fn(*mut OutfitHandle, u32, u32, u32) -> *mut OutfitHandle>(Site::ItemHandlePalette)(
+                        &mut handle,
+                        item,
+                        sex,
+                        palette,
+                    );
+                    if handle.outfit != 0 {
+                        matched_palette = true;
+                    }
+                }
+                if handle.outfit == 0 {
+                    at::<unsafe extern "system" fn(*mut OutfitHandle, u32, u32) -> *mut OutfitHandle>(Site::ItemHandle)(
+                        &mut handle,
+                        item,
+                        sex,
+                    );
+                }
+                let kind = if handle.outfit == 0 {
+                    outfit::ItemKind::Unapplicable
+                } else if matched_palette {
+                    outfit::ItemKind::DrawableWithPalette
+                } else if handle.flags & 0x0f == 1 {
+                    outfit::ItemKind::Drawable
+                } else {
+                    outfit::ItemKind::Composite
+                };
+                out.push(kind);
+            }
+            out
+        })
+    }
 }
 
 /// Hands layered MetaPed clothing items (with optional palette swatches) to
@@ -784,6 +896,14 @@ impl Drop for ModelHold {
 /// # Safety
 /// On the script thread; [`can_people`]; the model is loaded.
 pub unsafe fn make_person(number: u32, pos: [f32; 3], heading: f32, outfit: u32, fallback_outfit: u32) -> Option<(usize, DressOutcome)> {
+    let ext_usage = script_entity_ext_pool_usage();
+    if !crate::shield::script_ext_allows_alloc(ext_usage, crate::shield::SCRIPT_EXT_RESERVE_CRITICAL) {
+        static GUARDED: AtomicU32 = AtomicU32::new(0);
+        if GUARDED.fetch_add(1, Ordering::Relaxed) < 5 {
+            log!("shield: deferred make_person ({number:#x}) — script ext pool {ext_usage:?}");
+        }
+        return None;
+    }
     crash::push(super::clock_ms() as u32, crash::phase::ENGINE_CALL, SITES[Site::CreatePed as usize].1 as u64, u64::from(number));
     let matrix = Matrix(layout::upright(pos, heading));
     let mut record = PedRecord([0; 0x180]);
@@ -890,9 +1010,177 @@ pub fn entity_pos(entity: usize) -> Option<[f32; 3]> {
     layout::decode_entity_pos(raw)
 }
 
-/// Checks whether `entity` can be cleanly enqueued for deferred destruction **before**
-/// calling `SetEntityAsMissionEntity`, distinguishing ready entities from already-pending
-/// or non-destroyable records using only verified build `1.0.2.1` destroy-component flags.
+/// Checks whether `entity` is already marked deleting or pending destruction, matching
+/// build `1.0.2.1`'s `FUN_144ef4040` and `FUN_144ef3fe0` (`+0xb0 & 1`, `PedDestroyComp +0x10 & 2`
+/// / `+0x14 & 3`, `VehDestroyComp +0x6a0 & 4` / `+0x6a4 & 1`). Fails closed (`true`) if the
+/// record or required destroy component cannot be read.
+///
+/// Caller must already hold `SCRIPT_LOCK` on the script thread.
+unsafe fn is_entity_being_destroyed_locked(entity: usize) -> bool {
+    if entity < 0x1_0000 || !readable(entity, layout::ENTITY_DELETING_OFF + 1) {
+        return true;
+    }
+    if read::<u8>(entity + layout::ENTITY_DELETING_OFF).is_none_or(|b| b & layout::ENTITY_DELETING_BIT != 0) {
+        return true;
+    }
+    let Some(kind) = read::<u8>(entity + ENTITY_KIND) else {
+        return true;
+    };
+    let Some(entity_num) = read::<u32>(entity + ENTITY_NUMBER) else {
+        return true;
+    };
+    if kind == layout::KIND_PED && site(Site::PedDestroyComp) {
+        // SAFETY: verified destroy component lookup under `SCRIPT_LOCK`.
+        let comp = unsafe { at::<unsafe extern "system" fn(u32) -> usize>(Site::PedDestroyComp)(entity_num) };
+        if comp < 0x1_0000 {
+            return true;
+        }
+        let state = read::<u32>(comp + layout::PED_DESTROY_STATE_OFF);
+        let flags = read::<u32>(comp + layout::PED_DESTROY_FLAG_OFF);
+        return state.is_none_or(|s| s & layout::PED_DESTROY_STATE_DELETING_BIT != 0)
+            || flags.is_none_or(|f| f & 0x3 != 0);
+    }
+    if kind == KIND_VEHICLE && site(Site::VehDestroyComp) {
+        // SAFETY: verified destroy component lookup under `SCRIPT_LOCK`.
+        let comp = unsafe { at::<unsafe extern "system" fn(u32) -> usize>(Site::VehDestroyComp)(entity_num) };
+        if comp < 0x1_0000 {
+            return true;
+        }
+        let state = read::<u32>(comp + layout::VEH_DESTROY_STATE_OFF);
+        let flags = read::<u32>(comp + layout::VEH_DESTROY_FLAG_OFF);
+        return state.is_none_or(|s| s & layout::VEH_DESTROY_STATE_DELETING_BIT != 0)
+            || flags.is_none_or(|f| f & 0x1 != 0);
+    }
+    false
+}
+
+/// Strictly read-only check for whether `entity` is deleting or pending destruction
+/// (`FUN_144ef4040` / `FUN_144ef3fe0`). Fails closed (`true`) when unreadable.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn is_entity_being_destroyed(entity: usize) -> bool {
+    // SAFETY: verified lookups under `SCRIPT_LOCK`.
+    unsafe { locked(|| is_entity_being_destroyed_locked(entity)) }
+}
+
+/// Verifies that `IS_PED_GETTING_INTO_A_VEHICLE` and `GET_VEHICLE_PED_IS_ENTERING`
+/// will not null-dereference `[PedFromNumber(num) + 0x650]` inside `FUN_142146630` (`+0x2146676`).
+/// Fails closed (`false`) whenever the ped, its extensible holder, or task tree is unavailable.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn ped_vehicle_entry_query_safe(id: Entity) -> bool {
+    if id == [0, 0] || !site(Site::ResolvePed) || !site(Site::PedFromNumber) {
+        return false;
+    }
+    // SAFETY: verified sites under `SCRIPT_LOCK`, read-only pointer checks only.
+    unsafe {
+        locked(|| {
+            let Some(ped) = ped_of(id) else {
+                return false;
+            };
+            let being_destroyed = is_entity_being_destroyed_locked(ped);
+            let Some(number) = read::<u32>(ped + ENTITY_NUMBER) else {
+                return false;
+            };
+            let holder = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedFromNumber)(number);
+            let has_holder = holder >= 0x1_0000;
+            let has_task_tree = has_holder
+                && read::<usize>(holder + layout::PED_INTEL).is_some_and(|p| p >= 0x1_0000 && readable(p, 0x40));
+            crate::shield::can_query_ped_vehicle_entry(true, has_holder, has_task_tree, being_destroyed)
+        })
+    }
+}
+
+/// Evaluates build `1.0.2.1` `SetEntityHealth` safety if `id` resolves to a live ped
+/// (`None` if `id` is not a ped, e.g. a vehicle or absent handle).
+///
+/// # Safety
+/// On the script thread.
+unsafe fn ped_health_guard_if_ped(id: Entity, require_existing_comp: bool) -> Option<bool> {
+    if id == [0, 0] || !site(Site::ResolvePed) {
+        return None;
+    }
+    // SAFETY: verified ECS component lookups under `SCRIPT_LOCK`, read-only memory checks only.
+    unsafe {
+        locked(|| {
+            let ped = ped_of(id)?;
+            let mut st = crate::shield::PedHealthGuardState {
+                has_live_ped: true,
+                ..crate::shield::PedHealthGuardState::default()
+            };
+            let Some(num) = read::<u32>(ped + ENTITY_NUMBER) else {
+                return Some(false);
+            };
+            let ent_deleting = read::<u8>(ped + layout::ENTITY_DELETING_OFF)
+                .is_none_or(|b| b & layout::ENTITY_DELETING_BIT != 0);
+            st.being_destroyed = ent_deleting;
+            if site(Site::PedDestroyComp) {
+                let dcomp = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedDestroyComp)(num);
+                if dcomp >= 0x1_0000 && readable(dcomp, layout::PED_DESTROY_COMP_MIN_BYTES) {
+                    st.has_destroy_comp = true;
+                    if read::<u32>(dcomp + layout::PED_DESTROY_STATE_OFF)
+                        .is_none_or(|s| s & layout::PED_DESTROY_STATE_DELETING_BIT != 0)
+                    {
+                        st.being_destroyed = true;
+                    }
+                    if read::<u32>(dcomp + layout::PED_DESTROY_FLAG_OFF).is_none_or(|f| f & 0x3 != 0) {
+                        st.pending_destroy = true;
+                    }
+                }
+            }
+            if site(Site::PedFromNumber) {
+                let holder = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedFromNumber)(num);
+                st.has_ped_holder = holder >= 0x1_0000;
+            }
+            if site(Site::PedHealthComp) {
+                let hcomp = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedHealthComp)(num);
+                if hcomp >= 0x1_0000 {
+                    st.has_health_comp = true;
+                    st.health_inner_valid = read::<usize>(hcomp + layout::PED_HEALTH_INNER_OFF).is_some_and(|inner| {
+                        inner >= 0x1_0000 && readable(inner + layout::PED_HEALTH_INNER_STAT_OFF, 8)
+                    });
+                }
+            }
+            Some(crate::shield::can_set_ped_health(st, require_existing_comp))
+        })
+    }
+}
+
+/// Whether `SET_ENTITY_HEALTH` can be invoked safely on ped `id` without tripping
+/// `+0x1a44954` (`FUN_141a448f0` null-deref on unattached `PedHealthComp` `0x15`).
+/// When `require_existing_comp` is `true`, also requires component `0x15` to already exist.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn can_set_ped_health(id: Entity, require_existing_comp: bool) -> bool {
+    // SAFETY: as this function's.
+    unsafe { ped_health_guard_if_ped(id, require_existing_comp) }.unwrap_or(false)
+}
+
+/// Whether `id` already carries `POP_TYPE_MISSION` (`7`) in `[entity + 0xe8] >> 18 & 0xf`
+/// (`FUN_141852bb0`). Used only inside the critical-reserve `SetEntityAsMissionEntity` path
+/// so `release_mission_entity` can still hand off and release already-pinned entities.
+///
+/// # Safety
+/// On the script thread.
+unsafe fn is_entity_already_mission(id: Entity) -> bool {
+    if id == [0, 0] {
+        return false;
+    }
+    // SAFETY: on the script thread; strictly read-only record lookup.
+    let rec = unsafe { locked(|| ped_of(id)) }.or_else(|| unsafe { vehicle_record_of(id) });
+    let Some(rec) = rec else {
+        return false;
+    };
+    read::<u32>(rec + layout::ENTITY_POP_TYPE_WORD)
+        .is_some_and(|w| ((w >> layout::ENTITY_POP_TYPE_SHIFT) & layout::ENTITY_POP_TYPE_MASK) == layout::POP_TYPE_MISSION)
+}
+
+/// Checks whether `entity` can be cleanly enqueued for deferred destruction,
+/// distinguishing ready entities from already-deleting/already-pending or
+/// non-destroyable records using only verified build `1.0.2.1` flags.
 ///
 /// # Safety
 /// `entity` is a live record; on the script thread.
@@ -902,6 +1190,9 @@ pub unsafe fn destroy_readiness(entity: usize) -> crate::pool::DestroyReadiness 
     let Some(entity_num) = entity_number(entity) else {
         return DestroyReadiness::NotDestroyable;
     };
+    if read::<u8>(entity + layout::ENTITY_DELETING_OFF).is_some_and(|b| b & layout::ENTITY_DELETING_BIT != 0) {
+        return DestroyReadiness::AlreadyPending;
+    }
     match layout::destroy_route(entity_num) {
         layout::DestroyRoute::Vehicle => {
             if !site(Site::Destroy) {
@@ -916,6 +1207,11 @@ pub unsafe fn destroy_readiness(entity: usize) -> crate::pool::DestroyReadiness 
                     let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::VehDestroyComp)(entity_num);
                     if comp < 0x1_0000 {
                         return DestroyReadiness::NotDestroyable;
+                    }
+                    if read::<u32>(comp + layout::VEH_DESTROY_STATE_OFF)
+                        .is_some_and(|s| s & layout::VEH_DESTROY_STATE_DELETING_BIT != 0)
+                    {
+                        return DestroyReadiness::AlreadyPending;
                     }
                     match read::<u32>(comp + layout::VEH_DESTROY_FLAG_OFF) {
                         Some(f) if f & 0x1 != 0 => DestroyReadiness::AlreadyPending,
@@ -938,6 +1234,11 @@ pub unsafe fn destroy_readiness(entity: usize) -> crate::pool::DestroyReadiness 
                     let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedDestroyComp)(entity_num);
                     if comp < 0x1_0000 {
                         return DestroyReadiness::NotDestroyable;
+                    }
+                    if read::<u32>(comp + layout::PED_DESTROY_STATE_OFF)
+                        .is_some_and(|s| s & layout::PED_DESTROY_STATE_DELETING_BIT != 0)
+                    {
+                        return DestroyReadiness::AlreadyPending;
                     }
                     match read::<u32>(comp + layout::PED_DESTROY_FLAG_OFF) {
                         Some(f) if f & 0x3 != 0 => DestroyReadiness::AlreadyPending,
@@ -963,6 +1264,9 @@ pub unsafe fn destroy_checked(entity: usize) -> crate::pool::DestroyOutcome {
     let Some(entity_num) = entity_number(entity) else {
         return DestroyOutcome::NotDestroyable;
     };
+    if read::<u8>(entity + layout::ENTITY_DELETING_OFF).is_some_and(|b| b & layout::ENTITY_DELETING_BIT != 0) {
+        return DestroyOutcome::AlreadyPending;
+    }
     match layout::destroy_route(entity_num) {
         layout::DestroyRoute::Vehicle => {
             if !site(Site::Destroy) {
@@ -975,6 +1279,11 @@ pub unsafe fn destroy_checked(entity: usize) -> crate::pool::DestroyOutcome {
                         let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::VehDestroyComp)(entity_num);
                         if comp < 0x1_0000 {
                             return DestroyOutcome::NotDestroyable;
+                        }
+                        if read::<u32>(comp + layout::VEH_DESTROY_STATE_OFF)
+                            .is_some_and(|s| s & layout::VEH_DESTROY_STATE_DELETING_BIT != 0)
+                        {
+                            return DestroyOutcome::AlreadyPending;
                         }
                         match read::<u32>(comp + layout::VEH_DESTROY_FLAG_OFF) {
                             Some(f) if f & 0x1 != 0 => return DestroyOutcome::AlreadyPending,
@@ -1004,6 +1313,11 @@ pub unsafe fn destroy_checked(entity: usize) -> crate::pool::DestroyOutcome {
                         let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedDestroyComp)(entity_num);
                         if comp < 0x1_0000 {
                             return DestroyOutcome::NotDestroyable;
+                        }
+                        if read::<u32>(comp + layout::PED_DESTROY_STATE_OFF)
+                            .is_some_and(|s| s & layout::PED_DESTROY_STATE_DELETING_BIT != 0)
+                        {
+                            return DestroyOutcome::AlreadyPending;
                         }
                         match read::<u32>(comp + layout::PED_DESTROY_FLAG_OFF) {
                             Some(f) if f & 0x3 != 0 => return DestroyOutcome::AlreadyPending,
@@ -1740,6 +2054,23 @@ pub unsafe fn ensure_ped_catalog() -> usize {
     let mut guard = DISCOVERED_PEDS.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some((verified, None));
     total
+}
+
+/// Returns a snapshot of verified non-protagonist playable ped model keys from the
+/// discovered build catalog (running the one-time scan if not yet cached).
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn discovered_ped_models() -> Vec<u64> {
+    // SAFETY: as this function's.
+    if unsafe { ensure_ped_catalog() } == 0 {
+        return Vec::new();
+    }
+    let guard = DISCOVERED_PEDS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .map(|(v, _)| v.iter().map(|(k, _)| *k).collect())
+        .unwrap_or_default()
 }
 
 /// Writes the discovered playable ped catalog to `path` (`<hex_key> <M|F|U>` per line)
@@ -2496,6 +2827,19 @@ pub fn script_ref_pool_usage() -> Option<(u32, u32)> {
     let cap = read::<u32>(pool + 0x0c)?;
     let used = read::<u32>(pool + 0x10)?;
     (cap > 0 && cap <= 1_000_000 && used <= cap).then_some((used, cap))
+}
+
+/// Strictly read-only `(used, capacity, free_ok)` of `CScriptEntityExtension`
+/// (`SCRIPT_ENTITY_EXT_POOL` = `DAT_147bc4fd8`, stride `0x78`), which backs
+/// `Site::AddToWorld` and `SetEntityAsMissionEntity` (`FUN_140cb5900`).
+pub fn script_entity_ext_pool_usage() -> Option<(u32, u32, bool)> {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    if base == 0 || layout::SCRIPT_ENTITY_EXT_POOL + 8 > size {
+        return None;
+    }
+    let ptr = read::<usize>(base + layout::SCRIPT_ENTITY_EXT_POOL).filter(|&p| p >= 0x1_0000)?;
+    let pool = read::<Pool>(ptr)?;
+    pool.sane_for_script_entity_ext().then_some((pool.used, pool.capacity, pool.has_free_slot()))
 }
 
 /// Live `(used, capacity)` of the title's person pool (`PED_POOL`).

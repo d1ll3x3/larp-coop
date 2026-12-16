@@ -1,5 +1,5 @@
-larp-coop v2.0.0-beta.4 (Windows x86_64)
-========================================
+larp-coop v2.0.0-beta.4.2 (RC2) (Windows x86_64)
+================================================
 
 Independent, open-source (GPL-3.0-or-later) Client-Server co-op mod for build 1.0.2.1
 (title binary BLAKE3: b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93).
@@ -12,10 +12,13 @@ What is included
 - coop-server.exe     Authoritative dedicated co-op server (UDP, BLAKE3-sealed dual-channel).
 - coop-client.exe     Symmetric co-op client bridge (IPC v28 SPSC queues, protocol v29 <-> coop-server).
 - mods\larp_coop.dll  Offline game-side mod DLL with VEH Crash Guard (larp-coop-crash.log)
-                      and script-thread hang watchdog (larp-coop-hang.log): player sync (roles,
-                      outfits, blips, waypoints, held server clock/weather), 4-layer native
-                      animation sync + combat action mode (set LARP_COOP_ANIM_V2=0 for Beta.1
-                      fallback), shared vehicles with network ownership, angular Hermite
+                      and script-thread hang watchdog (larp-coop-hang.log): player sync (unique
+                      Primary/Secondary roles + 3rd/4th Extra verified non-protagonist NPCs
+                      protected across respawn, explicit experimental NPC opt-in with Phone/Wallet
+                      warning, opt-in local co-op wardrobe F1->LOOK with zero save/cash edits,
+                      23/24 outfit hardening, blips, waypoints, held server clock/weather),
+                      4-layer native animation sync + combat action mode (set LARP_COOP_ANIM_V2=0
+                      for Beta.1 fallback), shared vehicles with network ownership, angular Hermite
                       interpolation, lights/high-beams/turn-signals/horn/burnout/doors/lock sync,
                       interior seat shuffle, boarding door holds, zero-duplicate promotion,
                       combat/drive-by sync, revive, shared wanted level, Full shared-zone

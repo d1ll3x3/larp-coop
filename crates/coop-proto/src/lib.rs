@@ -802,32 +802,45 @@ impl Protagonist {
             Protagonist::Any => Protagonist::Primary,
         }
     }
+
+    /// `true` for the two unique story protagonist slots (`Primary` / `Secondary`),
+    /// `false` for `Any` (auto-request or 3rd/4th extra non-protagonist co-op slot).
+    pub const fn is_protagonist(self) -> bool {
+        matches!(self, Protagonist::Primary | Protagonist::Secondary)
+    }
+
+    /// Deterministic session/world host priority rank (`Primary < Secondary < Any`),
+    /// ensuring 3rd/4th extra (`Any`) peers never outrank a live protagonist.
+    pub const fn host_priority_rank(self) -> u8 {
+        match self {
+            Protagonist::Primary => 0,
+            Protagonist::Secondary => 1,
+            Protagonist::Any => 2,
+        }
+    }
 }
 
-/// Assigns a deterministic protagonist role given currently active peers' roles.
-/// Reuses freed roles cleanly when a player disconnects and reconnects.
+/// Assigns a deterministic protagonist role given currently active peers' roles:
+/// - `Primary` and `Secondary` are strictly unique (at most one active peer each).
+/// - For 1–2 players, explicit preferences are honored when free, falling back to the
+///   remaining protagonist slot (`Any` assigns `Primary`, then `Secondary`).
+/// - Once BOTH `Primary` and `Secondary` are occupied, 3rd/4th players receive
+///   `Protagonist::Any` (extra non-protagonist co-op slot) regardless of request so
+///   story protagonists and story-host authority are never duplicated.
+/// - Reuses freed protagonist slots cleanly when a protagonist disconnects.
 pub fn assign_role(requested: Protagonist, taken: &[Protagonist]) -> Protagonist {
     let has_primary = taken.contains(&Protagonist::Primary);
     let has_secondary = taken.contains(&Protagonist::Secondary);
     match requested {
         Protagonist::Primary if !has_primary => Protagonist::Primary,
         Protagonist::Secondary if !has_secondary => Protagonist::Secondary,
-        Protagonist::Any => {
+        _ => {
             if !has_primary {
                 Protagonist::Primary
             } else if !has_secondary {
                 Protagonist::Secondary
             } else {
-                Protagonist::Primary
-            }
-        }
-        other => {
-            if !has_primary {
-                Protagonist::Primary
-            } else if !has_secondary {
-                Protagonist::Secondary
-            } else {
-                other
+                Protagonist::Any
             }
         }
     }
@@ -3286,13 +3299,60 @@ mod tests {
 
     #[test]
     fn role_assignment_is_deterministic_and_reuses_freed_slots() {
+        // 1-2 players: exact existing behavior preserved.
         assert_eq!(assign_role(Protagonist::Any, &[]), Protagonist::Primary);
         assert_eq!(assign_role(Protagonist::Any, &[Protagonist::Primary]), Protagonist::Secondary);
-        // Primary left, Secondary stayed -> newcomer gets Primary.
         assert_eq!(assign_role(Protagonist::Any, &[Protagonist::Secondary]), Protagonist::Primary);
-        // Explicit preference honored when free.
+        assert_eq!(assign_role(Protagonist::Primary, &[]), Protagonist::Primary);
+        assert_eq!(assign_role(Protagonist::Primary, &[Protagonist::Primary]), Protagonist::Secondary);
         assert_eq!(assign_role(Protagonist::Secondary, &[]), Protagonist::Secondary);
         assert_eq!(assign_role(Protagonist::Secondary, &[Protagonist::Secondary]), Protagonist::Primary);
+
+        // 3rd & 4th players: NEVER duplicate Primary or Secondary regardless of requested role.
+        let both = [Protagonist::Primary, Protagonist::Secondary];
+        assert_eq!(assign_role(Protagonist::Any, &both), Protagonist::Any);
+        assert_eq!(assign_role(Protagonist::Primary, &both), Protagonist::Any);
+        assert_eq!(assign_role(Protagonist::Secondary, &both), Protagonist::Any);
+
+        let three = [Protagonist::Primary, Protagonist::Secondary, Protagonist::Any];
+        assert_eq!(assign_role(Protagonist::Any, &three), Protagonist::Any);
+        assert_eq!(assign_role(Protagonist::Primary, &three), Protagonist::Any);
+        assert_eq!(assign_role(Protagonist::Secondary, &three), Protagonist::Any);
+
+        // Freed protagonist slot reuses cleanly even while 3rd/4th extra (`Any`) peers remain connected.
+        assert_eq!(assign_role(Protagonist::Any, &[Protagonist::Secondary, Protagonist::Any]), Protagonist::Primary);
+        assert_eq!(assign_role(Protagonist::Primary, &[Protagonist::Secondary, Protagonist::Any]), Protagonist::Primary);
+        assert_eq!(assign_role(Protagonist::Any, &[Protagonist::Primary, Protagonist::Any]), Protagonist::Secondary);
+        assert_eq!(
+            assign_role(Protagonist::Secondary, &[Protagonist::Primary, Protagonist::Any]),
+            Protagonist::Secondary
+        );
+
+        // Priority rank and protagonist predicate: Primary < Secondary < Any.
+        assert!(Protagonist::Primary.is_protagonist());
+        assert!(Protagonist::Secondary.is_protagonist());
+        assert!(!Protagonist::Any.is_protagonist());
+        assert!(Protagonist::Primary.host_priority_rank() < Protagonist::Secondary.host_priority_rank());
+        assert!(Protagonist::Secondary.host_priority_rank() < Protagonist::Any.host_priority_rank());
+
+        // Wire v29 roundtrip of `Protagonist::Any` in Welcome & PlayerJoined (zero wire bump).
+        let welcome_any = ReliableMsg::Welcome {
+            player_id: 3,
+            assigned_role: Protagonist::Any,
+            max_players: 4,
+            tick_hz: 30,
+            server_time_ms: 42_000,
+        };
+        let joined_any = ReliableMsg::PlayerJoined {
+            player_id: 4,
+            role: Protagonist::Any,
+            name: "Extra4".into(),
+        };
+        for msg in [welcome_any, joined_any] {
+            let enc = encode_reliable_payload(&msg);
+            let dec = decode_reliable_payload(msg.kind(), &enc).expect("Any must decode cleanly on wire v29");
+            assert_eq!(dec, msg);
+        }
     }
 
     #[test]

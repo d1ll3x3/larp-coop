@@ -594,6 +594,21 @@ pub fn can_sweep_ambient_ped(
     !protected_ped && !is_player && !in_vehicle && is_ambient_population(pop_type) && !(in_mission && is_mission_entity)
 }
 
+/// Species-aware ambient ped sweep policy: preserves non-human wildlife (`!is_human`) on Mirror
+/// because the Cell Owner intentionally filters `!IsPedHuman` for build `1.0.2.1` ped-task safety,
+/// so sweeping local animals leaves Mirror with zero wildlife.
+pub fn can_sweep_ambient_ped_with_species(
+    protected_ped: bool,
+    is_player: bool,
+    is_human: bool,
+    pop_type: u32,
+    in_mission: bool,
+    is_mission_entity: bool,
+    in_vehicle: bool,
+) -> bool {
+    is_human && can_sweep_ambient_ped(protected_ped, is_player, pop_type, in_mission, is_mission_entity, in_vehicle)
+}
+
 /// Population types the title gives its own random ambient peds and vehicles.
 ///
 /// Verified against build `1.0.2.1` (`GET_ENTITY_POPULATION_TYPE` -> `DAT_146536c64`
@@ -819,6 +834,17 @@ impl EntityRecyclePool {
         self.evict_queue.len()
     }
 
+    /// Number of retired vehicles currently waiting in the paced destroy queue
+    /// (still occupying `VEHICLE_SCRIPT_COUNT` slots until dequeued and released).
+    pub fn pending_veh_evictions(&self) -> usize {
+        self.evict_queue.iter().filter(|e| e.is_vehicle).count()
+    }
+
+    /// Number of retired peds currently waiting in the paced destroy queue.
+    pub fn pending_ped_evictions(&self) -> usize {
+        self.evict_queue.iter().filter(|e| !e.is_vehicle).count()
+    }
+
     pub fn reuse_hits(&self) -> u16 {
         self.reuse_hits.min(u32::from(u16::MAX)) as u16
     }
@@ -926,16 +952,24 @@ impl EntityRecyclePool {
             }
         }
         if health.should_evict_early() && self.evict_queue.is_empty() {
-            if let Some(old) = self.dormant_peds.pop_front() {
+            if let Some(old) = self.dormant_vehs.pop_front() {
                 self.evict_queue.push_back(old);
-            } else if let Some(old) = self.dormant_vehs.pop_front() {
+            } else if let Some(old) = self.dormant_peds.pop_front() {
                 self.evict_queue.push_back(old);
             }
         }
         if self.evict_queue.is_empty() || !self.destroy_gate.take(now_ms, POP_DESTROY_MIN_MS) {
             return None;
         }
-        self.evict_queue.pop_front()
+        // Always drain queued vehicles ahead of queued peds (preserving strict FIFO within
+        // each class and the 250 ms engine destroy pace) so retired mirror cars release
+        // scarce `VEHICLE_SCRIPT_COUNT` slots (cap 100) in 250 ms instead of sitting behind
+        // dozens of retired peds for 5-15 seconds.
+        if let Some(veh_idx) = self.evict_queue.iter().position(|e| e.is_vehicle) {
+            self.evict_queue.remove(veh_idx)
+        } else {
+            self.evict_queue.pop_front()
+        }
     }
 
     /// Moves every dormant ped and vehicle into the paced destroy queue (`<= 1 / 250 ms`)
@@ -2282,11 +2316,13 @@ mod tests {
         assert!(pool.is_dormant(p1.id) && pool.is_dormant(v1.id));
 
         let health = HealthGate::default();
-        assert_eq!(pool.poll_next_destroy(health, 2_000.0), Some(p1));
+        // Vehicles drain ahead of peds to free scarce `VEHICLE_SCRIPT_COUNT` slots immediately,
+        // while keeping strict FIFO order among peds and strict `POP_DESTROY_MIN_MS` pacing.
+        assert_eq!(pool.poll_next_destroy(health, 2_000.0), Some(v1));
         assert_eq!(pool.poll_next_destroy(health, 2_016.0), None, "must pace at POP_DESTROY_MIN_MS");
         assert_eq!(pool.poll_next_destroy(health, 2_249.0), None);
-        assert_eq!(pool.poll_next_destroy(health, 2_250.0), Some(p2));
-        assert_eq!(pool.poll_next_destroy(health, 2_500.0), Some(v1));
+        assert_eq!(pool.poll_next_destroy(health, 2_250.0), Some(p1));
+        assert_eq!(pool.poll_next_destroy(health, 2_500.0), Some(p2));
         assert_eq!(pool.pending_evictions(), 0);
 
         // 2. Ambient indicator polling keeps full fidelity for drivers, moving traffic, police, and <= 45 m parked cars,
@@ -2297,5 +2333,36 @@ mod tests {
         assert!(should_poll_ambient_indicators(false, 0.0, false, 45.0));
         assert!(!should_poll_ambient_indicators(false, 0.0, false, 45.5));
         assert!(!should_poll_ambient_indicators(false, 0.1, false, 110.0));
+    }
+
+    #[test]
+    fn vehicle_evictions_preempt_dense_ped_backlog_and_non_human_animals_are_never_swept() {
+        let mut pool = EntityRecyclePool::default();
+        for i in 1..=25u64 {
+            pool.schedule_destroy(ent(i, 0x1000 + i, 1_000.0));
+        }
+        let v1 = DormantEntity { is_vehicle: true, ..ent(500, 0x9001, 1_000.0) };
+        let v2 = DormantEntity { is_vehicle: true, ..ent(501, 0x9002, 1_000.0) };
+        pool.park_veh_with_cap(v1, 0);
+        pool.park_veh_with_cap(v2, 0);
+        assert_eq!(pool.pending_ped_evictions(), 25);
+        assert_eq!(pool.pending_veh_evictions(), 2);
+
+        let health = HealthGate::default();
+        // Both retired vehicles free script-vehicle slots in 500 ms instead of waiting 6.25 s behind 25 peds!
+        assert_eq!(pool.poll_next_destroy(health, 2_000.0), Some(v1));
+        assert_eq!(pool.pending_veh_evictions(), 1);
+        assert_eq!(pool.poll_next_destroy(health, 2_250.0), Some(v2));
+        assert_eq!(pool.pending_veh_evictions(), 0);
+        assert_eq!(pool.pending_ped_evictions(), 25);
+        let first_ped = pool.poll_next_destroy(health, 2_500.0).expect("ped drains next");
+        assert!(!first_ped.is_vehicle);
+        assert_eq!(first_ped.id, [1, 1]);
+
+        // Non-human ambient animals are preserved on Mirror while human ambient peds remain sweepable.
+        assert!(!can_sweep_ambient_ped_with_species(false, false, false, 5, false, false, false));
+        assert!(!can_sweep_ambient_ped_with_species(false, false, false, 6, false, false, false));
+        assert!(can_sweep_ambient_ped_with_species(false, false, true, 5, false, false, false));
+        assert!(!can_sweep_ambient_ped_with_species(true, false, true, 5, false, false, false));
     }
 }
