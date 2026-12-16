@@ -277,11 +277,9 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
                     };
                     if i == 0 {
                         let pos = [host_x.get() + 7., 60., 3.];
-                        let mut pop = coop_ipc::LocalPopSnapshot {
-                            ped_count: 1,
-                            veh_count: 1,
-                            ..Default::default()
-                        };
+                        let mut pop = coop_ipc::LocalPopSnapshot::boxed_default();
+                        pop.ped_count = 1;
+                        pop.veh_count = 1;
                         pop.vehs[0] = coop_ipc::PopVehSlot {
                             active: 1,
                             net_id: 10,
@@ -336,8 +334,8 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
                 assert!(
                     since.elapsed() < Duration::from_secs(seconds),
                     "timed out: {label}, host={:?}, guest={:?}",
-                    a.read_pop_remote().map(|p| p.zone),
-                    b.read_pop_remote().map(|p| (p.zone, p.vehs[0], p.peds[0]))
+                    a.read_pop_remote_boxed().map(|p| p.zone),
+                    b.read_pop_remote_boxed().map(|p| (p.zone, p.vehs[0], p.peds[0]))
                 );
                 let frame_ms = [16, 25, 33, 50][(start.elapsed().as_secs() % 4) as usize];
                 thread::sleep(Duration::from_millis(frame_ms));
@@ -358,7 +356,7 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
             together(pflag::IN_MISSION)
         });
         let mirrored = || {
-            b.read_pop_remote().is_some_and(|p| {
+            b.read_pop_remote_boxed().is_some_and(|p| {
                 p.zone.owner_id == a.header().local_player_id
                     && p.zone.solo == 0
                     && p.zone.veh_count == 1
@@ -382,7 +380,7 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
             5,
             "separate and release population",
             &|| {
-                b.read_pop_remote().is_some_and(|p| {
+                b.read_pop_remote_boxed().is_some_and(|p| {
                     p.zone.solo != 0 && p.zone.veh_count == 0 && p.zone.ped_count == 0
                 })
             },
@@ -492,7 +490,7 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
                     assert_eq!(ipc.game_to_client().dropped(), 0);
                     assert_eq!(ipc.client_to_game().dropped(), 0);
                 }
-                let visible = b.read_pop_remote().is_some_and(|p| {
+                let visible = b.read_pop_remote_boxed().is_some_and(|p| {
                     assert!(p.zone.ped_count <= 1 && p.zone.veh_count <= 1);
                     p.zone.ped_count == 1
                         && p.zone.veh_count == 1
@@ -605,11 +603,9 @@ fn same_endpoint_resume_and_ownership_transfer_clean_stale_population() {
                         ..Default::default()
                     };
                     if i == 0 {
-                        let mut pop = coop_ipc::LocalPopSnapshot {
-                            ped_count: 1,
-                            veh_count: 1,
-                            ..Default::default()
-                        };
+                        let mut pop = coop_ipc::LocalPopSnapshot::boxed_default();
+                        pop.ped_count = 1;
+                        pop.veh_count = 1;
                         pop.vehs[0] = coop_ipc::PopVehSlot {
                             active: 1,
                             net_id: 10,
@@ -635,11 +631,9 @@ fn same_endpoint_resume_and_ownership_transfer_clean_stale_population() {
                         sample.outfit.count = 1;
                         sample.outfit.items[0].item = 42;
                     } else {
-                        let mut pop = coop_ipc::LocalPopSnapshot {
-                            ped_count: 1,
-                            veh_count: 1,
-                            ..Default::default()
-                        };
+                        let mut pop = coop_ipc::LocalPopSnapshot::boxed_default();
+                        pop.ped_count = 1;
+                        pop.veh_count = 1;
                         pop.vehs[0] = coop_ipc::PopVehSlot {
                             active: 1,
                             net_id: 30,
@@ -689,15 +683,15 @@ fn same_endpoint_resume_and_ownership_transfer_clean_stale_population() {
                 assert!(
                     since.elapsed() < Duration::from_secs(seconds),
                     "timed out: {label}, host={:?}, guest={:?}",
-                    a.read_pop_remote().map(|p| (p.zone, p.vehs[0], p.peds[0])),
-                    b.read_pop_remote().map(|p| (p.zone, p.vehs[0], p.peds[0]))
+                    a.read_pop_remote_boxed().map(|p| (p.zone, p.vehs[0], p.peds[0])),
+                    b.read_pop_remote_boxed().map(|p| (p.zone, p.vehs[0], p.peds[0]))
                 );
                 thread::sleep(Duration::from_millis(20));
             }
         };
 
         let host_owns = || {
-            b.read_pop_remote().is_some_and(|p| {
+            b.read_pop_remote_boxed().is_some_and(|p| {
                 p.zone.owner_id == a.header().local_player_id
                     && p.zone.solo == 0
                     && p.zone.veh_count == 1
@@ -705,7 +699,7 @@ fn same_endpoint_resume_and_ownership_transfer_clean_stale_population() {
                     && p.vehs[0].model_hash == 1010
                     && p.peds[0].model_hash == 2020
             }) && a
-                .read_pop_remote()
+                .read_pop_remote_boxed()
                 .is_some_and(|p| p.zone.is_owner != 0 && p.zone.veh_count == 0 && p.zone.ped_count == 0)
         };
         pump(6, "initial host population mirrored on guest", &host_owns);
@@ -740,13 +734,13 @@ fn same_endpoint_resume_and_ownership_transfer_clean_stale_population() {
         //    Guest clears Host's old 1010/2020 with zero stale entities).
         host_flags.set(pflag::PAUSED);
         pump(6, "ownership transfers to guest without stale host population", &|| {
-            b.read_pop_remote().is_some_and(|p| {
+            b.read_pop_remote_boxed().is_some_and(|p| {
                 p.zone.owner_id == b.header().local_player_id
                     && p.zone.is_owner != 0
                     && p.zone.solo == 0
                     && p.zone.veh_count == 0
                     && p.zone.ped_count == 0
-            }) && a.read_pop_remote().is_some_and(|p| {
+            }) && a.read_pop_remote_boxed().is_some_and(|p| {
                 p.zone.owner_id == b.header().local_player_id
                     && p.zone.is_owner == 0
                     && p.zone.solo == 0
@@ -875,11 +869,9 @@ fn repeated_outages_and_stale_previous_run_packets_recover_cleanly() {
                         ..Default::default()
                     };
                     if i == 0 {
-                        let mut pop = coop_ipc::LocalPopSnapshot {
-                            ped_count: 1,
-                            veh_count: 1,
-                            ..Default::default()
-                        };
+                        let mut pop = coop_ipc::LocalPopSnapshot::boxed_default();
+                        pop.ped_count = 1;
+                        pop.veh_count = 1;
                         pop.vehs[0] = coop_ipc::PopVehSlot {
                             active: 1,
                             net_id: 10,
@@ -937,7 +929,7 @@ fn repeated_outages_and_stale_previous_run_packets_recover_cleanly() {
                     a.header().remote_count,
                     b.header().server_connected,
                     b.header().remote_count,
-                    b.read_pop_remote().map(|p| (p.zone, p.vehs[0], p.peds[0]))
+                    b.read_pop_remote_boxed().map(|p| (p.zone, p.vehs[0], p.peds[0]))
                 );
                 thread::sleep(Duration::from_millis(20));
             }
@@ -966,7 +958,7 @@ fn repeated_outages_and_stale_previous_run_packets_recover_cleanly() {
                 })
                 && damage[1].get() == Some(want_dmg)
                 && shared().is_some_and(|v| v.net_id == car.get() && v.owner_id == a.header().local_player_id)
-                && b.read_pop_remote().is_some_and(|p| {
+                && b.read_pop_remote_boxed().is_some_and(|p| {
                     p.zone.owner_id == a.header().local_player_id
                         && p.zone.solo == 0
                         && p.zone.veh_count == 1
@@ -980,7 +972,7 @@ fn repeated_outages_and_stale_previous_run_packets_recover_cleanly() {
         pump(6, "initial couple", &|| {
             a.header().remote_count == 1
                 && b.header().remote_count == 1
-                && b.read_pop_remote().is_some_and(|p| p.zone.veh_count == 1 && p.zone.ped_count == 1)
+                && b.read_pop_remote_boxed().is_some_and(|p| p.zone.veh_count == 1 && p.zone.ped_count == 1)
         });
         push(
             &a,
@@ -1332,11 +1324,9 @@ fn free_roam_partial_player_state_outage_brakes_bounded_peer_while_world_and_veh
                         ..Default::default()
                     };
                     if is_host {
-                        let mut pop = coop_ipc::LocalPopSnapshot {
-                            ped_count: 1,
-                            veh_count: 1,
-                            ..Default::default()
-                        };
+                        let mut pop = coop_ipc::LocalPopSnapshot::boxed_default();
+                        pop.ped_count = 1;
+                        pop.veh_count = 1;
                         pop.vehs[0] = coop_ipc::PopVehSlot {
                             active: 1,
                             net_id: 10,
@@ -1396,7 +1386,7 @@ fn free_roam_partial_player_state_outage_brakes_bounded_peer_while_world_and_veh
                     b.header().remote_count,
                     b.read_client().map(|c| c.remotes[0]),
                     b.read_client().map(|c| c.vehicles[0]),
-                    b.read_pop_remote().map(|p| (p.zone, p.vehs[0], p.peds[0]))
+                    b.read_pop_remote_boxed().map(|p| (p.zone, p.vehs[0], p.peds[0]))
                 );
                 thread::sleep(Duration::from_millis(20));
             }
@@ -1413,7 +1403,7 @@ fn free_roam_partial_player_state_outage_brakes_bounded_peer_while_world_and_veh
         };
         let read_pop_consistent = |ipc: &Ipc| {
             for _ in 0..64 {
-                if let Some(p) = ipc.read_pop_remote() {
+                if let Some(p) = ipc.read_pop_remote_boxed() {
                     return p;
                 }
                 thread::yield_now();
@@ -1755,11 +1745,9 @@ fn free_roam_handoff_borders_split_pause_reconnect_and_multipart_look() {
                             ..Default::default()
                         };
                     }
-                    let mut pop = coop_ipc::LocalPopSnapshot {
-                        ped_count: 1,
-                        veh_count: 1,
-                        ..Default::default()
-                    };
+                    let mut pop = coop_ipc::LocalPopSnapshot::boxed_default();
+                    pop.ped_count = 1;
+                    pop.veh_count = 1;
                     pop.vehs[0] = coop_ipc::PopVehSlot {
                         active: 1,
                         net_id: 10,
@@ -1796,8 +1784,8 @@ fn free_roam_handoff_borders_split_pause_reconnect_and_multipart_look() {
                 assert!(
                     since.elapsed() < Duration::from_secs(seconds),
                     "timed out: {label}, host_pop={:?}, guest_pop={:?}, guest_veh={:?}",
-                    a.read_pop_remote().map(|p| (p.zone, p.vehs[0].model_hash, p.peds[0].model_hash)),
-                    b.read_pop_remote().map(|p| (p.zone, p.vehs[0].model_hash, p.peds[0].model_hash)),
+                    a.read_pop_remote_boxed().map(|p| (p.zone, p.vehs[0].model_hash, p.peds[0].model_hash)),
+                    b.read_pop_remote_boxed().map(|p| (p.zone, p.vehs[0].model_hash, p.peds[0].model_hash)),
                     b.read_client().map(|c| (c.vehicles[0].active, c.vehicles[0].owner_id, c.vehicles[0].pos[0]))
                 );
                 thread::sleep(Duration::from_millis(20));
@@ -1805,7 +1793,7 @@ fn free_roam_handoff_borders_split_pause_reconnect_and_multipart_look() {
         };
 
         let host_owns_pop = || {
-            b.read_pop_remote().is_some_and(|p| {
+            b.read_pop_remote_boxed().is_some_and(|p| {
                 p.zone.owner_id == a.header().local_player_id
                     && p.zone.solo == 0
                     && p.zone.veh_count == 1
@@ -1813,7 +1801,7 @@ fn free_roam_handoff_borders_split_pause_reconnect_and_multipart_look() {
                     && p.vehs[0].model_hash == 1010
                     && p.peds[0].model_hash == 2020
             }) && a
-                .read_pop_remote()
+                .read_pop_remote_boxed()
                 .is_some_and(|p| p.zone.is_owner != 0 && p.zone.solo == 0 && p.zone.veh_count == 0 && p.zone.ped_count == 0)
         };
 
@@ -1922,16 +1910,16 @@ fn free_roam_handoff_borders_split_pause_reconnect_and_multipart_look() {
             guest_x.set(x + 2.0);
             pump(4, "128 m border crossing keeps Host owner and single pop copy", &|| {
                 host_owns_pop()
-                    && b.read_pop_remote().is_some_and(|p| (p.vehs[0].pos[0] - (x + 4.0)).abs() < 3.0)
+                    && b.read_pop_remote_boxed().is_some_and(|p| (p.vehs[0].pos[0] - (x + 4.0)).abs() < 3.0)
             });
         }
 
         // 4. Pause handover A -> B: Guest owns and Host mirrors B's 3030/4040 with zero stale 1010/2020 or duplicates.
         host_flags.set(pflag::PAUSED);
         pump(6, "pause handover A -> B cleanly switches mirrored population", &|| {
-            b.read_pop_remote().is_some_and(|p| {
+            b.read_pop_remote_boxed().is_some_and(|p| {
                 p.zone.owner_id == guest_id && p.zone.is_owner != 0 && p.zone.solo == 0 && p.zone.veh_count == 0 && p.zone.ped_count == 0
-            }) && a.read_pop_remote().is_some_and(|p| {
+            }) && a.read_pop_remote_boxed().is_some_and(|p| {
                 p.zone.owner_id == guest_id
                     && p.zone.is_owner == 0
                     && p.zone.solo == 0
@@ -1947,13 +1935,13 @@ fn free_roam_handoff_borders_split_pause_reconnect_and_multipart_look() {
         host_x.set(122.0);
         guest_x.set(520.0);
         pump(6, ">350 m separation clears mirrored population into solo on both peers", &|| {
-            a.read_pop_remote().is_some_and(|p| p.zone.solo != 0 && p.zone.veh_count == 0 && p.zone.ped_count == 0)
-                && b.read_pop_remote().is_some_and(|p| p.zone.solo != 0 && p.zone.veh_count == 0 && p.zone.ped_count == 0)
+            a.read_pop_remote_boxed().is_some_and(|p| p.zone.solo != 0 && p.zone.veh_count == 0 && p.zone.ped_count == 0)
+                && b.read_pop_remote_boxed().is_some_and(|p| p.zone.solo != 0 && p.zone.veh_count == 0 && p.zone.ped_count == 0)
         });
         host_x.set(518.0);
         pump(6, "reunion after >350 m separation restores coupled population", &|| {
-            a.read_pop_remote().is_some_and(|p| p.zone.solo == 0)
-                && b.read_pop_remote().is_some_and(|p| p.zone.solo == 0 && (p.zone.is_owner != 0 || (p.zone.veh_count == 1 && p.zone.ped_count == 1)))
+            a.read_pop_remote_boxed().is_some_and(|p| p.zone.solo == 0)
+                && b.read_pop_remote_boxed().is_some_and(|p| p.zone.solo == 0 && (p.zone.is_owner != 0 || (p.zone.veh_count == 1 && p.zone.ped_count == 1)))
         });
 
         // Same-endpoint Guest reconnect must replay non-rewound shared vehicle, full 192-recipe look, outfit, and population.
@@ -1975,7 +1963,7 @@ fn free_roam_handoff_borders_split_pause_reconnect_and_multipart_look() {
                         && s.look_hash == 0x7788_99aa
                         && s.as_slice() == expected_recipes.as_slice()
                 })
-                && b.read_pop_remote().is_some_and(|p| {
+                && b.read_pop_remote_boxed().is_some_and(|p| {
                     p.zone.solo == 0 && (p.zone.is_owner != 0 || (p.zone.veh_count == 1 && p.zone.ped_count == 1))
                 })
         });
@@ -2136,7 +2124,7 @@ fn two_synthetic_coop_missions_end_to_end_with_retry_abandon_reconnect_and_inspe
 
         a.submit_activity_cmd(activity::ACTION_START, activity::KIND_HOLDOUT, 30);
         pump(4, "free-roam Holdout starts while StoryPhase::Idle", &|| {
-            b.read_pop_remote().is_some_and(|p| p.activity.state != 0)
+            b.read_pop_remote_boxed().is_some_and(|p| p.activity.state != 0)
         });
 
         // Guest spoofed IN_MISSION + StoryCmd must never start or mutate story state.
@@ -2151,7 +2139,7 @@ fn two_synthetic_coop_missions_end_to_end_with_retry_abandon_reconnect_and_inspe
         pump(5, "Mission 1 enters Active and cancels free-roam Holdout", &|| {
             a.read_story().is_some_and(|s| s.story_phase() == StoryPhase::Active && s.mission_seq == 1 && s.attempt_seq == 1)
                 && b.read_story().is_some_and(|s| s.story_phase() == StoryPhase::Active && s.mission_seq == 1 && s.attempt_seq == 1)
-                && b.read_pop_remote().is_some_and(|p| p.activity.state == 0)
+                && b.read_pop_remote_boxed().is_some_and(|p| p.activity.state == 0)
         });
 
         // Host marks explicit waypoint objective from F1 (bound to live snapshot attempt & revision).
@@ -2165,8 +2153,11 @@ fn two_synthetic_coop_missions_end_to_end_with_retry_abandon_reconnect_and_inspe
 
         // Real CLI `coop-client inspect --once --json` check on Guest IPC during active Mission 1.
         let guest_json = inspect_cli_json(&guest_ipc_path);
-        assert!(guest_json.contains("\"version\":25"), "{guest_json}");
-        assert!(guest_json.contains("\"magic\":\"LARPC25\""), "{guest_json}");
+        assert!(guest_json.contains("\"version\":27"), "{guest_json}");
+        assert!(guest_json.contains("\"magic\":\"LARPC27\""), "{guest_json}");
+        assert!(guest_json.contains("\"struct_size\":309952"), "{guest_json}");
+        assert!(guest_json.contains("\"pop_funnel\":"), "{guest_json}");
+        assert!(guest_json.contains("\"local_anim\":"), "{guest_json}");
         assert!(guest_json.contains("\"story\":{\"valid\":true"), "{guest_json}");
         assert!(guest_json.contains("\"phase\":\"Active\",\"phase_code\":1"), "{guest_json}");
         assert!(guest_json.contains("\"mission_seq\":1,\"attempt_seq\":1"), "{guest_json}");
@@ -2309,14 +2300,19 @@ fn two_synthetic_coop_missions_end_to_end_with_retry_abandon_reconnect_and_inspe
         });
         host_flags.set(pflag::IN_MISSION);
         pump(4, "Mission 2 resumes same mission_seq=2 at attempt_seq=2", &|| {
-            b.read_story().is_some_and(|s| {
+            a.read_story().is_some_and(|s| {
+                s.story_phase() == StoryPhase::Active && s.mission_seq == 2 && s.attempt_seq == 2 && !s.retry_armed()
+            }) && b.read_story().is_some_and(|s| {
                 s.story_phase() == StoryPhase::Active && s.mission_seq == 2 && s.attempt_seq == 2 && !s.retry_armed()
             })
         });
         host_flags.set(0);
         pump(4, "Mission 2 drops to PendingOutcome before Abandon", &|| {
-            a.read_story().is_some_and(|s| s.story_phase() == StoryPhase::PendingOutcome && s.mission_seq == 2 && s.attempt_seq == 2)
-                && b.read_story().is_some_and(|s| s.story_phase() == StoryPhase::PendingOutcome && s.mission_seq == 2 && s.attempt_seq == 2)
+            a.read_story().is_some_and(|s| {
+                s.story_phase() == StoryPhase::PendingOutcome && s.mission_seq == 2 && s.attempt_seq == 2 && !s.retry_armed()
+            }) && b.read_story().is_some_and(|s| {
+                s.story_phase() == StoryPhase::PendingOutcome && s.mission_seq == 2 && s.attempt_seq == 2 && !s.retry_armed()
+            })
         });
         let snap_m2_pend2 = read_story_consistent(&a);
         push(&a, IpcEvent::story_cmd_for(&snap_m2_pend2, coop_ipc::StoryAction::ConfirmAbandon, None));
@@ -2332,7 +2328,7 @@ fn two_synthetic_coop_missions_end_to_end_with_retry_abandon_reconnect_and_inspe
         // Free-roam Holdout works again after Mission 2 settles to Idle.
         a.submit_activity_cmd(activity::ACTION_START, activity::KIND_HOLDOUT, 30);
         pump(4, "free-roam Holdout resumes after Mission 2 settles to Idle", &|| {
-            b.read_pop_remote().is_some_and(|p| p.activity.state != 0)
+            b.read_pop_remote_boxed().is_some_and(|p| p.activity.state != 0)
         });
 
         // ---- MISSION 3 + Clean Host Exit -> Guest sees HostLeft via IPC and inspect JSON ----

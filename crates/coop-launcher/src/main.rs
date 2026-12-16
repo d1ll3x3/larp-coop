@@ -543,6 +543,9 @@ struct LauncherApp {
     server_log_path: PathBuf,
     client_log_path: PathBuf,
     cfg: LauncherConfig,
+    /// Present only when the existing `.ini` on disk explicitly loaded a capped legacy profile
+    /// (`Light`/`Medium`/`Heavy`); cleared when the user explicitly switches to `Full`.
+    legacy_pop_profile_notice: Option<coop_proto::PopProfile>,
     port_text: String,
     show_secret: bool,
     bundled_dll: Option<PathBuf>,
@@ -607,7 +610,9 @@ impl LauncherApp {
         let config_path = config::config_file_path(&launcher_dir);
         let server_log_path = launcher_dir.join("server.log");
         let client_log_path = launcher_dir.join("client.log");
-        let mut cfg = LauncherConfig::load_or_default(&config_path);
+        let loaded_cfg = LauncherConfig::load_with_migration_info(&config_path);
+        let mut cfg = loaded_cfg.config;
+        let legacy_pop_profile_notice = loaded_cfg.legacy_capped_pop_profile;
         if cfg.larp_folder.trim().is_empty()
             && let Some(detected) = mod_files::detect_larp_folder(&launcher_dir)
         {
@@ -629,6 +634,7 @@ impl LauncherApp {
             server_log_path,
             client_log_path,
             cfg,
+            legacy_pop_profile_notice,
             port_text,
             show_secret: false,
             bundled_dll,
@@ -1933,11 +1939,40 @@ impl LauncherApp {
                                     .show_ui(ui, |ui| {
                                         for p in POP_PROFILES {
                                             if ui.selectable_value(&mut self.cfg.pop_profile, p, pop_profile_label(p)).changed() {
+                                                if p == coop_proto::PopProfile::Full {
+                                                    self.legacy_pop_profile_notice = None;
+                                                }
                                                 self.mark_dirty();
                                             }
                                         }
                                     });
                             });
+                            if let Some(legacy_p) = self.legacy_pop_profile_notice
+                                && self.cfg.pop_profile != coop_proto::PopProfile::Full
+                            {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!("Legacy .ini cap ({})", legacy_p.name()))
+                                        .small()
+                                        .color(ACCENT_AMBER),
+                                );
+                                ui.add_enabled_ui(!running, |ui| {
+                                    if theme::tinted_button(ui, "Switch to Full", ACCENT_GREEN, Vec2::ZERO)
+                                        .on_hover_text(
+                                            "Your existing .ini file was preserved untouched. Click to switch to Full shared-zone population (all eligible traffic, NPCs & police).",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.cfg.pop_profile = coop_proto::PopProfile::Full;
+                                        self.legacy_pop_profile_notice = None;
+                                        self.mark_dirty();
+                                        self.set_toast(
+                                            "Switched to Full shared-zone population (all eligible traffic & NPCs).",
+                                            ACCENT_GREEN,
+                                        );
+                                    }
+                                });
+                            }
                         });
                         ui.end_row();
                     }
@@ -2068,7 +2103,13 @@ impl LauncherApp {
                         };
                         ui.label(RichText::new(ipc_watch::party_line(&st)).small().color(party_col));
                         ui.label(RichText::new("·").small().color(BORDER_SUBTLE));
-                        let zone_col = if st.zone_role == 2 { ACCENT_BLUE } else { TEXT_SECONDARY };
+                        let zone_col = if st.world_pop_overflow_peds > 0 || st.world_pop_overflow_vehs > 0 {
+                            ACCENT_AMBER
+                        } else if st.zone_role == 2 {
+                            ACCENT_BLUE
+                        } else {
+                            TEXT_SECONDARY
+                        };
                         ui.label(RichText::new(ipc_watch::pop_telemetry_line(&st)).small().color(zone_col));
                     });
                 }
@@ -2987,7 +3028,8 @@ impl LauncherApp {
                     }
                     if ui.button("Reset Defaults").clicked() {
                         self.cfg.toggles = FeatureToggles::default();
-                        self.cfg.pop_profile = coop_proto::PopProfile::Medium;
+                        self.cfg.pop_profile = coop_proto::PopProfile::Full;
+                        self.legacy_pop_profile_notice = None;
                         self.cfg.ipc_path.clear();
                         changed = true;
                     }
@@ -4053,6 +4095,26 @@ impl LauncherApp {
                     } else if ui.add_enabled(st.recorded_frames > 0, egui::Button::new(format!("Replay Loop ({}f)", st.recorded_frames))).clicked() {
                         self.bot.send_action(BotAction::StartReplay);
                     }
+                    if st.recorded_anim_frames > 0 {
+                        ui.label(
+                            RichText::new(format!("LCRBOT06 · Anim B ({}/{}f)", st.recorded_anim_frames, st.recorded_frames))
+                                .small()
+                                .color(ACCENT_GREEN),
+                        )
+                        .on_hover_text("Option B 4-layer animation snapshots preserved from IPC v26 and replayed over Wire v27.");
+                    } else if st.recorded_frames > 0 {
+                        ui.label(RichText::new("Legacy (Fallback A)").small().color(TEXT_MUTED))
+                            .on_hover_text("LCRBOT01..05 recording: replayed cleanly in Beta.1 Fallback A without inventing Option B data.");
+                    } else if st.recording && ipc_st.local_anim_valid {
+                        ui.label(RichText::new("IPC Anim B live").small().color(ACCENT_GREEN))
+                            .on_hover_text("Live Option B snapshots detected on IPC v26; saving will write LCRBOT06.");
+                    }
+                    if st.running && st.connected {
+                        let stream_lbl = if st.replay_anim_v2_active { "Wire B" } else { "Fallback A" };
+                        let stream_col = if st.replay_anim_v2_active { ACCENT_GREEN } else { TEXT_MUTED };
+                        ui.label(RichText::new(format!("· {stream_lbl}")).small().color(stream_col))
+                            .on_hover_text("Active animation stream sent by TestBot over Wire v27.");
+                    }
 
                     ui.add_space(8.0);
                     ui.label(RichText::new("Sim Ping:").small().strong().color(TEXT_SECONDARY));
@@ -4606,6 +4668,7 @@ mod tests {
             server_log_path: work_dir.join("server.log"),
             client_log_path: work_dir.join("client.log"),
             cfg,
+            legacy_pop_profile_notice: None,
             port_text,
             show_secret: false,
             bundled_dll: None,

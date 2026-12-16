@@ -777,6 +777,7 @@ impl SwimWalker {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JumpController {
     was_jumping: bool,
+    last_wire_instance_id: u16,
     last_jump_ms: f64,
     hold_until_ms: f64,
     suppress_until_ms: f64,
@@ -786,6 +787,7 @@ impl Default for JumpController {
     fn default() -> Self {
         Self {
             was_jumping: false,
+            last_wire_instance_id: 0,
             last_jump_ms: f64::MIN,
             hold_until_ms: f64::MIN,
             suppress_until_ms: f64::MIN,
@@ -804,6 +806,12 @@ impl JumpController {
     pub fn reset(&mut self) {
         let suppress = self.suppress_until_ms;
         *self = Self { suppress_until_ms: suppress, ..Self::default() };
+    }
+
+    /// Clears wire-jump `instance_id` deduplication on peer reconnect, epoch reset, or slot
+    /// invalidation so a reconnected peer's first jump (`instance_id == 1`) triggers cleanly.
+    pub fn clear_wire_dedup(&mut self) {
+        self.last_wire_instance_id = 0;
     }
 
     /// Suppresses trailing `CTaskJump` bits for [`POST_CLIMB_JUMP_SUPPRESS_MS`] right after a climb/vault.
@@ -835,9 +843,41 @@ impl JumpController {
         self.was_jumping = remote_jumping;
     }
 
+    /// Layered non-Jump sync: tracks both Beta.1 `pflag::JUMPING` and Option B active jump state
+    /// so transitioning between Option B and Beta.1 mid-air never fires a phantom rising edge.
+    pub fn observe_remote_layered(&mut self, remote_jumping: bool, wire_jump_active: bool) {
+        self.was_jumping = remote_jumping || wire_jump_active;
+    }
+
     pub fn step(&mut self, remote_jumping: bool, near: bool, gate: TaskGate, now_ms: f64) -> JumpAction {
-        let rose = remote_jumping && !self.was_jumping;
-        self.was_jumping = remote_jumping;
+        self.step_layered(remote_jumping, false, None, false, near, gate, now_ms)
+    }
+
+    /// Option B / layered jump controller: when `wire_mode == true`, trusts ONLY deduplicated
+    /// `wire_jump_trigger: Some(instance_id)` (never double-triggering if `pflag::JUMPING`
+    /// overlaps or flickers on the same jump), while keeping `was_jumping` synchronized for
+    /// seamless Beta.1 fallback. When `wire_mode == false`, behaves identically to Beta.1 [`step`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_layered(
+        &mut self,
+        remote_jumping: bool,
+        wire_mode: bool,
+        wire_jump_trigger: Option<u16>,
+        wire_jump_active: bool,
+        near: bool,
+        gate: TaskGate,
+        now_ms: f64,
+    ) -> JumpAction {
+        let rose = if wire_mode {
+            let fresh = wire_jump_trigger.is_some_and(|id| id != 0 && id != self.last_wire_instance_id);
+            self.was_jumping = remote_jumping || wire_jump_active || wire_jump_trigger.is_some();
+            fresh
+        } else {
+            self.last_wire_instance_id = 0;
+            let r = remote_jumping && !self.was_jumping;
+            self.was_jumping = remote_jumping;
+            r
+        };
 
         let mut act = JumpAction::default();
         if rose
@@ -846,11 +886,23 @@ impl JumpController {
             && now_ms >= self.suppress_until_ms
             && now_ms - self.last_jump_ms >= walk::JUMP_COOLDOWN_MS
         {
+            if let Some(id) = wire_jump_trigger
+                && id != 0
+            {
+                self.last_wire_instance_id = id;
+            }
             act.trigger = true;
             act.hold_walk = true;
             self.last_jump_ms = now_ms;
             self.hold_until_ms = now_ms + walk::JUMP_HOLD_MS;
             return act;
+        }
+        if wire_mode
+            && let Some(id) = wire_jump_trigger
+            && id != 0
+            && (now_ms < self.hold_until_ms || gate.jumping)
+        {
+            self.last_wire_instance_id = id;
         }
 
         if now_ms < self.hold_until_ms {
@@ -1437,5 +1489,38 @@ mod tests {
             "expected AchieveHeading(1.5), got {:?}",
             turn_reconcile.order
         );
+    }
+
+    #[test]
+    fn jump_controller_layered_prevents_double_trigger_on_flag_overlap_and_recovers_after_reconnect() {
+        let mut jc = JumpController::default();
+        let g = settled_gate();
+
+        // 1. Wire jump #1 arrives simultaneously with pflag::JUMPING -> triggers strictly once.
+        let t0 = jc.step_layered(true, true, Some(5), true, true, g, 1_000.0);
+        assert!(t0.trigger && t0.hold_walk, "fresh wire jump instance must trigger once");
+
+        // 2. Duplicate wire instance_id or flickering pflag::JUMPING (1 -> 0 -> 1) past cooldown -> NEVER double-triggers.
+        let dup = jc.step_layered(true, true, Some(5), true, true, g, 1_500.0);
+        assert!(!dup.trigger, "duplicate wire instance_id must not double-trigger");
+        jc.observe_remote_layered(false, false);
+        let flicker = jc.step_layered(true, true, None, false, true, g, 1_900.0);
+        assert!(!flicker.trigger, "flickering pflag::JUMPING in wire mode must not double-trigger");
+
+        // 3. Mid-air fallback from wire mode to Beta.1 while pflag::JUMPING stays high -> no phantom rising edge.
+        jc.observe_remote_layered(true, true);
+        let fallback_midair = jc.step_layered(true, false, None, false, true, g, 2_400.0);
+        assert!(!fallback_midair.trigger, "wire->Beta.1 fallback while airborne must not double-trigger");
+
+        // 4. Genuine Beta.1 fallback jump after landing works identically to Beta.1.
+        jc.observe_remote(false);
+        let beta1_jump = jc.step_layered(true, false, None, false, true, g, 2_900.0);
+        assert!(beta1_jump.trigger, "Beta.1 fallback rising edge must still fire cleanly");
+
+        // 5. Reconnect on same slot: clear_wire_dedup lets fresh wire instance_id 5 trigger again.
+        let _ = jc.step_layered(true, true, Some(5), true, true, g, 3_600.0);
+        jc.clear_wire_dedup();
+        let after_reconnect = jc.step_layered(true, true, Some(5), true, true, g, 4_300.0);
+        assert!(after_reconnect.trigger, "reconnected peer reusing instance_id must trigger after dedup clear");
     }
 }

@@ -19,7 +19,9 @@
 //! Every sealed datagram is guaranteed `<= MAX_DATAGRAM` (`1100` bytes).
 //! Pure Rust, zero `unsafe`.
 
+pub mod anim;
 pub mod interp;
+pub mod pop;
 pub mod pose;
 pub mod reliable;
 pub mod save_sync;
@@ -29,14 +31,22 @@ pub mod transport;
 
 use std::fmt;
 
+pub use pop::{
+    MAX_POP_BATCH_BODY_BYTES, MAX_POP_PED_DATAGRAMS_PER_TICK, MAX_POP_VEH_DATAGRAMS_PER_TICK,
+    ManifestAssembler, ManifestIngest, PopRotationScheduler, PopTier, RotationCandidate,
+    classify_ped_tier, classify_veh_tier,
+};
 pub use pose::{MAX_POSE_BONES, PackedBone, PedPoseState, PoseBuffer, PoseEntityKind};
 
 pub use reliable::{ACK_FLUSH_MS, MAX_RETRIES, OutboundReliable, RELIABLE_HEADER_BYTES, RETRANSMIT_MS, ReliableChannel};
 pub use seal::{HEADER as SEAL_HEADER, Key, OpenError, ReplayGuard, TAG as SEAL_TAG, new_run};
 pub use story::{StoryAction, StoryCmd, StoryOutcome, StoryPhase, StoryState, story_flag};
 
-/// Wire protocol version (`v2.6` — Option B authoritative story mission sync).
-pub const VERSION: u8 = 26;
+/// Wire protocol version (`v2.8` — Beta.3 Full Shared-Zone World Population Sync).
+pub const VERSION: u8 = 28;
+/// Internal wire-only flag bit in `PlayerState`'s trailing `move_sub` lead byte signaling
+/// an inline [`anim::AnimWireSnapshot`] after `tasks` (`mflag::KNOWN` remains `0x3f`).
+const WIRE_HAS_ANIM: u8 = 1 << 7;
 /// Maximum sealed UDP datagram size (bytes) to avoid IP fragmentation.
 pub const MAX_DATAGRAM: usize = 1100;
 /// Maximum concurrent players supported by a `coop-server` instance.
@@ -55,11 +65,21 @@ pub const VEH_APPEARANCE_CHUNK_RECIPES: usize = 128;
 pub const VEH_LOOK_CATEGORIES: u8 = 0;
 /// Vehicle appearance mode: full fitted recipe list (diff remove + add).
 pub const VEH_LOOK_FULL: u8 = 1;
-/// Maximum Phase 4 world peds per `PopPedBatch` datagram (sealed `<= 1050 B`).
-pub const MAX_POP_PED_BATCH: usize = 18;
-/// Maximum Phase 4 world vehicles per `PopVehBatch` datagram (sealed `<= 1050 B`).
-pub const MAX_POP_VEH_BATCH: usize = 18;
-/// Maximum ped or vehicle IDs per `PopDespawn` message (sealed `<= 600 B`).
+/// Full-pool census capacity for world pedestrians (covers 100% of verified `PED_POOL = 600` + headroom).
+pub const MAX_POP_PEDS: usize = 640;
+/// Full-pool census capacity for world vehicles (covers 100% of verified `VEHICLE_POOL ~ 700` + headroom).
+pub const MAX_POP_VEHS: usize = 768;
+/// Maximum world peds carried in one `PopPedBatch` datagram (dynamic MTU packer guarantees `<= 1050 B` sealed).
+pub const MAX_POP_PED_BATCH: usize = 48;
+/// Maximum world vehicles carried in one `PopVehBatch` datagram (dynamic MTU packer guarantees `<= 1050 B` sealed).
+pub const MAX_POP_VEH_BATCH: usize = 32;
+/// Maximum `(net_id, entity_gen)` entries per `PopPresenceManifest` fragment (sealed `<= 920 B`).
+pub const MAX_POP_MANIFEST_ENTRIES: usize = 220;
+/// Maximum fragments per `PopPresenceManifest` (`8 * 220 = 1,760` entities per kind).
+pub const MAX_POP_MANIFEST_CHUNKS: usize = 8;
+/// Strict sealed datagram ceiling for all world population UDP messages (bytes).
+pub const MAX_POP_DATAGRAM_BYTES: usize = 1_050;
+/// Maximum ped or vehicle IDs per single `PopDespawn` frame (use [`pop_despawn_chunks`] for unlimited totals).
 pub const MAX_POP_DESPAWN_IDS: usize = 128;
 /// Coordinate validity clamp (metres from origin).
 pub const MAX_COORD: f32 = 20_000.0;
@@ -320,7 +340,7 @@ pub mod vflag {
     }
 }
 
-/// Phase 4 mirrored world ped flags carried on [`PopPedState`].
+/// Phase 4 / Beta.3 mirrored world ped flags carried on [`PopPedState`].
 pub mod pop_pflag {
     pub const DEAD: u16 = 1 << 0;
     pub const COMBAT: u16 = 1 << 1;
@@ -329,7 +349,30 @@ pub mod pop_pflag {
     pub const IN_VEH: u16 = 1 << 4;
     /// Friendly story-mission NPC (guest impacts are discarded server-side).
     pub const MISSION_FRIENDLY: u16 = 1 << 5;
-    pub const KNOWN: u16 = 0x003f;
+    /// `veh_net_id` refers to a `SharedVehicle.net_id` rather than a `PopVeh.net_id`.
+    pub const PARENT_SHARED_VEH: u16 = 1 << 6;
+    /// Wire-only hint: ped is seated inside `veh_net_id`; position/velocity/heading are inherited from the parent vehicle.
+    pub const SEATED_COMPACT: u16 = 1 << 7;
+    pub const KNOWN: u16 = 0x00ff;
+}
+
+/// Reason codes carried by [`ReliableMsg::PopDespawn`].
+pub mod pop_despawn_reason {
+    /// Entity left the Owner's live pool or vanished from `LocalPopSnapshot`.
+    pub const EXPLICIT_OWNER: u8 = 0;
+    /// Entity exited the shared zone hysteresis radius (`> 190 m`).
+    pub const SCOPE_EXIT: u8 = 1;
+    /// World vehicle was promoted in place to a `SharedVehicle` (Mirror releases in place without deleting).
+    pub const PROMOTED_SHARED: u8 = 2;
+    /// Unmatched remnant retired after spatial authority handover grace (`2,500 ms`).
+    pub const MIGRATION_RETIRED: u8 = 3;
+    /// Absent from `>= 2` consecutive complete `PopPresenceManifest`s or expired past orphan lease.
+    pub const MANIFEST_EXPIRED: u8 = 4;
+    /// Explicit physical-pressure headroom demotion.
+    pub const HEADROOM_EVICTED: u8 = 5;
+    /// Profile Off, solo decoupling, or session reset.
+    pub const SESSION_RESET: u8 = 6;
+    pub const MAX_KNOWN: u8 = 6;
 }
 
 /// Action and activity-kind codes carried by [`ReliableMsg::ActivityCmd`] and [`ReliableMsg::ActivityStatus`].
@@ -347,15 +390,18 @@ pub mod activity {
     pub const KIND_HOLDOUT: u8 = 3;
 }
 
-/// Open-world population sync budget profile (`Off`, `Light`, `Medium`, `Heavy`).
+/// Open-world population sync profile (`Off`, `Light`, `Medium`, `Heavy`, `Full`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum PopProfile {
     Off = 0,
-    #[default]
     Light = 1,
     Medium = 2,
     Heavy = 3,
+    /// Full shared-zone census (`MAX_POP_VEHS = 768`, `MAX_POP_PEDS = 640`); materialization
+    /// remains strictly bounded by verified physical engine ceilings.
+    #[default]
+    Full = 4,
 }
 
 impl PopProfile {
@@ -365,6 +411,7 @@ impl PopProfile {
             1 => Some(PopProfile::Light),
             2 => Some(PopProfile::Medium),
             3 => Some(PopProfile::Heavy),
+            4 => Some(PopProfile::Full),
             _ => None,
         }
     }
@@ -375,6 +422,7 @@ impl PopProfile {
             "light" | "1" | "low" => Some(PopProfile::Light),
             "medium" | "2" | "med" => Some(PopProfile::Medium),
             "heavy" | "3" | "high" => Some(PopProfile::Heavy),
+            "full" | "4" | "all" | "uncapped" => Some(PopProfile::Full),
             _ => None,
         }
     }
@@ -385,16 +433,22 @@ impl PopProfile {
             PopProfile::Light => "light",
             PopProfile::Medium => "medium",
             PopProfile::Heavy => "heavy",
+            PopProfile::Full => "full",
         }
     }
 
-    /// Maximum `(vehicles, peds)` mirrored per healthy recipient.
+    pub fn is_full(self) -> bool {
+        self == PopProfile::Full
+    }
+
+    /// Maximum `(vehicles, peds)` census capacity per healthy recipient.
     pub fn caps(self) -> (usize, usize) {
         match self {
             PopProfile::Off => (0, 0),
             PopProfile::Light => (6, 12),
             PopProfile::Medium => (12, 24),
             PopProfile::Heavy => (20, 36),
+            PopProfile::Full => (MAX_POP_VEHS, MAX_POP_PEDS),
         }
     }
 }
@@ -443,34 +497,67 @@ impl PopVehKind {
     }
 }
 
-/// Compact Phase 4 world pedestrian state (`model_hash` set on keyframes, `0` on deltas).
+/// Compact world pedestrian state (`model_hash` set on keyframes, `0` on deltas).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PopPedState {
     pub net_id: u16,
+    pub entity_gen: u16,
     pub kind: PopPedKind,
+    pub priority_tier: u8,
     pub model_hash: u64,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
     pub heading: f32,
     pub health: u16,
     pub weapon: u32,
+    pub variation_hash: u32,
     pub flags: u16,
-    pub veh_net_id: u16,
+    pub veh_net_id: u32,
     pub seat: i8,
 }
 
-/// Compact Phase 4 world vehicle state (`model_hash` set on keyframes, `0` on deltas).
+/// Compact world vehicle state (`model_hash` set on keyframes, `0` on deltas).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PopVehState {
     pub net_id: u16,
+    pub entity_gen: u16,
     pub kind: PopVehKind,
     pub veh_kind: VehicleKind,
+    pub priority_tier: u8,
+    pub pop_type: u8,
     pub model_hash: u64,
+    pub look_hash: u32,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
     pub rot: [f32; 3],
     pub steer_i8: i8,
     pub flags: u16,
+}
+
+/// Compact periodic population funnel telemetry report (`ReliableMsg::PopTelemetryReport`, `41 B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PopTelemetrySummary {
+    pub pop_epoch: u32,
+    /// `0 = Solo/Off`, `1 = Owner`, `2 = Mirror`.
+    pub role: u8,
+    pub peds_detected: u16,
+    pub peds_eligible: u16,
+    pub peds_registered: u16,
+    pub peds_materialized: u16,
+    pub vehs_detected: u16,
+    pub vehs_eligible: u16,
+    pub vehs_registered: u16,
+    pub vehs_materialized: u16,
+    pub police_detected: u16,
+    pub police_synced: u16,
+    pub overflow_peds: u16,
+    pub overflow_vehs: u16,
+    pub defer_script_veh_headroom: u16,
+    pub defer_ped_pool_watermark: u16,
+    pub defer_pending_veh_guard: u16,
+    pub defer_model_budget_busy: u16,
+    pub defer_waiting_parent_veh: u16,
+    pub defer_other: u16,
 }
 
 /// How a vehicle moves (and so how its proxy is steered).
@@ -789,6 +876,9 @@ pub struct PlayerState {
     pub move_sub: u8,
     /// Native task type ids the player's ped runs (diagnostic task mirror). Omitted when empty.
     pub tasks: TaskSig,
+    /// Beta.2 Option B concurrent animation layer snapshot + recent edge trail.
+    /// Omitted on the wire when empty (`0` extra bytes -> Fallback A).
+    pub anim: anim::AnimWireSnapshot,
 }
 
 impl PlayerState {
@@ -852,15 +942,17 @@ pub enum UnreliableMsg {
     RelAck { ack: u32, ack_bits: u32 },
     /// Phase 2 shared vehicle snapshot (owner -> server -> everyone else).
     VehicleState(VehicleState),
-    /// Phase 4 mirrored world pedestrians batch (MTU-capped `<= 1050 B` sealed).
+    /// Mirrored world pedestrians batch (dynamic MTU-packed `<= 1,050 B` sealed).
     PopPedBatch {
+        pop_epoch: u32,
         cell_x: i16,
         cell_y: i16,
         seq: u16,
         entities: Vec<PopPedState>,
     },
-    /// Phase 4 mirrored world vehicles batch (MTU-capped `<= 1050 B` sealed).
+    /// Mirrored world vehicles batch (dynamic MTU-packed `<= 1,050 B` sealed).
     PopVehBatch {
+        pop_epoch: u32,
         cell_x: i16,
         cell_y: i16,
         seq: u16,
@@ -868,6 +960,16 @@ pub enum UnreliableMsg {
     },
     /// Universal skeletal pose snapshot for a remote player or world pedestrian.
     PedPose(PedPoseState),
+    /// Fragmented full-pool presence manifest (`1..=8` chunks × `220` entries, `<= 920 B` sealed).
+    PopPresenceManifest {
+        pop_epoch: u32,
+        manifest_seq: u16,
+        is_veh: bool,
+        chunk_idx: u8,
+        chunk_count: u8,
+        total_entities: u16,
+        entries: Vec<(u16, u16)>,
+    },
 }
 
 /// Reliable ACK-tracked messages (guaranteed, deduplicated).
@@ -924,12 +1026,14 @@ pub enum ReliableMsg {
     },
     /// Client -> server: a vehicle this client drives has no network id yet.
     /// `tag` is the client's own handle, echoed back in [`ReliableMsg::VehicleSpawned`].
+    /// `promoted_pop_net_id` is non-zero when promoting an existing mirrored/world vehicle in place.
     VehicleRegister {
         tag: u32,
         model: u64,
         kind: VehicleKind,
         pos: [f32; 3],
         heading: f32,
+        promoted_pop_net_id: u16,
     },
     /// Server -> everyone: a shared vehicle exists with canonical `net_id`.
     VehicleSpawned {
@@ -999,16 +1103,19 @@ pub enum ReliableMsg {
         exp_type: i32,
         at: [f32; 3],
     },
-    /// Phase 4 server -> client: authoritative OneSync cell ownership & profile.
+    /// Server -> client: authoritative cell ownership, profile, and epoch fence.
     ZoneAssignment {
         cell_x: i16,
         cell_y: i16,
         owner_id: u8,
         profile: PopProfile,
         solo: bool,
+        pop_epoch: u32,
     },
-    /// Phase 4 server -> client (or sim-owner -> server): remove mirrored world entities.
+    /// Server -> client (or owner -> server): explicitly remove mirrored world entities.
     PopDespawn {
+        pop_epoch: u32,
+        reason: u8,
         peds: Vec<u16>,
         vehicles: Vec<u16>,
     },
@@ -1037,12 +1144,16 @@ pub enum ReliableMsg {
         target_pos: [f32; 3],
         label: String,
     },
-    /// Phase 4 client -> server (1 Hz): pool occupancy, allocator fragmentation, and FPS health.
+    /// Client -> server (1 Hz): pool occupancy, verified script/pending vehicle watermarks, and FPS health.
     ClientHealthReport {
         ped_pool_pct: u8,
         veh_pool_pct: u8,
         alloc_frag_pct: u8,
         fps_ok: bool,
+        script_veh_used: u16,
+        script_veh_cap: u16,
+        pending_veh_used: u16,
+        ped_pool_used: u16,
     },
     /// Sandbox / Co-op Trainer client <-> server: authoritative clock, weather & friendly-fire override.
     AdminWorld {
@@ -1056,6 +1167,14 @@ pub enum ReliableMsg {
     StoryCmd(StoryCmd),
     /// Beta.1 Option B server -> all clients: authoritative story mission state snapshot.
     StoryState(StoryState),
+    /// Beta.2 Option B server -> joining/reconnecting client: aged, sanitized animation snapshot
+    /// for one existing peer (sent strictly after `PlayerJoined`; never carries stale finite impulses).
+    AnimSnapshot {
+        player_id: u8,
+        anim: anim::AnimWireSnapshot,
+    },
+    /// Beta.3 client -> server (0.5 Hz): compact 6-stage population funnel & overflow telemetry.
+    PopTelemetryReport(PopTelemetrySummary),
 }
 
 /// Wire packet decoded after BLAKE3 opening.
@@ -1113,6 +1232,7 @@ pub mod kind {
     pub const POP_PED_BATCH: u8 = 5;
     pub const POP_VEH_BATCH: u8 = 6;
     pub const PED_POSE: u8 = 7;
+    pub const POP_PRESENCE_MANIFEST: u8 = 8;
 
     pub const HELLO: u8 = 16;
     pub const WELCOME: u8 = 17;
@@ -1148,6 +1268,8 @@ pub mod kind {
     pub const ADMIN_WORLD: u8 = 54;
     pub const STORY_CMD: u8 = 55;
     pub const STORY_STATE: u8 = 56;
+    pub const ANIM_SNAPSHOT: u8 = 57;
+    pub const POP_TELEMETRY_REPORT: u8 = 58;
 
     pub fn is_reliable(k: u8) -> bool {
         k >= 16
@@ -1164,6 +1286,7 @@ impl UnreliableMsg {
             UnreliableMsg::PopPedBatch { .. } => kind::POP_PED_BATCH,
             UnreliableMsg::PopVehBatch { .. } => kind::POP_VEH_BATCH,
             UnreliableMsg::PedPose(_) => kind::PED_POSE,
+            UnreliableMsg::PopPresenceManifest { .. } => kind::POP_PRESENCE_MANIFEST,
         }
     }
 }
@@ -1202,6 +1325,8 @@ impl ReliableMsg {
             ReliableMsg::AdminWorld { .. } => kind::ADMIN_WORLD,
             ReliableMsg::StoryCmd(_) => kind::STORY_CMD,
             ReliableMsg::StoryState(_) => kind::STORY_STATE,
+            ReliableMsg::AnimSnapshot { .. } => kind::ANIM_SNAPSHOT,
+            ReliableMsg::PopTelemetryReport(_) => kind::POP_TELEMETRY_REPORT,
         }
     }
 }
@@ -1275,6 +1400,9 @@ impl Writer {
         }
         let bytes = &s.as_bytes()[..cut];
         self.u8(bytes.len() as u8);
+        self.0.extend_from_slice(bytes);
+    }
+    fn raw(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes);
     }
     fn finish(self) -> Vec<u8> {
@@ -1362,9 +1490,80 @@ impl<'a> Reader<'a> {
     fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
     }
+    fn rest(&self) -> &'a [u8] {
+        &self.buf[self.pos..]
+    }
+    fn advance(&mut self, n: usize) -> Result<(), DecodeError> {
+        let end = self.pos.checked_add(n).ok_or(DecodeError::Truncated)?;
+        if end > self.buf.len() {
+            return Err(DecodeError::Truncated);
+        }
+        self.pos = end;
+        Ok(())
+    }
     fn end(&self) -> Result<(), DecodeError> {
         if self.pos == self.buf.len() { Ok(()) } else { Err(DecodeError::Trailing) }
     }
+}
+
+#[inline]
+fn pack_vel_cm_s(v: f32) -> i16 {
+    if v.is_finite() {
+        (v * 100.0).round().clamp(-32_767.0, 32_767.0) as i16
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn unpack_vel_cm_s(cm: i16) -> f32 {
+    f32::from(cm) * 0.01
+}
+
+#[inline]
+fn pack_heading_u16(h: f32) -> u16 {
+    if !h.is_finite() {
+        return 0;
+    }
+    let norm = h.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+    ((norm * 65_536.0).round() as u32 & 0xffff) as u16
+}
+
+#[inline]
+fn unpack_heading_u16(u: u16) -> f32 {
+    (f32::from(u) / 65_536.0) * std::f32::consts::TAU
+}
+
+#[inline]
+fn pack_rot_mrad(r: f32) -> i16 {
+    if !r.is_finite() {
+        return 0;
+    }
+    let wrapped = if r.abs() > 32.0 {
+        (r + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+    } else {
+        r
+    };
+    (wrapped * 1_000.0).round().clamp(-32_000.0, 32_000.0) as i16
+}
+
+#[inline]
+fn unpack_rot_mrad(mrad: i16) -> f32 {
+    f32::from(mrad) * 0.001
+}
+
+/// Exact encoded wire size (bytes) of one [`PopPedState`] inside a `PopPedBatch`.
+pub const fn pop_ped_wire_size(p: &PopPedState) -> usize {
+    let seated_compact = (p.flags & pop_pflag::SEATED_COMPACT != 0) && p.veh_net_id != 0;
+    14 + if p.model_hash != 0 { 8 } else { 0 }
+        + if p.variation_hash != 0 { 4 } else { 0 }
+        + if p.veh_net_id != 0 { 4 } else { 0 }
+        + if seated_compact { 0 } else { 20 }
+}
+
+/// Exact encoded wire size (bytes) of one [`PopVehState`] inside a `PopVehBatch`.
+pub const fn pop_veh_wire_size(v: &PopVehState) -> usize {
+    33 + if v.model_hash != 0 { 8 } else { 0 } + if v.look_hash != 0 { 4 } else { 0 }
 }
 
 /// Encodes an unreliable message body.
@@ -1405,17 +1604,24 @@ pub fn encode_unreliable(msg: &UnreliableMsg) -> Vec<u8> {
             }
             let move_sub = s.move_sub & mflag::KNOWN;
             let tasks = s.tasks.as_slice();
-            if move_sub != 0 || !tasks.is_empty() {
-                // A zero `move_sub` byte is only written when a task signature follows it.
-                w.u8(move_sub);
+            let anim_bytes = if !s.anim.is_empty() { s.anim.encode() } else { None };
+            let has_anim = anim_bytes.is_some();
+            if move_sub != 0 || !tasks.is_empty() || has_anim {
+                // Bit 7 (0x80) signals an inline Beta.2 `AnimWireSnapshot` tail after `tasks`.
+                // A zero lead byte is only written when a non-empty task signature follows.
+                let lead = move_sub | if has_anim { WIRE_HAS_ANIM } else { 0 };
+                w.u8(lead);
                 if move_sub & mflag::CLIPSET != 0 && flags & pflag::HASH_CARRIERS == 0 {
                     w.u32(s.scenario_hash);
                 }
-                if !tasks.is_empty() {
+                if !tasks.is_empty() || has_anim {
                     w.u8(tasks.len() as u8);
                     for id in tasks {
                         w.u16(*id);
                     }
+                }
+                if let Some(ref bytes) = anim_bytes {
+                    w.raw(bytes);
                 }
             }
         }
@@ -1446,48 +1652,89 @@ pub fn encode_unreliable(msg: &UnreliableMsg) -> Vec<u8> {
             w.i8(v.steer_i8);
             w.i16(v.yaw_rate_mrad);
         }
-        UnreliableMsg::PopPedBatch { cell_x, cell_y, seq, entities } => {
+        UnreliableMsg::PopPedBatch { pop_epoch, cell_x, cell_y, seq, entities } => {
+            w.u32(*pop_epoch);
             w.i16(*cell_x);
             w.i16(*cell_y);
             w.u16(*seq);
             let count = entities.len().min(MAX_POP_PED_BATCH);
             w.u8(count as u8);
             for p in entities.iter().take(count) {
+                let has_model = p.model_hash != 0;
+                let has_veh = p.veh_net_id != 0;
+                let has_variation = p.variation_hash != 0;
+                let seated_compact = has_veh && (p.flags & pop_pflag::SEATED_COMPACT != 0);
+                let packed = (p.kind as u8 & 0x03)
+                    | ((p.priority_tier.min(3)) << 2)
+                    | if has_model { 1 << 4 } else { 0 }
+                    | if has_veh { 1 << 5 } else { 0 }
+                    | if has_variation { 1 << 6 } else { 0 }
+                    | if seated_compact { 1 << 7 } else { 0 };
                 w.u16(p.net_id);
-                let has_model = if p.model_hash != 0 { 0x80u8 } else { 0u8 };
-                w.u8((p.kind as u8) | has_model);
-                if p.model_hash != 0 {
+                w.u16(p.entity_gen);
+                w.u8(packed);
+                if has_model {
                     w.u64(p.model_hash);
                 }
-                w.vec3(p.pos);
-                w.vec3(p.vel);
-                w.f32(p.heading);
+                if has_variation {
+                    w.u32(p.variation_hash);
+                }
+                if has_veh {
+                    w.u32(p.veh_net_id);
+                }
+                if !seated_compact {
+                    w.vec3(p.pos);
+                    for c in p.vel {
+                        w.i16(pack_vel_cm_s(c));
+                    }
+                    w.u16(pack_heading_u16(p.heading));
+                }
                 w.u16(p.health);
                 w.u32(p.weapon);
-                w.u16(p.flags & pop_pflag::KNOWN);
-                w.u16(p.veh_net_id);
+                let mut flags = p.flags & pop_pflag::KNOWN;
+                if seated_compact {
+                    flags |= pop_pflag::SEATED_COMPACT;
+                } else {
+                    flags &= !pop_pflag::SEATED_COMPACT;
+                }
+                w.u16(flags);
                 w.i8(p.seat.clamp(DRIVER_SEAT, MAX_SEAT));
             }
         }
-        UnreliableMsg::PopVehBatch { cell_x, cell_y, seq, entities } => {
+        UnreliableMsg::PopVehBatch { pop_epoch, cell_x, cell_y, seq, entities } => {
+            w.u32(*pop_epoch);
             w.i16(*cell_x);
             w.i16(*cell_y);
             w.u16(*seq);
             let count = entities.len().min(MAX_POP_VEH_BATCH);
             w.u8(count as u8);
             for v in entities.iter().take(count) {
+                let has_model = v.model_hash != 0;
+                let has_look = v.look_hash != 0;
+                let packed = (v.kind as u8 & 0x03)
+                    | (((v.veh_kind as u8) & 0x03) << 2)
+                    | ((v.priority_tier.min(3)) << 4)
+                    | if has_model { 1 << 6 } else { 0 }
+                    | if has_look { 1 << 7 } else { 0 };
                 w.u16(v.net_id);
-                let has_model = if v.model_hash != 0 { 0x80u8 } else { 0u8 };
-                let packed = (v.kind as u8 & 0x0f) | (((v.veh_kind as u8) & 0x07) << 4) | has_model;
+                w.u16(v.entity_gen);
                 w.u8(packed);
-                if v.model_hash != 0 {
+                if has_model {
                     w.u64(v.model_hash);
                 }
+                if has_look {
+                    w.u32(v.look_hash);
+                }
                 w.vec3(v.pos);
-                w.vec3(v.vel);
-                w.vec3(v.rot);
+                for c in v.vel {
+                    w.i16(pack_vel_cm_s(c));
+                }
+                for r in v.rot {
+                    w.i16(pack_rot_mrad(r));
+                }
                 w.i8(v.steer_i8);
                 w.u16(v.flags & vflag::KNOWN);
+                w.u8(v.pop_type);
             }
         }
         UnreliableMsg::PedPose(p) => {
@@ -1508,6 +1755,20 @@ pub fn encode_unreliable(msg: &UnreliableMsg) -> Vec<u8> {
             for b in p.bones.iter().take(count) {
                 w.u32(b.bone_id);
                 w.u32(b.quat);
+            }
+        }
+        UnreliableMsg::PopPresenceManifest { pop_epoch, manifest_seq, is_veh, chunk_idx, chunk_count, total_entities, entries } => {
+            w.u32(*pop_epoch);
+            w.u16(*manifest_seq);
+            w.u8(u8::from(*is_veh));
+            w.u8(*chunk_idx);
+            w.u8(*chunk_count);
+            let count = entries.len().min(MAX_POP_MANIFEST_ENTRIES);
+            w.u8(count as u8);
+            w.u16(*total_entities);
+            for &(net_id, entity_gen) in entries.iter().take(count) {
+                w.u16(net_id);
+                w.u16(entity_gen);
             }
         }
     }
@@ -1574,12 +1835,13 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
         ReliableMsg::Goodbye { player_id } => {
             w.u8(*player_id);
         }
-        ReliableMsg::VehicleRegister { tag, model, kind, pos, heading } => {
+        ReliableMsg::VehicleRegister { tag, model, kind, pos, heading, promoted_pop_net_id } => {
             w.u32(*tag);
             w.u64(*model);
             w.u8(*kind as u8);
             w.vec3(*pos);
             w.f32(*heading);
+            w.u16(*promoted_pop_net_id);
         }
         ReliableMsg::VehicleSpawned { net_id, owner_id, tag, model, kind, pos, heading } => {
             w.u32(*net_id);
@@ -1651,16 +1913,19 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
             w.i32(*exp_type);
             w.vec3(*at);
         }
-        ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo } => {
+        ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo, pop_epoch } => {
             w.i16(*cell_x);
             w.i16(*cell_y);
             w.u8(*owner_id);
             w.u8(*profile as u8);
             w.u8(u8::from(*solo));
+            w.u32(*pop_epoch);
         }
-        ReliableMsg::PopDespawn { peds, vehicles } => {
+        ReliableMsg::PopDespawn { pop_epoch, reason, peds, vehicles } => {
             let p_cnt = peds.len().min(MAX_POP_DESPAWN_IDS);
             let v_cnt = vehicles.len().min(MAX_POP_DESPAWN_IDS);
+            w.u32(*pop_epoch);
+            w.u8((*reason).min(pop_despawn_reason::MAX_KNOWN));
             w.u8(p_cnt as u8);
             w.u8(v_cnt as u8);
             for &id in peds.iter().take(p_cnt) {
@@ -1692,11 +1957,24 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
             w.vec3(*target_pos);
             w.str_u8_cap(label, MAX_ACTIVITY_LABEL_BYTES);
         }
-        ReliableMsg::ClientHealthReport { ped_pool_pct, veh_pool_pct, alloc_frag_pct, fps_ok } => {
+        ReliableMsg::ClientHealthReport {
+            ped_pool_pct,
+            veh_pool_pct,
+            alloc_frag_pct,
+            fps_ok,
+            script_veh_used,
+            script_veh_cap,
+            pending_veh_used,
+            ped_pool_used,
+        } => {
             w.u8(*ped_pool_pct);
             w.u8(*veh_pool_pct);
             w.u8(*alloc_frag_pct);
             w.u8(u8::from(*fps_ok));
+            w.u16(*script_veh_used);
+            w.u16(*script_veh_cap);
+            w.u16(*pending_veh_used);
+            w.u16(*ped_pool_used);
         }
         ReliableMsg::AdminWorld { clock_hour, clock_minute, freeze_clock, weather_hash, friendly_fire } => {
             let mut mask = 0u8;
@@ -1761,6 +2039,34 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
                 }
                 None => w.u8(0),
             }
+        }
+        ReliableMsg::AnimSnapshot { player_id, anim } => {
+            w.u8(*player_id);
+            if let Some(bytes) = anim.encode() {
+                w.raw(&bytes);
+            }
+        }
+        ReliableMsg::PopTelemetryReport(t) => {
+            w.u32(t.pop_epoch);
+            w.u8(t.role.min(2));
+            w.u16(t.peds_detected);
+            w.u16(t.peds_eligible);
+            w.u16(t.peds_registered);
+            w.u16(t.peds_materialized);
+            w.u16(t.vehs_detected);
+            w.u16(t.vehs_eligible);
+            w.u16(t.vehs_registered);
+            w.u16(t.vehs_materialized);
+            w.u16(t.police_detected);
+            w.u16(t.police_synced);
+            w.u16(t.overflow_peds);
+            w.u16(t.overflow_vehs);
+            w.u16(t.defer_script_veh_headroom);
+            w.u16(t.defer_ped_pool_watermark);
+            w.u16(t.defer_pending_veh_guard);
+            w.u16(t.defer_model_budget_busy);
+            w.u16(t.defer_waiting_parent_veh);
+            w.u16(t.defer_other);
         }
     }
     w.finish()
@@ -1840,10 +2146,11 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
             let kind = r.vehicle_kind()?;
             let pos = r.coord3()?;
             let heading = r.f32()?;
+            let promoted_pop_net_id = r.u16()?;
             if model == 0 {
                 return Err(DecodeError::InvalidValue);
             }
-            ReliableMsg::VehicleRegister { tag, model, kind, pos, heading }
+            ReliableMsg::VehicleRegister { tag, model, kind, pos, heading, promoted_pop_net_id }
         }
         kind::VEHICLE_SPAWNED => {
             let net_id = r.u32()?;
@@ -1978,15 +2285,18 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
             let owner_id = r.u8()?;
             let profile = PopProfile::from_u8(r.u8()?).ok_or(DecodeError::InvalidValue)?;
             let solo_b = r.u8()?;
+            let pop_epoch = r.u32()?;
             if solo_b > 1 {
                 return Err(DecodeError::InvalidValue);
             }
-            ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo: solo_b == 1 }
+            ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo: solo_b == 1, pop_epoch }
         }
         kind::POP_DESPAWN => {
+            let pop_epoch = r.u32()?;
+            let reason = r.u8()?;
             let p_cnt = usize::from(r.u8()?);
             let v_cnt = usize::from(r.u8()?);
-            if p_cnt > MAX_POP_DESPAWN_IDS || v_cnt > MAX_POP_DESPAWN_IDS {
+            if reason > pop_despawn_reason::MAX_KNOWN || p_cnt > MAX_POP_DESPAWN_IDS || v_cnt > MAX_POP_DESPAWN_IDS {
                 return Err(DecodeError::InvalidValue);
             }
             let mut peds = Vec::with_capacity(p_cnt);
@@ -1997,7 +2307,7 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
             for _ in 0..v_cnt {
                 vehicles.push(r.u16()?);
             }
-            ReliableMsg::PopDespawn { peds, vehicles }
+            ReliableMsg::PopDespawn { pop_epoch, reason, peds, vehicles }
         }
         kind::POP_ENTITY_IMPACT => {
             let is_v = r.u8()?;
@@ -2038,10 +2348,23 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
             let veh_pool_pct = r.u8()?;
             let alloc_frag_pct = r.u8()?;
             let fps_b = r.u8()?;
+            let script_veh_used = r.u16()?;
+            let script_veh_cap = r.u16()?;
+            let pending_veh_used = r.u16()?;
+            let ped_pool_used = r.u16()?;
             if fps_b > 1 {
                 return Err(DecodeError::InvalidValue);
             }
-            ReliableMsg::ClientHealthReport { ped_pool_pct, veh_pool_pct, alloc_frag_pct, fps_ok: fps_b == 1 }
+            ReliableMsg::ClientHealthReport {
+                ped_pool_pct,
+                veh_pool_pct,
+                alloc_frag_pct,
+                fps_ok: fps_b == 1,
+                script_veh_used,
+                script_veh_cap,
+                pending_veh_used,
+                ped_pool_used,
+            }
         }
         kind::ADMIN_WORLD => {
             let mask = r.u8()?;
@@ -2119,6 +2442,48 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
             }
             ReliableMsg::StoryState(st)
         }
+        kind::ANIM_SNAPSHOT => {
+            let player_id = r.u8()?;
+            if player_id == 0 {
+                return Err(DecodeError::InvalidValue);
+            }
+            let (anim, used) = anim::AnimWireSnapshot::decode_prefix(r.rest())?;
+            r.advance(used)?;
+            if anim.is_empty() || !anim.is_well_formed() {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::AnimSnapshot { player_id, anim }
+        }
+        kind::POP_TELEMETRY_REPORT => {
+            let pop_epoch = r.u32()?;
+            let role = r.u8()?;
+            if role > 2 {
+                return Err(DecodeError::InvalidValue);
+            }
+            let summary = PopTelemetrySummary {
+                pop_epoch,
+                role,
+                peds_detected: r.u16()?,
+                peds_eligible: r.u16()?,
+                peds_registered: r.u16()?,
+                peds_materialized: r.u16()?,
+                vehs_detected: r.u16()?,
+                vehs_eligible: r.u16()?,
+                vehs_registered: r.u16()?,
+                vehs_materialized: r.u16()?,
+                police_detected: r.u16()?,
+                police_synced: r.u16()?,
+                overflow_peds: r.u16()?,
+                overflow_vehs: r.u16()?,
+                defer_script_veh_headroom: r.u16()?,
+                defer_ped_pool_watermark: r.u16()?,
+                defer_pending_veh_guard: r.u16()?,
+                defer_model_budget_busy: r.u16()?,
+                defer_waiting_parent_veh: r.u16()?,
+                defer_other: r.u16()?,
+            };
+            ReliableMsg::PopTelemetryReport(summary)
+        }
         other => return Err(DecodeError::UnknownKind(other)),
     };
     r.end()?;
@@ -2171,10 +2536,13 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 [0.0; 3]
             };
             let mut scenario_hash = if flags & pflag::HASH_CARRIERS != 0 { r.u32()? } else { 0 };
+            let mut has_anim = false;
             let move_sub = if r.remaining() > 0 {
-                let b = r.u8()?;
-                // Zero is only valid as the lead byte of a task signature.
-                if (b == 0 && r.remaining() == 0) || b & !mflag::KNOWN != 0 {
+                let lead = r.u8()?;
+                has_anim = lead & WIRE_HAS_ANIM != 0;
+                let b = lead & !WIRE_HAS_ANIM;
+                // Zero lead is only valid as the prefix of a non-empty task signature.
+                if (lead == 0 && r.remaining() == 0) || b & !mflag::KNOWN != 0 {
                     return Err(DecodeError::InvalidValue);
                 }
                 if b & mflag::CLIPSET != 0 && flags & pflag::HASH_CARRIERS == 0 {
@@ -2185,9 +2553,9 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 0
             };
             let mut tasks = TaskSig::default();
-            if r.remaining() > 0 {
+            if r.remaining() > 0 || has_anim {
                 let n = usize::from(r.u8()?);
-                if n == 0 || n > MAX_TASK_SIG {
+                if (n == 0 && !has_anim) || n > MAX_TASK_SIG {
                     return Err(DecodeError::InvalidValue);
                 }
                 for _ in 0..n {
@@ -2199,6 +2567,16 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                     tasks.len += 1;
                 }
             }
+            let anim = if has_anim {
+                let (wire_anim, used) = anim::AnimWireSnapshot::decode_prefix(r.rest())?;
+                r.advance(used)?;
+                if wire_anim.is_empty() || !wire_anim.is_well_formed() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                wire_anim
+            } else {
+                anim::AnimWireSnapshot::default()
+            };
             UnreliableMsg::PlayerState(PlayerState {
                 player_id,
                 seq,
@@ -2221,6 +2599,7 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 scenario_hash,
                 move_sub,
                 tasks,
+                anim,
             })
         }
         kind::WORLD_TICK => {
@@ -2266,6 +2645,7 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
             UnreliableMsg::VehicleState(VehicleState { net_id, owner_id, seq, time_ms, pos, vel, rot, flags, steer_i8, yaw_rate_mrad })
         }
         kind::POP_PED_BATCH => {
+            let pop_epoch = r.u32()?;
             let cell_x = r.i16()?;
             let cell_y = r.i16()?;
             let seq = r.u16()?;
@@ -2276,26 +2656,60 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
             let mut entities = Vec::with_capacity(count);
             for _ in 0..count {
                 let net_id = r.u16()?;
-                let kb = r.u8()?;
-                let has_model = kb & 0x80 != 0;
-                let kind = PopPedKind::from_u8(kb & 0x7f).ok_or(DecodeError::InvalidValue)?;
+                let entity_gen = r.u16()?;
+                let packed = r.u8()?;
+                let kind = PopPedKind::from_u8(packed & 0x03).ok_or(DecodeError::InvalidValue)?;
+                let priority_tier = (packed >> 2) & 0x03;
+                let has_model = packed & (1 << 4) != 0;
+                let has_veh = packed & (1 << 5) != 0;
+                let has_variation = packed & (1 << 6) != 0;
+                let seated_compact = packed & (1 << 7) != 0;
+                if seated_compact && !has_veh {
+                    return Err(DecodeError::InvalidValue);
+                }
                 let model_hash = if has_model { r.u64()? } else { 0 };
-                let pos = r.coord3()?;
-                let vel = r.vec3()?;
-                let heading = r.f32()?;
+                let variation_hash = if has_variation { r.u32()? } else { 0 };
+                let veh_net_id = if has_veh { r.u32()? } else { 0 };
+                let (pos, vel, heading) = if seated_compact {
+                    ([0.0; 3], [0.0; 3], 0.0)
+                } else {
+                    let pos = r.coord3()?;
+                    let vel = [unpack_vel_cm_s(r.i16()?), unpack_vel_cm_s(r.i16()?), unpack_vel_cm_s(r.i16()?)];
+                    let heading = unpack_heading_u16(r.u16()?);
+                    (pos, vel, heading)
+                };
                 let health = r.u16()?;
                 let weapon = r.u32()?;
                 let flags = r.u16()?;
-                let veh_net_id = r.u16()?;
                 let seat = r.seat()?;
-                if net_id == 0 || flags & !pop_pflag::KNOWN != 0 || vel.iter().any(|c| c.abs() > 500.0) {
+                if net_id == 0
+                    || (has_veh && veh_net_id == 0)
+                    || flags & !pop_pflag::KNOWN != 0
+                    || (seated_compact && flags & pop_pflag::SEATED_COMPACT == 0)
+                {
                     return Err(DecodeError::InvalidValue);
                 }
-                entities.push(PopPedState { net_id, kind, model_hash, pos, vel, heading, health, weapon, flags, veh_net_id, seat });
+                entities.push(PopPedState {
+                    net_id,
+                    entity_gen,
+                    kind,
+                    priority_tier,
+                    model_hash,
+                    pos,
+                    vel,
+                    heading,
+                    health,
+                    weapon,
+                    variation_hash,
+                    flags,
+                    veh_net_id,
+                    seat,
+                });
             }
-            UnreliableMsg::PopPedBatch { cell_x, cell_y, seq, entities }
+            UnreliableMsg::PopPedBatch { pop_epoch, cell_x, cell_y, seq, entities }
         }
         kind::POP_VEH_BATCH => {
+            let pop_epoch = r.u32()?;
             let cell_x = r.i16()?;
             let cell_y = r.i16()?;
             let seq = r.u16()?;
@@ -2306,22 +2720,41 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
             let mut entities = Vec::with_capacity(count);
             for _ in 0..count {
                 let net_id = r.u16()?;
+                let entity_gen = r.u16()?;
                 let packed = r.u8()?;
-                let has_model = packed & 0x80 != 0;
-                let kind = PopVehKind::from_u8(packed & 0x0f).ok_or(DecodeError::InvalidValue)?;
-                let veh_kind = VehicleKind::from_u8((packed >> 4) & 0x07).ok_or(DecodeError::InvalidValue)?;
+                let kind = PopVehKind::from_u8(packed & 0x03).ok_or(DecodeError::InvalidValue)?;
+                let veh_kind = VehicleKind::from_u8((packed >> 2) & 0x03).ok_or(DecodeError::InvalidValue)?;
+                let priority_tier = (packed >> 4) & 0x03;
+                let has_model = packed & (1 << 6) != 0;
+                let has_look = packed & (1 << 7) != 0;
                 let model_hash = if has_model { r.u64()? } else { 0 };
+                let look_hash = if has_look { r.u32()? } else { 0 };
                 let pos = r.coord3()?;
-                let vel = r.vec3()?;
-                let rot = r.vec3()?;
+                let vel = [unpack_vel_cm_s(r.i16()?), unpack_vel_cm_s(r.i16()?), unpack_vel_cm_s(r.i16()?)];
+                let rot = [unpack_rot_mrad(r.i16()?), unpack_rot_mrad(r.i16()?), unpack_rot_mrad(r.i16()?)];
                 let steer_i8 = r.i8()?;
                 let flags = r.u16()?;
-                if net_id == 0 || flags & !vflag::KNOWN != 0 || vel.iter().any(|c| c.abs() > 500.0) || rot.iter().any(|c| c.abs() > 100.0) {
+                let pop_type = r.u8()?;
+                if net_id == 0 || flags & !vflag::KNOWN != 0 {
                     return Err(DecodeError::InvalidValue);
                 }
-                entities.push(PopVehState { net_id, kind, veh_kind, model_hash, pos, vel, rot, steer_i8, flags });
+                entities.push(PopVehState {
+                    net_id,
+                    entity_gen,
+                    kind,
+                    veh_kind,
+                    priority_tier,
+                    pop_type,
+                    model_hash,
+                    look_hash,
+                    pos,
+                    vel,
+                    rot,
+                    steer_i8,
+                    flags,
+                });
             }
-            UnreliableMsg::PopVehBatch { cell_x, cell_y, seq, entities }
+            UnreliableMsg::PopVehBatch { pop_epoch, cell_x, cell_y, seq, entities }
         }
         kind::PED_POSE => {
             let entity_kind = PoseEntityKind::from_u8(r.u8()?).ok_or(DecodeError::InvalidValue)?;
@@ -2353,6 +2786,41 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 pelvis_delta_mm,
                 bones,
             })
+        }
+        kind::POP_PRESENCE_MANIFEST => {
+            let pop_epoch = r.u32()?;
+            let manifest_seq = r.u16()?;
+            let flags_kind = r.u8()?;
+            let chunk_idx = r.u8()?;
+            let chunk_count = r.u8()?;
+            let count = usize::from(r.u8()?);
+            let total_entities = r.u16()?;
+            if flags_kind > 1
+                || chunk_count == 0
+                || usize::from(chunk_count) > MAX_POP_MANIFEST_CHUNKS
+                || chunk_idx >= chunk_count
+                || count > MAX_POP_MANIFEST_ENTRIES
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let net_id = r.u16()?;
+                let entity_gen = r.u16()?;
+                if net_id == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                entries.push((net_id, entity_gen));
+            }
+            UnreliableMsg::PopPresenceManifest {
+                pop_epoch,
+                manifest_seq,
+                is_veh: flags_kind == 1,
+                chunk_idx,
+                chunk_count,
+                total_entities,
+                entries,
+            }
         }
         other => return Err(DecodeError::UnknownKind(other)),
     };
@@ -2461,28 +2929,131 @@ pub fn vehicle_appearance_chunks(is_pop: bool, net_id: u32, mode: u8, look_hash:
         .collect()
 }
 
-/// Splits a slice of [`PopPedState`] into MTU-safe `PopPedBatch` messages (each sealed `<= 1050 B`).
-pub fn pop_ped_batches(cell_x: i16, cell_y: i16, seq: u16, peds: &[PopPedState]) -> Vec<UnreliableMsg> {
-    peds.chunks(MAX_POP_PED_BATCH)
-        .enumerate()
-        .map(|(i, chunk)| UnreliableMsg::PopPedBatch {
+/// Dynamically packs a slice of [`PopPedState`] into MTU-safe `PopPedBatch` messages
+/// (each sealed strictly `<= MAX_POP_DATAGRAM_BYTES` = `1,050 B`).
+pub fn pop_ped_batches(pop_epoch: u32, cell_x: i16, cell_y: i16, seq: u16, peds: &[PopPedState]) -> Vec<UnreliableMsg> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut cur_bytes = 0usize;
+    let mut batch_idx = 0u16;
+    for &p in peds {
+        let sz = pop_ped_wire_size(&p);
+        if !cur.is_empty() && (cur.len() >= MAX_POP_PED_BATCH || cur_bytes + sz > MAX_POP_BATCH_BODY_BYTES) {
+            out.push(UnreliableMsg::PopPedBatch {
+                pop_epoch,
+                cell_x,
+                cell_y,
+                seq: seq.wrapping_add(batch_idx),
+                entities: std::mem::take(&mut cur),
+            });
+            batch_idx = batch_idx.wrapping_add(1);
+            cur_bytes = 0;
+        }
+        cur_bytes += sz;
+        cur.push(p);
+    }
+    if !cur.is_empty() {
+        out.push(UnreliableMsg::PopPedBatch {
+            pop_epoch,
             cell_x,
             cell_y,
-            seq: seq.wrapping_add(i as u16),
-            entities: chunk.to_vec(),
+            seq: seq.wrapping_add(batch_idx),
+            entities: cur,
+        });
+    }
+    out
+}
+
+/// Dynamically packs a slice of [`PopVehState`] into MTU-safe `PopVehBatch` messages
+/// (each sealed strictly `<= MAX_POP_DATAGRAM_BYTES` = `1,050 B`).
+pub fn pop_veh_batches(pop_epoch: u32, cell_x: i16, cell_y: i16, seq: u16, vehs: &[PopVehState]) -> Vec<UnreliableMsg> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut cur_bytes = 0usize;
+    let mut batch_idx = 0u16;
+    for &v in vehs {
+        let sz = pop_veh_wire_size(&v);
+        if !cur.is_empty() && (cur.len() >= MAX_POP_VEH_BATCH || cur_bytes + sz > MAX_POP_BATCH_BODY_BYTES) {
+            out.push(UnreliableMsg::PopVehBatch {
+                pop_epoch,
+                cell_x,
+                cell_y,
+                seq: seq.wrapping_add(batch_idx),
+                entities: std::mem::take(&mut cur),
+            });
+            batch_idx = batch_idx.wrapping_add(1);
+            cur_bytes = 0;
+        }
+        cur_bytes += sz;
+        cur.push(v);
+    }
+    if !cur.is_empty() {
+        out.push(UnreliableMsg::PopVehBatch {
+            pop_epoch,
+            cell_x,
+            cell_y,
+            seq: seq.wrapping_add(batch_idx),
+            entities: cur,
+        });
+    }
+    out
+}
+
+/// Splits a full-pool `(net_id, entity_gen)` presence census into `1..=8` fragmented
+/// `PopPresenceManifest` datagrams (each sealed `<= 920 B <= MAX_POP_DATAGRAM_BYTES`).
+pub fn pop_presence_manifest_chunks(
+    pop_epoch: u32,
+    manifest_seq: u16,
+    is_veh: bool,
+    entries: &[(u16, u16)],
+) -> Vec<UnreliableMsg> {
+    let max_total = MAX_POP_MANIFEST_ENTRIES * MAX_POP_MANIFEST_CHUNKS;
+    let clamped = &entries[..entries.len().min(max_total)];
+    let total_entities = clamped.len().min(u16::MAX as usize) as u16;
+    if clamped.is_empty() {
+        return vec![UnreliableMsg::PopPresenceManifest {
+            pop_epoch,
+            manifest_seq,
+            is_veh,
+            chunk_idx: 0,
+            chunk_count: 1,
+            total_entities: 0,
+            entries: Vec::new(),
+        }];
+    }
+    let chunks: Vec<&[(u16, u16)]> = clamped.chunks(MAX_POP_MANIFEST_ENTRIES).collect();
+    let chunk_count = chunks.len().min(MAX_POP_MANIFEST_CHUNKS) as u8;
+    chunks
+        .into_iter()
+        .take(usize::from(chunk_count))
+        .enumerate()
+        .map(|(idx, slice)| UnreliableMsg::PopPresenceManifest {
+            pop_epoch,
+            manifest_seq,
+            is_veh,
+            chunk_idx: idx as u8,
+            chunk_count,
+            total_entities,
+            entries: slice.to_vec(),
         })
         .collect()
 }
 
-/// Splits a slice of [`PopVehState`] into MTU-safe `PopVehBatch` messages (each sealed `<= 1050 B`).
-pub fn pop_veh_batches(cell_x: i16, cell_y: i16, seq: u16, vehs: &[PopVehState]) -> Vec<UnreliableMsg> {
-    vehs.chunks(MAX_POP_VEH_BATCH)
-        .enumerate()
-        .map(|(i, chunk)| UnreliableMsg::PopVehBatch {
-            cell_x,
-            cell_y,
-            seq: seq.wrapping_add(i as u16),
-            entities: chunk.to_vec(),
+/// Splits arbitrary-length ped and vehicle retirement lists into MTU-safe `PopDespawn`
+/// frames (`<= 128` peds and `<= 128` vehicles per frame, never silently truncating).
+pub fn pop_despawn_chunks(pop_epoch: u32, reason: u8, peds: &[u16], vehicles: &[u16]) -> Vec<ReliableMsg> {
+    if peds.is_empty() && vehicles.is_empty() {
+        return Vec::new();
+    }
+    let p_chunks: Vec<&[u16]> = peds.chunks(MAX_POP_DESPAWN_IDS).collect();
+    let v_chunks: Vec<&[u16]> = vehicles.chunks(MAX_POP_DESPAWN_IDS).collect();
+    let n = p_chunks.len().max(v_chunks.len());
+    (0..n)
+        .map(|i| ReliableMsg::PopDespawn {
+            pop_epoch,
+            reason: reason.min(pop_despawn_reason::MAX_KNOWN),
+            peds: p_chunks.get(i).copied().unwrap_or(&[]).to_vec(),
+            vehicles: v_chunks.get(i).copied().unwrap_or(&[]).to_vec(),
         })
         .collect()
 }
@@ -2530,6 +3101,7 @@ mod tests {
                 scenario_hash: 0,
                 move_sub: 0,
                 tasks: TaskSig::from_ids([0x010, 0x013, 0x089]),
+                anim: anim::AnimWireSnapshot::default(),
             }),
             UnreliableMsg::PlayerState(PlayerState {
                 player_id: 1,
@@ -2607,7 +3179,7 @@ mod tests {
             ReliableMsg::Ping { sent_ms: 123_456 },
             ReliableMsg::Pong { sent_ms: 123_456, server_ms: 123_500 },
             ReliableMsg::Goodbye { player_id: 1 },
-            ReliableMsg::VehicleRegister { tag: 9, model: 0x1234, kind: VehicleKind::Bike, pos: [1.0, 2.0, 3.0], heading: 0.5 },
+            ReliableMsg::VehicleRegister { tag: 9, model: 0x1234, kind: VehicleKind::Bike, pos: [1.0, 2.0, 3.0], heading: 0.5, promoted_pop_net_id: 42 },
             ReliableMsg::VehicleSpawned { net_id: 1, owner_id: 1, tag: 9, model: 0x1234, kind: VehicleKind::Boat, pos: [1.0, 2.0, 3.0], heading: 0.5 },
             ReliableMsg::VehicleRequestControl { net_id: 1, seat: DRIVER_SEAT },
             ReliableMsg::VehicleOwnerChanged { net_id: 1, new_owner_id: 2 },
@@ -2732,7 +3304,7 @@ mod tests {
     #[test]
     fn phase4_messages_roundtrip_and_worst_case_batches_stay_under_1050_bytes() {
         let key = Key::from_secret("phase4-mtu");
-        assert_eq!(VERSION, 26);
+        assert_eq!(VERSION, 28);
 
         // VehicleDamage reliable message roundtrips losslessly well under MTU.
         let dmg_msg = ReliableMsg::VehicleDamage {
@@ -2791,74 +3363,180 @@ mod tests {
         }
         assert_eq!(rebuilt, recipes);
 
-        // Worst-case full keyframe PopPedBatch (18 peds all carrying 64-bit model_hash).
-        let peds: Vec<PopPedState> = (1..=MAX_POP_PED_BATCH as u16)
+        // Worst-case full keyframe PopPedBatch (640 peds with model + variation + veh_net_id).
+        let peds: Vec<PopPedState> = (1..=MAX_POP_PEDS as u16)
             .map(|id| PopPedState {
                 net_id: id,
+                entity_gen: (id % 250) + 1,
                 kind: PopPedKind::Police,
+                priority_tier: (id % 4) as u8,
                 model_hash: 0x1122_3344_5566_7788 + u64::from(id),
                 pos: [120.5 + f32::from(id), -40.25, 12.0],
-                vel: [1.2, -0.8, 0.0],
+                vel: [1.20, -0.80, 0.0],
                 heading: 1.57,
                 health: 200,
                 weapon: 0x1b06_d571,
-                flags: pop_pflag::COMBAT | pop_pflag::IN_VEH,
-                veh_net_id: 5,
+                variation_hash: 0x1357_2468,
+                flags: pop_pflag::COMBAT | pop_pflag::IN_VEH | pop_pflag::PARENT_SHARED_VEH,
+                veh_net_id: 500_000 + u32::from(id),
                 seat: DRIVER_SEAT,
             })
             .collect();
-        let ped_msg = UnreliableMsg::PopPedBatch { cell_x: -3, cell_y: 7, seq: 42, entities: peds };
-        let ped_pkt = seal_unreliable(&key, 1, 99, 1, &ped_msg);
-        assert!(ped_pkt.len() <= 1050, "PopPedBatch worst-case sealed {} B > 1050 B", ped_pkt.len());
-        assert_eq!(open_packet(&key, &ped_pkt).unwrap().1, Packet::Unreliable(ped_msg));
+        let ped_batches = pop_ped_batches(7, -3, 7, 42, &peds);
+        let mut decoded_peds = 0usize;
+        for (i, msg) in ped_batches.iter().enumerate() {
+            let pkt = seal_unreliable(&key, 1, 99, 1 + i as u32, msg);
+            assert!(pkt.len() <= MAX_POP_DATAGRAM_BYTES, "PopPedBatch {i} sealed {} B > {MAX_POP_DATAGRAM_BYTES} B", pkt.len());
+            let Packet::Unreliable(UnreliableMsg::PopPedBatch { pop_epoch, entities, .. }) = open_packet(&key, &pkt).unwrap().1 else {
+                panic!("expected PopPedBatch");
+            };
+            assert_eq!(pop_epoch, 7);
+            for d in &entities {
+                let src = &peds[decoded_peds];
+                assert_eq!(d.net_id, src.net_id);
+                assert_eq!(d.entity_gen, src.entity_gen);
+                assert_eq!(d.kind, src.kind);
+                assert_eq!(d.priority_tier, src.priority_tier);
+                assert_eq!(d.model_hash, src.model_hash);
+                assert_eq!(d.variation_hash, src.variation_hash);
+                assert_eq!(d.veh_net_id, src.veh_net_id);
+                assert_eq!(d.pos, src.pos);
+                assert!((d.vel[0] - src.vel[0]).abs() <= 0.01);
+                assert!((d.heading - src.heading).abs() <= 0.001);
+                decoded_peds += 1;
+            }
+        }
+        assert_eq!(decoded_peds, MAX_POP_PEDS);
 
-        // Worst-case full keyframe PopVehBatch (18 vehicles all carrying 64-bit model_hash).
-        let vehs: Vec<PopVehState> = (1..=MAX_POP_VEH_BATCH as u16)
+        // Seated-compact delta peds encode in exactly 18 B each (48 fit in 1 datagram <= 903 B sealed).
+        let seated: Vec<PopPedState> = (1..=MAX_POP_PED_BATCH as u16)
+            .map(|id| PopPedState {
+                net_id: id,
+                entity_gen: 3,
+                kind: PopPedKind::Ambient,
+                priority_tier: 3,
+                model_hash: 0,
+                pos: [99.0, 99.0, 9.0],
+                vel: [5.0, 0.0, 0.0],
+                heading: 1.0,
+                health: 200,
+                weapon: 0,
+                variation_hash: 0,
+                flags: pop_pflag::IN_VEH | pop_pflag::SEATED_COMPACT,
+                veh_net_id: 99,
+                seat: 0,
+            })
+            .collect();
+        assert_eq!(pop_ped_wire_size(&seated[0]), 18);
+        let seated_batches = pop_ped_batches(9, 0, 0, 1, &seated);
+        assert_eq!(seated_batches.len(), 1);
+        let seated_pkt = seal_unreliable(&key, 1, 99, 500, &seated_batches[0]);
+        assert!(seated_pkt.len() <= 920, "48 seated-compact peds sealed {} B", seated_pkt.len());
+        let Packet::Unreliable(UnreliableMsg::PopPedBatch { entities, .. }) = open_packet(&key, &seated_pkt).unwrap().1 else {
+            panic!();
+        };
+        assert_eq!(entities.len(), MAX_POP_PED_BATCH);
+        assert_eq!(entities[0].pos, [0.0; 3]);
+        assert_eq!(entities[0].veh_net_id, 99);
+
+        // Worst-case full keyframe PopVehBatch (768 vehicles with model + look_hash).
+        let vehs: Vec<PopVehState> = (1..=MAX_POP_VEHS as u16)
             .map(|id| PopVehState {
                 net_id: id,
+                entity_gen: (id % 300) + 1,
                 kind: PopVehKind::MissionLocked,
                 veh_kind: VehicleKind::Ground,
+                priority_tier: (id % 4) as u8,
+                pop_type: 5,
                 model_hash: 0x3d45_e1e6_9ec0_9232,
-                pos: [200.0 + f32::from(id) * 4.0, 10.0, 5.0],
+                look_hash: 0xdead_0000 + u32::from(id),
+                pos: [200.0 + f32::from(id) * 2.0, 10.0, 5.0],
                 vel: [12.0, 0.5, 0.0],
                 rot: [0.01, -0.02, 2.1],
                 steer_i8: -55,
                 flags: vflag::SIRENS | vflag::BRAKE_LIGHTS | vflag::ENGINE_ON | vflag::ON_WHEELS | vflag::MISSION_LOCKED,
             })
             .collect();
-        let veh_msg = UnreliableMsg::PopVehBatch { cell_x: 2, cell_y: -4, seq: 77, entities: vehs };
-        let veh_pkt = seal_unreliable(&key, 1, 99, 2, &veh_msg);
-        assert!(veh_pkt.len() <= 1050, "PopVehBatch worst-case sealed {} B > 1050 B", veh_pkt.len());
-        assert_eq!(open_packet(&key, &veh_pkt).unwrap().1, Packet::Unreliable(veh_msg));
-
-        // Delta batches (model_hash = 0) are smaller and roundtrip identically.
-        let delta_ped = UnreliableMsg::PopPedBatch {
-            cell_x: 0,
-            cell_y: 0,
-            seq: 2,
-            entities: vec![PopPedState { net_id: 9, kind: PopPedKind::Ambient, model_hash: 0, pos: [1.0, 2.0, 3.0], ..PopPedState::default() }],
-        };
-        let dp = seal_unreliable(&key, 1, 99, 3, &delta_ped);
-        assert_eq!(open_packet(&key, &dp).unwrap().1, Packet::Unreliable(delta_ped));
-
-        // Chunking helpers split 36 peds and 20 vehicles into <= 1050 B datagrams.
-        let many_peds: Vec<PopPedState> = (1..=36u16).map(|id| PopPedState { net_id: id, model_hash: 0xabc, ..PopPedState::default() }).collect();
-        let chunks = pop_ped_batches(1, 2, 10, &many_peds);
-        assert_eq!(chunks.len(), 2);
-        for (i, c) in chunks.iter().enumerate() {
-            assert!(seal_unreliable(&key, 1, 99, 10 + i as u32, c).len() <= 1050);
+        let veh_batches = pop_veh_batches(7, 2, -4, 77, &vehs);
+        let mut decoded_vehs = 0usize;
+        for (i, msg) in veh_batches.iter().enumerate() {
+            let pkt = seal_unreliable(&key, 1, 99, 600 + i as u32, msg);
+            assert!(pkt.len() <= MAX_POP_DATAGRAM_BYTES, "PopVehBatch {i} sealed {} B > {MAX_POP_DATAGRAM_BYTES} B", pkt.len());
+            let Packet::Unreliable(UnreliableMsg::PopVehBatch { entities, .. }) = open_packet(&key, &pkt).unwrap().1 else {
+                panic!();
+            };
+            for d in &entities {
+                let src = &vehs[decoded_vehs];
+                assert_eq!(d.net_id, src.net_id);
+                assert_eq!(d.entity_gen, src.entity_gen);
+                assert_eq!(d.pop_type, src.pop_type);
+                assert_eq!(d.look_hash, src.look_hash);
+                assert_eq!(d.model_hash, src.model_hash);
+                assert!((d.rot[2] - src.rot[2]).abs() <= 0.002);
+                decoded_vehs += 1;
+            }
         }
-        let many_vehs: Vec<PopVehState> = (1..=20u16).map(|id| PopVehState { net_id: id, model_hash: 0xdef, ..PopVehState::default() }).collect();
-        let vchunks = pop_veh_batches(1, 2, 20, &many_vehs);
-        assert_eq!(vchunks.len(), 2);
-        for (i, c) in vchunks.iter().enumerate() {
-            assert!(seal_unreliable(&key, 1, 99, 20 + i as u32, c).len() <= 1050);
+        assert_eq!(decoded_vehs, MAX_POP_VEHS);
+
+        // Full-pool fragmented PopPresenceManifest: 640 peds -> 3 chunks, 768 vehicles -> 4 chunks, all <= 1050 B.
+        let ped_entries: Vec<(u16, u16)> = (1..=MAX_POP_PEDS as u16).map(|id| (id, (id % 50) + 1)).collect();
+        let veh_entries: Vec<(u16, u16)> = (1..=MAX_POP_VEHS as u16).map(|id| (id, (id % 70) + 1)).collect();
+        let ped_m = pop_presence_manifest_chunks(11, 5, false, &ped_entries);
+        let veh_m = pop_presence_manifest_chunks(11, 6, true, &veh_entries);
+        assert_eq!(ped_m.len(), 3);
+        assert_eq!(veh_m.len(), 4);
+        let mut asm_v = ManifestAssembler::new();
+        for (i, m) in veh_m.iter().enumerate() {
+            let pkt = seal_unreliable(&key, 1, 99, 900 + i as u32, m);
+            assert!(pkt.len() <= MAX_POP_DATAGRAM_BYTES, "manifest chunk {i} sealed {} B", pkt.len());
+            let Packet::Unreliable(UnreliableMsg::PopPresenceManifest {
+                pop_epoch,
+                manifest_seq,
+                is_veh,
+                chunk_idx,
+                chunk_count,
+                total_entities,
+                entries,
+            }) = open_packet(&key, &pkt).unwrap().1
+            else {
+                panic!();
+            };
+            assert!(is_veh);
+            assert_eq!(total_entities, MAX_POP_VEHS as u16);
+            let res = asm_v.ingest(pop_epoch, manifest_seq, chunk_idx, chunk_count, &entries);
+            if i + 1 == veh_m.len() {
+                assert_eq!(res, ManifestIngest::Complete(veh_entries.clone()));
+            } else {
+                assert_eq!(res, ManifestIngest::Partial);
+            }
         }
 
-        // All 6 new reliable Phase 4 messages roundtrip strictly under MAX_DATAGRAM.
+        // Chunked PopDespawn handles full 640 peds + 768 vehicles without silent truncation!
+        let all_ped_ids: Vec<u16> = (1..=MAX_POP_PEDS as u16).collect();
+        let all_veh_ids: Vec<u16> = (1..=MAX_POP_VEHS as u16).collect();
+        let despawn_msgs = pop_despawn_chunks(11, pop_despawn_reason::SESSION_RESET, &all_ped_ids, &all_veh_ids);
+        assert_eq!(despawn_msgs.len(), 6);
+        let mut got_p = Vec::new();
+        let mut got_v = Vec::new();
+        for (i, msg) in despawn_msgs.iter().enumerate() {
+            let frame = OutboundReliable { kind: msg.kind(), rel_seq: i as u32 + 1, ack: 0, ack_bits: 0, payload: encode_reliable_payload(msg) };
+            let pkt = seal_reliable(&key, 0, 99, 1200 + i as u32, &frame);
+            assert!(pkt.len() <= MAX_POP_DATAGRAM_BYTES);
+            let Packet::Reliable { msg: ReliableMsg::PopDespawn { pop_epoch, reason, peds, vehicles }, .. } = open_packet(&key, &pkt).unwrap().1 else {
+                panic!();
+            };
+            assert_eq!(pop_epoch, 11);
+            assert_eq!(reason, pop_despawn_reason::SESSION_RESET);
+            got_p.extend(peds);
+            got_v.extend(vehicles);
+        }
+        assert_eq!(got_p, all_ped_ids);
+        assert_eq!(got_v, all_veh_ids);
+
+        // All reliable Phase 4 / Beta.3 messages roundtrip strictly under MAX_DATAGRAM.
         let rels = [
-            ReliableMsg::ZoneAssignment { cell_x: -12, cell_y: 34, owner_id: 2, profile: PopProfile::Medium, solo: false },
-            ReliableMsg::PopDespawn { peds: vec![1, 2, 3, 4], vehicles: vec![10, 11] },
+            ReliableMsg::ZoneAssignment { cell_x: -12, cell_y: 34, owner_id: 2, profile: PopProfile::Full, solo: false, pop_epoch: 9 },
+            ReliableMsg::PopDespawn { pop_epoch: 9, reason: pop_despawn_reason::PROMOTED_SHARED, peds: vec![1, 2, 3, 4], vehicles: vec![10, 11] },
             ReliableMsg::PopEntityImpact { is_vehicle: false, net_id: 7, damage: 45, weapon: 0x1b06_d571, bone: 21030, at: [10.0, 20.0, 30.0] },
             ReliableMsg::ActivityCmd { action: activity::ACTION_START, kind: activity::KIND_WANTED_ESCAPE, param: 3 },
             ReliableMsg::ActivityStatus {
@@ -2870,25 +3548,61 @@ mod tests {
                 target_pos: [300.0, -150.0, 12.0],
                 label: "Checkpoint 2/3: North Plaza".into(),
             },
-            ReliableMsg::ClientHealthReport { ped_pool_pct: 48, veh_pool_pct: 32, alloc_frag_pct: 19, fps_ok: true },
+            ReliableMsg::ClientHealthReport {
+                ped_pool_pct: 48,
+                veh_pool_pct: 32,
+                alloc_frag_pct: 19,
+                fps_ok: true,
+                script_veh_used: 72,
+                script_veh_cap: 100,
+                pending_veh_used: 14,
+                ped_pool_used: 310,
+            },
+            ReliableMsg::PopTelemetryReport(PopTelemetrySummary {
+                pop_epoch: 9,
+                role: 2,
+                peds_detected: 410,
+                peds_eligible: 380,
+                peds_registered: 380,
+                peds_materialized: 320,
+                vehs_detected: 290,
+                vehs_eligible: 260,
+                vehs_registered: 260,
+                vehs_materialized: 78,
+                police_detected: 12,
+                police_synced: 12,
+                overflow_peds: 0,
+                overflow_vehs: 0,
+                defer_script_veh_headroom: 182,
+                defer_ped_pool_watermark: 60,
+                defer_pending_veh_guard: 0,
+                defer_model_budget_busy: 2,
+                defer_waiting_parent_veh: 14,
+                defer_other: 0,
+            }),
         ];
         for (i, msg) in rels.iter().enumerate() {
             let frame = OutboundReliable { kind: msg.kind(), rel_seq: i as u32 + 1, ack: 0, ack_bits: 0, payload: encode_reliable_payload(msg) };
-            let pkt = seal_reliable(&key, 1, 99, 100 + i as u32, &frame);
-            assert!(pkt.len() <= MAX_DATAGRAM, "Phase 4 reliable {} B > {MAX_DATAGRAM}", pkt.len());
+            let pkt = seal_reliable(&key, 1, 99, 1300 + i as u32, &frame);
+            assert!(pkt.len() <= MAX_DATAGRAM, "Phase 4/Beta.3 reliable {} B > {MAX_DATAGRAM}", pkt.len());
             assert_eq!(
                 open_packet(&key, &pkt).unwrap().1,
                 Packet::Reliable { rel_seq: frame.rel_seq, ack: 0, ack_bits: 0, msg: msg.clone() }
             );
         }
 
+        assert_eq!(PopProfile::default(), PopProfile::Full);
         assert_eq!(PopProfile::parse("off"), Some(PopProfile::Off));
         assert_eq!(PopProfile::parse("light"), Some(PopProfile::Light));
         assert_eq!(PopProfile::parse("medium"), Some(PopProfile::Medium));
         assert_eq!(PopProfile::parse("heavy"), Some(PopProfile::Heavy));
+        assert_eq!(PopProfile::parse("full"), Some(PopProfile::Full));
+        assert_eq!(PopProfile::parse("4"), Some(PopProfile::Full));
+        assert_eq!(PopProfile::parse("all"), Some(PopProfile::Full));
         assert_eq!(PopProfile::Light.caps(), (6, 12));
         assert_eq!(PopProfile::Medium.caps(), (12, 24));
         assert_eq!(PopProfile::Heavy.caps(), (20, 36));
+        assert_eq!(PopProfile::Full.caps(), (MAX_POP_VEHS, MAX_POP_PEDS));
     }
 
     #[test]
@@ -3081,8 +3795,11 @@ mod tests {
         bad_zero.push(0);
         assert_eq!(decode_packet(kind::PLAYER_STATE, &bad_zero), Err(DecodeError::InvalidValue));
         let mut bad_bits = plain.clone();
-        bad_bits.push(0x80);
+        bad_bits.push(0x40);
         assert_eq!(decode_packet(kind::PLAYER_STATE, &bad_bits), Err(DecodeError::InvalidValue));
+        let mut trunc_anim = plain.clone();
+        trunc_anim.push(WIRE_HAS_ANIM);
+        assert_eq!(decode_packet(kind::PLAYER_STATE, &trunc_anim), Err(DecodeError::Truncated));
         let mut bad_trailing = plain;
         // A byte after `move_sub` now starts a task signature; garbage after a full one is trailing.
         bad_trailing.extend_from_slice(&[mflag::IN_COVER, 1, 0x89, 0x00, 0x01]);
@@ -3329,5 +4046,103 @@ mod tests {
         let mut raw_flag = encode_reliable_payload(&ReliableMsg::StoryState(StoryState::idle(1)));
         raw_flag[3] = 0x80;
         assert_eq!(decode_reliable_payload(kind::STORY_STATE, &raw_flag), Err(DecodeError::InvalidValue));
+    }
+
+    #[test]
+    fn wire_v28_preserves_beta2_anim_and_rejects_v27() {
+        let key = Key::from_secret("anim-v28");
+        assert_eq!(VERSION, 28);
+
+        // 1. Empty anim adds zero wire overhead (Fallback A).
+        let base_ps = PlayerState { player_id: 1, seq: 10, time_ms: 500, ..PlayerState::default() };
+        let empty_raw = encode_unreliable(&UnreliableMsg::PlayerState(base_ps));
+        let sealed_empty = seal_unreliable(&key, 1, 10, 1, &UnreliableMsg::PlayerState(base_ps));
+        assert_eq!(open_packet(&key, &sealed_empty).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(base_ps)));
+
+        // Legacy version 27 packet header must be rejected cleanly with OpenError::Version(27).
+        let mut v27_pkt = sealed_empty.clone();
+        v27_pkt[1] = 27;
+        assert_eq!(open_packet(&key, &v27_pkt), Err(PacketError::Open(OpenError::Version(27))));
+
+        // 2. Worst-case 4 active layers + 4 recent edges + 12 tasks + all optional fields stays <= 245 B (<< 1100 B MTU).
+        let rec = |layer, kind, id, phase, elapsed, hash| anim::ActionRecord {
+            layer,
+            kind,
+            instance_id: id,
+            phase,
+            elapsed_ms: elapsed,
+            param_hash: hash,
+            flags: if hash != 0 { anim::anim_flag::HAS_PARAM } else { 0 },
+        };
+        let worst_snap = anim::AnimLayerSnapshot {
+            epoch: 0x0102_0304,
+            flags: anim::snap_flag::PAUSED,
+            active: [
+                Some(rec(anim::AnimLayer::BaseLocomotion, anim::ActionKind::Move, 1, anim::ActionPhase::Active, 120, 0)),
+                Some(rec(anim::AnimLayer::StanceModifier, anim::ActionKind::Clipset, 2, anim::ActionPhase::Active, 900, 0x1122_3344)),
+                Some(rec(anim::AnimLayer::UpperBodyAction, anim::ActionKind::Reload, 3, anim::ActionPhase::Active, 450, 0x362c_337e)),
+                Some(rec(anim::AnimLayer::FullBodyAction, anim::ActionKind::MeleeSwing, 4, anim::ActionPhase::Active, 220, 0x1368_4847)),
+            ],
+            recent_edges: vec![
+                rec(anim::AnimLayer::FullBodyAction, anim::ActionKind::MeleeSwing, 3, anim::ActionPhase::Ending, 300, 0x1368_4847),
+                rec(anim::AnimLayer::UpperBodyAction, anim::ActionKind::FireBurst, 9, anim::ActionPhase::Ending, 50, 0x362c_337e),
+                rec(anim::AnimLayer::FullBodyAction, anim::ActionKind::Scenario, 2, anim::ActionPhase::Cancelled, 1200, 0x9988_7766),
+                rec(anim::AnimLayer::StanceModifier, anim::ActionKind::Clipset, 1, anim::ActionPhase::Ending, 600, 0x5566_7788),
+            ],
+        };
+        let wire_anim = anim::AnimWireSnapshot::from_snapshot(&worst_snap);
+        let worst_ps = PlayerState {
+            player_id: 2,
+            seq: 99,
+            time_ms: 12_345,
+            pos: [100.0, 200.0, 30.0],
+            vel: [3.0, 1.0, 0.0],
+            flags: pflag::AIM | pflag::IN_VEHICLE | pflag::SCENARIO | pflag::CROUCH,
+            aim_at: [120.0, 200.0, 31.0],
+            vehicle_net_id: 5,
+            seat: DRIVER_SEAT,
+            scenario_hash: 0x1368_4847,
+            move_sub: mflag::IN_COVER | mflag::CLIPSET,
+            tasks: TaskSig::from_ids(1..=MAX_TASK_SIG as u16),
+            anim: wire_anim,
+            ..PlayerState::default()
+        };
+        let sealed_worst = seal_unreliable(&key, 2, 10, 2, &UnreliableMsg::PlayerState(worst_ps));
+        assert!(
+            sealed_worst.len() <= 245 && sealed_worst.len() <= MAX_DATAGRAM,
+            "worst-case sealed PlayerState ({} B) exceeded Option B budget",
+            sealed_worst.len()
+        );
+        assert!(empty_raw.len() < sealed_worst.len());
+        assert_eq!(
+            open_packet(&key, &sealed_worst).unwrap().1,
+            Packet::Unreliable(UnreliableMsg::PlayerState(worst_ps))
+        );
+
+        // 3. ReliableMsg::AnimSnapshot roundtrips losslessly and rejects invalid player_id == 0 / empty / trailing.
+        let rel_msg = ReliableMsg::AnimSnapshot {
+            player_id: 2,
+            anim: wire_anim.aged_for_initial_snapshot(500),
+        };
+        let rel_frame = OutboundReliable {
+            rel_seq: 7,
+            ack: 1,
+            ack_bits: 0,
+            kind: rel_msg.kind(),
+            payload: encode_reliable_payload(&rel_msg),
+        };
+        assert!(rel_frame.payload.len() <= 95);
+        let sealed_rel = seal_reliable(&key, 0, 10, 3, &rel_frame);
+        assert_eq!(
+            open_packet(&key, &sealed_rel).unwrap().1,
+            Packet::Reliable { rel_seq: 7, ack: 1, ack_bits: 0, msg: rel_msg }
+        );
+        assert_eq!(
+            decode_reliable_payload(kind::ANIM_SNAPSHOT, &[0, 0, 0, 1, 0, 0, 0]),
+            Err(DecodeError::InvalidValue)
+        );
+        let mut with_tail = rel_frame.payload.clone();
+        with_tail.push(0xaa);
+        assert_eq!(decode_reliable_payload(kind::ANIM_SNAPSHOT, &with_tail), Err(DecodeError::Trailing));
     }
 }

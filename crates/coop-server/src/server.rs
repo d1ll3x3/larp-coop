@@ -16,7 +16,7 @@
 //!   Mission Wingman friendly-NPC guard), and server-authoritative co-op
 //!   activities ([`ActivityEngine`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -26,10 +26,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use coop_proto::{
-    DEFAULT_TICK_HZ, Impact, Key, LeaveReason, MAX_IMPACT_DAMAGE, MAX_PLAYERS, Packet, PlayerState, PopPedKind, PopPedState, PopProfile,
-    PopVehKind, PopVehState, Protagonist, RefuseReason, ReliableChannel, ReliableMsg, ReplayGuard, UnreliableMsg, VERSION,
-    VehicleDamageState, VehicleKind, activity, assign_role, encode_reliable_payload, new_run, open_packet, pflag, pop_ped_batches, pop_pflag,
-    pop_veh_batches, seal_reliable, seal_unreliable,
+    DEFAULT_TICK_HZ, Impact, Key, LeaveReason, MAX_IMPACT_DAMAGE, MAX_PLAYERS, ManifestAssembler, ManifestIngest, Packet, PlayerState,
+    PopPedKind, PopPedState, PopProfile, PopTelemetrySummary, PopVehKind, PopVehState, Protagonist, RefuseReason, ReliableChannel,
+    ReliableMsg, ReplayGuard, UnreliableMsg, VERSION, VehicleDamageState, VehicleKind, activity, assign_role, encode_reliable_payload,
+    new_run, open_packet, pflag, pop_despawn_chunks, pop_despawn_reason, pop_ped_batches, pop_pflag, pop_veh_batches, seal_reliable,
+    seal_unreliable,
 };
 
 use crate::activities::{
@@ -59,10 +60,21 @@ pub const MIGRATE_EVERY_MS: u64 = 500;
 pub const ZONE_TICK_MS: u64 = 200;
 /// How often paced world population batches are planned & sent (ms, 15 Hz).
 pub const POP_SYNC_MS: u64 = 66;
-/// World entity stale timeout if its owner stops refreshing it (ms).
+/// World entity stale timeout for legacy profiles (`Light`/`Medium`/`Heavy`) and pending metadata (ms).
 pub const POP_ENTITY_STALE_MS: u64 = 4_500;
+/// Full-profile dead-owner safety lease (ms); steady-state liveness is driven by explicit despawns
+/// and fragmented 2 s `PopPresenceManifest`s so rotation turns never cause disappearances.
+pub const POP_ORPHAN_LEASE_MS: u64 = 20_000;
 /// Periodic keyframe interval carrying full `model_hash` on unreliable batches (ms).
 pub const POP_KEYFRAME_MS: u64 = 1_000;
+/// Periodic keyframe interval under `PopProfile::Full` (ms).
+pub const POP_FULL_KEYFRAME_MS: u64 = 2_000;
+/// Maximum cosmetic `VehicleAppearance { is_pop: true }` chunks admitted per 100 ms per peer.
+const COSMETIC_CHUNKS_PER_100MS: u8 = 2;
+/// Maximum `ReliableChannel::pending_len()` before pausing cosmetic admissions (keeps >= 16/32 slots free for control!).
+const COSMETIC_RELIABLE_PENDING_CEILING: usize = 16;
+/// Maximum queued cosmetic chunks per peer before dropping oldest cosmetic chunk.
+const MAX_COSMETIC_QUEUE: usize = 512;
 /// Maximum `PopEntityImpact` reports accepted per attacker per second.
 pub const MAX_POP_IMPACTS_PER_SEC: usize = 20;
 /// Maximum reach for `PopEntityImpact` (m).
@@ -493,13 +505,30 @@ struct Peer {
     latest_waypoint: Option<(bool, f32, f32, f32)>,
     latest_state: Option<PlayerState>,
     last_state_ms: u64,
+    latest_anim: Option<coop_proto::anim::AnimWireSnapshot>,
+    last_anim_ms: u64,
     cutscene_since_ms: Option<u64>,
     ped_pool_pct: u8,
     veh_pool_pct: u8,
     alloc_frag_pct: u8,
     fps_ok: bool,
+    script_veh_used: u16,
+    script_veh_cap: u16,
+    pending_veh_used: u16,
+    ped_pool_used: u16,
     sim_owner: bool,
-    last_zone: Option<(i16, i16, u8, PopProfile, bool)>,
+    last_zone: Option<(i16, i16, u8, PopProfile, bool, u32)>,
+    /// Token-bucket paced cosmetic reliable lane (`VehicleAppearance { is_pop: true }`), kept
+    /// separate from the unthrottled control lane so 64+ vehicle bursts never saturate `ack_bits`.
+    cosmetic_reliable: VecDeque<(u8, Vec<u8>)>,
+    cosmetic_last_refill_ms: u64,
+    cosmetic_tokens: u8,
+    /// Fragmented `PopPresenceManifest` assemblers (peds and vehicles) when this peer is an owner.
+    ped_manifest_asm: ManifestAssembler,
+    veh_manifest_asm: ManifestAssembler,
+    uses_manifests: bool,
+    /// Latest periodic 6-stage population funnel telemetry reported by this peer.
+    last_pop_telemetry: Option<PopTelemetrySummary>,
     /// Highest authenticated packet number accepted from this peer in `run`.
     last_pkt_num: Option<u32>,
     /// Highest client packet number accepted for `PlayerState` in this run.
@@ -519,7 +548,17 @@ struct Peer {
     pop_veh_despawn_rel_seq: HashMap<u16, (u32, u64)>,
 }
 
-const MAX_PEER_POP_TOMBSTONES: usize = 256;
+impl Peer {
+    fn has_real_engine(&self) -> bool {
+        has_real_engine_telemetry(self.ped_pool_pct, self.veh_pool_pct, self.script_veh_cap)
+    }
+
+    fn can_own_world(&self) -> bool {
+        can_own_world_population(self.ped_pool_pct, self.veh_pool_pct, self.script_veh_cap, self.sim_owner)
+    }
+}
+
+const MAX_PEER_POP_TOMBSTONES: usize = 2_048;
 
 fn bounded_pop_insert(map: &mut HashMap<u16, (u32, u64)>, key: u16, val: (u32, u64)) {
     if map.len() >= MAX_PEER_POP_TOMBSTONES
@@ -638,6 +677,7 @@ fn proto_to_zone_profile(p: PopProfile) -> PopulationProfile {
         PopProfile::Light => PopulationProfile::Light,
         PopProfile::Medium => PopulationProfile::Medium,
         PopProfile::Heavy => PopulationProfile::Heavy,
+        PopProfile::Full => PopulationProfile::Full,
     }
 }
 
@@ -650,13 +690,24 @@ fn map_revive_for_activity(r: coop_proto::ReviveKind) -> ActReviveKind {
     }
 }
 
-/// The name the launcher's built-in test client joins with.
-pub const HEADLESS_BOT_NAME: &str = "TestBot";
+/// Returns `true` when `ClientHealthReport` telemetry proves a live game engine is attached
+/// (positive script-vehicle ceiling or known ped and vehicle pool percentages rather than
+/// `POOL_PCT_UNKNOWN`).
+pub fn has_real_engine_telemetry(ped_pool_pct: u8, veh_pool_pct: u8, script_veh_cap: u16) -> bool {
+    script_veh_cap > 0 || (ped_pool_pct != POOL_PCT_UNKNOWN && veh_pool_pct != POOL_PCT_UNKNOWN)
+}
 
-/// Whether a peer is the headless test client without a "Simulate Open World" claim: it has no
-/// game behind it, so it must never own a cell a real game client could populate.
-pub fn is_headless_bot(name: &str, sim_owner: bool) -> bool {
-    !sim_owner && name.trim().eq_ignore_ascii_case(HEADLESS_BOT_NAME)
+/// Explicit, name-independent eligibility to own shared-zone world population:
+/// either a live game engine reporting real pool/script telemetry, or a peer that explicitly
+/// claimed `ACTION_CLAIM_SIM_OWNER` (launcher "Simulate Open World", `qa-peer mirror-host`,
+/// or `qa-peer full-pop`). Headless non-population bots never steal authority from real games.
+pub fn can_own_world_population(
+    ped_pool_pct: u8,
+    veh_pool_pct: u8,
+    script_veh_cap: u16,
+    sim_owner: bool,
+) -> bool {
+    sim_owner || has_real_engine_telemetry(ped_pool_pct, veh_pool_pct, script_veh_cap)
 }
 
 fn clamp_i16(v: i32) -> i16 {
@@ -752,6 +803,47 @@ pub struct Server<D = UdpSocket> {
     last_activity_broadcast_ms: u64,
     story: StoryCoordinator,
     health: ZoneHealthStats,
+}
+
+/// Maximum residence age (ms) of a cached `PlayerState` before finite transient
+/// action flags (`JUMPING`, `MELEE`, `VAULTING`, reload/melee-action tasks) are
+/// cleared prior to initial-snapshot replay on join/reconnect.
+pub const SNAPSHOT_TRANSIENT_EXPIRY_MS: u64 = 550;
+
+/// Sanitizes a server-cached `PlayerState` before replaying it in `send_initial_snapshot`:
+/// strips expired finite transient impulses when the sender is unpaused and silent past
+/// [`SNAPSHOT_TRANSIENT_EXPIRY_MS`], while preserving all sustained postures, clipsets,
+/// scenarios, vehicle occupancy, and paused states intact (100% Wire v26 compatible).
+pub fn sanitize_cached_player_state_for_snapshot(mut st: PlayerState, age_ms: u64) -> PlayerState {
+    if !st.anim.is_empty() {
+        if !st.anim.is_well_formed() || (!st.has(pflag::PAUSED) && !st.anim.is_paused() && age_ms > 5_000) {
+            st.anim = coop_proto::anim::AnimWireSnapshot::default();
+        } else if st.has(pflag::PAUSED) && !st.anim.is_paused() {
+            st.anim = st.anim.freeze_for_pause().aged_for_initial_snapshot(0);
+        } else {
+            st.anim = st.anim.aged_for_initial_snapshot(age_ms);
+        }
+    }
+    if st.has(pflag::PAUSED) || age_ms <= SNAPSHOT_TRANSIENT_EXPIRY_MS {
+        return st;
+    }
+    let was_melee_only_hash = st.has(pflag::MELEE) && !st.has(pflag::SCENARIO) && (st.move_sub & coop_proto::mflag::CLIPSET == 0);
+    st.flags &= !(pflag::JUMPING | pflag::MELEE);
+    if was_melee_only_hash {
+        st.scenario_hash = 0;
+    }
+    st.move_sub &= !coop_proto::mflag::VAULTING;
+    if !st.tasks.is_empty() {
+        let filtered = coop_proto::TaskSig::from_ids(
+            st.tasks
+                .as_slice()
+                .iter()
+                .copied()
+                .filter(|&id| id != coop_proto::anim::TASK_RELOAD_ID && id != coop_proto::anim::TASK_MELEE_ACTION_ID),
+        );
+        st.tasks = filtered;
+    }
+    st
 }
 
 fn spawned_msg(e: &VehicleEntry, tag: u32) -> ReliableMsg {
@@ -966,6 +1058,15 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
         }
     }
 
+    fn queue_cosmetic_reliable(&mut self, peer_id: u8, msg: &ReliableMsg) {
+        if let Some(peer) = self.peers.get_mut(&peer_id) {
+            if peer.cosmetic_reliable.len() >= MAX_COSMETIC_QUEUE {
+                peer.cosmetic_reliable.pop_front();
+            }
+            peer.cosmetic_reliable.push_back((msg.kind(), encode_reliable_payload(msg)));
+        }
+    }
+
     fn broadcast_reliable_except(&mut self, except_id: u8, msg: &ReliableMsg) {
         let ids: Vec<u8> = self.peers.keys().copied().filter(|&id| id != except_id).collect();
         for id in ids {
@@ -982,6 +1083,18 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             .collect();
         for id in ids {
             self.queue_reliable(id, msg);
+        }
+    }
+
+    fn broadcast_pop_cosmetic(&mut self, owner_id: u8, canon_id: WorldEntityId, msg: &ReliableMsg) {
+        let ids: Vec<u8> = self
+            .peers
+            .values()
+            .filter(|p| p.id != owner_id && p.welcome_acked && self.zones.recipient_knows(p.id, canon_id))
+            .map(|p| p.id)
+            .collect();
+        for id in ids {
+            self.queue_cosmetic_reliable(id, msg);
         }
     }
 
@@ -1049,8 +1162,12 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
         let Some(&peer_id) = self.addr_to_id.get(&addr) else { return };
         let Some(peer) = self.peers.get_mut(&peer_id) else { return };
         if hdr.run != peer.run { return; }
+        let first_welcome_ack = !peer.welcome_acked;
         peer.welcome_acked = true;
         peer.observe_pkt(hdr.number);
+        if first_welcome_ack && !matches!(pkt, Packet::Reliable { msg: ReliableMsg::Goodbye { .. }, .. }) {
+            self.replay_sanitized_peer_states_to(peer_id, addr, now_ms);
+        }
         match pkt {
             Packet::Unreliable(msg) => self.handle_unreliable_pkt(addr, Some(hdr.number), msg, now_ms),
             Packet::Reliable { rel_seq, ack, ack_bits, msg } => {
@@ -1092,6 +1209,11 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
         match msg {
             UnreliableMsg::PlayerState(mut st) => {
                 st.player_id = peer_id;
+                if !st.anim.is_well_formed() {
+                    st.anim = coop_proto::anim::AnimWireSnapshot::default();
+                } else if st.has(pflag::PAUSED) && !st.anim.is_empty() && !st.anim.is_paused() {
+                    st.anim = st.anim.freeze_for_pause();
+                }
                 let mut peer_role = Protagonist::Any;
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
                     if !peer.accept_player_state_pkt(pkt_num) {
@@ -1100,6 +1222,13 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                     peer_role = peer.role;
                     peer.latest_state = Some(st);
                     peer.last_state_ms = now_ms;
+                    if !st.anim.is_empty() {
+                        peer.latest_anim = Some(st.anim);
+                        peer.last_anim_ms = now_ms;
+                    } else {
+                        peer.latest_anim = None;
+                        peer.last_anim_ms = 0;
+                    }
                     if st.has(pflag::IN_CUTSCENE) {
                         peer.cutscene_since_ms.get_or_insert(now_ms);
                     } else {
@@ -1164,6 +1293,9 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             UnreliableMsg::PopVehBatch { entities, .. } => {
                 self.handle_pop_veh_batch_pkt(peer_id, pkt_num, &entities, now_ms);
             }
+            UnreliableMsg::PopPresenceManifest { pop_epoch, manifest_seq, is_veh, chunk_idx, chunk_count, entries, .. } => {
+                self.handle_pop_presence_manifest(peer_id, pop_epoch, manifest_seq, is_veh, chunk_idx, chunk_count, &entries, now_ms);
+            }
             UnreliableMsg::PedPose(mut pose) => {
                 if pose.entity_kind == coop_proto::PoseEntityKind::Player {
                     pose.net_id = u32::from(peer_id);
@@ -1220,9 +1352,9 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                     self.remove_peer(id, LeaveReason::Quit);
                 }
             }
-            ReliableMsg::VehicleRegister { tag, model, kind, pos, heading } => {
+            ReliableMsg::VehicleRegister { tag, model, kind, pos, heading, promoted_pop_net_id } => {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
-                self.handle_register_pkt(id, pkt_num, eff_pkt, tag, model, kind, pos, heading, now_ms);
+                self.handle_register_pkt(id, pkt_num, eff_pkt, tag, model, kind, pos, heading, promoted_pop_net_id, now_ms);
             }
             ReliableMsg::VehicleRequestControl { net_id, seat } => {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
@@ -1281,16 +1413,74 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                     self.broadcast_reliable(&ReliableMsg::WantedLevel { level, epoch });
                 }
             }
-            ReliableMsg::ClientHealthReport { ped_pool_pct, veh_pool_pct, alloc_frag_pct, fps_ok } => {
+            ReliableMsg::ClientHealthReport {
+                ped_pool_pct,
+                veh_pool_pct,
+                alloc_frag_pct,
+                fps_ok,
+                script_veh_used,
+                script_veh_cap,
+                pending_veh_used,
+                ped_pool_used,
+            } => {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
+                let mut cap_changed = false;
                 if let Some(peer) = self.peers.get_mut(&id) {
+                    let was_capable = peer.can_own_world();
                     peer.ped_pool_pct = ped_pool_pct;
                     peer.veh_pool_pct = veh_pool_pct;
                     peer.alloc_frag_pct = alloc_frag_pct;
                     peer.fps_ok = fps_ok;
+                    peer.script_veh_used = script_veh_used;
+                    peer.script_veh_cap = script_veh_cap;
+                    peer.pending_veh_used = pending_veh_used;
+                    peer.ped_pool_used = ped_pool_used;
+                    let now_capable = peer.can_own_world();
+                    if was_capable != now_capable {
+                        cap_changed = true;
+                        let real_eng = peer.has_real_engine();
+                        let sim_own = peer.sim_owner;
+                        self.logger.log(&format!(
+                            "player #{id} world-pop capability -> {now_capable} (real_engine={real_eng}, sim_owner={sim_own})"
+                        ));
+                    }
+                }
+                if cap_changed {
+                    self.step_zones(now_ms);
                 }
             }
-            ReliableMsg::PopDespawn { peds, vehicles } => {
+            ReliableMsg::PopTelemetryReport(summary) => {
+                let Some(&id) = self.addr_to_id.get(&addr) else { return };
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    let prev_overflow = peer
+                        .last_pop_telemetry
+                        .map_or((0, 0), |t| (t.overflow_peds, t.overflow_vehs));
+                    peer.last_pop_telemetry = Some(summary);
+                    if (summary.overflow_peds > 0 || summary.overflow_vehs > 0)
+                        && (summary.overflow_peds, summary.overflow_vehs) != prev_overflow
+                    {
+                        self.logger.log(&format!(
+                            "pop telemetry player #{id} (role={} ep={}): peds {}/{}/{}/{} (overflow={}) vehs {}/{}/{}/{} (overflow={}) defer[headroom={} ped_wm={} guard={}]",
+                            summary.role,
+                            summary.pop_epoch,
+                            summary.peds_detected,
+                            summary.peds_eligible,
+                            summary.peds_registered,
+                            summary.peds_materialized,
+                            summary.overflow_peds,
+                            summary.vehs_detected,
+                            summary.vehs_eligible,
+                            summary.vehs_registered,
+                            summary.vehs_materialized,
+                            summary.overflow_vehs,
+                            summary.defer_script_veh_headroom,
+                            summary.defer_ped_pool_watermark,
+                            summary.defer_pending_veh_guard,
+                        ));
+                    }
+                }
+            }
+            ReliableMsg::PopDespawn { peds, vehicles, .. } => {
                 let Some(&id) = self.addr_to_id.get(&addr) else { return };
                 self.handle_owner_pop_despawn_pkt(id, pkt_num, rel_seq, &peds, &vehicles, now_ms);
             }
@@ -1367,7 +1557,7 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn handle_register(&mut self, id: u8, tag: u32, model: u64, kind: VehicleKind, pos: [f32; 3], heading: f32, now_ms: u64) {
-        self.handle_register_pkt(id, None, None, tag, model, kind, pos, heading, now_ms);
+        self.handle_register_pkt(id, None, None, tag, model, kind, pos, heading, 0, now_ms);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1381,8 +1571,52 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
         kind: VehicleKind,
         pos: [f32; 3],
         heading: f32,
+        promoted_pop_net_id: u16,
         now_ms: u64,
     ) {
+        // Atomic promotion deduplication: if the player is taking control of a world/NPC vehicle,
+        // retire its canonical `PopVeh` and enqueue `PopDespawn(PROMOTED_SHARED)` strictly BEFORE
+        // `VehicleSpawned` so no mirror ever shows a duplicate frame.
+        if promoted_pop_net_id != 0 {
+            let promoted_canon = self
+                .owner_to_canon
+                .get(&(id, true, promoted_pop_net_id))
+                .copied()
+                .or_else(|| {
+                    let direct = WorldEntityId::from(promoted_pop_net_id);
+                    self.zones.entity(direct).is_some_and(|e| e.kind.is_vehicle()).then_some(direct)
+                });
+            if let Some(canon_id) = promoted_canon {
+                let orig_owner = self.canon_to_owner.get(&canon_id).copied();
+                let pop_epoch = self.zones.pop_epoch();
+                self.zones.remove_entity_with_reason(0, canon_id, pop_despawn_reason::PROMOTED_SHARED);
+                let notified = self.zones.forget_recipient_entity(canon_id);
+                self.forget_population_id(canon_id);
+                let despawn_canon = ReliableMsg::PopDespawn {
+                    pop_epoch,
+                    reason: pop_despawn_reason::PROMOTED_SHARED,
+                    peds: Vec::new(),
+                    vehicles: vec![canon_id as u16],
+                };
+                for rid in notified {
+                    self.queue_reliable(rid, &despawn_canon);
+                }
+                // If a non-owner mirror promoted the owner's car, inform the owner with its local ID.
+                if let Some((orig_owner_id, true, orig_local_id)) = orig_owner
+                    && orig_owner_id != id
+                {
+                    self.queue_reliable(
+                        orig_owner_id,
+                        &ReliableMsg::PopDespawn {
+                            pop_epoch,
+                            reason: pop_despawn_reason::PROMOTED_SHARED,
+                            peds: Vec::new(),
+                            vehicles: vec![orig_local_id],
+                        },
+                    );
+                }
+            }
+        }
         match self.vehicles.register(id, tag, model, kind, pos, heading, now_ms) {
             Registered::New(net_id) => {
                 self.latch_vehicle_owner_floor(net_id, id, pkt_num);
@@ -1447,11 +1681,19 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             peer.welcome_acked = false;
             peer.last_heard_ms = now_ms;
             peer.last_zone = None;
+            peer.cosmetic_reliable.clear();
+            peer.cosmetic_last_refill_ms = now_ms;
+            peer.cosmetic_tokens = COSMETIC_CHUNKS_PER_100MS;
+            peer.ped_manifest_asm.clear();
+            peer.veh_manifest_asm.clear();
+            peer.uses_manifests = false;
             peer.last_pkt_num = pkt_num;
             peer.last_player_state_pkt = None;
             peer.max_rel_seq_pkt = pkt_num.map(|p| (rel_seq, p));
             peer.seat_grant_pkt = None;
             peer.latest_appearance.clear_rel_seq();
+            peer.latest_anim = None;
+            peer.last_anim_ms = 0;
             peer.pop_ped_pkt.clear();
             peer.pop_veh_pkt.clear();
             peer.pop_veh_despawn_rel_seq.clear();
@@ -1513,13 +1755,26 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                 latest_waypoint: None,
                 latest_state: None,
                 last_state_ms: 0,
+                latest_anim: None,
+                last_anim_ms: 0,
                 cutscene_since_ms: None,
                 ped_pool_pct: POOL_PCT_UNKNOWN,
                 veh_pool_pct: POOL_PCT_UNKNOWN,
                 alloc_frag_pct: POOL_PCT_UNKNOWN,
                 fps_ok: true,
+                script_veh_used: 0,
+                script_veh_cap: 0,
+                pending_veh_used: 0,
+                ped_pool_used: 0,
                 sim_owner: false,
                 last_zone: None,
+                cosmetic_reliable: VecDeque::new(),
+                cosmetic_last_refill_ms: now_ms,
+                cosmetic_tokens: COSMETIC_CHUNKS_PER_100MS,
+                ped_manifest_asm: ManifestAssembler::new(),
+                veh_manifest_asm: ManifestAssembler::new(),
+                uses_manifests: false,
+                last_pop_telemetry: None,
                 last_pkt_num: pkt_num,
                 last_player_state_pkt: None,
                 max_rel_seq_pkt: pkt_num.map(|p| (rel_seq, p)),
@@ -1586,10 +1841,10 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             .and_then(|st| {
                 let cell = CellId::from_pos(st.pos);
                 let assign = self.zones.assignment(cell)?;
-                Some((clamp_i16(cell.cx), clamp_i16(cell.cy), assign.owner_id, self.pop_profile, assign.solo))
+                Some((clamp_i16(cell.cx), clamp_i16(cell.cy), assign.owner_id, self.pop_profile, assign.solo, assign.pop_epoch))
             });
-        if let Some((cell_x, cell_y, owner_id, profile, solo)) = initial_zone {
-            let zone_msg = ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo };
+        if let Some((cell_x, cell_y, owner_id, profile, solo, pop_epoch)) = initial_zone {
+            let zone_msg = ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo, pop_epoch };
             reliable.enqueue(zone_msg.kind(), encode_reliable_payload(&zone_msg));
         }
 
@@ -1608,8 +1863,26 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             if let Some((true, x, y, z)) = other.latest_waypoint {
                 existing_events.push(ReliableMsg::Waypoint { player_id: other.id, active: true, x, y, z });
             }
+            if let Some(anim) = other.latest_anim {
+                let state_paused = other.latest_state.is_some_and(|s| s.has(pflag::PAUSED));
+                let base_anim = if state_paused && !anim.is_paused() {
+                    anim.freeze_for_pause()
+                } else {
+                    anim
+                };
+                let anim_age = now_ms.saturating_sub(other.last_anim_ms);
+                if base_anim.is_paused() || anim_age <= 5_000 {
+                    let aged = base_anim.aged_for_initial_snapshot(anim_age);
+                    if !aged.is_empty() && (aged.active_len > 0 || aged.is_paused()) {
+                        existing_events.push(ReliableMsg::AnimSnapshot { player_id: other.id, anim: aged });
+                    }
+                }
+            }
             if let Some(st) = other.latest_state {
-                existing_states.push(st);
+                let age_ms = now_ms.saturating_sub(other.last_state_ms);
+                if st.has(pflag::PAUSED) || age_ms <= 5_000 {
+                    existing_states.push(sanitize_cached_player_state_for_snapshot(st, age_ms));
+                }
             }
         }
         for e in self.vehicles.iter() {
@@ -1646,6 +1919,27 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
         let wt = UnreliableMsg::WorldTick(self.clock.tick_snapshot(self.server_tick));
         self.send_unreliable_to(addr, &wt);
         for st in existing_states {
+            self.send_unreliable_to(addr, &UnreliableMsg::PlayerState(st));
+        }
+    }
+
+    /// Replays sanitized cached `PlayerState` snapshots of other connected peers to a
+    /// newcomer once it proves receipt of `Welcome`. This recovers cleanly if the initial
+    /// burst `PlayerState` was lost or overtook `Welcome` under UDP jitter (where clients
+    /// rightly discard non-`Welcome` packets while disconnected).
+    fn replay_sanitized_peer_states_to(&mut self, player_id: u8, addr: SocketAddr, now_ms: u64) {
+        let states: Vec<PlayerState> = self
+            .peers
+            .values()
+            .filter(|p| p.id != player_id)
+            .filter_map(|other| {
+                let st = other.latest_state?;
+                let age_ms = now_ms.saturating_sub(other.last_state_ms);
+                (st.has(pflag::PAUSED) || age_ms <= 5_000)
+                    .then(|| sanitize_cached_player_state_for_snapshot(st, age_ms))
+            })
+            .collect();
+        for st in states {
             self.send_unreliable_to(addr, &UnreliableMsg::PlayerState(st));
         }
     }
@@ -1691,7 +1985,17 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             ));
             self.broadcast_reliable(&ReliableMsg::StoryState(story_state));
         }
-        self.purge_owner_pop_entities(id);
+        // Under `Full`, keep disconnecting owner's entities alive briefly so `step_zones`
+        // can transfer them under spatial-handover grace (`2,500 ms`) if another peer stays
+        // in the shared zone; otherwise `step_zones` prunes them immediately.
+        if !self.pop_profile.is_full() {
+            self.purge_owner_pop_entities(id);
+        } else {
+            self.owner_to_canon.retain(|&(o, _, _), _| o != id);
+            self.canon_to_owner.retain(|_, &mut (o, _, _)| o != id);
+            self.pop_veh_looks_pending.retain(|&(o, _), _| o != id);
+            self.pop_veh_damage_pending.retain(|&(o, _), _| o != id);
+        }
         let players = self.players_at();
         let events = self.vehicles.migrate(&players, now_ms);
         self.apply_registry_events(events);
@@ -1786,6 +2090,24 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
     fn flush_reliable_peer(&mut self, id: u8, now_ms: u64) {
         let (addr, frames, ack) = match self.peers.get_mut(&id) {
             Some(peer) => {
+                // Token-bucket pump for cosmetic `VehicleAppearance { is_pop: true }` chunks:
+                // admit <= 2 chunks / 100 ms ONLY while `reliable.pending_len() < 16` so control
+                // frames (`PopDespawn`, `ZoneAssignment`, `VehicleSpawned`, etc.) never stall.
+                if now_ms.saturating_sub(peer.cosmetic_last_refill_ms) >= 100 {
+                    let steps = (now_ms.saturating_sub(peer.cosmetic_last_refill_ms) / 100).min(4) as u8;
+                    peer.cosmetic_tokens = peer
+                        .cosmetic_tokens
+                        .saturating_add(steps.saturating_mul(COSMETIC_CHUNKS_PER_100MS))
+                        .min(COSMETIC_CHUNKS_PER_100MS);
+                    peer.cosmetic_last_refill_ms = now_ms;
+                }
+                while peer.cosmetic_tokens > 0
+                    && peer.reliable.pending_len() < COSMETIC_RELIABLE_PENDING_CEILING
+                    && let Some((k, payload)) = peer.cosmetic_reliable.pop_front()
+                {
+                    peer.reliable.enqueue(k, payload);
+                    peer.cosmetic_tokens -= 1;
+                }
                 let frames = peer.reliable.poll_sends(now_ms);
                 let ack = if frames.is_empty() { peer.reliable.poll_standalone_ack(now_ms) } else { None };
                 (peer.addr, frames, ack)
@@ -1837,7 +2159,11 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
         // and far-apart players (> SOLO_DISJOINT_DIST_M) keep their own independent solo bubbles.
         let has_explicit_prio = self.peers.values().any(|p| {
             let live = p.latest_state.is_some() && now_ms.saturating_sub(p.last_state_ms) <= 5_000;
-            live && (p.sim_owner || p.latest_state.is_some_and(|s| s.has(pflag::IN_MISSION)))
+            live && p.can_own_world() && (p.sim_owner || p.latest_state.is_some_and(|s| s.has(pflag::IN_MISSION)))
+        });
+        let has_any_capable = self.peers.values().any(|p| {
+            let live = p.latest_state.is_some() && now_ms.saturating_sub(p.last_state_ms) <= 5_000;
+            live && p.can_own_world()
         });
         let designated_host = if has_explicit_prio {
             None
@@ -1847,6 +2173,7 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                 .filter(|p| {
                     p.latest_state.is_some_and(|s| s.model_key != 0)
                         && now_ms.saturating_sub(p.last_state_ms) <= 5_000
+                        && (!has_any_capable || p.can_own_world())
                 })
                 .min_by_key(|p| (u8::from(p.role != Protagonist::Primary), p.id))
                 .map(|p| p.id)
@@ -1855,7 +2182,7 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             .peers
             .values()
             .map(|p| {
-                let in_mission = p.latest_state.is_some_and(|s| s.has(pflag::IN_MISSION));
+                let in_mission = p.can_own_world() && p.latest_state.is_some_and(|s| s.has(pflag::IN_MISSION));
                 let is_host = designated_host == Some(p.id);
                 (p.id, p.sim_owner || in_mission || is_host)
             })
@@ -1895,31 +2222,41 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                     fps_ok: p.fps_ok,
                     paused: st.has(pflag::PAUSED),
                     in_cutscene: sustained_cutscene,
-                    is_headless_bot: is_headless_bot(&p.name, p.sim_owner),
+                    world_pop_capable: p.can_own_world(),
+                    has_real_engine: p.has_real_engine(),
+                    script_veh_used: p.script_veh_used,
+                    script_veh_cap: p.script_veh_cap,
+                    pending_veh_used: p.pending_veh_used,
+                    ped_pool_used: p.ped_pool_used,
                 })
             })
             .collect();
 
         let events = self.zones.update_players(&inputs, now_ms);
-        self.reconcile_population_ids();
+        self.reconcile_population_ids(now_ms);
         for ev in events {
             if let ZoneEvent::OwnerChanged { cell, old_owner, new_owner, reason } = ev {
                 self.health.record_zone_change(old_owner, reason, now_ms);
                 self.logger.log(&format!(
-                    "zone ({},{}) owner {:?} -> #{} ({:?})",
-                    cell.cx, cell.cy, old_owner, new_owner, reason
+                    "zone ({},{}) owner {:?} -> #{} ({:?}, ep={})",
+                    cell.cx,
+                    cell.cy,
+                    old_owner,
+                    new_owner,
+                    reason,
+                    self.zones.pop_epoch()
                 ));
             }
         }
 
-        type ZoneTuple = (i16, i16, u8, PopProfile, bool);
-        // Send reliable `ZoneAssignment` whenever a peer's center cell ownership changes.
+        type ZoneTuple = (i16, i16, u8, PopProfile, bool, u32);
+        // Send reliable `ZoneAssignment` whenever a peer's center cell ownership, solo state, or epoch changes.
         let mut to_send: Vec<(u8, ZoneTuple)> = Vec::new();
         for peer in self.peers.values() {
             let Some(st) = peer.latest_state else { continue };
             let cell = CellId::from_pos(st.pos);
             let Some(assign) = self.zones.assignment(cell) else { continue };
-            let next = (clamp_i16(cell.cx), clamp_i16(cell.cy), assign.owner_id, self.pop_profile, assign.solo);
+            let next = (clamp_i16(cell.cx), clamp_i16(cell.cy), assign.owner_id, self.pop_profile, assign.solo, assign.pop_epoch);
             if peer.last_zone != Some(next) {
                 to_send.push((peer.id, next));
             }
@@ -1928,8 +2265,8 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             if let Some(peer) = self.peers.get_mut(&pid) {
                 peer.last_zone = Some(tup);
             }
-            let (cell_x, cell_y, owner_id, profile, solo) = tup;
-            self.queue_reliable(pid, &ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo });
+            let (cell_x, cell_y, owner_id, profile, solo, pop_epoch) = tup;
+            self.queue_reliable(pid, &ReliableMsg::ZoneAssignment { cell_x, cell_y, owner_id, profile, solo, pop_epoch });
         }
     }
 
@@ -2013,7 +2350,7 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             };
             let entry = self.pop_veh_looks.entry(canon_id).or_default();
             if entry.ingest(sender_id, sender_run, rel_seq, now_ms, relay.clone()) {
-                self.broadcast_pop_reliable(sender_id, canon_id, &relay);
+                self.broadcast_pop_cosmetic(sender_id, canon_id, &relay);
             }
         } else {
             // Only buffer pending looks for a live shared-cell population owner so in-flight
@@ -2023,7 +2360,7 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             }
             // Appearance arrived slightly before the first PopVehBatch registered this vehicle;
             // hold it briefly and promote as soon as PopVehBatch assigns its canonical ID.
-            if self.pop_veh_looks_pending.len() >= 128 && !self.pop_veh_looks_pending.contains_key(&(sender_id, local_id)) {
+            if self.pop_veh_looks_pending.len() >= 256 && !self.pop_veh_looks_pending.contains_key(&(sender_id, local_id)) {
                 return;
             }
             let pending = self.pop_veh_looks_pending.entry((sender_id, local_id)).or_default();
@@ -2132,7 +2469,7 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             };
             self.broadcast_pop_reliable(sender_id, canon_id, &relay);
         } else if self.zones.owns_any_shared_cell(sender_id)
-            && (self.pop_veh_damage_pending.len() < 128 || self.pop_veh_damage_pending.contains_key(&(sender_id, local_id)))
+            && (self.pop_veh_damage_pending.len() < 256 || self.pop_veh_damage_pending.contains_key(&(sender_id, local_id)))
         {
             self.pop_veh_damage_pending.insert((sender_id, local_id), (damage, now_ms));
         }
@@ -2162,11 +2499,13 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                 PopVehKind::MissionLocked => WorldEntityKind::MissionVehicle,
             };
             let key = (owner_id, true, v.net_id);
-            // If an owner local ID was reused for a different vehicle model, retire the
-            // old canonical entity first so mirrors cleanly despawn and spawn the exact model.
+            // If an owner local ID was reused for a different vehicle model or generation (ABA),
+            // retire the old canonical entity first so mirrors cleanly despawn and spawn fresh.
             if let Some(&old_id) = self.owner_to_canon.get(&key)
-                && v.model_hash != 0
-                && self.pop_veh_meta.get(&old_id).is_some_and(|p| p.model_hash != 0 && p.model_hash != v.model_hash)
+                && self.pop_veh_meta.get(&old_id).is_some_and(|prev| {
+                    (v.model_hash != 0 && prev.model_hash != 0 && prev.model_hash != v.model_hash)
+                        || (v.entity_gen != 0 && prev.entity_gen != 0 && prev.entity_gen != v.entity_gen)
+                })
             {
                 self.zones.remove_entity(owner_id, old_id);
                 self.forget_population_id(old_id);
@@ -2177,22 +2516,44 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             let mut canon = None;
             if let Some(&id) = self.owner_to_canon.get(&key) {
                 if self.zones.update_entity(owner_id, id, v.pos, v.vel, v.rot[2], None, 0, false, now_ms) {
+                    self.zones.update_entity_meta(id, v.entity_gen, v.flags, false, v.model_hash);
                     canon = Some(id);
                 } else {
                     self.zones.remove_entity(owner_id, id);
                     self.forget_population_id(id);
                 }
             }
+            if canon.is_none()
+                && self.pop_profile.is_full()
+                && let Some(adopted_id) = self.zones.adopt_handover_entity(
+                    owner_id,
+                    true,
+                    Some(WorldEntityId::from(v.net_id)),
+                    v.model_hash,
+                    v.pos,
+                    now_ms,
+                )
+            {
+                self.zones.update_entity(owner_id, adopted_id, v.pos, v.vel, v.rot[2], None, 0, false, now_ms);
+                self.zones.update_entity_meta(adopted_id, v.entity_gen, v.flags, false, v.model_hash);
+                self.owner_to_canon.insert(key, adopted_id);
+                self.canon_to_owner.insert(adopted_id, key);
+                self.canon_is_veh.insert(adopted_id);
+                canon = Some(adopted_id);
+            }
             if canon.is_none() {
                 let spec = WorldEntitySpec {
+                    entity_gen: v.entity_gen,
                     kind,
                     model: v.model_hash,
                     pos: v.pos,
                     vel: v.vel,
                     heading: v.rot[2],
                     vehicle_net_id: None,
+                    parent_is_shared_veh: false,
                     seat_index: 0,
                     in_combat: false,
+                    flags: v.flags,
                 };
                 canon = self.zones.register_entity(owner_id, spec, now_ms).inspect(|&id| {
                     self.owner_to_canon.insert(key, id);
@@ -2255,36 +2616,98 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                 || p.kind == PopPedKind::MissionHostile
                 || (p.flags & pop_pflag::COMBAT != 0)
                 || (p.kind == PopPedKind::Police && party_wanted > 0);
-            let linked_veh = (p.veh_net_id != 0)
-                .then(|| self.owner_to_canon.get(&(owner_id, true, p.veh_net_id)).copied())
-                .flatten();
+            let parent_is_shared = (p.flags & pop_pflag::PARENT_SHARED_VEH) != 0 && p.veh_net_id != 0;
+            let linked_veh = if parent_is_shared {
+                Some(p.veh_net_id)
+            } else if p.veh_net_id != 0 {
+                self.owner_to_canon.get(&(owner_id, true, p.veh_net_id as u16)).copied()
+            } else {
+                None
+            };
+            // Resolve `SEATED_COMPACT` ped coordinates from parent vehicle so cell & scope checks stay exact.
+            // If a compact update arrives before its parent vehicle registers (e.g. under packet loss),
+            // preserve the ped's last known coordinates or defer registration until a full keyframe arrives.
             let key = (owner_id, false, p.net_id);
+            let (mut pos, mut vel, mut heading) = (p.pos, p.vel, p.heading);
+            if (p.flags & pop_pflag::SEATED_COMPACT) != 0 {
+                let mut resolved = false;
+                if parent_is_shared {
+                    if let Some(sv) = self.vehicles.get(p.veh_net_id) {
+                        pos = sv.pos;
+                        vel = sv.vel;
+                        heading = sv.rot[2];
+                        resolved = true;
+                    }
+                } else if let Some(vid) = linked_veh
+                    && let Some(pv) = self.zones.entity(vid)
+                {
+                    pos = pv.pos;
+                    vel = pv.vel;
+                    heading = pv.heading;
+                    resolved = true;
+                }
+                if !resolved {
+                    if let Some(&old_id) = self.owner_to_canon.get(&key)
+                        && let Some(prev_ent) = self.zones.entity(old_id)
+                    {
+                        pos = prev_ent.pos;
+                        vel = prev_ent.vel;
+                        heading = prev_ent.heading;
+                    } else {
+                        continue;
+                    }
+                }
+            }
             if let Some(&old_id) = self.owner_to_canon.get(&key)
-                && p.model_hash != 0
-                && self.pop_ped_meta.get(&old_id).is_some_and(|prev| prev.model_hash != 0 && prev.model_hash != p.model_hash)
+                && self.pop_ped_meta.get(&old_id).is_some_and(|prev| {
+                    (p.model_hash != 0 && prev.model_hash != 0 && prev.model_hash != p.model_hash)
+                        || (p.entity_gen != 0 && prev.entity_gen != 0 && prev.entity_gen != p.entity_gen)
+                })
             {
                 self.zones.remove_entity(owner_id, old_id);
                 self.forget_population_id(old_id);
             }
             let mut canon = None;
             if let Some(&id) = self.owner_to_canon.get(&key) {
-                if self.zones.update_entity(owner_id, id, p.pos, p.vel, p.heading, linked_veh, p.seat, in_combat, now_ms) {
+                if self.zones.update_entity(owner_id, id, pos, vel, heading, linked_veh, p.seat, in_combat, now_ms) {
+                    self.zones.update_entity_meta(id, p.entity_gen, p.flags, parent_is_shared, p.model_hash);
                     canon = Some(id);
                 } else {
                     self.zones.remove_entity(owner_id, id);
                     self.forget_population_id(id);
                 }
             }
+            if canon.is_none()
+                && self.pop_profile.is_full()
+                && let Some(adopted_id) = self.zones.adopt_handover_entity(
+                    owner_id,
+                    false,
+                    Some(WorldEntityId::from(p.net_id)),
+                    p.model_hash,
+                    pos,
+                    now_ms,
+                )
+            {
+                self.zones.update_entity(owner_id, adopted_id, pos, vel, heading, linked_veh, p.seat, in_combat, now_ms);
+                self.zones.update_entity_meta(adopted_id, p.entity_gen, p.flags, parent_is_shared, p.model_hash);
+                self.owner_to_canon.insert(key, adopted_id);
+                self.canon_to_owner.insert(adopted_id, key);
+                self.canon_is_veh.remove(&adopted_id);
+                canon = Some(adopted_id);
+            }
             if canon.is_none() {
                 let spec = WorldEntitySpec {
+                    entity_gen: p.entity_gen,
                     kind,
                     model: p.model_hash,
-                    pos: p.pos,
-                    vel: p.vel,
-                    heading: p.heading,
+                    pos,
+                    vel,
+                    heading,
                     vehicle_net_id: linked_veh,
+                    parent_is_shared_veh: parent_is_shared,
                     seat_index: p.seat,
                     in_combat,
+                    flags: p.flags,
                 };
                 canon = self.zones.register_entity(owner_id, spec, now_ms).inspect(|&id| {
                     self.owner_to_canon.insert(key, id);
@@ -2295,13 +2718,78 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             if let Some(id) = canon {
                 let mut stored = p;
                 stored.net_id = id as u16;
-                stored.veh_net_id = linked_veh.map_or(0, |vid| vid as u16);
+                stored.flags &= !pop_pflag::SEATED_COMPACT;
+                stored.pos = pos;
+                stored.vel = vel;
+                stored.heading = heading;
+                stored.veh_net_id = if parent_is_shared {
+                    p.veh_net_id
+                } else {
+                    linked_veh.unwrap_or(0)
+                };
                 if stored.model_hash == 0
                     && let Some(prev) = self.pop_ped_meta.get(&id)
                 {
                     stored.model_hash = prev.model_hash;
                 }
                 self.pop_ped_meta.insert(id, stored);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_pop_presence_manifest(
+        &mut self,
+        owner_id: u8,
+        pop_epoch: u32,
+        manifest_seq: u16,
+        is_veh: bool,
+        chunk_idx: u8,
+        chunk_count: u8,
+        entries: &[(u16, u16)],
+        now_ms: u64,
+    ) {
+        if self.pop_profile == PopProfile::Off || !self.zones.owns_any_shared_cell(owner_id) {
+            return;
+        }
+        // Immediately refresh liveness for every entity present in this fragment so losing
+        // another fragment never causes an entity to hit `POP_ORPHAN_LEASE_MS`.
+        for &(local_id, entity_gen) in entries {
+            if let Some(&canon_id) = self.owner_to_canon.get(&(owner_id, is_veh, local_id)) {
+                let gen_ok = entity_gen == 0
+                    || self
+                        .zones
+                        .entity(canon_id)
+                        .is_some_and(|e| e.entity_gen == 0 || e.entity_gen == entity_gen);
+                if gen_ok {
+                    self.zones.touch_manifest_presence(canon_id, now_ms);
+                }
+            }
+        }
+        let ingest = {
+            let Some(peer) = self.peers.get_mut(&owner_id) else {
+                return;
+            };
+            peer.uses_manifests = true;
+            let asm = if is_veh { &mut peer.veh_manifest_asm } else { &mut peer.ped_manifest_asm };
+            asm.ingest(pop_epoch, manifest_seq, chunk_idx, chunk_count, entries)
+        };
+        if let ManifestIngest::Complete(all_entries) = ingest {
+            let mut present_canon = BTreeSet::new();
+            for (local_id, entity_gen) in all_entries {
+                if let Some(&canon_id) = self.owner_to_canon.get(&(owner_id, is_veh, local_id)) {
+                    let gen_ok = entity_gen == 0
+                        || self
+                            .zones
+                            .entity(canon_id)
+                            .is_some_and(|e| e.entity_gen == 0 || e.entity_gen == entity_gen);
+                    if gen_ok {
+                        present_canon.insert(canon_id);
+                    }
+                }
+            }
+            for expired_id in self.zones.complete_manifest_check(owner_id, is_veh, &present_canon, now_ms) {
+                self.forget_population_id(expired_id);
             }
         }
     }
@@ -2366,22 +2854,34 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
     // stale players leave the zone before the connection times out. Local IDs cannot migrate to
     // another game. Retire every stale mapping (including entities in cells outside the active
     // neighborhood and pending vehicle look/damage entries) so a resumed publisher registers fresh.
-    fn reconcile_population_ids(&mut self) {
-        let retired: Vec<_> = self
-            .canon_to_owner
-            .iter()
-            .filter_map(|(&id, &(source, _, _))| {
-                let ent = self.zones.entity(id);
-                let current = ent.map(|e| e.owner_id);
-                let cell_taken = ent
-                    .and_then(|e| self.zones.assignment(e.cell()))
-                    .is_some_and(|a| a.owner_id != source);
-                let lost_authority = current != Some(source)
-                    || cell_taken
-                    || !self.zones.owns_any_shared_cell(source);
-                lost_authority.then_some((id, current))
-            })
-            .collect();
+    fn reconcile_population_ids(&mut self, now_ms: u64) {
+        let mut handovers: Vec<WorldEntityId> = Vec::new();
+        let mut retired: Vec<(WorldEntityId, Option<u8>)> = Vec::new();
+        for (&id, &(source, _, _)) in &self.canon_to_owner {
+            let ent = self.zones.entity(id);
+            let current = ent.map(|e| e.owner_id);
+            let cell_taken = ent
+                .and_then(|e| self.zones.assignment(e.cell()))
+                .is_some_and(|a| a.owner_id != source);
+            let lost_authority = current != Some(source)
+                || cell_taken
+                || !self.zones.owns_any_shared_cell(source);
+            if !lost_authority {
+                continue;
+            }
+            if ent.is_some_and(|e| e.handover_until_ms.is_some_and(|u| now_ms < u)) {
+                handovers.push(id);
+            } else {
+                retired.push((id, current));
+            }
+        }
+        // Under spatial-handover grace (`Full` profile), unlink old owner's local ID while
+        // preserving the canonical entity & metadata until the new owner adopts it or grace expires.
+        for id in handovers {
+            if let Some(key) = self.canon_to_owner.remove(&id) {
+                self.owner_to_canon.remove(&key);
+            }
+        }
         for (id, current) in retired {
             if let Some(owner) = current {
                 self.zones.remove_entity(owner, id);
@@ -2403,11 +2903,19 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
     }
 
     fn pump_world_population(&mut self, now_ms: u64) {
-        // Prune stale world entities whose owners stopped refreshing them.
-        for stale_id in self.zones.prune_stale_entities(now_ms, POP_ENTITY_STALE_MS) {
+        // Expire unadopted spatial-handover remnants (`2,500 ms` grace) with `MIGRATION_RETIRED`.
+        for expired_id in self.zones.prune_expired_handovers(now_ms) {
+            self.forget_population_id(expired_id);
+        }
+        // Under `Full` profile, entities survive up to `POP_ORPHAN_LEASE_MS` (`20 s`) so waiting for
+        // rotation turns never causes disappearances; legacy profiles keep `POP_ENTITY_STALE_MS`.
+        let stale_limit = if self.pop_profile.is_full() { POP_ORPHAN_LEASE_MS } else { POP_ENTITY_STALE_MS };
+        let keyframe_ms = if self.pop_profile.is_full() { POP_FULL_KEYFRAME_MS } else { POP_KEYFRAME_MS };
+        for stale_id in self.zones.prune_stale_entities(now_ms, stale_limit) {
             self.forget_population_id(stale_id);
         }
 
+        let pop_epoch = self.zones.pop_epoch();
         let peer_info: Vec<(u8, SocketAddr, [f32; 3])> = self
             .peers
             .values()
@@ -2424,38 +2932,45 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             let (cx, cy) = (clamp_i16(cell.cx), clamp_i16(cell.cy));
             let mut out_vehs: Vec<PopVehState> = Vec::new();
             let mut out_peds: Vec<PopPedState> = Vec::new();
-            let mut despawn_peds: Vec<u16> = Vec::new();
-            let mut despawn_vehs: Vec<u16> = Vec::new();
+            let mut despawns_by_reason: BTreeMap<u8, (Vec<u16>, Vec<u16>)> = BTreeMap::new();
             let mut spawn_veh_looks: Vec<ReliableMsg> = Vec::new();
+            let mut spawn_veh_damages: Vec<ReliableMsg> = Vec::new();
 
             for op in ops {
                 match op {
                     WorldWireOp::Spawn(e) => {
                         if e.kind.is_vehicle() {
                             if let Some(&meta) = self.pop_veh_meta.get(&e.id) {
-                                out_vehs.push(meta);
+                                let mut v = meta;
+                                v.priority_tier = e.priority_tier;
+                                out_vehs.push(v);
                             }
                             if let Some(cache) = self.pop_veh_looks.get(&e.id) {
                                 spawn_veh_looks.extend(cache.replay_chunks());
                             }
                             if let Some(&damage) = self.pop_veh_damage.get(&e.id) {
-                                spawn_veh_looks.push(ReliableMsg::VehicleDamage {
+                                spawn_veh_damages.push(ReliableMsg::VehicleDamage {
                                     is_pop: true,
                                     net_id: u32::from(e.id as u16),
                                     damage,
                                 });
                             }
                         } else if let Some(&meta) = self.pop_ped_meta.get(&e.id) {
-                            out_peds.push(meta);
+                            let mut p = meta;
+                            p.priority_tier = e.priority_tier;
+                            p.flags &= !pop_pflag::SEATED_COMPACT;
+                            out_peds.push(p);
                         }
                     }
                     WorldWireOp::Update { id, pos, vel, heading, vehicle_net_id, seat_index, in_combat, .. } => {
+                        let tier = self.zones.entity(id).map_or(0, |e| e.priority_tier);
                         if let Some(&meta) = self.pop_veh_meta.get(&id) {
                             let mut v = meta;
                             v.pos = pos;
                             v.vel = vel;
                             v.rot[2] = heading;
-                            if !self.zones.model_due(pid, id, now_ms, POP_KEYFRAME_MS) {
+                            v.priority_tier = tier;
+                            if !self.zones.model_due(pid, id, now_ms, keyframe_ms) {
                                 v.model_hash = 0;
                             }
                             out_vehs.push(v);
@@ -2464,13 +2979,20 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                             p.pos = pos;
                             p.vel = vel;
                             p.heading = heading;
-                            p.veh_net_id = vehicle_net_id.map_or(0, |vid| vid as u16);
+                            p.priority_tier = tier;
+                            p.veh_net_id = vehicle_net_id.unwrap_or(0);
                             p.seat = seat_index;
                             if in_combat {
                                 p.flags |= pop_pflag::COMBAT;
                             }
-                            if !self.zones.model_due(pid, id, now_ms, POP_KEYFRAME_MS) {
+                            let model_due = self.zones.model_due(pid, id, now_ms, keyframe_ms);
+                            if !model_due {
                                 p.model_hash = 0;
+                            }
+                            if !model_due && p.veh_net_id != 0 && (p.flags & pop_pflag::IN_VEH) != 0 && self.pop_profile.is_full() {
+                                p.flags |= pop_pflag::SEATED_COMPACT;
+                            } else {
+                                p.flags &= !pop_pflag::SEATED_COMPACT;
                             }
                             out_peds.push(p);
                         }
@@ -2479,22 +3001,31 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                         let is_veh = self.canon_is_veh.contains(&id)
                             || self.pop_veh_meta.contains_key(&id)
                             || self.canon_to_owner.get(&id).is_some_and(|&(_, iv, _)| iv);
+                        let reason = self.zones.despawn_reason_for(id);
+                        let entry = despawns_by_reason.entry(reason).or_default();
                         if is_veh {
-                            despawn_vehs.push(id as u16);
+                            entry.1.push(id as u16);
                         } else {
-                            despawn_peds.push(id as u16);
+                            entry.0.push(id as u16);
                         }
                     }
                 }
             }
 
-            if !despawn_peds.is_empty() || !despawn_vehs.is_empty() {
-                self.queue_reliable(pid, &ReliableMsg::PopDespawn { peds: despawn_peds, vehicles: despawn_vehs });
+            // Emit chunked PopDespawn frames (unlimited total IDs, <= 128 per frame) on the Control Lane.
+            for (reason, (despawn_peds, despawn_vehs)) in despawns_by_reason {
+                for msg in pop_despawn_chunks(pop_epoch, reason, &despawn_peds, &despawn_vehs) {
+                    self.queue_reliable(pid, &msg);
+                }
             }
+            for dmg_msg in &spawn_veh_damages {
+                self.queue_reliable(pid, dmg_msg);
+            }
+            // Route bulk world-vehicle appearances through the priority-paced Cosmetic Lane!
             for look_msg in &spawn_veh_looks {
-                self.queue_reliable(pid, look_msg);
+                self.queue_cosmetic_reliable(pid, look_msg);
             }
-            // Flush PopDespawn and spawn look/damage BEFORE unreliable Pop*Batch packets so
+            // Flush PopDespawn and spawn damage BEFORE unreliable Pop*Batch packets so
             // despawns always carry lower packet numbers than subsequent spawns/updates.
             if !out_vehs.is_empty() || !out_peds.is_empty() {
                 self.flush_reliable_peer(pid, now_ms);
@@ -2503,26 +3034,27 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             if !out_vehs.is_empty() {
                 let seq = self.pop_batch_seq;
                 self.pop_batch_seq = self.pop_batch_seq.wrapping_add(1);
-                for batch in pop_veh_batches(cx, cy, seq, &out_vehs) {
+                for batch in pop_veh_batches(pop_epoch, cx, cy, seq, &out_vehs) {
                     self.send_unreliable_to(addr, &batch);
                 }
             }
             if !out_peds.is_empty() {
                 let seq = self.pop_batch_seq;
                 self.pop_batch_seq = self.pop_batch_seq.wrapping_add(1);
-                for batch in pop_ped_batches(cx, cy, seq, &out_peds) {
+                for batch in pop_ped_batches(pop_epoch, cx, cy, seq, &out_peds) {
                     self.send_unreliable_to(addr, &batch);
                 }
             }
         }
         self.canon_is_veh.retain(|&eid| self.pop_veh_meta.contains_key(&eid) || self.zones.any_recipient_knows(eid));
+        self.zones.prune_despawn_reasons();
         self.pop_veh_looks_pending.retain(|_, c| now_ms.saturating_sub(c.updated_ms) <= POP_ENTITY_STALE_MS);
         self.pop_veh_damage_pending.retain(|_, &mut (_, ms)| now_ms.saturating_sub(ms) <= POP_ENTITY_STALE_MS);
+        let tombstone_ttl = if self.pop_profile.is_full() { POP_ORPHAN_LEASE_MS * 2 } else { POP_ENTITY_STALE_MS * 2 };
         for peer in self.peers.values_mut() {
-            peer.pop_ped_pkt.retain(|_, &mut (_, ms)| now_ms.saturating_sub(ms) <= POP_ENTITY_STALE_MS * 2);
-            peer.pop_veh_pkt.retain(|_, &mut (_, ms)| now_ms.saturating_sub(ms) <= POP_ENTITY_STALE_MS * 2);
-            peer.pop_veh_despawn_rel_seq
-                .retain(|_, &mut (_, ms)| now_ms.saturating_sub(ms) <= POP_ENTITY_STALE_MS * 2);
+            peer.pop_ped_pkt.retain(|_, &mut (_, ms)| now_ms.saturating_sub(ms) <= tombstone_ttl);
+            peer.pop_veh_pkt.retain(|_, &mut (_, ms)| now_ms.saturating_sub(ms) <= tombstone_ttl);
+            peer.pop_veh_despawn_rel_seq.retain(|_, &mut (_, ms)| now_ms.saturating_sub(ms) <= tombstone_ttl);
         }
     }
 
@@ -2582,11 +3114,12 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
     fn handle_activity_cmd(&mut self, sender_id: u8, action: u8, kind: u8, param: u16, now_ms: u64) {
         if action == activity::ACTION_CLAIM_SIM_OWNER {
             let claim = param != 0;
+            let was_sim_owner = self.peers.get(&sender_id).is_some_and(|p| p.sim_owner);
             if let Some(peer) = self.peers.get_mut(&sender_id) {
                 peer.sim_owner = claim;
             }
             self.zones.set_priority_owner(sender_id, claim);
-            if !claim {
+            if !claim && was_sim_owner {
                 self.purge_owner_pop_entities(sender_id);
             }
             self.logger.log(&format!("player #{sender_id} sim-owner -> {claim}"));
@@ -2760,12 +3293,23 @@ mod tests {
     }
 
     #[test]
-    fn only_the_unclaimed_test_client_is_headless() {
-        assert!(is_headless_bot("TestBot", false));
-        assert!(is_headless_bot("  testbot ", false), "trimmed, any case");
-        assert!(!is_headless_bot("TestBot", true), "Simulate Open World claimed");
-        assert!(!is_headless_bot("Player", false));
-        assert!(!is_headless_bot("TestBot2", false));
+    fn world_pop_capability_is_explicit_and_name_independent() {
+        // Non-population guests (unknown pools, script_veh_cap=0, sim_owner=false) are ineligible
+        // regardless of player name (QABot, TestBot, Guest, etc.).
+        assert!(!can_own_world_population(POOL_PCT_UNKNOWN, POOL_PCT_UNKNOWN, 0, false));
+        assert!(!has_real_engine_telemetry(POOL_PCT_UNKNOWN, POOL_PCT_UNKNOWN, 0));
+        assert!(!has_real_engine_telemetry(POOL_PCT_UNKNOWN, 40, 0));
+        // Explicit sim_owner (Simulate Open World / mirror-host / full-pop) grants capability
+        // without claiming real-engine attachment.
+        assert!(can_own_world_population(POOL_PCT_UNKNOWN, POOL_PCT_UNKNOWN, 0, true));
+        assert!(!has_real_engine_telemetry(POOL_PCT_UNKNOWN, POOL_PCT_UNKNOWN, 0));
+        // Live engine telemetry (script_veh_cap > 0 or both ped & veh pools known) grants real-engine capability.
+        assert!(has_real_engine_telemetry(81, 52, 100));
+        assert!(can_own_world_population(81, 52, 100, false));
+        assert!(has_real_engine_telemetry(35, 30, 0));
+        assert!(can_own_world_population(35, 30, 0, false));
+        assert!(has_real_engine_telemetry(POOL_PCT_UNKNOWN, POOL_PCT_UNKNOWN, 100));
+        assert!(can_own_world_population(POOL_PCT_UNKNOWN, POOL_PCT_UNKNOWN, 100, false));
     }
 
     #[derive(Default)]
@@ -2809,9 +3353,13 @@ mod tests {
     fn mk_pop_veh(net_id: u16, model_hash: u64, pos: [f32; 3]) -> PopVehState {
         PopVehState {
             net_id,
+            entity_gen: 1,
             kind: PopVehKind::Ambient,
             veh_kind: VehicleKind::Ground,
+            priority_tier: 0,
+            pop_type: 5,
             model_hash,
+            look_hash: 0,
             pos,
             vel: [0.0; 3],
             rot: [0.0; 3],
@@ -2823,13 +3371,16 @@ mod tests {
     fn mk_pop_ped(net_id: u16, model_hash: u64, pos: [f32; 3]) -> PopPedState {
         PopPedState {
             net_id,
+            entity_gen: 1,
             kind: PopPedKind::Ambient,
+            priority_tier: 0,
             model_hash,
             pos,
             vel: [0.0; 3],
             heading: 0.0,
             health: 200,
             weapon: 0,
+            variation_hash: 0,
             flags: 0,
             veh_net_id: 0,
             seat: 0,
@@ -2918,7 +3469,7 @@ mod tests {
         let m3_despawns: Vec<(Vec<u16>, Vec<u16>)> = decode_sent_for(&server, &key, a3)
             .into_iter()
             .filter_map(|(_, pkt)| match pkt {
-                Packet::Reliable { msg: ReliableMsg::PopDespawn { peds, vehicles }, .. } => Some((peds, vehicles)),
+                Packet::Reliable { msg: ReliableMsg::PopDespawn { peds, vehicles, .. }, .. } => Some((peds, vehicles)),
                 _ => None,
             })
             .collect();
@@ -2970,7 +3521,7 @@ mod tests {
         assert!(server.canon_to_owner.is_empty());
         assert!(server.canon_is_veh.is_empty());
         let despawn = decode_sent_for(&server, &key, a2).into_iter().find_map(|(_, pkt)| match pkt {
-            Packet::Reliable { msg: ReliableMsg::PopDespawn { peds, vehicles }, .. } => Some((peds, vehicles)),
+            Packet::Reliable { msg: ReliableMsg::PopDespawn { peds, vehicles, .. }, .. } => Some((peds, vehicles)),
             _ => None,
         });
         assert_eq!(despawn, Some((vec![ped_canon as u16], vec![veh_canon as u16])));
@@ -2990,7 +3541,7 @@ mod tests {
         let ped2_despawn = decode_sent_for(&server, &key, a2).into_iter().any(|(_, pkt)| {
             matches!(
                 pkt,
-                Packet::Reliable { msg: ReliableMsg::PopDespawn { peds, vehicles }, .. }
+                Packet::Reliable { msg: ReliableMsg::PopDespawn { peds, vehicles, .. }, .. }
                     if peds == vec![ped2_canon as u16] && vehicles.is_empty()
             )
         });
@@ -3291,7 +3842,7 @@ mod tests {
                 id1,
                 10,
                 pkt,
-                &UnreliableMsg::PopVehBatch { cell_x: 0, cell_y: 0, seq: pkt as u16, entities: vec![mk_pop_veh(10, model, [x, 60.0, 3.0])] },
+                &UnreliableMsg::PopVehBatch { pop_epoch: 0, cell_x: 0, cell_y: 0, seq: pkt as u16, entities: vec![mk_pop_veh(10, model, [x, 60.0, 3.0])] },
             );
             srv.handle_datagram(a1, &raw);
         };
@@ -3307,11 +3858,11 @@ mod tests {
 
         // 2. Delayed pre-despawn PopVehBatch arriving after reliable PopDespawn must not resurrect vehicle.
         let despawn_frame = coop_proto::OutboundReliable {
-            kind: ReliableMsg::PopDespawn { peds: vec![], vehicles: vec![10] }.kind(),
+            kind: ReliableMsg::PopDespawn { pop_epoch: 0, reason: 0, peds: vec![], vehicles: vec![10] }.kind(),
             rel_seq: 2,
             ack: 1,
             ack_bits: 0,
-            payload: encode_reliable_payload(&ReliableMsg::PopDespawn { peds: vec![], vehicles: vec![10] }),
+            payload: encode_reliable_payload(&ReliableMsg::PopDespawn { pop_epoch: 0, reason: 0, peds: vec![], vehicles: vec![10] }),
         };
         server.handle_datagram(a1, &seal_reliable(&key, id1, 10, 25, &despawn_frame));
         assert!(!server.owner_to_canon.contains_key(&(id1, true, 10)));
@@ -3382,7 +3933,7 @@ mod tests {
                 3,
                 2,
                 16,
-                &ReliableMsg::VehicleRegister { tag: 77, model: 0xca5, kind: VehicleKind::Ground, pos: [50.0, 60.0, 3.0], heading: 0.0 },
+                &ReliableMsg::VehicleRegister { tag: 77, model: 0xca5, kind: VehicleKind::Ground, pos: [50.0, 60.0, 3.0], heading: 0.0, promoted_pop_net_id: 0 },
             ),
         );
         let veh1 = server.vehicles.iter().next().expect("shared vehicle registered").net_id;
@@ -3535,7 +4086,7 @@ mod tests {
             id1,
             10,
             107,
-            &UnreliableMsg::PopVehBatch { cell_x: 0, cell_y: 0, seq: 1, entities: vec![mk_pop_veh(10, 1010, [112.0, 60.0, 3.0])] },
+            &UnreliableMsg::PopVehBatch { pop_epoch: 0, cell_x: 0, cell_y: 0, seq: 1, entities: vec![mk_pop_veh(10, 1010, [112.0, 60.0, 3.0])] },
         );
         server.handle_datagram(a1, &pop_pkt);
         assert!(server.owner_to_canon.contains_key(&(id1, true, 10)), "population batch must not be blocked by PlayerState pkt num");
@@ -3569,7 +4120,7 @@ mod tests {
                 1,
                 2,
                 16,
-                &ReliableMsg::VehicleRegister { tag: 1, model: 0xca5, kind: VehicleKind::Ground, pos: [0.0, 0.0, 3.0], heading: 0.0 },
+                &ReliableMsg::VehicleRegister { tag: 1, model: 0xca5, kind: VehicleKind::Ground, pos: [0.0, 0.0, 3.0], heading: 0.0, promoted_pop_net_id: 0 },
             ),
         );
         server.handle_datagram(
@@ -3581,7 +4132,7 @@ mod tests {
                 2,
                 3,
                 16,
-                &ReliableMsg::VehicleRegister { tag: 2, model: 0xb1e, kind: VehicleKind::Bike, pos: [25.0, 10.0, 3.0], heading: 0.0 },
+                &ReliableMsg::VehicleRegister { tag: 2, model: 0xb1e, kind: VehicleKind::Bike, pos: [25.0, 10.0, 3.0], heading: 0.0, promoted_pop_net_id: 0 },
             ),
         );
         let mut ids: Vec<u32> = server.vehicles.iter().map(|e| e.net_id).collect();
@@ -3734,6 +4285,7 @@ mod tests {
             kind: VehicleKind::Ground,
             pos: [x, 0.0, 3.0],
             heading: 0.0,
+            promoted_pop_net_id: 0,
         };
 
         // 1. A registers v1 (pkt 10) and NEVER delivers a VehicleState during tenure 1.
@@ -4015,7 +4567,7 @@ mod tests {
             a1,
             &sealed_reliable_msg(
                 &key, id1, 10, 13, 8, 16,
-                &ReliableMsg::VehicleRegister { tag: 9, model: 0xca5, kind: VehicleKind::Ground, pos: [0.0; 3], heading: 0.0 },
+                &ReliableMsg::VehicleRegister { tag: 9, model: 0xca5, kind: VehicleKind::Ground, pos: [0.0; 3], heading: 0.0, promoted_pop_net_id: 0 },
             ),
         );
         let veh = server.vehicles.iter().find(|v| v.tag == 9).unwrap().net_id;
@@ -4093,9 +4645,13 @@ mod tests {
 
         let mk_pop_veh = |local_id, model_hash, x| PopVehState {
             net_id: local_id,
+            entity_gen: 1,
             kind: PopVehKind::Ambient,
             veh_kind: VehicleKind::Ground,
+            priority_tier: 0,
+            pop_type: 5,
             model_hash,
+            look_hash: 0,
             pos: [x, 60.0, 3.0],
             vel: [1.0, 0.0, 0.0],
             rot: [0.0; 3],
@@ -4104,13 +4660,16 @@ mod tests {
         };
         let mk_pop_ped = |local_id, model_hash, x| PopPedState {
             net_id: local_id,
+            entity_gen: 1,
             kind: PopPedKind::Ambient,
+            priority_tier: 0,
             model_hash,
             pos: [x, 62.0, 3.0],
             vel: [0.5, 0.0, 0.0],
             heading: 0.0,
             health: 200,
             weapon: 0,
+            variation_hash: 0,
             flags: 0,
             veh_net_id: 0,
             seat: 0,
@@ -4168,7 +4727,7 @@ mod tests {
             a1,
             &seal_unreliable(
                 &key, id1, 10, n,
-                &UnreliableMsg::PopVehBatch { cell_x: 0, cell_y: 0, seq: 1, entities: vec![mk_pop_veh(55, 0x1010, 125.0)] },
+                &UnreliableMsg::PopVehBatch { pop_epoch: 0, cell_x: 0, cell_y: 0, seq: 1, entities: vec![mk_pop_veh(55, 0x1010, 125.0)] },
             ),
             t,
         );
@@ -4197,7 +4756,7 @@ mod tests {
             a1,
             &seal_unreliable(
                 &key, id1, 10, n,
-                &UnreliableMsg::PopPedBatch { cell_x: 0, cell_y: 0, seq: 2, entities: vec![mk_pop_ped(66, 0x2020, 125.0)] },
+                &UnreliableMsg::PopPedBatch { pop_epoch: 0, cell_x: 0, cell_y: 0, seq: 2, entities: vec![mk_pop_ped(66, 0x2020, 125.0)] },
             ),
             t,
         );
@@ -4213,7 +4772,7 @@ mod tests {
                 a1,
                 &seal_unreliable(
                     &key, id1, 10, n,
-                    &UnreliableMsg::PopVehBatch { cell_x: 0, cell_y: 0, seq: 10 + step as u16, entities: vec![mk_pop_veh(55, 0x1010, x + 1.0)] },
+                    &UnreliableMsg::PopVehBatch { pop_epoch: 0, cell_x: 0, cell_y: 0, seq: 10 + step as u16, entities: vec![mk_pop_veh(55, 0x1010, x + 1.0)] },
                 ),
                 t,
             );
@@ -4222,7 +4781,7 @@ mod tests {
                 a1,
                 &seal_unreliable(
                     &key, id1, 10, n,
-                    &UnreliableMsg::PopPedBatch { cell_x: 0, cell_y: 0, seq: 20 + step as u16, entities: vec![mk_pop_ped(66, 0x2020, x + 1.0)] },
+                    &UnreliableMsg::PopPedBatch { pop_epoch: 0, cell_x: 0, cell_y: 0, seq: 20 + step as u16, entities: vec![mk_pop_ped(66, 0x2020, x + 1.0)] },
                 ),
                 t,
             );
@@ -4248,7 +4807,7 @@ mod tests {
             a2,
             &seal_unreliable(
                 &key, id2, 20, n,
-                &UnreliableMsg::PopVehBatch { cell_x: 0, cell_y: 0, seq: 1, entities: vec![mk_pop_veh(55, 0x3030, 126.0)] },
+                &UnreliableMsg::PopVehBatch { pop_epoch: 0, cell_x: 0, cell_y: 0, seq: 1, entities: vec![mk_pop_veh(55, 0x3030, 126.0)] },
             ),
             t,
         );
@@ -4257,7 +4816,7 @@ mod tests {
             a2,
             &seal_unreliable(
                 &key, id2, 20, n,
-                &UnreliableMsg::PopPedBatch { cell_x: 0, cell_y: 0, seq: 2, entities: vec![mk_pop_ped(66, 0x4040, 126.0)] },
+                &UnreliableMsg::PopPedBatch { pop_epoch: 0, cell_x: 0, cell_y: 0, seq: 2, entities: vec![mk_pop_ped(66, 0x4040, 126.0)] },
             ),
             t,
         );
@@ -4306,7 +4865,7 @@ mod tests {
             a1,
             &seal_unreliable(
                 &key, id1, 10, n,
-                &UnreliableMsg::PopVehBatch { cell_x: 4, cell_y: 0, seq: 30, entities: vec![mk_pop_veh(77, 0x5050, 519.0)] },
+                &UnreliableMsg::PopVehBatch { pop_epoch: 0, cell_x: 4, cell_y: 0, seq: 30, entities: vec![mk_pop_veh(77, 0x5050, 519.0)] },
             ),
             t,
         );
@@ -4337,7 +4896,7 @@ mod tests {
             a1,
             &seal_unreliable(
                 &key, id1, 11, 2,
-                &UnreliableMsg::PopVehBatch { cell_x: 4, cell_y: 0, seq: 1, entities: vec![mk_pop_veh(77, 0x6060, 519.0)] },
+                &UnreliableMsg::PopVehBatch { pop_epoch: 0, cell_x: 4, cell_y: 0, seq: 1, entities: vec![mk_pop_veh(77, 0x6060, 519.0)] },
             ),
             t,
         );
@@ -4416,7 +4975,7 @@ mod tests {
         // CR-1 + CR-4 (Shared VehicleAppearance L1 -> L2 -> L1 AND mid-flight incomplete replay):
         server.handle_datagram(a1, &sealed_reliable_msg(
             &key, id1, 10, 7, 7, 16,
-            &ReliableMsg::VehicleRegister { tag: 5, model: 0xca5, kind: VehicleKind::Ground, pos: [0.0; 3], heading: 0.0 },
+            &ReliableMsg::VehicleRegister { tag: 5, model: 0xca5, kind: VehicleKind::Ground, pos: [0.0; 3], heading: 0.0, promoted_pop_net_id: 0 },
         ));
         let veh = server.vehicles.iter().find(|v| v.tag == 5).unwrap().net_id;
         // Complete L1 (rel 8, 9).
@@ -4521,7 +5080,7 @@ mod tests {
         // Host registers v1 and exits so v1 is empty (owned by Host).
         server.handle_datagram(a1, &sealed_reliable_msg(
             &key, id1, 10, 2, 2, 16,
-            &ReliableMsg::VehicleRegister { tag: 1, model: 0xca5, kind: VehicleKind::Ground, pos: [10.0, 0.0, 3.0], heading: 0.0 },
+            &ReliableMsg::VehicleRegister { tag: 1, model: 0xca5, kind: VehicleKind::Ground, pos: [10.0, 0.0, 3.0], heading: 0.0, promoted_pop_net_id: 0 },
         ));
         let v1 = server.vehicles.iter().find(|v| v.tag == 1).unwrap().net_id;
         server.handle_datagram(a1, &seal_unreliable(&key, id1, 10, 3, &on_foot(10.0)));
@@ -4605,9 +5164,13 @@ mod tests {
 
         let mk_veh = |local_id, model_hash| PopVehState {
             net_id: local_id,
+            entity_gen: 1,
             kind: PopVehKind::Ambient,
             veh_kind: VehicleKind::Ground,
+            priority_tier: 0,
+            pop_type: 5,
             model_hash,
+            look_hash: 0,
             pos: [15.0, 60.0, 3.0],
             vel: [1.0, 0.0, 0.0],
             rot: [0.0; 3],
@@ -4618,7 +5181,7 @@ mod tests {
         // 1. Old vehicle local_id=7 registers at pkt 3.
         server.handle_datagram_at(
             a1,
-            &seal_unreliable(&key, id1, 10, 3, &UnreliableMsg::PopVehBatch { cell_x: 0, cell_y: 0, seq: 1, entities: vec![mk_veh(7, 0x1001)] }),
+            &seal_unreliable(&key, id1, 10, 3, &UnreliableMsg::PopVehBatch { pop_epoch: 0, cell_x: 0, cell_y: 0, seq: 1, entities: vec![mk_veh(7, 0x1001)] }),
             1_000,
         );
         // Old vehicle's VehicleAppearance (rel 2) and VehicleDamage (rel 3) are DELAYED (or even retransmitted at high outer pkt 80, 81!).
@@ -4633,7 +5196,7 @@ mod tests {
         // 2. PopDespawn(vehicles=[7]) arrives at pkt 10, rel_seq 4 (Host still owns shared cell!).
         server.handle_datagram_at(
             a1,
-            &sealed_reliable_msg(&key, id1, 10, 10, 4, 16, &ReliableMsg::PopDespawn { peds: vec![], vehicles: vec![7] }),
+            &sealed_reliable_msg(&key, id1, 10, 10, 4, 16, &ReliableMsg::PopDespawn { pop_epoch: 0, reason: 0, peds: vec![], vehicles: vec![7] }),
             1_500,
         );
         assert!(!server.owner_to_canon.contains_key(&(id1, true, 7)));
@@ -4653,7 +5216,7 @@ mod tests {
         // 4. Brand-new vehicle reuses local_id=7 within POP_ENTITY_STALE_MS: MUST NOT inherit old look/damage!
         server.handle_datagram_at(
             a1,
-            &seal_unreliable(&key, id1, 10, 82, &UnreliableMsg::PopVehBatch { cell_x: 0, cell_y: 0, seq: 2, entities: vec![mk_veh(7, 0x2002)] }),
+            &seal_unreliable(&key, id1, 10, 82, &UnreliableMsg::PopVehBatch { pop_epoch: 0, cell_x: 0, cell_y: 0, seq: 2, entities: vec![mk_veh(7, 0x2002)] }),
             2_500,
         );
         let new_canon = server.owner_to_canon[&(id1, true, 7)];
@@ -5118,5 +5681,349 @@ mod tests {
         let restarted_sess = restarted_server.story.snapshot().session_id;
         assert_ne!(restarted_sess, 0);
         assert_ne!(restarted_sess, sess, "restarted server must not reuse prior story session_id");
+    }
+
+    #[test]
+    fn full_pop_server_atomic_promotion_cosmetic_lane_pacing_and_manifest_resilience() {
+        let bind = SocketAddr::from(([127, 0, 0, 1], 19501));
+        let a1 = SocketAddr::from(([127, 0, 0, 1], 19502));
+        let a2 = SocketAddr::from(([127, 0, 0, 1], 19503));
+        let cfg = ServerConfig {
+            bind,
+            secret: "full-pop-srv".into(),
+            max_players: 4,
+            clock_hour: 12,
+            clock_min: 0,
+            clock_scale: 1.0,
+            weather: "CLEAR".into(),
+            pop_profile: PopProfile::Full,
+            log_path: None,
+        };
+        let mut server = Server::with_transport(&cfg, TestCapture::default(), bind).unwrap();
+        let key = Key::from_secret(&cfg.secret);
+
+        server.handle_datagram_at(a1, &sealed_hello(&key, 10, 1, "Host", Protagonist::Primary), 100);
+        server.handle_datagram_at(a2, &sealed_hello(&key, 20, 1, "Guest", Protagonist::Secondary), 100);
+        let id1 = server.addr_to_id[&a1];
+        let id2 = server.addr_to_id[&a2];
+        server.handle_datagram_at(a1, &seal_unreliable(&key, id1, 10, 2, &UnreliableMsg::RelAck { ack: 16, ack_bits: 0 }), 120);
+        server.handle_datagram_at(a2, &seal_unreliable(&key, id2, 20, 2, &UnreliableMsg::RelAck { ack: 16, ack_bits: 0 }), 120);
+
+        let ps = |pid, x| {
+            UnreliableMsg::PlayerState(PlayerState {
+                player_id: pid,
+                model_key: 100,
+                pos: [x, 40.0, 3.0],
+                health: 200,
+                max_health: 200,
+                ..PlayerState::default()
+            })
+        };
+        server.handle_datagram_at(a1, &seal_unreliable(&key, id1, 10, 3, &ps(id1, 20.0)), 200);
+        server.handle_datagram_at(a2, &seal_unreliable(&key, id2, 20, 3, &ps(id2, 25.0)), 200);
+        server.step_zones(200);
+        server.flush_reliable(200);
+        let ep = server.zones.pop_epoch();
+
+        // Register 64 world vehicles via Owner #1 and deliver them to Guest #2.
+        let vehs: Vec<PopVehState> = (1..=64u16)
+            .map(|i| mk_pop_veh(i, 0xca00 + u64::from(i), [20.0 + f32::from(i), 40.0, 3.0]))
+            .collect();
+        for (idx, b) in pop_veh_batches(ep, 0, 0, 1, &vehs).into_iter().enumerate() {
+            server.handle_datagram_at(a1, &seal_unreliable(&key, id1, 10, 10 + idx as u32, &b), 300);
+        }
+        server.pump_world_population(300);
+        server.flush_reliable(300);
+        assert_eq!(server.zones.recipient_known_count(id2), 64);
+
+        // 1. Burst 64 bulk VehicleAppearance { is_pop: true } messages: cosmetic lane MUST pace
+        //    them so Guest's ReliableChannel pending_len stays strictly <= 16 (control lane safe!).
+        server.socket.0.borrow_mut().clear();
+        for i in 1..=64u16 {
+            let msg = ReliableMsg::VehicleAppearance {
+                is_pop: true,
+                net_id: u32::from(i),
+                mode: 1,
+                look_hash: 0xab00 + u32::from(i),
+                chunk_idx: 0,
+                chunk_count: 1,
+                recipes: vec![1, 2, 3],
+            };
+            server.handle_datagram_at(
+                a1,
+                &sealed_reliable_msg(&key, id1, 10, 100 + u32::from(i), 10 + u32::from(i), 16, &msg),
+                400,
+            );
+        }
+        server.flush_reliable(400);
+        let g2_pending = server.peers[&id2].reliable.pending_len();
+        assert!(g2_pending <= COSMETIC_RELIABLE_PENDING_CEILING, "cosmetic burst overflowed reliable window: {g2_pending}");
+        assert!(!server.peers[&id2].cosmetic_reliable.is_empty(), "remaining looks must queue in cosmetic lane");
+
+        // 2. Atomic promotion of PopVeh local_id=1 -> SharedVehicle: Guest #2 MUST receive
+        //    PopDespawn(PROMOTED_SHARED) with a strictly lower rel_seq than VehicleSpawned!
+        let canon1 = server.owner_to_canon[&(id1, true, 1)] as u16;
+        server.socket.0.borrow_mut().clear();
+        let promo = ReliableMsg::VehicleRegister {
+            tag: 901,
+            model: 0xca01,
+            kind: VehicleKind::Ground,
+            pos: [21.0, 40.0, 3.0],
+            heading: 0.0,
+            promoted_pop_net_id: 1,
+        };
+        server.handle_datagram_at(a1, &sealed_reliable_msg(&key, id1, 10, 300, 90, 16, &promo), 450);
+        server.flush_reliable(450);
+        let g2_rel: Vec<(u32, ReliableMsg)> = decode_sent_for(&server, &key, a2)
+            .into_iter()
+            .filter_map(|(_, pkt)| match pkt {
+                Packet::Reliable { rel_seq, msg, .. } => Some((rel_seq, msg)),
+                _ => None,
+            })
+            .collect();
+        let despawn_seq = g2_rel
+            .iter()
+            .find_map(|(s, m)| match m {
+                ReliableMsg::PopDespawn { reason, vehicles, .. }
+                    if *reason == pop_despawn_reason::PROMOTED_SHARED && vehicles.contains(&canon1) =>
+                {
+                    Some(*s)
+                }
+                _ => None,
+            })
+            .expect("PopDespawn(PROMOTED_SHARED) must be emitted");
+        let spawn_seq = g2_rel
+            .iter()
+            .find_map(|(s, m)| matches!(m, ReliableMsg::VehicleSpawned { tag: 901, .. }).then_some(*s))
+            .expect("VehicleSpawned must be emitted");
+        assert!(despawn_seq < spawn_seq, "PopDespawn ({despawn_seq}) must precede VehicleSpawned ({spawn_seq})");
+
+        // 3. Fragmented PopPresenceManifest: losing chunk 1 of seq 1 causes zero expiry, whereas
+        //    2 consecutive complete manifests omitting local_id=2 retire it cleanly!
+        let canon2 = server.owner_to_canon[&(id1, true, 2)];
+        let partial = UnreliableMsg::PopPresenceManifest {
+            pop_epoch: ep,
+            manifest_seq: 1,
+            is_veh: true,
+            chunk_idx: 0,
+            chunk_count: 2,
+            total_entities: 62,
+            entries: (3..=64u16).map(|i| (i, 1)).collect(),
+        };
+        server.handle_datagram_at(a1, &seal_unreliable(&key, id1, 10, 400, &partial), 4_000);
+        assert!(server.zones.entity(canon2).is_some(), "incomplete manifest must never expire entities");
+
+        for mseq in [2u16, 3u16] {
+            let full_m = UnreliableMsg::PopPresenceManifest {
+                pop_epoch: ep,
+                manifest_seq: mseq,
+                is_veh: true,
+                chunk_idx: 0,
+                chunk_count: 1,
+                total_entities: 62,
+                entries: (3..=64u16).map(|i| (i, 1)).collect(),
+            };
+            server.handle_datagram_at(a1, &seal_unreliable(&key, id1, 10, 400 + u32::from(mseq), &full_m), 4_000 + u64::from(mseq) * 1_000);
+        }
+        assert!(server.zones.entity(canon2).is_none(), "2 consecutive complete manifests omitting #2 must retire it");
+        assert_eq!(server.zones.despawn_reason_for(canon2), pop_despawn_reason::MANIFEST_EXPIRED);
+    }
+
+    #[test]
+    fn non_pop_guest_bot_never_steals_authority_or_wipes_pressured_real_host_while_sim_owner_and_real_migrations_work() {
+        let bind = SocketAddr::from(([127, 0, 0, 1], 10000));
+        let cfg = ServerConfig {
+            bind,
+            secret: "test".into(),
+            max_players: 4,
+            clock_hour: 12,
+            clock_min: 0,
+            clock_scale: 1.0,
+            weather: "CLEAR".into(),
+            pop_profile: PopProfile::Full,
+            log_path: None,
+        };
+        let key = Key::from_secret(&cfg.secret);
+        let mut server = Server::with_transport(&cfg, TestCapture::default(), bind).unwrap();
+
+        let a_host = SocketAddr::from(([127, 0, 0, 1], 14101));
+        let a_bot = SocketAddr::from(([127, 0, 0, 1], 14102));
+        let a_real2 = SocketAddr::from(([127, 0, 0, 1], 14103));
+
+        // 1. Real Host joins as Secondary/Primary and announces real engine telemetry at 81% ped pool (> 75%!).
+        server.handle_datagram_at(a_host, &sealed_hello(&key, 10, 1, "RealPlayer", Protagonist::Secondary), 100);
+        let id_host = server.addr_to_id[&a_host];
+        server.peers.get_mut(&id_host).unwrap().welcome_acked = true;
+        let send_ps = |srv: &mut Server<TestCapture>, addr: SocketAddr, pid: u8, run: u32, pkt: &mut u32, pos: [f32; 3], flags: u16, now_ms: u64| {
+            let n = *pkt;
+            *pkt += 1;
+            let ps = UnreliableMsg::PlayerState(PlayerState {
+                player_id: pid,
+                model_key: 0x1234,
+                pos,
+                flags,
+                health: 200,
+                max_health: 200,
+                ..PlayerState::default()
+            });
+            srv.handle_datagram_at(addr, &seal_unreliable(&key, pid, run, n, &ps), now_ms);
+        };
+        let send_health = |srv: &mut Server<TestCapture>, addr: SocketAddr, pid: u8, run: u32, pkt: &mut u32, rseq: &mut u32, ped: u8, veh: u8, cap: u16, now_ms: u64| {
+            let n = *pkt;
+            *pkt += 1;
+            let rs = *rseq;
+            *rseq += 1;
+            let msg = ReliableMsg::ClientHealthReport {
+                ped_pool_pct: ped,
+                veh_pool_pct: veh,
+                alloc_frag_pct: 4,
+                fps_ok: true,
+                script_veh_used: 12,
+                script_veh_cap: cap,
+                pending_veh_used: 0,
+                ped_pool_used: 484,
+            };
+            srv.handle_datagram_at(addr, &sealed_reliable_msg(&key, pid, run, n, rs, 16, &msg), now_ms);
+        };
+        let (mut p_host, mut r_host) = (2u32, 2u32);
+        let (mut p_bot, mut r_bot) = (2u32, 2u32);
+        let (mut p_r2, mut r_r2) = (2u32, 2u32);
+
+        send_ps(&mut server, a_host, id_host, 10, &mut p_host, [40.0, 40.0, 5.0], 0, 200);
+        send_health(&mut server, a_host, id_host, 10, &mut p_host, &mut r_host, 81, 52, 100, 200);
+
+        // 2. Headless QABot joins with arbitrary name ("QABot"), Primary role, NO real engine telemetry,
+        //    and NO sim_owner claim (exactly like `movement-matrix`, `anim-matrix`, `follow-owner`, `TestBot OFF`).
+        server.handle_datagram_at(a_bot, &sealed_hello(&key, 20, 1, "QABot", Protagonist::Primary), 300);
+        let id_bot = server.addr_to_id[&a_bot];
+        server.peers.get_mut(&id_bot).unwrap().welcome_acked = true;
+        send_ps(&mut server, a_bot, id_bot, 20, &mut p_bot, [44.0, 40.0, 5.0], 0, 300);
+        server.step_zones(300);
+        server.flush_reliable(300);
+
+        let cell = CellId::from_pos([40.0, 40.0, 5.0]);
+        assert_eq!(
+            server.zones.assignment(cell).unwrap().owner_id,
+            id_host,
+            "pressured real game (81% ped pool) must NEVER lose authority to non-pop QABot (even with Primary role!)"
+        );
+
+        // Host registers live world vehicles; QABot pauses and unpauses (exact 224.088 s crash repro sequence).
+        let ep_before = server.zones.pop_epoch();
+        let vehs = vec![
+            mk_pop_veh(1, 0xaa01, [42.0, 40.0, 5.0]),
+            mk_pop_veh(2, 0xaa02, [46.0, 40.0, 5.0]),
+        ];
+        for b in pop_veh_batches(ep_before, 0, 0, 1, &vehs) {
+            let n = p_host;
+            p_host += 1;
+            server.handle_datagram_at(a_host, &seal_unreliable(&key, id_host, 10, n, &b), 400);
+        }
+        assert_eq!(server.pop_veh_meta.len(), 2);
+
+        // QABot pauses -> unpauses -> Host pauses -> Host spikes to 95% pool: Host STILL keeps authority and both cars!
+        for (t, host_flags, bot_flags, host_ped) in [
+            (1_000, 0, pflag::PAUSED, 81),
+            (2_000, 0, 0, 81),
+            (3_000, pflag::PAUSED, 0, 81),
+            (4_000, 0, 0, 95),
+        ] {
+            send_ps(&mut server, a_host, id_host, 10, &mut p_host, [40.0, 40.0, 5.0], host_flags, t);
+            send_health(&mut server, a_host, id_host, 10, &mut p_host, &mut r_host, host_ped, 52, 100, t);
+            send_ps(&mut server, a_bot, id_bot, 20, &mut p_bot, [44.0, 40.0, 5.0], bot_flags, t);
+            server.step_zones(t);
+            assert_eq!(server.zones.assignment(cell).unwrap().owner_id, id_host);
+            assert_eq!(server.zones.pop_epoch(), ep_before, "zero role flip / epoch bump against non-pop QABot");
+            assert_eq!(server.pop_veh_meta.len(), 2, "zero real-world vehicles wiped");
+        }
+
+        // Spurious ACTION_CLAIM_SIM_OWNER(0) from real host (never a sim_owner) must NOT wipe its entities.
+        let n = p_host;
+        p_host += 1;
+        let rs = r_host;
+        r_host += 1;
+        server.handle_datagram_at(
+            a_host,
+            &sealed_reliable_msg(
+                &key,
+                id_host,
+                10,
+                n,
+                rs,
+                16,
+                &ReliableMsg::ActivityCmd { action: activity::ACTION_CLAIM_SIM_OWNER, kind: 0, param: 0 },
+            ),
+            4_500,
+        );
+        assert_eq!(server.pop_veh_meta.len(), 2, "spurious sim-owner release must not wipe non-sim real owner");
+
+        // 3. Explicit ACTION_CLAIM_SIM_OWNER(1) (mirror-host / full-pop / TestBot Simulate Open World ON):
+        //    Bot cleanly takes ownership, AND Host's old vehicles retire immediately with ZERO 2.5 s ghost self-echo!
+        let n = p_bot;
+        p_bot += 1;
+        let rs = r_bot;
+        r_bot += 1;
+        server.handle_datagram_at(
+            a_bot,
+            &sealed_reliable_msg(
+                &key,
+                id_bot,
+                20,
+                n,
+                rs,
+                16,
+                &ReliableMsg::ActivityCmd { action: activity::ACTION_CLAIM_SIM_OWNER, kind: 0, param: 1 },
+            ),
+            5_000,
+        );
+        assert_eq!(server.zones.assignment(cell).unwrap().owner_id, id_bot, "explicit sim_owner must take over");
+        assert!(
+            server.pop_veh_meta.is_empty(),
+            "old real owner's vehicles must retire immediately instead of ghost-echoing under non-engine sim_owner"
+        );
+
+        // Release ACTION_CLAIM_SIM_OWNER(0): authority returns straight back to real host!
+        server.handle_datagram_at(
+            a_bot,
+            &sealed_reliable_msg(
+                &key,
+                id_bot,
+                20,
+                p_bot,
+                r_bot,
+                16,
+                &ReliableMsg::ActivityCmd { action: activity::ACTION_CLAIM_SIM_OWNER, kind: 0, param: 0 },
+            ),
+            6_000,
+        );
+        assert_eq!(server.zones.assignment(cell).unwrap().owner_id, id_host, "releasing sim_owner returns authority to real player");
+
+        // 4. Second REAL game player joins (healthy 30% pool) -> real-to-real OwnerPoolPressure migration works!
+        server.handle_datagram_at(a_real2, &sealed_hello(&key, 30, 1, "RealPlayer2", Protagonist::Any), 7_000);
+        let id_r2 = server.addr_to_id[&a_real2];
+        server.peers.get_mut(&id_r2).unwrap().welcome_acked = true;
+        send_ps(&mut server, a_real2, id_r2, 30, &mut p_r2, [45.0, 40.0, 5.0], 0, 7_000);
+        send_health(&mut server, a_real2, id_r2, 30, &mut p_r2, &mut r_r2, 30, 25, 100, 7_000);
+        server.step_zones(7_000);
+        assert_eq!(
+            server.zones.assignment(cell).unwrap().owner_id,
+            id_r2,
+            "healthy real peer must still take over from pressured real host (95% vs 30%)"
+        );
+
+        // Both real peers pressured (`81%` vs `78%`, diff < 10%): incumbent `id_r2` holds without ping-pong!
+        send_health(&mut server, a_host, id_host, 10, &mut p_host, &mut r_host, 78, 40, 100, 8_000);
+        send_health(&mut server, a_real2, id_r2, 30, &mut p_r2, &mut r_r2, 81, 40, 100, 8_000);
+        server.step_zones(8_000);
+        assert_eq!(
+            server.zones.assignment(cell).unwrap().owner_id,
+            id_r2,
+            "all-pressured real peers within 10% must not ping-pong ownership"
+        );
+
+        // Real peer #2 pauses -> real peer #1 takes over cleanly (`OwnerPaused`).
+        send_ps(&mut server, a_real2, id_r2, 30, &mut p_r2, [45.0, 40.0, 5.0], pflag::PAUSED, 9_000);
+        server.step_zones(9_000);
+        assert_eq!(server.zones.assignment(cell).unwrap().owner_id, id_host);
     }
 }

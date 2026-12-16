@@ -78,25 +78,38 @@ impl Role {
     }
 }
 
-pub const POP_PROFILES: [PopProfile; 4] = [PopProfile::Off, PopProfile::Light, PopProfile::Medium, PopProfile::Heavy];
+pub const POP_PROFILES: [PopProfile; 5] = [
+    PopProfile::Off,
+    PopProfile::Light,
+    PopProfile::Medium,
+    PopProfile::Heavy,
+    PopProfile::Full,
+];
 
 pub fn pop_profile_label(p: PopProfile) -> &'static str {
     match p {
         PopProfile::Off => "Off (Disabled)",
-        PopProfile::Light => "Light (6 cars / 12 peds)",
-        PopProfile::Medium => "Medium (12 cars / 24 peds)",
-        PopProfile::Heavy => "Heavy (20 cars / 36 peds)",
+        PopProfile::Light => "Light (6 cars / 12 peds — legacy cap)",
+        PopProfile::Medium => "Medium (12 cars / 24 peds — legacy cap)",
+        PopProfile::Heavy => "Heavy (20 cars / 36 peds — legacy cap)",
+        PopProfile::Full => "Full (All Shared-Zone — Recommended)",
     }
 }
 
 pub fn parse_pop_profile(s: &str) -> Option<PopProfile> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "off" | "0" | "none" => Some(PopProfile::Off),
-        "light" | "1" | "low" => Some(PopProfile::Light),
-        "medium" | "2" | "med" => Some(PopProfile::Medium),
-        "heavy" | "3" | "high" => Some(PopProfile::Heavy),
-        _ => None,
-    }
+    PopProfile::parse(s)
+}
+
+/// Result of reading an existing `.ini` file without mutating disk: preserves the user's
+/// chosen profile while flagging legacy capped profiles (`Light`/`Medium`/`Heavy`) so the UI
+/// can offer an explicit one-click switch to `PopProfile::Full`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedConfig {
+    pub config: LauncherConfig,
+    /// `Some(p)` only when the loaded `.ini` explicitly requested a capped legacy profile
+    /// (`Light`, `Medium`, or `Heavy`). `None` for fresh configs, omitted keys (which inherit
+    /// `Full`), explicit `Off`, or explicit `Full`.
+    pub legacy_capped_pop_profile: Option<PopProfile>,
 }
 
 /// Subsystem toggles mapped directly to `coop_ipc::feature` flags (Phase 1–4).
@@ -254,7 +267,7 @@ impl Default for LauncherConfig {
             max_players: 4,
             clock_start: "12:00".into(),
             weather: "clear".into(),
-            pop_profile: PopProfile::Medium,
+            pop_profile: PopProfile::Full,
             larp_folder: String::new(),
             ipc_path: String::new(),
             auto_sync_save: true,
@@ -366,8 +379,16 @@ impl LauncherConfig {
         out
     }
 
+    #[cfg(test)]
     pub fn from_ini(text: &str) -> LauncherConfig {
+        Self::parse_ini_with_migration_info(text).config
+    }
+
+    /// Parses `.ini` text without modifying any files on disk and records whether an explicit
+    /// legacy capped population profile (`Light`, `Medium`, or `Heavy`) was loaded.
+    pub fn parse_ini_with_migration_info(text: &str) -> LoadedConfig {
         let mut cfg = LauncherConfig::default();
+        let mut explicit_pop_profile: Option<PopProfile> = None;
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -414,6 +435,7 @@ impl LauncherConfig {
                 "pop_profile" => {
                     if let Some(p) = parse_pop_profile(val) {
                         cfg.pop_profile = p;
+                        explicit_pop_profile = Some(p);
                     }
                 }
                 "larp_folder" => cfg.larp_folder = val.to_owned(),
@@ -527,11 +549,19 @@ impl LauncherConfig {
                 _ => {}
             }
         }
-        cfg
+        let legacy_capped_pop_profile = explicit_pop_profile.filter(|p| {
+            matches!(p, PopProfile::Light | PopProfile::Medium | PopProfile::Heavy)
+        });
+        LoadedConfig { config: cfg, legacy_capped_pop_profile }
     }
 
-    pub fn load_or_default(path: &Path) -> LauncherConfig {
-        fs::read_to_string(path).map(|s| LauncherConfig::from_ini(&s)).unwrap_or_default()
+    /// Reads an existing `.ini` file strictly read-only (never rewrites disk) and returns both
+    /// the parsed config and any explicit legacy capped population-profile migration hint.
+    pub fn load_with_migration_info(path: &Path) -> LoadedConfig {
+        fs::read_to_string(path).map(|s| Self::parse_ini_with_migration_info(&s)).unwrap_or_else(|_| LoadedConfig {
+            config: LauncherConfig::default(),
+            legacy_capped_pop_profile: None,
+        })
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -806,7 +836,7 @@ mod tests {
         assert!(!p.toggles.clock_weather);
         assert!(!p.toggles.role_switch);
         assert!(p.toggles.players);
-        assert_eq!(p.pop_profile, PopProfile::Medium);
+        assert_eq!(p.pop_profile, PopProfile::Full);
         // A Phase 1 config file gets the alpha.3 defaults.
         assert!(p.toggles.vehicles && p.toggles.combat && p.toggles.revive && p.toggles.shared_wanted);
         assert!(p.toggles.open_world && p.toggles.police_ai && p.toggles.mission_wingman);
@@ -842,7 +872,7 @@ mod tests {
         assert!(srv.contains(&"0.0.0.0:27060".into()));
         assert!(srv.contains(&"--clock-start".into()));
         assert!(srv.contains(&"--pop-profile".into()));
-        assert!(srv.contains(&"medium".into()));
+        assert!(srv.contains(&"full".into()));
         assert!(srv.contains(&"/tmp/server.log".into()));
 
         let cli = build_client_args(&cfg, Path::new("/tmp/v2.ipc"), Some("127.0.0.1:27060"), Some(Path::new("/tmp/client.log"))).unwrap();
@@ -878,5 +908,49 @@ mod tests {
         let off_vars = game_env_vars(&cfg, Path::new("/tmp/v2.ipc"), None);
         assert!(off_vars.contains(&("LARP_SKIP_INTRO".into(), "0".into())));
         assert!(!off_vars.iter().any(|(k, _)| k == "LARP_SKIP_BINK"));
+    }
+
+    #[test]
+    fn full_profile_is_default_and_existing_legacy_ini_stays_untouched_on_disk() {
+        // 1. Fresh sessions default to Full.
+        assert_eq!(LauncherConfig::default().pop_profile, PopProfile::Full);
+        assert_eq!(parse_pop_profile("full"), Some(PopProfile::Full));
+        assert_eq!(parse_pop_profile("4"), Some(PopProfile::Full));
+        assert_eq!(parse_pop_profile("all"), Some(PopProfile::Full));
+
+        // 2. Existing legacy `.ini` on disk is preserved read-only without rewriting a single byte.
+        let dir = std::env::temp_dir().join(format!("coop-launcher-ini-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ini_path = dir.join(CONFIG_FILE_NAME);
+        let original = "# legacy user config\nmode=host_play\npop_profile=medium\nsecret=keep-me\n";
+        fs::write(&ini_path, original).unwrap();
+
+        let loaded = LauncherConfig::load_with_migration_info(&ini_path);
+        assert_eq!(loaded.config.pop_profile, PopProfile::Medium);
+        assert_eq!(loaded.legacy_capped_pop_profile, Some(PopProfile::Medium));
+        assert_eq!(fs::read_to_string(&ini_path).unwrap(), original, "load must NEVER rewrite user .ini");
+
+        // 3. Explicit Off stays Off with no migration notice; explicit Full has no notice; missing key inherits Full.
+        let off_loaded = LauncherConfig::parse_ini_with_migration_info("pop_profile=off\n");
+        assert_eq!(off_loaded.config.pop_profile, PopProfile::Off);
+        assert_eq!(off_loaded.legacy_capped_pop_profile, None);
+
+        let full_loaded = LauncherConfig::parse_ini_with_migration_info("pop_profile=full\n");
+        assert_eq!(full_loaded.config.pop_profile, PopProfile::Full);
+        assert_eq!(full_loaded.legacy_capped_pop_profile, None);
+
+        let missing_loaded = LauncherConfig::parse_ini_with_migration_info("mode=host_play\n");
+        assert_eq!(missing_loaded.config.pop_profile, PopProfile::Full);
+        assert_eq!(missing_loaded.legacy_capped_pop_profile, None);
+
+        // 4. Explicit user switch to Full serializes pop_profile=full and builds --pop-profile full.
+        let mut migrated = loaded.config;
+        migrated.pop_profile = PopProfile::Full;
+        assert!(migrated.to_ini().contains("pop_profile=full\n"));
+        let srv = build_server_args(&migrated, None).unwrap();
+        assert!(srv.windows(2).any(|w| w == ["--pop-profile", "full"]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -289,7 +289,7 @@ class DetectionAndConfigTests(unittest.TestCase):
             )
             server_log = root / "server.log"
             server_log.write_text(
-                "[0.0] listening on 0.0.0.0:27073 (v2, proto v26, max_players=4)\n",
+                "[0.0] listening on 0.0.0.0:27073 (v2, proto v27, max_players=4)\n",
                 encoding="utf-8",
             )
             self.assertEqual(
@@ -517,20 +517,20 @@ class SafetyAndSecretTests(unittest.TestCase):
                         sleep_fn=lambda _s: None,
                     )
 
-            # Valid IPC v25 snapshots in Idle story phase pass cleanly (even with existing remotes when opted in).
+            # Valid IPC v27 snapshots in Idle story phase pass cleanly (even with existing remotes when opted in).
             snaps = iter([
                 dict(
                     primary_snapshot(game_heartbeat=10, client_heartbeat=20, remote_count=1, remotes=[{"id": 2}]),
-                    magic="LARPC25",
-                    version=25,
-                    struct_size=74816,
+                    magic="LARPC27",
+                    version=27,
+                    struct_size=309952,
                     story={"valid": True, "phase": "Idle"},
                 ),
                 dict(
                     primary_snapshot(game_heartbeat=11, client_heartbeat=21, remote_count=1, remotes=[{"id": 2}]),
-                    magic="LARPC25",
-                    version=25,
-                    struct_size=74816,
+                    magic="LARPC27",
+                    version=27,
+                    struct_size=309952,
                     story={"valid": True, "phase": "Idle"},
                 ),
             ])

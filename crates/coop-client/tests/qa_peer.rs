@@ -50,7 +50,7 @@ fn scenario(name: &str, seconds: u32, connected: bool) {
                 exited |= seen_vehicle && l.vehicle_net_id == 0;
             }
             traffic |= ipc
-                .read_pop_local()
+                .read_pop_local_boxed()
                 .is_some_and(|p| p.veh_count == 2 && p.ped_count == 4);
             // SAFETY: this test is the only client-side reader and writer.
             while let Some(ev) = unsafe { ipc.game_to_client().pop() } {
@@ -266,13 +266,9 @@ mod mirror_host_localhost {
         if is_executable(&target_client) && is_executable(&target_server) {
             return (target_client, target_server);
         }
-        if is_executable(&dist_client) && is_executable(&dist_server) {
-            return (dist_client, dist_server);
-        }
         panic!(
-            "coop-server binary not found in {} or {}",
-            target_server.display(),
-            dist_dir.display()
+            "coop-server binary not found beside coop-client at {} (build with `cargo build --locked --offline -p coop-server -p coop-client`, or set COOP_QA_USE_DIST=1 for dist/linux)",
+            target_server.display()
         );
     }
 
@@ -313,9 +309,9 @@ mod mirror_host_localhost {
         proc.wait().ok()
     }
 
-    fn read_pop_remote_consistent(ipc: &Ipc) -> RemotePopSnapshot {
+    fn read_pop_remote_consistent(ipc: &Ipc) -> Box<RemotePopSnapshot> {
         for _ in 0..64 {
-            if let Some(snap) = ipc.read_pop_remote() {
+            if let Some(snap) = ipc.read_pop_remote_boxed() {
                 return snap;
             }
             std::thread::yield_now();
@@ -1229,6 +1225,291 @@ mod mirror_host_localhost {
 
         drop(bot_ipc);
         drop(pri_ipc);
+        drop(rig);
+        assert!(!temp_dir.exists());
+    }
+
+    /// Real-binary regression for the `2.0.0-beta.3.1` capability-based election fix:
+    /// 1) A real-engine host reporting `ped_pool_pct = 81% (> 75%)`, `veh_pool_pct = 52%`,
+    ///    `script_veh_cap = 100` joined by a non-pop `QABot` (`follow-owner`, any name, even
+    ///    with `role=primary`) MUST stay `Owner` (`0` flips to `QABot`, `0` `OwnerPoolPressure`
+    ///    migrations in server log).
+    /// 2) Starting `bridge qa-peer --scenario mirror-host` on that same bot explicitly claims
+    ///    `ACTION_CLAIM_SIM_OWNER(1)`, cleanly becomes `Owner` streaming mirrored traffic to the
+    ///    real game client, and cleanly returns authority on exit (`ACTION_CLAIM_SIM_OWNER(0)`).
+    #[test]
+    fn pressured_real_host_keeps_authority_against_qabot_while_mirror_host_takes_and_returns_it() {
+        use coop_ipc::LocalSnapshot;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let client_bin = PathBuf::from(env!("CARGO_BIN_EXE_coop-client"));
+        let server_bin = find_target_debug_server_bin();
+        let secret = ephemeral_secret();
+
+        let mut rig = LocalhostRig::new();
+        let temp_dir = rig.temp_dir.clone();
+        let srv_log = temp_dir.join("server.log");
+        let host_ipc_path = temp_dir.join("real-host.ipc");
+        let bot_dir = temp_dir.join("bot");
+        fs::create_dir_all(&bot_dir).expect("create isolated bot dir");
+        fs::set_permissions(&bot_dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 bot dir");
+        let bot_ipc_path = bot_dir.join("qabot.ipc");
+
+        let mut server_addr = String::new();
+        let srv_log_str = srv_log.to_str().expect("utf-8 srv log");
+        for _ in 0..3 {
+            let port = allocate_loopback_udp_port();
+            let addr = format!("127.0.0.1:{port}");
+            let mut proc = Command::new(&server_bin)
+                .args([
+                    "--bind", &addr,
+                    "--secret", &secret,
+                    "--pop-profile", "full",
+                    "--log", srv_log_str,
+                    "--duration", "50",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("TMPDIR", &temp_dir)
+                .env("HOME", &temp_dir)
+                .env("XDG_CONFIG_HOME", &temp_dir)
+                .spawn()
+                .expect("spawn coop-server");
+            std::thread::sleep(Duration::from_millis(250));
+            if proc.try_wait().expect("poll coop-server").is_none() {
+                server_addr = addr;
+                rig.server = Some(proc);
+                break;
+            }
+        }
+        assert!(rig.server.is_some());
+
+        let host_ipc_str = host_ipc_path.to_str().expect("utf-8 host ipc");
+        rig.secondary = Some(spawn_client_with_stdin_secret(
+            &client_bin,
+            &[
+                "--server", &server_addr,
+                "--secret-stdin",
+                "--name", "RealGame",
+                "--role", "secondary",
+                "--ipc", host_ipc_str,
+                "--duration", "50",
+            ],
+            &secret,
+            &temp_dir,
+        ));
+        let host_ipc = wait_for_ipc_ready(&host_ipc_path, rig.secondary.as_mut().unwrap(), Duration::from_secs(8));
+        let host_id = host_ipc.header().local_player_id;
+
+        // Publish live real-engine telemetry at 81% ped pool (> 75% OWNER_POOL_PRESSURE_PCT!).
+        let mut t_ms = 100u32;
+        let mut tick_real_host = |ped_pct: u8| -> u32 {
+            t_ms = t_ms.wrapping_add(40);
+            let h = host_ipc.header_raw();
+            h.attach_state.store(AttachState::Attached as u8, Relaxed);
+            h.ped_pool_pct.store(ped_pct, Relaxed);
+            h.veh_pool_pct.store(52, Relaxed);
+            h.alloc_frag_pct.store(4, Relaxed);
+            h.script_veh_used.store(14, Relaxed);
+            h.script_veh_cap.store(100, Relaxed);
+            host_ipc.write_local(&LocalSnapshot {
+                valid: 1,
+                time_ms: t_ms,
+                pos: [120.0, 220.0, 20.0],
+                heading: 0.0,
+                health: 200,
+                max_health: 200,
+                model_key: 0x6b13_b6b4_3f95_9856,
+                ..LocalSnapshot::default()
+            });
+            h.game_heartbeat.fetch_add(1, Relaxed);
+            t_ms
+        };
+        for _ in 0..10 {
+            tick_real_host(81);
+            std::thread::sleep(Duration::from_millis(35));
+        }
+
+        // Launch non-pop QABot with Primary role (previously stole authority via OwnerPoolPressure!).
+        let bot_ipc_str = bot_ipc_path.to_str().expect("utf-8 bot ipc");
+        rig.bot = Some(spawn_client_with_stdin_secret(
+            &client_bin,
+            &[
+                "--server", &server_addr,
+                "--secret-stdin",
+                "--name", "QABot",
+                "--role", "primary",
+                "--ipc", bot_ipc_str,
+                "--duration", "50",
+            ],
+            &secret,
+            &temp_dir,
+        ));
+        let bot_ipc = wait_for_ipc_ready(&bot_ipc_path, rig.bot.as_mut().unwrap(), Duration::from_secs(8));
+        let bot_id = bot_ipc.header().local_player_id;
+
+        // Stage 1: Run non-pop `follow-owner` for 6 s -> pressured real game MUST remain Owner the entire time!
+        rig.bridge = Some(
+            Command::new(&client_bin)
+                .args([
+                    "bridge",
+                    "--ipc", bot_ipc_str,
+                    "qa-peer",
+                    "--scenario", "follow-owner",
+                    "--origin", "120,220,20",
+                    "--duration", "6",
+                    "--follow-ipc", host_ipc_str,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("TMPDIR", &temp_dir)
+                .env("HOME", &temp_dir)
+                .env("XDG_CONFIG_HOME", &temp_dir)
+                .spawn()
+                .expect("spawn follow-owner bridge"),
+        );
+
+        let mut saw_shared_owner = false;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let follow_status = loop {
+            tick_real_host(81);
+            let hh = host_ipc.header();
+            let bh = bot_ipc.header();
+            let hp = read_pop_remote_consistent(&host_ipc);
+            assert_ne!(
+                hh.zone_role, ZONE_ROLE_MIRROR,
+                "pressured real host (81% ped pool) flipped to Mirror against non-pop QABot!"
+            );
+            assert_ne!(
+                bh.zone_role, ZONE_ROLE_OWNER,
+                "non-pop QABot stole Owner role from pressured real host!"
+            );
+            if hh.zone_role == ZONE_ROLE_OWNER && bh.zone_role == ZONE_ROLE_MIRROR && hp.zone.owner_id == host_id && hp.zone.solo == 0 {
+                saw_shared_owner = true;
+            }
+            if let Some(status) = rig.bridge.as_mut().expect("bridge").try_wait().expect("poll follow-owner") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "follow-owner timed out");
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        rig.bridge = None;
+        assert!(follow_status.success(), "follow-owner failed: {follow_status}");
+        assert!(saw_shared_owner, "real host never entered shared Owner while QABot stayed Mirror");
+
+        // Stage 2: Start `mirror-host` on the same QABot -> explicit ACTION_CLAIM_SIM_OWNER(1) MUST
+        // grant Owner to QABot and stream active population to the real game client (now healthy Mirror)!
+        rig.bridge = Some(
+            Command::new(&client_bin)
+                .args([
+                    "bridge",
+                    "--ipc", bot_ipc_str,
+                    "qa-peer",
+                    "--scenario", "mirror-host",
+                    "--origin", "120,220,20",
+                    "--duration", "26",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("TMPDIR", &temp_dir)
+                .env("HOME", &temp_dir)
+                .env("XDG_CONFIG_HOME", &temp_dir)
+                .spawn()
+                .expect("spawn mirror-host bridge"),
+        );
+        let mirror_deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            tick_real_host(35);
+            let hh = host_ipc.header();
+            let bh = bot_ipc.header();
+            let hp = read_pop_remote_consistent(&host_ipc);
+            if hh.zone_role == ZONE_ROLE_MIRROR
+                && bh.zone_role == ZONE_ROLE_OWNER
+                && hp.zone.owner_id == bot_id
+                && hp.zone.veh_count >= 2
+                && hp.zone.ped_count >= 4
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < mirror_deadline,
+                "mirror-host failed to take over and stream to real client (host role={}, bot role={}, pop={:?})",
+                hh.zone_role,
+                bh.zone_role,
+                hp.zone
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        // Stop mirror-host, release explicit sim-owner (same IPC mailbox call Lease::drop issues
+        // on clean exit), and keep QABot publishing live non-pop state alongside pressured RealGame
+        // (81% ped pool): authority MUST return straight back to RealGame (`RealPlayerPriority`)!
+        let _ = stop_child(&mut rig.bridge, Duration::from_secs(3));
+        bot_ipc.submit_activity_cmd(coop_proto::activity::ACTION_CLAIM_SIM_OWNER, 0, 0);
+        let return_deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let now_t = tick_real_host(81);
+            let bh = bot_ipc.header_raw();
+            bh.attach_state.store(AttachState::Attached as u8, Relaxed);
+            bot_ipc.write_local(&LocalSnapshot {
+                valid: 1,
+                time_ms: now_t,
+                pos: [124.0, 220.0, 20.0],
+                heading: 0.0,
+                health: 200,
+                max_health: 200,
+                model_key: 0x6b13_b6b4_3f95_9856,
+                ..LocalSnapshot::default()
+            });
+            bh.game_heartbeat.fetch_add(1, Relaxed);
+            let hh = host_ipc.header();
+            let bh_snap = bot_ipc.header();
+            let hp = read_pop_remote_consistent(&host_ipc);
+            if hh.zone_role == ZONE_ROLE_OWNER
+                && bh_snap.zone_role == ZONE_ROLE_MIRROR
+                && hp.zone.owner_id == host_id
+                && hp.zone.solo == 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < return_deadline,
+                "authority did not return to pressured real host after sim-owner release (host={}, bot={})",
+                hh.zone_role,
+                bh_snap.zone_role
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        let _ = stop_child(&mut rig.bot, Duration::from_secs(3));
+        let _ = stop_child(&mut rig.secondary, Duration::from_secs(3));
+        let _ = stop_child(&mut rig.server, Duration::from_secs(3));
+        let log_txt = fs::read_to_string(&srv_log).unwrap_or_default();
+        assert!(
+            !log_txt.contains("OwnerPoolPressure"),
+            "unexpected OwnerPoolPressure migration in server log:\n{log_txt}"
+        );
+        assert!(
+            log_txt.contains("sim-owner -> true") && log_txt.contains("sim-owner -> false"),
+            "mirror-host must explicitly claim and release sim-owner:\n{log_txt}"
+        );
+        assert!(
+            log_txt.contains("RealPlayerPriority"),
+            "releasing sim-owner must return authority via RealPlayerPriority:\n{log_txt}"
+        );
+
+        drop(bot_ipc);
+        drop(host_ipc);
         drop(rig);
         assert!(!temp_dir.exists());
     }

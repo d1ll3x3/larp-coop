@@ -1,5 +1,5 @@
 //! The Win32 side: `DllMain`, VEH crash logger initialization, worker thread,
-//! title image search, script-thread ride, and v25 IPC publishing.
+//! title image search, script-thread ride, and v27 IPC publishing.
 
 #[macro_use]
 pub mod log;
@@ -16,7 +16,7 @@ mod tests;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -44,9 +44,15 @@ static PED_POOL_PCT: AtomicU8 = AtomicU8::new(POOL_PCT_UNKNOWN);
 static VEH_POOL_PCT: AtomicU8 = AtomicU8::new(POOL_PCT_UNKNOWN);
 static ALLOC_FRAG_PCT: AtomicU8 = AtomicU8::new(POOL_PCT_UNKNOWN);
 static ALLOC_LIST_OK: AtomicU8 = AtomicU8::new(1);
-static WORLD_POP_PEDS_LIVE: AtomicU8 = AtomicU8::new(0);
-static WORLD_POP_VEHS_LIVE: AtomicU8 = AtomicU8::new(0);
-static POP_POOL_HITS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static WORLD_POP_PEDS_LIVE: AtomicU16 = AtomicU16::new(0);
+static WORLD_POP_VEHS_LIVE: AtomicU16 = AtomicU16::new(0);
+static WORLD_POP_PEDS_PENDING: AtomicU16 = AtomicU16::new(0);
+static WORLD_POP_VEHS_PENDING: AtomicU16 = AtomicU16::new(0);
+static SCRIPT_VEH_USED: AtomicU16 = AtomicU16::new(0);
+static SCRIPT_VEH_CAP: AtomicU16 = AtomicU16::new(0);
+static PENDING_VEH_USED: AtomicU16 = AtomicU16::new(0);
+static PENDING_VEH_CAP: AtomicU16 = AtomicU16::new(0);
+static POP_POOL_HITS: AtomicU16 = AtomicU16::new(0);
 
 /// Ms since the DLL started.
 pub fn clock_ms() -> f64 {
@@ -59,13 +65,21 @@ pub fn set_pool_pcts(ped_pct: u8, veh_pct: u8) {
     VEH_POOL_PCT.store(veh_pct, Ordering::Relaxed);
 }
 
-/// Records latest streaming allocator fragmentation & Phase 4 live world counts.
-pub fn set_phase4_telemetry(alloc_frag_pct: u8, alloc_list_ok: bool, peds_live: u8, vehs_live: u8, pool_hits: u16) {
+/// Records latest streaming allocator fragmentation & DLL-owned v27 world population telemetry.
+/// (`world_pop_*_registered`, `world_pop_overflow_*`, and `pop_epoch` are owned solely by `coop-client`
+/// so no dual-writer races can overwrite live census counts while the game is paused or transitioning.)
+pub fn set_phase4_telemetry(alloc_frag_pct: u8, alloc_list_ok: bool, tel: &world::WorldTelemetry) {
     ALLOC_FRAG_PCT.store(alloc_frag_pct, Ordering::Relaxed);
     ALLOC_LIST_OK.store(u8::from(alloc_list_ok), Ordering::Relaxed);
-    WORLD_POP_PEDS_LIVE.store(peds_live, Ordering::Relaxed);
-    WORLD_POP_VEHS_LIVE.store(vehs_live, Ordering::Relaxed);
-    POP_POOL_HITS.store(pool_hits, Ordering::Relaxed);
+    WORLD_POP_PEDS_LIVE.store(tel.peds_live, Ordering::Relaxed);
+    WORLD_POP_VEHS_LIVE.store(tel.vehs_live, Ordering::Relaxed);
+    WORLD_POP_PEDS_PENDING.store(tel.peds_pending, Ordering::Relaxed);
+    WORLD_POP_VEHS_PENDING.store(tel.vehs_pending, Ordering::Relaxed);
+    SCRIPT_VEH_USED.store(tel.script_veh_used, Ordering::Relaxed);
+    SCRIPT_VEH_CAP.store(tel.script_veh_cap, Ordering::Relaxed);
+    PENDING_VEH_USED.store(tel.pending_veh_used, Ordering::Relaxed);
+    PENDING_VEH_CAP.store(tel.pending_veh_cap, Ordering::Relaxed);
+    POP_POOL_HITS.store(tel.pool_hits, Ordering::Relaxed);
 }
 
 /// The entry point: keeps the handle, turns off thread notifications,
@@ -133,6 +147,12 @@ fn publish_locked(slot: &mut Option<LocalSnapshot>, edit: impl FnOnce(&mut Local
         hdr.alloc_list_ok.store(ALLOC_LIST_OK.load(Ordering::Relaxed), Ordering::Relaxed);
         hdr.world_pop_peds_live.store(WORLD_POP_PEDS_LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
         hdr.world_pop_vehs_live.store(WORLD_POP_VEHS_LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.world_pop_peds_pending.store(WORLD_POP_PEDS_PENDING.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.world_pop_vehs_pending.store(WORLD_POP_VEHS_PENDING.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.script_veh_used.store(SCRIPT_VEH_USED.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.script_veh_cap.store(SCRIPT_VEH_CAP.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.pending_veh_used.store(PENDING_VEH_USED.load(Ordering::Relaxed), Ordering::Relaxed);
+        hdr.pending_veh_cap.store(PENDING_VEH_CAP.load(Ordering::Relaxed), Ordering::Relaxed);
         hdr.pop_pool_hits.store(POP_POOL_HITS.load(Ordering::Relaxed), Ordering::Relaxed);
         hdr.veh_guard_armed.store(u8::from(crash::is_armed()), Ordering::Release);
         hdr.game_heartbeat.store(hb, Ordering::Release);
@@ -290,7 +310,26 @@ fn idle(ms: u64) {
         let riding = !ride::stopped();
         let attach = AttachState::from_u8(ATTACH.load(Ordering::Acquire));
         let now = clock_ms();
-        publish(|s| crate::pause::idle_publish(s, attach, now, sampled, riding));
+        let mut anim_sync: Option<(bool, bool)> = None;
+        publish(|s| {
+            crate::pause::idle_publish(s, attach, now, sampled, riding);
+            anim_sync = Some((s.valid != 0, s.flags & coop_proto::pflag::PAUSED != 0));
+        });
+        if let (Some((valid, paused)), Some(ipc)) = (anim_sync, IPC.get()) {
+            if !valid {
+                ipc.write_local_anim(&coop_ipc::LocalAnimSlot::default());
+            } else if paused
+                && let Some(mut anim) = ipc.read_local_anim()
+                && anim.valid != 0
+                && anim.snap_flags & coop_proto::anim::snap_flag::PAUSED == 0
+            {
+                anim.snap_flags |= coop_proto::anim::snap_flag::PAUSED;
+                anim.edge_len = 0;
+                anim.edges = [coop_ipc::AnimActionSlot::default(); coop_ipc::MAX_ANIM_EDGES];
+                anim.seq = anim.seq.wrapping_add(1).max(1);
+                ipc.write_local_anim(&anim);
+            }
+        }
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return;
@@ -386,6 +425,12 @@ fn worker_main() {
         on_off(hands_off[1] && !task_probe_off),
         on_off(hands_off[2] && !task_probe_off),
         on_off(hands_off[3] && !task_probe_off)
+    );
+    let anim_v2_off = off(env::ANIM_V2, env::ANIM_V2_ALT);
+    game::set_anim_v2_off(anim_v2_off);
+    log!(
+        "layered animation controller (Beta.2): {}",
+        if anim_v2_off { "disabled (LARP_COOP_ANIM_V2=0, exact Beta.1 fallback)" } else { "enabled (multi-layer conflict/expiry guard + Beta.1 fallback)" }
     );
 
     let tune_path = env::var_os_any(env::TUNE, env::TUNE_ALT)

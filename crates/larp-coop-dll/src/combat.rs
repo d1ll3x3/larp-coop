@@ -411,10 +411,86 @@ pub struct MeleeSwingStep {
     /// Gently clear lingering AI combat (`IsPedInCombat`) once when the swing hold ends.
     pub clear_lingering_combat: bool,
     /// Initial prop/bag-bound `TASK_MELEE` did not confirm: retry untargeted with a verified
-    /// default human punch (`DEFAULT_HUMAN_MELEE_ACTIONS[combo_index % 4]`).
+    /// action hash so air swings and punching bags always reach native `0x08b`.
     pub use_fallback_untargeted: bool,
     /// Monotonic swing counter used to cycle left/right/hook default punches cleanly.
     pub combo_index: u8,
+    /// True when this step started from a distinct combo `action_hash` change while already
+    /// in melee (allowing clean `SetPedMeleeAction` chaining onto active `CTaskMelee`).
+    pub is_combo_reentry: bool,
+}
+
+/// Pure melee dispatch decision for one stand-in swing attempt (verified against build `1.0.2.1`
+/// `TaskMelee` `0x44c_7610` and `SetPedMeleeAction` `0x4bd_9c20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeleeDispatchPlan {
+    /// Target passed to `MeleeSettings` (`[0, 0]` for untargeted air swings and untargeted fallbacks).
+    pub target: Entity,
+    /// Verified action-result hash (`0` only for hostile close-range person homing).
+    pub action: u32,
+    /// Snap heading immediately before issuing an explicit-action swing.
+    pub snap_heading: bool,
+    /// Try `SetPedMeleeAction(ped, action)` first to chain cleanly onto an active `CTaskMelee` (`0x089`).
+    pub try_chain_native: bool,
+    /// Call `ClearPedTasks` before falling back to `TaskMelee` (skipped if chaining succeeds).
+    pub clear_before_task: bool,
+}
+
+/// Decides target, action hash, heading snap, and `SetPedMeleeAction` chaining for one swing.
+///
+/// Always prefers the sender's resolved live melee action hash (`resolved_live_action`) even on
+/// untargeted/air swings (build `1.0.2.1` logs proved hardcoded defaults alone fail to enter
+/// `0x08b`, whereas live resolved hashes confirm in ~48 ms). Chains onto an active `CTaskMelee`
+/// on retries AND combo re-entries before tearing down with `ClearPedTasks` + `TaskMelee`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_melee_dispatch(
+    raw_target: Entity,
+    is_person: bool,
+    person_dist_m: f32,
+    hostile_ready: bool,
+    resolved_live_action: u32,
+    fallback_default: u32,
+    in_melee_combat: bool,
+    clear_first: bool,
+    is_combo_reentry: bool,
+    use_fallback_untargeted: bool,
+    native_strike_active: bool,
+) -> MeleeDispatchPlan {
+    let pick_explicit = |prefer_live: bool| -> u32 {
+        if prefer_live && resolved_live_action != 0 {
+            resolved_live_action
+        } else if fallback_default != 0 {
+            fallback_default
+        } else {
+            resolved_live_action
+        }
+    };
+
+    let (target, action, snap_heading) = if use_fallback_untargeted {
+        // Untargeted fallback actually clears target to `[0, 0]` and keeps a verified live action
+        // hash when `raw_target` was targeted (switching target first before discarding a live hash).
+        let prefer_live = raw_target != [0, 0] && resolved_live_action != 0;
+        ([0, 0], pick_explicit(prefer_live), true)
+    } else if is_person {
+        let a = if hostile_ready && melee_homes_on_person(person_dist_m) {
+            0
+        } else {
+            pick_explicit(true)
+        };
+        (raw_target, a, a != 0)
+    } else {
+        // Air swings (`raw_target == [0, 0]`) and prop/bag swings BOTH preserve the sender's
+        // verified live action hash instead of discarding it for a hardcoded default.
+        (raw_target, pick_explicit(true), true)
+    };
+
+    let try_chain_native = in_melee_combat
+        && action != 0
+        && !native_strike_active
+        && (!clear_first || is_combo_reentry);
+    let clear_before_task = clear_first && !native_strike_active;
+
+    MeleeDispatchPlan { target, action, snap_heading, try_chain_native, clear_before_task }
 }
 
 /// Pure rising-edge + combo-hash detector, ~60 ms retry queue, and 1250..1800 ms hold timer
@@ -425,6 +501,7 @@ pub struct MeleeSwingWatch {
     active: bool,
     confirmed: bool,
     last_action_hash: u32,
+    last_instance_id: u16,
     attempt_count: u8,
     combo_index: u8,
     last_swing_ms: f64,
@@ -441,6 +518,7 @@ impl Default for MeleeSwingWatch {
             active: false,
             confirmed: false,
             last_action_hash: 0,
+            last_instance_id: 0,
             attempt_count: 0,
             combo_index: 0,
             last_swing_ms: f64::MIN,
@@ -480,22 +558,65 @@ impl MeleeSwingWatch {
         remote_moving: bool,
         now: f64,
     ) -> MeleeSwingStep {
+        self.step_swing_layered(
+            melee_flag,
+            action_hash,
+            None,
+            false,
+            in_range,
+            performing_melee,
+            in_melee_combat,
+            in_combat,
+            remote_moving,
+            now,
+        )
+    }
+
+    /// Option B / layered melee state-machine step: accepts an explicit reconciler trigger
+    /// `directive_trigger: Option<(instance_id, action_hash)>` (allowing back-to-back swings with
+    /// the SAME action hash and brief swings recovered from `recent_edges` to fire cleanly with zero
+    /// duplicates) and `directive_cancel` (releasing stale holds cleanly on bounded expiry).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_swing_layered(
+        &mut self,
+        melee_flag: bool,
+        action_hash: u32,
+        directive_trigger: Option<(u16, u32)>,
+        directive_cancel: bool,
+        in_range: bool,
+        performing_melee: bool,
+        in_melee_combat: bool,
+        in_combat: bool,
+        remote_moving: bool,
+        now: f64,
+    ) -> MeleeSwingStep {
         let rose = melee_flag && !self.was_melee;
+        let effective_hash = directive_trigger.map(|(_, h)| h).filter(|&h| h != 0).unwrap_or(action_hash);
+        let new_instance = directive_trigger.is_some_and(|(id, _)| id != 0 && id != self.last_instance_id);
         let combo_changed = melee_flag
             && self.was_melee
-            && action_hash != 0
-            && action_hash != self.last_action_hash
+            && effective_hash != 0
+            && effective_hash != self.last_action_hash
             && now - self.last_swing_ms >= MELEE_COMBO_COOLDOWN_MS;
-        self.was_melee = melee_flag;
-        if !melee_flag {
+        let instance_reentry = new_instance && (self.active || self.was_melee);
+        self.was_melee = melee_flag || new_instance;
+        if !melee_flag && !new_instance {
             self.last_action_hash = 0;
         }
 
-        let start_fresh = (rose && now - self.last_swing_ms >= MELEE_COOLDOWN_MS) || combo_changed;
+        let start_fresh = (rose && now - self.last_swing_ms >= MELEE_COOLDOWN_MS)
+            || combo_changed
+            || (new_instance && now - self.last_swing_ms >= MELEE_COMBO_COOLDOWN_MS);
         if start_fresh && in_range {
+            let is_reentry = combo_changed || instance_reentry;
             self.active = true;
             self.confirmed = false;
-            self.last_action_hash = action_hash;
+            self.last_action_hash = effective_hash;
+            if let Some((id, _)) = directive_trigger
+                && id != 0
+            {
+                self.last_instance_id = id;
+            }
             self.attempt_count = 1;
             self.combo_index = self.combo_index.wrapping_add(1);
             self.last_swing_ms = now;
@@ -510,6 +631,7 @@ impl MeleeSwingWatch {
                 clear_lingering_combat: false,
                 use_fallback_untargeted: false,
                 combo_index: self.combo_index,
+                is_combo_reentry: is_reentry,
             };
         }
 
@@ -524,11 +646,14 @@ impl MeleeSwingWatch {
             self.confirmed = true;
         }
 
+        let cancelled_expired = directive_cancel && !performing_melee;
         let early_release = remote_moving
             && !melee_flag
             && !performing_melee
             && now - self.last_swing_ms >= MELEE_MIN_HOLD_MS;
-        let still_holding = !early_release && (now < self.hold_until_ms || (performing_melee && now < self.max_hold_until_ms));
+        let still_holding = !cancelled_expired
+            && !early_release
+            && (now < self.hold_until_ms || (performing_melee && now < self.max_hold_until_ms));
         if still_holding {
             let mut issue_task = false;
             let mut use_fallback_untargeted = false;
@@ -549,6 +674,7 @@ impl MeleeSwingWatch {
                 clear_lingering_combat: false,
                 use_fallback_untargeted,
                 combo_index: self.combo_index,
+                is_combo_reentry: false,
             };
         }
 
@@ -565,6 +691,7 @@ impl MeleeSwingWatch {
             clear_lingering_combat: in_combat || in_melee_combat || performing_melee,
             use_fallback_untargeted: false,
             combo_index: self.combo_index,
+            is_combo_reentry: false,
         }
     }
 
@@ -1974,6 +2101,7 @@ mod tests {
                 clear_lingering_combat: false,
                 use_fallback_untargeted: false,
                 combo_index: 1,
+                is_combo_reentry: false,
             }
         );
         // Before 260 ms: holds walk without cancelling/restarting an air or prop swing during blend-in.
@@ -1993,6 +2121,7 @@ mod tests {
                 clear_lingering_combat: false,
                 use_fallback_untargeted: true,
                 combo_index: 1,
+                is_combo_reentry: false,
             }
         );
         // Never retries a second time within the 450 ms window (260 + 260 > 450).
@@ -2017,6 +2146,7 @@ mod tests {
                 clear_lingering_combat: true,
                 use_fallback_untargeted: false,
                 combo_index: 1,
+                is_combo_reentry: false,
             }
         );
         // Next tick is completely idle (no repeated clear).
@@ -2327,5 +2457,37 @@ mod tests {
         assert!(!can_run_gun_task(true, false, false), "never spawn CTaskGun while 3D weapon entity is NULL");
         assert!(!can_run_gun_task(true, true, true), "never spawn CTaskGun while holstered");
         assert!(can_run_gun_task(true, true, false));
+    }
+
+    #[test]
+    fn plan_melee_dispatch_preserves_live_hash_on_air_swings_and_chains_combos() {
+        // Air swing (`target == [0, 0]`) MUST keep sender's resolved live action hash (fixes S33 0/4 0x08b loss).
+        let air = plan_melee_dispatch([0, 0], false, f32::INFINITY, false, 0x22f2_c915, 0xf1cd_ead7, false, true, false, false, false);
+        assert_eq!(air.target, [0, 0]);
+        assert_eq!(air.action, 0x22f2_c915);
+        assert!(air.snap_heading);
+        assert!(!air.try_chain_native);
+        assert!(air.clear_before_task);
+
+        // Combo re-entry while already inside `CTaskMelee` (`0x089`) tries `SetPedMeleeAction` chaining first!
+        let combo = plan_melee_dispatch([0, 0], false, f32::INFINITY, false, 0x0af1_f4f2, 0xd36b_5cd6, true, true, true, false, false);
+        assert_eq!(combo.action, 0x0af1_f4f2);
+        assert!(combo.try_chain_native);
+
+        // Fallback untargeted retry from a targeted prop actually clears target to `[0, 0]` and keeps verified live hash.
+        let fb = plan_melee_dispatch([77, 1], false, 1.2, false, 0x2c94_7c06, 0x1368_4847, true, false, false, true, false);
+        assert_eq!(fb.target, [0, 0]);
+        assert_eq!(fb.action, 0x2c94_7c06);
+        assert!(fb.try_chain_native);
+
+        // Fallback untargeted retry from an air swing switches to fallback default if live hash failed to confirm.
+        let fb_air = plan_melee_dispatch([0, 0], false, f32::INFINITY, false, 0x22f2_c915, 0x1368_4847, true, false, false, true, false);
+        assert_eq!(fb_air.target, [0, 0]);
+        assert_eq!(fb_air.action, 0x1368_4847);
+
+        // Active native `0x08b` strike blocks both chaining and `ClearPedTasks`.
+        let guarded = plan_melee_dispatch([0, 0], false, f32::INFINITY, false, 0x22f2_c915, 0x1368_4847, true, true, true, false, true);
+        assert!(!guarded.try_chain_native);
+        assert!(!guarded.clear_before_task);
     }
 }

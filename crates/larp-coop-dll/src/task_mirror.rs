@@ -110,10 +110,10 @@ pub const NATIVE_FOR_TYPE: &[(u16, &str)] = &[
 ];
 
 /// Root / holder tasks every ped runs whatever it does (live evidence): the player's
-/// own control roots (with their armed / unarmed on-foot children `0x012` / `0x013`),
-/// an AI ped's ambient roots, the heading holder, and the holders a script command
-/// runs inside. They never mean "doing an action".
-pub const ROOT_TASKS: &[u16] = &[0x00e, 0x010, 0x012, 0x013, 0x021, 0x02e, 0x0c7, 0x0ee, 0x0ff, 0x108];
+/// own control roots (with their armed / unarmed on-foot children `0x012` / `0x013` and
+/// passive movement helper `0x00f`), an AI ped's ambient roots, the heading holder, and
+/// the holders a script command runs inside. They never mean "doing an action".
+pub const ROOT_TASKS: &[u16] = &[0x00e, 0x00f, 0x010, 0x012, 0x013, 0x021, 0x02e, 0x0c7, 0x0ee, 0x0ff, 0x108];
 
 /// Meanings read live from both sides' task trees (they override the static table:
 /// the static walk mislabelled `0x010`, `0x012` and `0x043`).
@@ -123,10 +123,15 @@ pub const LIVE_LABELS: &[(u16, &str)] = &[
     (0x043, "swimming"),
     (0x072, "scenario"),
     (0x089, "melee-combat"),
+    (0x08a, "melee-move"),
     (0x08b, "melee-action"),
+    (0x0a4, "anim-move"),
+    (0x0ba, "vehicle-move"),
     (0x0e9, "anim-scene"),
     (0x152, "aim-fire"),
     (0x154, "reload"),
+    (0x162, "item-interaction"),
+    (0x163, "item-interaction-sub"),
     (0x1b5, "jump-into-water"),
 ];
 
@@ -152,6 +157,9 @@ pub enum ReloadStep {
     Restore,
 }
 
+/// Minimum time (ms) a confirmed native reload must run before early completion releases the hold.
+pub const RELOAD_MIN_CONFIRM_MS: f64 = 450.0;
+
 /// Mirrors the remote player's reloads: a rising edge of their reload task starts one
 /// on an armed stand-in (whose clip is otherwise infinite, so it never reloads alone).
 #[derive(Debug, Clone, Copy)]
@@ -159,11 +167,12 @@ pub struct ReloadMirror {
     was: bool,
     last_ms: f64,
     restore_at: Option<f64>,
+    confirmed_native: bool,
 }
 
 impl Default for ReloadMirror {
     fn default() -> ReloadMirror {
-        ReloadMirror { was: false, last_ms: f64::MIN, restore_at: None }
+        ReloadMirror { was: false, last_ms: f64::MIN, restore_at: None, confirmed_native: false }
     }
 }
 
@@ -177,17 +186,62 @@ impl ReloadMirror {
         self.restore_at.is_some()
     }
 
+    /// Whether the current reload window was confirmed playing natively on the stand-in.
+    pub fn confirmed_native(&self) -> bool {
+        self.confirmed_native
+    }
+
+    /// Backwards-compatible reload mirror step (assumes no stand-in native completion probe).
     pub fn step(&mut self, sender: &[u16], armed: bool, now_ms: f64) -> ReloadStep {
+        self.step_with_live(sender, armed, false, now_ms)
+    }
+
+    /// Reload mirror step aware of whether the stand-in is actively running native reload
+    /// (`IsPedReloading` or task `0x154`): confirms native start and releases cleanly once both
+    /// sides finish after [`RELOAD_MIN_CONFIRM_MS`] instead of holding unnecessarily for 3 s.
+    pub fn step_with_live(
+        &mut self,
+        sender: &[u16],
+        armed: bool,
+        standin_reloading: bool,
+        now_ms: f64,
+    ) -> ReloadStep {
+        self.step_layered(sender, armed, standin_reloading, false, false, now_ms)
+    }
+
+    /// Option B / layered reload mirror step: supports explicit `force_start` (from
+    /// `ReceiverAnimReconciler` `LayerCommand::Start(Reload)` including brief edges recovered from
+    /// `recent_edges`) and `force_cancel` (from bounded coast expiry / abrupt cancel) without
+    /// breaking Beta.1 rising-edge `TASK_RELOAD` detection.
+    pub fn step_layered(
+        &mut self,
+        sender: &[u16],
+        armed: bool,
+        standin_reloading: bool,
+        force_start: bool,
+        force_cancel: bool,
+        now_ms: f64,
+    ) -> ReloadStep {
         let reloading = sender.contains(&TASK_RELOAD);
         let rose = reloading && !self.was;
         self.was = reloading;
-        if rose && armed && now_ms - self.last_ms >= RELOAD_COOLDOWN_MS {
+        if (rose || force_start) && armed && now_ms - self.last_ms >= RELOAD_COOLDOWN_MS {
             self.last_ms = now_ms;
             self.restore_at = Some(now_ms + RELOAD_HOLD_MS);
+            self.confirmed_native = standin_reloading;
             return ReloadStep::Start;
         }
-        if self.restore_at.is_some_and(|t| now_ms >= t || !armed) {
+        if self.restore_at.is_some() && standin_reloading {
+            self.confirmed_native = true;
+        }
+        let early_done = self.confirmed_native
+            && !reloading
+            && !standin_reloading
+            && now_ms - self.last_ms >= RELOAD_MIN_CONFIRM_MS;
+        let cancelled = force_cancel && !standin_reloading;
+        if self.restore_at.is_some_and(|t| now_ms >= t || !armed || early_done || cancelled) {
             self.restore_at = None;
+            self.confirmed_native = false;
             return ReloadStep::Restore;
         }
         ReloadStep::None
@@ -446,7 +500,10 @@ mod tests {
         assert_eq!(TaskKind::of(0x089), TaskKind::Live("melee-combat"));
         assert_eq!(TaskKind::of(0x043), TaskKind::Live("swimming"));
         assert_eq!(TaskKind::of(0x010), TaskKind::Root);
+        assert_eq!(TaskKind::of(0x00f), TaskKind::Root, "player passive movement helper is not an action");
         assert_eq!(TaskKind::of(0x012), TaskKind::Root, "the player's armed on-foot state, not a reload");
+        assert_eq!(TaskKind::of(0x162), TaskKind::Live("item-interaction"));
+        assert!(!is_action(0x00f));
         assert!(ROOT_TASKS.windows(2).all(|w| w[0] < w[1]));
         assert!(LIVE_LABELS.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(TaskKind::of(0x10b), TaskKind::Motion);
@@ -496,6 +553,14 @@ mod tests {
         assert_eq!(r.step(&reloading, true, 0.0), ReloadStep::Start);
         r.step(&aiming, true, 100.0);
         assert_eq!(r.step(&reloading, true, 300.0), ReloadStep::None);
+        // Confirmed native reload finishes early once both sides clear after RELOAD_MIN_CONFIRM_MS.
+        let mut r = ReloadMirror::default();
+        assert_eq!(r.step_with_live(&reloading, true, false, 100.0), ReloadStep::Start);
+        assert_eq!(r.step_with_live(&reloading, true, true, 200.0), ReloadStep::None);
+        assert!(r.confirmed_native());
+        assert_eq!(r.step_with_live(&aiming, true, false, 400.0), ReloadStep::None, "min confirm window still open");
+        assert_eq!(r.step_with_live(&aiming, true, false, 600.0), ReloadStep::Restore);
+        assert!(!r.holding());
     }
 
     #[test]

@@ -1,10 +1,10 @@
-//! `coop-client inspect` — reads `coop-ipc` v25 shared memory as JSON or text.
+//! `coop-client inspect` — reads `coop-ipc` v27 shared memory as JSON or text.
 
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use coop_ipc::{Ipc, StorySnapshot, get_str};
+use coop_ipc::{AnimActionSlot, Ipc, LocalAnimSlot, PopFunnelCounters, RemoteAnimSlot, StorySnapshot, get_str};
 use coop_proto::{Protagonist, ReviveKind, VehicleKind, pflag};
 
 fn revive_name(b: u8) -> &'static str {
@@ -68,10 +68,81 @@ fn story_json(story: Option<&StorySnapshot>) -> String {
     )
 }
 
-fn remote_json(r: &coop_ipc::RemotePlayerSlot) -> String {
-    let wp = r.waypoint.get().map_or_else(|| "null".into(), vec3_json);
+fn tasks_json(tasks: &coop_ipc::TaskSigSlot) -> String {
+    let mut out = String::from("[");
+    for (i, id) in tasks.as_slice().iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&id.to_string());
+    }
+    out.push(']');
+    out
+}
+
+fn anim_action_json(a: &AnimActionSlot) -> String {
     format!(
-        "{{\"id\":{},\"name\":{},\"role\":{},\"pos\":{},\"heading\":{:.3},\"health_pct\":{},\"paused\":{},\"in_mission\":{},\"in_cutscene\":{},\"outfit_hash\":\"{:#x}\",\"outfit_items\":{},\"waypoint\":{},\"in_vehicle\":{},\"vehicle_net_id\":{},\"seat\":{},\"ragdoll\":{},\"revive\":{},\"revive_pct\":{},\"flags\":{},\"vel\":{},\"move_speed\":{:.3},\"scenario_hash\":\"{:#x}\",\"weapon_hash\":\"{:#x}\",\"shots\":{}}}",
+        "{{\"layer\":{},\"kind\":{},\"phase\":{},\"flags\":{},\"instance_id\":{},\"elapsed_ms\":{},\"param_hash\":\"{:#x}\"}}",
+        a.layer, a.kind, a.phase, a.flags, a.instance_id, a.elapsed_ms, a.param_hash
+    )
+}
+
+fn anim_actions_json(items: &[AnimActionSlot]) -> String {
+    let mut out = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&anim_action_json(item));
+    }
+    out.push(']');
+    out
+}
+
+fn local_anim_json(slot: Option<&LocalAnimSlot>) -> String {
+    let Some(s) = slot else {
+        return "null".into();
+    };
+    if !s.is_valid() {
+        return "null".into();
+    }
+    format!(
+        "{{\"valid\":true,\"epoch\":{},\"seq\":{},\"time_ms\":{},\"flags\":{},\"active\":{},\"edges\":{}}}",
+        s.epoch,
+        s.seq,
+        s.time_ms,
+        s.snap_flags,
+        anim_actions_json(s.active_slice()),
+        anim_actions_json(s.edge_slice()),
+    )
+}
+
+fn remote_anim_json(slot: Option<&RemoteAnimSlot>) -> String {
+    let Some(s) = slot else {
+        return "null".into();
+    };
+    if !s.is_valid() {
+        return "null".into();
+    }
+    let age_ms = if s.age_ms == u32::MAX { -1 } else { i64::from(s.age_ms) };
+    format!(
+        "{{\"valid\":true,\"epoch\":{},\"seq\":{},\"age_ms\":{},\"transit_ms\":{},\"time_ms\":{},\"flags\":{},\"active\":{},\"edges\":{}}}",
+        s.epoch,
+        s.seq,
+        age_ms,
+        s.transit_ms,
+        s.time_ms,
+        s.snap_flags,
+        anim_actions_json(s.active_slice()),
+        anim_actions_json(s.edge_slice()),
+    )
+}
+
+fn remote_json(r: &coop_ipc::RemotePlayerSlot, anim: Option<&RemoteAnimSlot>) -> String {
+    let wp = r.waypoint.get().map_or_else(|| "null".into(), vec3_json);
+    let age_ms = if r.age_ms == u32::MAX { -1 } else { i64::from(r.age_ms) };
+    format!(
+        "{{\"id\":{},\"name\":{},\"role\":{},\"pos\":{},\"heading\":{:.3},\"health_pct\":{},\"paused\":{},\"in_mission\":{},\"in_cutscene\":{},\"outfit_hash\":\"{:#x}\",\"outfit_items\":{},\"waypoint\":{},\"in_vehicle\":{},\"vehicle_net_id\":{},\"seat\":{},\"ragdoll\":{},\"revive\":{},\"revive_pct\":{},\"flags\":{},\"vel\":{},\"move_speed\":{:.3},\"scenario_hash\":\"{:#x}\",\"weapon_hash\":\"{:#x}\",\"shots\":{},\"age_ms\":{},\"move_sub\":{},\"tasks\":{},\"anim\":{}}}",
         r.player_id,
         escape_json(&get_str(&r.name)),
         escape_json(role_name(r.role)),
@@ -96,16 +167,101 @@ fn remote_json(r: &coop_ipc::RemotePlayerSlot) -> String {
         r.scenario_hash,
         r.weapon_hash,
         r.shots,
+        age_ms,
+        r.move_sub,
+        tasks_json(&r.tasks),
+        remote_anim_json(anim),
     )
 }
 
-/// Renders a single coherent JSON snapshot of the mapped `coop-ipc` v25 file.
+fn pop_funnel_json(t: Option<&PopFunnelCounters>) -> String {
+    let Some(f) = t else {
+        return "null".into();
+    };
+    format!(
+        "{{\"snapshot_seq\":{},\"pop_epoch\":{},\"peds_detected\":{},\"peds_eligible\":{},\"peds_registered\":{},\"peds_materialized\":{},\"vehs_detected\":{},\"vehs_eligible\":{},\"vehs_registered\":{},\"vehs_materialized\":{},\"police_detected\":{},\"police_synced\":{},\"mission_detected\":{},\"mission_synced\":{},\"excl_player_or_standin\":{},\"excl_shared_veh_dedup\":{},\"excl_dormant_pool\":{},\"excl_non_human_or_invalid\":{},\"excl_out_of_scope\":{},\"excl_orphan_occupant\":{},\"excl_census_overflow_peds\":{},\"excl_census_overflow_vehs\":{},\"excl_legacy_profile_cap\":{},\"defer_loading_model\":{},\"defer_asking_vehicle\":{},\"defer_waiting_parent_veh\":{},\"defer_script_veh_headroom\":{},\"defer_ped_pool_watermark\":{},\"defer_pending_veh_guard\":{},\"defer_model_budget_busy\":{},\"defer_spawn_rate_queued\":{},\"defer_cutscene\":{},\"defer_promoted_local\":{},\"srv_pending_registration\":{},\"script_veh_used\":{},\"script_veh_cap\":{},\"pending_veh_used\":{},\"pending_veh_cap\":{},\"despawn_explicit_total\":{},\"despawn_scope_total\":{},\"despawn_promoted_total\":{},\"despawn_manifest_expired_total\":{},\"rotation_turns_total\":{},\"look_asm_evicted_total\":{},\"recycle_hits_total\":{},\"create_failures_total\":{},\"ped_pool_used\":{},\"ped_pool_cap\":{},\"veh_pool_used\":{},\"veh_pool_cap\":{},\"srv_pressure_throttled\":{}}}",
+        f.snapshot_seq,
+        f.pop_epoch,
+        f.peds_detected,
+        f.peds_eligible,
+        f.peds_registered,
+        f.peds_materialized,
+        f.vehs_detected,
+        f.vehs_eligible,
+        f.vehs_registered,
+        f.vehs_materialized,
+        f.police_detected,
+        f.police_synced,
+        f.mission_detected,
+        f.mission_synced,
+        f.excl_player_or_standin,
+        f.excl_shared_veh_dedup,
+        f.excl_dormant_pool,
+        f.excl_non_human_or_invalid,
+        f.excl_out_of_scope,
+        f.excl_orphan_occupant,
+        f.excl_census_overflow_peds,
+        f.excl_census_overflow_vehs,
+        f.excl_legacy_profile_cap,
+        f.defer_loading_model,
+        f.defer_asking_vehicle,
+        f.defer_waiting_parent_veh,
+        f.defer_script_veh_headroom,
+        f.defer_ped_pool_watermark,
+        f.defer_pending_veh_guard,
+        f.defer_model_budget_busy,
+        f.defer_spawn_rate_queued,
+        f.defer_cutscene,
+        f.defer_promoted_local,
+        f.srv_pending_registration,
+        f.script_veh_used,
+        f.script_veh_cap,
+        f.pending_veh_used,
+        f.pending_veh_cap,
+        f.despawn_explicit_total,
+        f.despawn_scope_total,
+        f.despawn_promoted_total,
+        f.despawn_manifest_expired_total,
+        f.rotation_turns_total,
+        f.look_asm_evicted_total,
+        f.recycle_hits_total,
+        f.create_failures_total,
+        f.ped_pool_used,
+        f.ped_pool_cap,
+        f.veh_pool_used,
+        f.veh_pool_cap,
+        f.srv_pressure_throttled,
+    )
+}
+
+fn read_consistent<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    for _ in 0..16 {
+        if let Some(val) = f() {
+            return Some(val);
+        }
+        std::thread::yield_now();
+    }
+    // Under heavy CPU contention, the seqlock writer may be preempted briefly while writing a
+    // 90 KiB snapshot; sleep 1 ms per retry (up to 50 ms) so `inspect --json` never emits a
+    // spurious `null` region.
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(1));
+        if let Some(val) = f() {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Renders a single coherent JSON snapshot of the mapped `coop-ipc` v27 file.
 pub fn snapshot_json(ipc: &Ipc) -> String {
     let h = ipc.header();
-    let loc = ipc.read_local();
-    let cli = ipc.read_client();
-    let pop_rem = ipc.read_pop_remote();
-    let story = ipc.read_story();
+    let loc = read_consistent(|| ipc.read_local());
+    let cli = read_consistent(|| ipc.read_client());
+    let pop_rem = read_consistent(|| ipc.read_pop_remote_boxed());
+    let story = read_consistent(|| ipc.read_story());
+    let local_anim = read_consistent(|| ipc.read_local_anim());
+    let remote_anim = read_consistent(|| ipc.read_remote_anim());
     let g2c_len = ipc.game_to_client().len();
     let c2g_len = ipc.client_to_game().len();
     let g2c_drop = ipc.game_to_client().dropped();
@@ -117,7 +273,12 @@ pub fn snapshot_json(ipc: &Ipc) -> String {
             c.remotes
                 .iter()
                 .filter(|r| r.active != 0)
-                .map(remote_json)
+                .map(|r| {
+                    let matched_anim = remote_anim.as_ref().and_then(|tbl| {
+                        tbl.slots.iter().find(|a| a.active_peer != 0 && a.player_id == r.player_id)
+                    });
+                    remote_json(r, matched_anim)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -184,7 +345,7 @@ pub fn snapshot_json(ipc: &Ipc) -> String {
         || "null".into(),
         |l| {
             format!(
-                "{{\"valid\":{},\"pos\":{},\"heading\":{:.3},\"stand_ins\":{},\"natives_found\":{},\"natives_total\":{},\"paused\":{},\"in_mission\":{},\"in_cutscene\":{},\"vehicle_net_id\":{},\"seat\":{},\"owned_vehicles\":{},\"wanted_level\":{},\"wanted_epoch\":{},\"last_error\":{}}}",
+                "{{\"valid\":{},\"pos\":{},\"heading\":{:.3},\"stand_ins\":{},\"natives_found\":{},\"natives_total\":{},\"paused\":{},\"in_mission\":{},\"in_cutscene\":{},\"vehicle_net_id\":{},\"seat\":{},\"owned_vehicles\":{},\"wanted_level\":{},\"wanted_epoch\":{},\"last_error\":{},\"flags\":{},\"move_sub\":{},\"scenario_hash\":\"{:#x}\",\"tasks\":{}}}",
                 l.valid != 0,
                 vec3_json(l.pos),
                 l.heading,
@@ -200,21 +361,26 @@ pub fn snapshot_json(ipc: &Ipc) -> String {
                 l.wanted_level,
                 l.wanted_epoch,
                 escape_json(&get_str(&l.last_error)),
+                l.flags,
+                l.move_sub,
+                l.scenario_hash,
+                tasks_json(&l.tasks),
             )
         },
     );
 
-    let pop_json = pop_rem.as_ref().map_or_else(
+    let pop_json = pop_rem.as_deref().map_or_else(
         || "null".into(),
         |p| {
             format!(
-                "{{\"cell\":[{},{}],\"owner_id\":{},\"profile\":{},\"solo\":{},\"is_owner\":{},\"peds\":{},\"vehs\":{},\"activity\":{{\"state\":{},\"kind\":{},\"progress_pct\":{},\"timer_sec\":{},\"score\":{},\"label\":{}}}}}",
+                "{{\"cell\":[{},{}],\"owner_id\":{},\"profile\":{},\"solo\":{},\"is_owner\":{},\"pop_epoch\":{},\"peds\":{},\"vehs\":{},\"activity\":{{\"state\":{},\"kind\":{},\"progress_pct\":{},\"timer_sec\":{},\"score\":{},\"label\":{}}}}}",
                 p.zone.cell_x,
                 p.zone.cell_y,
                 p.zone.owner_id,
                 p.zone.profile,
                 p.zone.solo != 0,
                 p.zone.is_owner != 0,
+                p.zone.pop_epoch,
                 p.zone.ped_count,
                 p.zone.veh_count,
                 p.activity.state,
@@ -226,10 +392,11 @@ pub fn snapshot_json(ipc: &Ipc) -> String {
             )
         },
     );
+    let pop_funnel = pop_funnel_json(pop_rem.as_deref().map(|p| &p.telemetry));
 
     let magic = String::from_utf8_lossy(&h.magic).trim_end_matches('\0').to_owned();
     format!(
-        "{{\"magic\":{},\"version\":{},\"struct_size\":{},\"feature_flags\":{},\"game_heartbeat\":{},\"client_heartbeat\":{},\"server_connected\":{},\"local_player_id\":{},\"assigned_role\":{},\"remote_count\":{},\"rtt_ms\":{},\"interp_delay_ms\":{},\"server_tick\":{},\"ped_pool_pct\":{},\"veh_pool_pct\":{},\"alloc_frag_pct\":{},\"veh_guard_armed\":{},\"attach_state\":{},\"vehicle_count\":{},\"local_revive\":{},\"revive_pct\":{},\"party_wanted\":{},\"pop_profile\":{},\"zone_role\":{},\"world_pop_peds_live\":{},\"world_pop_vehs_live\":{},\"queues\":{{\"g2c_len\":{},\"c2g_len\":{},\"g2c_dropped\":{},\"c2g_dropped\":{}}},\"local\":{},\"world\":{},\"party\":{},\"pop\":{},\"story\":{},\"remotes\":[{}],\"vehicles\":[{}]}}",
+        "{{\"magic\":{},\"version\":{},\"struct_size\":{},\"feature_flags\":{},\"game_heartbeat\":{},\"client_heartbeat\":{},\"server_connected\":{},\"local_player_id\":{},\"assigned_role\":{},\"remote_count\":{},\"rtt_ms\":{},\"interp_delay_ms\":{},\"server_tick\":{},\"ped_pool_pct\":{},\"veh_pool_pct\":{},\"alloc_frag_pct\":{},\"veh_guard_armed\":{},\"attach_state\":{},\"vehicle_count\":{},\"local_revive\":{},\"revive_pct\":{},\"party_wanted\":{},\"pop_profile\":{},\"zone_role\":{},\"world_pop_peds_live\":{},\"world_pop_vehs_live\":{},\"world_pop_peds_registered\":{},\"world_pop_vehs_registered\":{},\"world_pop_peds_pending\":{},\"world_pop_vehs_pending\":{},\"script_veh_used\":{},\"script_veh_cap\":{},\"pending_veh_used\":{},\"pending_veh_cap\":{},\"world_pop_overflow_peds\":{},\"world_pop_overflow_vehs\":{},\"pop_epoch\":{},\"queues\":{{\"g2c_len\":{},\"c2g_len\":{},\"g2c_dropped\":{},\"c2g_dropped\":{}}},\"local\":{},\"local_anim\":{},\"world\":{},\"party\":{},\"pop\":{},\"pop_funnel\":{},\"story\":{},\"remotes\":[{}],\"vehicles\":[{}]}}",
         escape_json(&magic),
         h.version,
         h.struct_size,
@@ -256,14 +423,27 @@ pub fn snapshot_json(ipc: &Ipc) -> String {
         h.zone_role,
         h.world_pop_peds_live,
         h.world_pop_vehs_live,
+        h.world_pop_peds_registered,
+        h.world_pop_vehs_registered,
+        h.world_pop_peds_pending,
+        h.world_pop_vehs_pending,
+        h.script_veh_used,
+        h.script_veh_cap,
+        h.pending_veh_used,
+        h.pending_veh_cap,
+        h.world_pop_overflow_peds,
+        h.world_pop_overflow_vehs,
+        h.pop_epoch,
         g2c_len,
         c2g_len,
         g2c_drop,
         c2g_drop,
         local_json,
+        local_anim_json(local_anim.as_ref()),
         world_json,
         party_json,
         pop_json,
+        pop_funnel,
         story_json(story.as_ref()),
         remotes_json.join(","),
         vehicles_json.join(","),
@@ -379,29 +559,71 @@ mod tests {
             active: 1,
             player_id: 2,
             role: Protagonist::Secondary as u8,
+            age_ms: 42,
             pos: [1.5, 2.5, 3.5],
             vel: [5.6, -0.25, 0.0],
             move_speed: 5.606,
             heading: 1.57,
             flags: pflag::SPRINT | pflag::SCENARIO,
+            move_sub: coop_proto::mflag::IN_COVER,
             scenario_hash: 0x1234_abcd,
             weapon_hash: 0,
             shots: 0,
             health: 200,
             max_health: 200,
+            tasks: coop_ipc::TaskSigSlot { len: 2, _pad0: 0, ids: [0x0152, 0x0154, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
             ..coop_ipc::RemotePlayerSlot::default()
         };
         slot.name[..9].copy_from_slice(b"MatrixBot");
-        let js = remote_json(&slot);
+        let mut ranim = RemoteAnimSlot {
+            active_peer: 1,
+            valid: 1,
+            player_id: 2,
+            snap_flags: 0,
+            active_len: 1,
+            edge_len: 1,
+            transit_ms: 48,
+            epoch: 9,
+            seq: 17,
+            age_ms: 12,
+            time_ms: 5_000,
+            ..RemoteAnimSlot::default()
+        };
+        ranim.active[0] = AnimActionSlot {
+            layer: 1,
+            kind: 6,
+            phase: 1,
+            flags: 0x10,
+            instance_id: 4,
+            elapsed_ms: 350,
+            param_hash: 0x1122_3344,
+        };
+        ranim.edges[0] = AnimActionSlot {
+            layer: 3,
+            kind: 12,
+            phase: 2,
+            flags: 0,
+            instance_id: 7,
+            elapsed_ms: 140,
+            param_hash: 0,
+        };
+        let js = remote_json(&slot, Some(&ranim));
         assert!(js.contains(&format!("\"flags\":{}", pflag::SPRINT | pflag::SCENARIO)), "{js}");
         assert!(js.contains("\"vel\":[5.600,-0.250,0.000]"), "{js}");
         assert!(js.contains("\"move_speed\":5.606"), "{js}");
         assert!(js.contains("\"scenario_hash\":\"0x1234abcd\""), "{js}");
         assert!(js.contains("\"weapon_hash\":\"0x0\""), "{js}");
         assert!(js.contains("\"shots\":0"), "{js}");
+        assert!(js.contains("\"age_ms\":42"), "{js}");
+        assert!(js.contains(&format!("\"move_sub\":{}", coop_proto::mflag::IN_COVER)), "{js}");
+        assert!(js.contains("\"tasks\":[338,340]"), "{js}");
+        assert!(js.contains("\"anim\":{\"valid\":true,\"epoch\":9,\"seq\":17,\"age_ms\":12,\"transit_ms\":48"), "{js}");
+        assert!(js.contains("\"param_hash\":\"0x11223344\""), "{js}");
         // Existing keys stay intact for backward compatibility.
         assert!(js.contains("\"paused\":false"), "{js}");
         assert!(js.contains("\"in_vehicle\":false"), "{js}");
+        // Absent anim cleanly exports null (Fallback A).
+        assert!(remote_json(&slot, None).contains("\"anim\":null"));
     }
 
     #[test]

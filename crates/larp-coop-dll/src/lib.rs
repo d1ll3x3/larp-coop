@@ -15,10 +15,13 @@
 //!   wanted level, and the drift-free paused clock.
 //! - OneSync world traffic/NPCs (Phase 4) stay OFF.
 
+pub mod anim_cov;
+pub mod anim_layer;
 pub mod beside;
 pub mod bot_cam;
 pub mod combat;
 pub mod crash;
+pub mod full_pop;
 pub mod health;
 pub mod hud;
 pub mod layout;
@@ -99,6 +102,9 @@ pub mod env {
     /// `0` turns off mirrored reloads (stand-in reloads when its player's reload task starts).
     pub const MIRROR_RELOAD: &str = "LARP_COOP_MIRROR_RELOAD";
     pub const MIRROR_RELOAD_ALT: &str = "COOP_MIRROR_RELOAD";
+    /// `0` restores the exact Beta.1 single-owner animation path (disables Beta.2 layered animation controller).
+    pub const ANIM_V2: &str = "LARP_COOP_ANIM_V2";
+    pub const ANIM_V2_ALT: &str = "COOP_ANIM_V2";
     /// Periodic session health report interval in ms (`5_000..=3_600_000`, default `120_000`).
     pub const HEALTH_EVERY_MS: &str = "LARP_COOP_HEALTH_EVERY_MS";
     pub const HEALTH_EVERY_MS_ALT: &str = "COOP_HEALTH_EVERY_MS";

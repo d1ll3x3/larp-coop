@@ -17,44 +17,50 @@
 //!    [`MAX_VEHICLE_SLOTS`] jitter-buffered shared vehicles written by
 //!    `coop-client` and read by the DLL.
 //! 4. `Region<LocalPopSnapshot>` & `Region<RemotePopSnapshot>`: seqlock-protected
-//!    Phase 4 open-world population buffers (`MAX_POP_PEDS = 36`,
-//!    `MAX_POP_VEHS = 20`), [`ZoneControlState`], and [`ActivityState`].
+//!    full-pool shared-zone population census (`MAX_POP_PEDS = 640`,
+//!    `MAX_POP_VEHS = 768`, [`PopFunnelCounters`], [`ZoneControlState`], and
+//!    [`ActivityState`]), read via stack-safe `read_into` / `read_boxed`.
 //! 5. Two lock-free SPSC ring-buffer event queues (`game_to_client` and
-//!    `client_to_game`, 64 × 80 B slots each) with `Acquire`/`Release` atomic
+//!    `client_to_game`, 128 × 80 B slots each) with `Acquire`/`Release` atomic
 //!    `head`/`tail` indices for discrete reliable events.
 
 use std::io;
 use std::mem::{align_of, offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
+use std::time::{Duration, Instant};
 
-/// Shared-memory magic bytes (`v2.5`).
-pub const MAGIC: [u8; 8] = *b"LARPC25\0";
-/// Shared-memory layout version.
-pub const VERSION: u32 = 25;
+/// Shared-memory magic bytes (`v2.7` — full-pool population census + stack-safe seqlock API).
+pub const MAGIC: [u8; 8] = *b"LARPC27\0";
+/// Shared-memory layout version (`v27`: 640p/768v full-pool census, u16 counts, funnel telemetry, Beta.2 anim preserved).
+pub const VERSION: u32 = 27;
 /// Maximum remote players stored in `ClientState`.
 pub const MAX_REMOTES: usize = 4;
 /// Maximum shared vehicles mirrored to the DLL in `ClientState`.
 pub const MAX_VEHICLE_SLOTS: usize = 8;
 /// Maximum vehicles the local game publishes as their network owner.
 pub const MAX_OWNED: usize = 4;
-/// Maximum Phase 4 mirrored world pedestrians carried in IPC seqlock buffers.
-pub const MAX_POP_PEDS: usize = 36;
-/// Maximum Phase 4 mirrored world vehicles carried in IPC seqlock buffers.
-pub const MAX_POP_VEHS: usize = 20;
+/// Full-pool shared-zone pedestrian census capacity (covers 100% of verified `PED_POOL = 600` + margin).
+pub const MAX_POP_PEDS: usize = 640;
+/// Full-pool shared-zone vehicle census capacity (covers 100% of verified `VEHICLE_POOL ~ 700` + margin).
+pub const MAX_POP_VEHS: usize = 768;
 /// Maximum MetaPed clothing items carried in `OutfitSnapshot`.
 pub const MAX_OUTFIT_ITEMS: usize = 64;
 /// Maximum fitted visual recipe hashes carried for one vehicle in [`VehLookSlot`].
 pub const MAX_VEH_RECIPES: usize = 192;
 /// Capacity of each vehicle-appearance SPSC ring buffer (must be a power of 2).
-pub const VEH_LOOK_QUEUE_CAP: usize = 32;
+pub const VEH_LOOK_QUEUE_CAP: usize = 64;
 const VEH_LOOK_QUEUE_MASK: u32 = (VEH_LOOK_QUEUE_CAP as u32) - 1;
 /// Maximum synced skeletal pose bones carried per [`PoseSlot`].
 pub const MAX_POSE_BONES: usize = 44;
 /// Most native task type ids carried in one [`TaskSigSlot`] (matches `coop_proto::MAX_TASK_SIG`).
 pub const MAX_TASK_SIG: usize = 12;
+/// Maximum concurrent animation layers carried in [`LocalAnimSlot`] / [`RemoteAnimSlot`].
+pub const MAX_ANIM_LAYERS: usize = 4;
+/// Maximum redundant recent animation edges carried in [`LocalAnimSlot`] / [`RemoteAnimSlot`].
+pub const MAX_ANIM_EDGES: usize = 4;
 /// Capacity of each SPSC event ring buffer (must be a power of 2).
-pub const QUEUE_CAP: usize = 64;
+pub const QUEUE_CAP: usize = 128;
 const QUEUE_MASK: u32 = (QUEUE_CAP as u32) - 1;
 /// Sentinel value when a pool's occupancy could not be read.
 pub const POOL_PCT_UNKNOWN: u8 = 255;
@@ -516,15 +522,35 @@ impl IpcEvent {
     }
 
     pub fn vehicle_register(tag: u32, model: u64, kind: u8, pos: [f32; 3], heading: f32) -> IpcEvent {
+        Self::vehicle_register_promoted(tag, model, kind, pos, heading, 0)
+    }
+
+    /// Game -> client: register a driven vehicle, optionally linking `promoted_pop_net_id`
+    /// when promoting a mirrored world vehicle in place so the server retires the population
+    /// mirror atomically before broadcasting `VehicleSpawned` (zero duplicate vehicles).
+    pub fn vehicle_register_promoted(
+        tag: u32,
+        model: u64,
+        kind: u8,
+        pos: [f32; 3],
+        heading: f32,
+        promoted_pop_net_id: u16,
+    ) -> IpcEvent {
         IpcEvent {
             kind: EventKind::VehicleRegister as u8,
             role: kind,
             u32_a: tag,
+            u32_b: u32::from(promoted_pop_net_id),
             u64_a: model,
             f32_a: pos,
             f32_b: [heading, 0.0, 0.0],
             ..IpcEvent::default()
         }
+    }
+
+    /// Promoted mirrored population vehicle net_id carried by [`EventKind::VehicleRegister`] (`0` if none).
+    pub fn promoted_pop_net_id(&self) -> u16 {
+        (self.u32_b & 0xffff) as u16
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -589,6 +615,17 @@ impl IpcEvent {
     }
 
     pub fn zone_assignment(cell_x: i16, cell_y: i16, owner_id: u8, profile: u8, solo: bool) -> IpcEvent {
+        Self::zone_assignment_with_epoch(cell_x, cell_y, owner_id, profile, solo, 0)
+    }
+
+    pub fn zone_assignment_with_epoch(
+        cell_x: i16,
+        cell_y: i16,
+        owner_id: u8,
+        profile: u8,
+        solo: bool,
+        pop_epoch: u32,
+    ) -> IpcEvent {
         let packed = u32::from(cell_x as u16) | (u32::from(cell_y as u16) << 16);
         IpcEvent {
             kind: EventKind::ZoneAssignment as u8,
@@ -596,6 +633,7 @@ impl IpcEvent {
             role: profile,
             flags: u8::from(solo),
             u32_a: packed,
+            u32_b: pop_epoch,
             ..IpcEvent::default()
         }
     }
@@ -605,12 +643,21 @@ impl IpcEvent {
     }
 
     pub fn pop_despawn(is_vehicle: bool, net_id: u16) -> IpcEvent {
+        Self::pop_despawn_with_reason(is_vehicle, net_id, 0)
+    }
+
+    pub fn pop_despawn_with_reason(is_vehicle: bool, net_id: u16, reason: u8) -> IpcEvent {
         IpcEvent {
             kind: EventKind::PopDespawn as u8,
             flags: u8::from(is_vehicle),
+            role: reason,
             u32_a: u32::from(net_id),
             ..IpcEvent::default()
         }
+    }
+
+    pub fn pop_despawn_reason(&self) -> u8 {
+        self.role
     }
 
     pub fn pop_entity_impact(is_vehicle: bool, net_id: u16, damage: u16, weapon: u32, bone: i32, at: [f32; 3]) -> IpcEvent {
@@ -917,7 +964,7 @@ impl SpscQueue {
     }
 }
 
-/// Shared-memory 128-byte atomic header (cache-line aligned).
+/// Shared-memory 192-byte atomic header (3 cache lines, cache-line aligned).
 #[repr(C, align(64))]
 pub struct Header {
     pub magic: [u8; 8],
@@ -952,15 +999,13 @@ pub struct Header {
     pub alloc_frag_pct: AtomicU8,
     /// `1` when streaming allocator free-list walk succeeded cleanly, `0` if degraded.
     pub alloc_list_ok: AtomicU8,
-    /// Active Phase 4 population profile (`0=Off, 1=Light, 2=Medium, 3=Heavy`).
+    /// Active population profile (`0=Off, 1=Light, 2=Medium, 3=Heavy, 4=Full`).
     pub pop_profile: AtomicU8,
-    /// Local OneSync cell role (`0=Solo, 1=Owner, 2=Mirror`).
+    /// Local spatial-zone role (`0=Solo, 1=Owner, 2=Mirror`).
     pub zone_role: AtomicU8,
-    /// Live Phase 4 mirrored (or published) world peds count.
-    pub world_pop_peds_live: AtomicU8,
-    /// Live Phase 4 mirrored (or published) world vehicles count.
-    pub world_pop_vehs_live: AtomicU8,
-    /// Cumulative Phase 4 entity recycle-bin reuse hits.
+    /// Explicit padding replacing legacy v26 `u8` pop counters (moved to `u16` in cache line 3).
+    pub _hdr_legacy_pad: [u8; 2],
+    /// Cumulative entity recycle-bin reuse hits.
     pub pop_pool_hits: AtomicU16,
     /// Current server-authoritative co-op activity phase code (`0=Idle .. 6=Cooldown`).
     pub activity_state: AtomicU8,
@@ -996,6 +1041,34 @@ pub struct Header {
     /// Live session option flags ([`session_flag`]: friendly fire + 3D teammate nameplates).
     pub session_flags: AtomicU8,
     pub _hdr_reserved: [u8; 3],
+    // ---- Third cache line (bytes 128..192): v27 full-pool u16 atomic population telemetry ----
+    /// Live materialized world peds (Mirror) or emitted peds (Owner), `u16` (`0..=640`, no 255 cap).
+    pub world_pop_peds_live: AtomicU16,
+    /// Live materialized world vehicles (Mirror) or emitted vehicles (Owner), `u16` (`0..=768`, no 255 cap).
+    pub world_pop_vehs_live: AtomicU16,
+    /// Total peds registered in the active shared-zone census (`0..=640`).
+    pub world_pop_peds_registered: AtomicU16,
+    /// Total vehicles registered in the active shared-zone census (`0..=768`).
+    pub world_pop_vehs_registered: AtomicU16,
+    /// Registered peds pending materialization (`registered - materialized`).
+    pub world_pop_peds_pending: AtomicU16,
+    /// Registered vehicles pending materialization (`registered - materialized`).
+    pub world_pop_vehs_pending: AtomicU16,
+    /// Live verified engine script/mission vehicle count (`VEHICLE_SCRIPT_COUNT`).
+    pub script_veh_used: AtomicU16,
+    /// Verified engine script/mission vehicle hard cap (`100` on build `1.0.2.1`).
+    pub script_veh_cap: AtomicU16,
+    /// Live pending async vehicle creation count (`WORLD_ENTITY_MGR + 0x3290`).
+    pub pending_veh_used: AtomicU16,
+    /// Verified pending async vehicle creation cap (`100` on build `1.0.2.1`).
+    pub pending_veh_cap: AtomicU16,
+    /// Measurable eligible peds exceeding `MAX_POP_PEDS` (`640`).
+    pub world_pop_overflow_peds: AtomicU16,
+    /// Measurable eligible vehicles exceeding `MAX_POP_VEHS` (`768`).
+    pub world_pop_overflow_vehs: AtomicU16,
+    /// Active monotonic shared-zone population epoch.
+    pub pop_epoch: AtomicU32,
+    pub _hdr_ext_reserved: [u8; 36],
 }
 
 /// Snapshot of header values read atomically for diagnostics & UI.
@@ -1028,8 +1101,19 @@ pub struct HeaderSnapshot {
     pub alloc_list_ok: bool,
     pub pop_profile: u8,
     pub zone_role: u8,
-    pub world_pop_peds_live: u8,
-    pub world_pop_vehs_live: u8,
+    pub world_pop_peds_live: u16,
+    pub world_pop_vehs_live: u16,
+    pub world_pop_peds_registered: u16,
+    pub world_pop_vehs_registered: u16,
+    pub world_pop_peds_pending: u16,
+    pub world_pop_vehs_pending: u16,
+    pub script_veh_used: u16,
+    pub script_veh_cap: u16,
+    pub pending_veh_used: u16,
+    pub pending_veh_cap: u16,
+    pub world_pop_overflow_peds: u16,
+    pub world_pop_overflow_vehs: u16,
+    pub pop_epoch: u32,
     pub pop_pool_hits: u16,
     pub activity_state: u8,
     pub activity_kind: u8,
@@ -1381,19 +1465,23 @@ pub struct ClientState {
     pub vehicles: [VehicleSlot; MAX_VEHICLE_SLOTS],
 }
 
-/// One Phase 4 world pedestrian slot in shared memory (56 bytes).
+/// One shared-zone world pedestrian census slot in shared memory (64 bytes, 8-byte aligned).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
 pub struct PopPedSlot {
     pub active: u8,
     pub kind: u8,
     pub seat: i8,
-    pub _pad0: u8,
+    pub priority_tier: u8,
     pub net_id: u16,
-    pub veh_net_id: u16,
+    pub entity_gen: u16,
     pub flags: u16,
     pub health: u16,
+    /// Canonical `PopVeh.net_id` (u16 widened) OR `SharedVehicle.net_id` when `PARENT_SHARED_VEH` is set.
+    pub veh_net_id: u32,
     pub weapon: u32,
+    /// Optional verified variation digest (`0` = unspecified, never fabricated).
+    pub variation_hash: u32,
     pub model_hash: u64,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
@@ -1401,7 +1489,7 @@ pub struct PopPedSlot {
     pub age_ms: u32,
 }
 
-/// One Phase 4 world vehicle slot in shared memory (64 bytes).
+/// One shared-zone world vehicle census slot in shared memory (64 bytes, 8-byte aligned).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
 pub struct PopVehSlot {
@@ -1410,16 +1498,21 @@ pub struct PopVehSlot {
     pub veh_kind: u8,
     pub steer_i8: i8,
     pub net_id: u16,
+    pub entity_gen: u16,
     pub flags: u16,
+    pub priority_tier: u8,
+    /// Raw engine `pop_type` (`0` unknown, `1..=6` ambient, `7` permanent, `8` mission/script).
+    pub pop_type: u8,
+    /// Compact visual appearance digest (`0` = default/unmodified).
+    pub look_hash: u32,
     pub model_hash: u64,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
     pub rot: [f32; 3],
     pub age_ms: u32,
-    pub _pad0: u64,
 }
 
-/// OneSync spatial cell control state written by `coop-client` (16 bytes).
+/// Spatial cell control state written by `coop-client` (16 bytes, `u16` counts + `pop_epoch`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct ZoneControlState {
@@ -1429,9 +1522,67 @@ pub struct ZoneControlState {
     pub profile: u8,
     pub solo: u8,
     pub is_owner: u8,
-    pub ped_count: u8,
-    pub veh_count: u8,
-    pub _pad: [u8; 6],
+    pub ped_count: u16,
+    pub veh_count: u16,
+    pub pop_epoch: u32,
+}
+
+/// Fixed-size zero-allocation end-to-end funnel & exception counters (128 bytes, 8-byte aligned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C, align(8))]
+pub struct PopFunnelCounters {
+    pub snapshot_seq: u32,
+    pub pop_epoch: u32,
+    pub peds_detected: u16,
+    pub peds_eligible: u16,
+    pub peds_registered: u16,
+    pub peds_materialized: u16,
+    pub vehs_detected: u16,
+    pub vehs_eligible: u16,
+    pub vehs_registered: u16,
+    pub vehs_materialized: u16,
+    pub police_detected: u16,
+    pub police_synced: u16,
+    pub mission_detected: u16,
+    pub mission_synced: u16,
+    pub excl_player_or_standin: u16,
+    pub excl_shared_veh_dedup: u16,
+    pub excl_dormant_pool: u16,
+    pub excl_non_human_or_invalid: u16,
+    pub excl_out_of_scope: u16,
+    pub excl_orphan_occupant: u16,
+    pub excl_census_overflow_peds: u16,
+    pub excl_census_overflow_vehs: u16,
+    pub excl_legacy_profile_cap: u16,
+    pub defer_loading_model: u16,
+    pub defer_asking_vehicle: u16,
+    pub defer_waiting_parent_veh: u16,
+    pub defer_script_veh_headroom: u16,
+    pub defer_ped_pool_watermark: u16,
+    pub defer_pending_veh_guard: u16,
+    pub defer_model_budget_busy: u16,
+    pub defer_spawn_rate_queued: u16,
+    pub defer_cutscene: u16,
+    pub defer_promoted_local: u16,
+    pub srv_pending_registration: u16,
+    pub script_veh_used: u16,
+    pub script_veh_cap: u16,
+    pub pending_veh_used: u16,
+    pub pending_veh_cap: u16,
+    pub despawn_explicit_total: u32,
+    pub despawn_scope_total: u32,
+    pub despawn_promoted_total: u32,
+    pub despawn_manifest_expired_total: u32,
+    pub rotation_turns_total: u32,
+    pub look_asm_evicted_total: u32,
+    pub recycle_hits_total: u32,
+    pub create_failures_total: u32,
+    pub ped_pool_used: u16,
+    pub ped_pool_cap: u16,
+    pub veh_pool_used: u16,
+    pub veh_pool_cap: u16,
+    pub srv_pressure_throttled: u16,
+    pub _reserved: [u8; 6],
 }
 
 /// Server-authoritative co-op activity HUD & objective state (96 bytes).
@@ -1467,15 +1618,57 @@ impl Default for ActivityState {
     }
 }
 
-/// Phase 4 local-owner population snapshot published by `larp_coop.dll` (3304 bytes).
+/// Allocates a zero-initialized `Box<T>` directly on the heap without placing `T` on the stack.
+///
+/// # Safety
+/// All-zeros must be a valid bit pattern for `T` (`#[repr(C)]` POD IPC snapshot structs).
+unsafe fn alloc_zeroed_box<T>() -> Box<T> {
+    let layout = std::alloc::Layout::new::<T>();
+    debug_assert!(layout.size() > 0);
+    // SAFETY: caller guarantees all-zeros is valid for `T`, and `layout.size() > 0`.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout).cast::<T>() };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    // SAFETY: `ptr` was allocated with `layout` and initialized to zero.
+    unsafe { Box::from_raw(ptr) }
+}
+
+/// Full-pool local-owner population census published by `larp_coop.dll` (90,256 bytes).
+///
+/// Always allocate on the heap via [`LocalPopSnapshot::boxed_default`] and read via
+/// [`Ipc::read_pop_local_into`] / [`Ipc::read_pop_local_boxed`] so zero bytes touch the stack.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct LocalPopSnapshot {
-    pub ped_count: u8,
-    pub veh_count: u8,
-    pub _pad0: [u8; 6],
+    pub ped_count: u16,
+    pub veh_count: u16,
+    pub pop_epoch: u32,
+    pub scan_seq: u32,
+    pub flags: u32,
+    pub telemetry: PopFunnelCounters,
     pub peds: [PopPedSlot; MAX_POP_PEDS],
     pub vehs: [PopVehSlot; MAX_POP_VEHS],
+}
+
+impl LocalPopSnapshot {
+    /// Allocates a zeroed `LocalPopSnapshot` directly on the heap (0 B stack usage).
+    pub fn boxed_default() -> Box<LocalPopSnapshot> {
+        // SAFETY: every field in `LocalPopSnapshot` is valid when all-zero.
+        unsafe { alloc_zeroed_box() }
+    }
+
+    /// Resets header, telemetry, and active slots in place without allocating.
+    pub fn clear_in_place(&mut self) {
+        self.ped_count = 0;
+        self.veh_count = 0;
+        self.pop_epoch = 0;
+        self.scan_seq = 0;
+        self.flags = 0;
+        self.telemetry = PopFunnelCounters::default();
+        self.peds.fill(PopPedSlot::default());
+        self.vehs.fill(PopVehSlot::default());
+    }
 }
 
 impl Default for LocalPopSnapshot {
@@ -1483,21 +1676,45 @@ impl Default for LocalPopSnapshot {
         LocalPopSnapshot {
             ped_count: 0,
             veh_count: 0,
-            _pad0: [0; 6],
+            pop_epoch: 0,
+            scan_seq: 0,
+            flags: 0,
+            telemetry: PopFunnelCounters::default(),
             peds: [PopPedSlot::default(); MAX_POP_PEDS],
             vehs: [PopVehSlot::default(); MAX_POP_VEHS],
         }
     }
 }
 
-/// Phase 4 mirrored world population + zone + activity snapshot written by `coop-client` (3408 bytes).
+/// Full-pool mirrored world population census + zone + activity snapshot written by `coop-client` (90,352 bytes).
+///
+/// Always allocate on the heap via [`RemotePopSnapshot::boxed_default`] and read via
+/// [`Ipc::read_pop_remote_into`] / [`Ipc::read_pop_remote_boxed`] so zero bytes touch the stack.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct RemotePopSnapshot {
     pub zone: ZoneControlState,
     pub activity: ActivityState,
+    pub telemetry: PopFunnelCounters,
     pub peds: [PopPedSlot; MAX_POP_PEDS],
     pub vehs: [PopVehSlot; MAX_POP_VEHS],
+}
+
+impl RemotePopSnapshot {
+    /// Allocates a zeroed `RemotePopSnapshot` directly on the heap (0 B stack usage).
+    pub fn boxed_default() -> Box<RemotePopSnapshot> {
+        // SAFETY: every field in `RemotePopSnapshot` is valid when all-zero.
+        unsafe { alloc_zeroed_box() }
+    }
+
+    /// Resets zone, activity, telemetry, and active slots in place without allocating.
+    pub fn clear_in_place(&mut self) {
+        self.zone = ZoneControlState::default();
+        self.activity = ActivityState::default();
+        self.telemetry = PopFunnelCounters::default();
+        self.peds.fill(PopPedSlot::default());
+        self.vehs.fill(PopVehSlot::default());
+    }
 }
 
 impl Default for RemotePopSnapshot {
@@ -1505,6 +1722,7 @@ impl Default for RemotePopSnapshot {
         RemotePopSnapshot {
             zone: ZoneControlState::default(),
             activity: ActivityState::default(),
+            telemetry: PopFunnelCounters::default(),
             peds: [PopPedSlot::default(); MAX_POP_PEDS],
             vehs: [PopVehSlot::default(); MAX_POP_VEHS],
         }
@@ -1548,24 +1766,85 @@ impl<T: Copy> Region<T> {
         self.seq.store(s.wrapping_add(1), Ordering::Release);
     }
 
-    pub fn read(&self) -> Option<T> {
-        let mut raw = [0u64; 512];
-        assert!(Self::WORDS <= raw.len());
-        for _ in 0..64 {
+    /// Stack-safe seqlock read directly into a caller-owned buffer (e.g., reusable `Box<T>`).
+    ///
+    /// Uses **0 bytes** of stack scratch regardless of `size_of::<T>()`. Fast-paths with
+    /// zero syscalls (`64` spins) when uncontended; if a live writer is mid-copy on a large
+    /// `90.3 KiB` region, yields up to a bounded `1 ms` window before returning `false` so a
+    /// crashed writer with an odd sequence number can never stall a caller. On `false`, `dst`
+    /// may hold torn words and must be discarded (swap into active state only when `true` is
+    /// returned).
+    pub fn read_into(&self, dst: &mut T) -> bool {
+        // SAFETY: `T` is `repr(C)` with 8-byte alignment and size multiple of 8.
+        let dst_words = unsafe { std::slice::from_raw_parts_mut((dst as *mut T).cast::<u64>(), Self::WORDS) };
+        let try_once = |out: &mut [u64]| -> bool {
             let s1 = self.seq.load(Ordering::Acquire);
             if s1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
+                return false;
             }
-            for (dst, src) in raw[..Self::WORDS].iter_mut().zip(self.words()) {
+            for (d, src) in out.iter_mut().zip(self.words()) {
+                *d = src.load(Ordering::Relaxed);
+            }
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            s1 == s2
+        };
+        for _ in 0..64 {
+            if try_once(dst_words) {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        let deadline = Instant::now() + Duration::from_micros(1_000);
+        while Instant::now() < deadline {
+            std::thread::yield_now();
+            if try_once(dst_words) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Stack-safe heap-allocating seqlock read (0 bytes of `T` on stack).
+    ///
+    /// # Safety
+    /// All-zeros must be a valid bit pattern for `T`.
+    unsafe fn read_boxed_zeroed(&self) -> Option<Box<T>> {
+        // SAFETY: caller guarantees all-zeros is valid for `T`.
+        let mut out = unsafe { alloc_zeroed_box::<T>() };
+        self.read_into(&mut out).then_some(out)
+    }
+
+    pub fn read(&self) -> Option<T> {
+        const {
+            assert!(Self::WORDS <= 512, "Region::read is stack-buffered (<= 4 KiB); use read_into or read_boxed");
+        }
+        let mut raw = [0u64; 512];
+        let try_once = |buf: &mut [u64]| -> bool {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                return false;
+            }
+            for (dst, src) in buf[..Self::WORDS].iter_mut().zip(self.words()) {
                 *dst = src.load(Ordering::Relaxed);
             }
             fence(Ordering::Acquire);
             let s2 = self.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
+            s1 == s2
+        };
+        for _ in 0..64 {
+            if try_once(&mut raw) {
                 // SAFETY: `raw` holds a consistent snapshot of `T`.
-                let out = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<T>()) };
-                return Some(out);
+                return Some(unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<T>()) });
+            }
+            std::hint::spin_loop();
+        }
+        let deadline = Instant::now() + Duration::from_micros(1_000);
+        while Instant::now() < deadline {
+            std::thread::yield_now();
+            if try_once(&mut raw) {
+                // SAFETY: `raw` holds a consistent snapshot of `T`.
+                return Some(unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<T>()) });
             }
         }
         None
@@ -1802,7 +2081,127 @@ impl StorySnapshot {
     }
 }
 
-/// Complete shared-memory file layout (v25).
+/// One validated concurrent animation layer or edge record (`12` bytes, 4-byte aligned,
+/// zero implicit padding — identical layout on Linux x86_64 SysV and Windows x86_64 MSVC/MinGW).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct AnimActionSlot {
+    pub layer: u8,
+    pub kind: u8,
+    pub phase: u8,
+    pub flags: u8,
+    pub instance_id: u16,
+    pub elapsed_ms: u16,
+    pub param_hash: u32,
+}
+
+/// Local player layered animation snapshot written by `larp_coop.dll` (or QA bot)
+/// and read by `coop-client` (`128` bytes, 8-byte aligned, zero implicit padding).
+///
+/// Setting `valid == 0` disables Option B wire emission (`0` extra wire bytes -> Fallback A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C, align(8))]
+pub struct LocalAnimSlot {
+    pub valid: u8,
+    pub snap_flags: u8,
+    pub active_len: u8,
+    pub edge_len: u8,
+    pub epoch: u32,
+    pub time_ms: u32,
+    pub seq: u32,
+    pub active: [AnimActionSlot; MAX_ANIM_LAYERS],
+    pub edges: [AnimActionSlot; MAX_ANIM_EDGES],
+    pub _reserved: [u8; 16],
+}
+
+impl LocalAnimSlot {
+    pub fn is_valid(&self) -> bool {
+        self.valid != 0
+            && self.epoch != 0
+            && usize::from(self.active_len) <= MAX_ANIM_LAYERS
+            && usize::from(self.edge_len) <= MAX_ANIM_EDGES
+    }
+
+    pub fn active_slice(&self) -> &[AnimActionSlot] {
+        &self.active[..usize::from(self.active_len).min(MAX_ANIM_LAYERS)]
+    }
+
+    pub fn edge_slice(&self) -> &[AnimActionSlot] {
+        &self.edges[..usize::from(self.edge_len).min(MAX_ANIM_EDGES)]
+    }
+}
+
+/// Mirrored remote peer layered animation snapshot written by `coop-client` and read by
+/// `larp_coop.dll` (`128` bytes, 8-byte aligned, zero implicit padding).
+///
+/// When `active_peer != 0` and `valid == 0`, the remote peer is using Fallback A (Beta.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C, align(8))]
+pub struct RemoteAnimSlot {
+    pub active_peer: u8,
+    pub valid: u8,
+    pub player_id: u8,
+    pub snap_flags: u8,
+    pub active_len: u8,
+    pub edge_len: u8,
+    pub transit_ms: u16,
+    pub epoch: u32,
+    pub seq: u32,
+    pub age_ms: u32,
+    pub time_ms: u32,
+    pub active: [AnimActionSlot; MAX_ANIM_LAYERS],
+    pub edges: [AnimActionSlot; MAX_ANIM_EDGES],
+    pub _reserved: [u8; 8],
+}
+
+impl Default for RemoteAnimSlot {
+    fn default() -> RemoteAnimSlot {
+        RemoteAnimSlot {
+            active_peer: 0,
+            valid: 0,
+            player_id: 0,
+            snap_flags: 0,
+            active_len: 0,
+            edge_len: 0,
+            transit_ms: 0,
+            epoch: 0,
+            seq: 0,
+            age_ms: u32::MAX,
+            time_ms: 0,
+            active: [AnimActionSlot::default(); MAX_ANIM_LAYERS],
+            edges: [AnimActionSlot::default(); MAX_ANIM_EDGES],
+            _reserved: [0; 8],
+        }
+    }
+}
+
+impl RemoteAnimSlot {
+    pub fn is_valid(&self) -> bool {
+        self.active_peer != 0
+            && self.valid != 0
+            && self.player_id != 0
+            && self.epoch != 0
+            && usize::from(self.active_len) <= MAX_ANIM_LAYERS
+            && usize::from(self.edge_len) <= MAX_ANIM_EDGES
+    }
+
+    pub fn active_slice(&self) -> &[AnimActionSlot] {
+        &self.active[..usize::from(self.active_len).min(MAX_ANIM_LAYERS)]
+    }
+
+    pub fn edge_slice(&self) -> &[AnimActionSlot] {
+        &self.edges[..usize::from(self.edge_len).min(MAX_ANIM_EDGES)]
+    }
+}
+
+/// Seqlock-protected table of up to [`MAX_REMOTES`] remote animation slots (`512` bytes, 8-byte aligned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C, align(8))]
+pub struct RemoteAnimTable {
+    pub slots: [RemoteAnimSlot; MAX_REMOTES],
+}
+
+/// Complete shared-memory file layout (v26 — `LARPC26\0`, `75_584` B).
 #[repr(C, align(64))]
 pub struct IpcFile {
     pub header: Header,
@@ -1817,6 +2216,8 @@ pub struct IpcFile {
     pub veh_look_g2c: VehLookQueue,
     pub veh_look_c2g: VehLookQueue,
     pub story: Region<StorySnapshot>,
+    pub anim_local: Region<LocalAnimSlot>,
+    pub anim_remote: Region<RemoteAnimTable>,
 }
 
 pub const FILE_SIZE: usize = size_of::<IpcFile>();
@@ -1824,10 +2225,24 @@ pub const FILE_SIZE: usize = size_of::<IpcFile>();
 pub const BOT_CAM_PITCH_MAX: f32 = 0.6;
 
 const _: () = {
-    assert!(size_of::<Header>() == 128);
+    assert!(size_of::<Header>() == 192);
     assert!(align_of::<Header>() == 64);
+    assert!(offset_of!(Header, bot_cam_orbit) == 92);
+    assert!(offset_of!(Header, world_pop_peds_live) == 128);
+    assert!(offset_of!(Header, world_pop_vehs_live) == 130);
+    assert!(offset_of!(Header, world_pop_peds_registered) == 132);
+    assert!(offset_of!(Header, world_pop_vehs_registered) == 134);
+    assert!(offset_of!(Header, world_pop_peds_pending) == 136);
+    assert!(offset_of!(Header, world_pop_vehs_pending) == 138);
+    assert!(offset_of!(Header, script_veh_used) == 140);
+    assert!(offset_of!(Header, script_veh_cap) == 142);
+    assert!(offset_of!(Header, pending_veh_used) == 144);
+    assert!(offset_of!(Header, pending_veh_cap) == 146);
+    assert!(offset_of!(Header, world_pop_overflow_peds) == 148);
+    assert!(offset_of!(Header, world_pop_overflow_vehs) == 150);
+    assert!(offset_of!(Header, pop_epoch) == 152);
     assert!(size_of::<IpcEvent>() == 80);
-    assert!(size_of::<SpscQueue>() == 5248);
+    assert!(size_of::<SpscQueue>() == 10_368);
     assert!(size_of::<OutfitSnapshot>() == 528);
     assert!(size_of::<WaypointSnapshot>() == 16);
     assert!(size_of::<OwnedVehicle>() == 56);
@@ -1839,38 +2254,66 @@ const _: () = {
     assert!(size_of::<VehicleSlot>() == 64);
     assert!(size_of::<ClientState>() == 3408);
     assert!(size_of::<ClientState>().is_multiple_of(8));
-    assert!(size_of::<PopPedSlot>() == 56);
+    // IPC v27 full-pool census layouts: exact byte-for-byte Linux/Windows ABI proofs.
+    assert!(size_of::<PopPedSlot>() == 64);
+    assert!(align_of::<PopPedSlot>() == 8);
+    assert!(offset_of!(PopPedSlot, net_id) == 4);
+    assert!(offset_of!(PopPedSlot, entity_gen) == 6);
+    assert!(offset_of!(PopPedSlot, veh_net_id) == 12);
+    assert!(offset_of!(PopPedSlot, variation_hash) == 20);
+    assert!(offset_of!(PopPedSlot, model_hash) == 24);
+    assert!(offset_of!(PopPedSlot, pos) == 32);
+    assert!(offset_of!(PopPedSlot, age_ms) == 60);
     assert!(size_of::<PopVehSlot>() == 64);
+    assert!(align_of::<PopVehSlot>() == 8);
+    assert!(offset_of!(PopVehSlot, net_id) == 4);
+    assert!(offset_of!(PopVehSlot, entity_gen) == 6);
+    assert!(offset_of!(PopVehSlot, priority_tier) == 10);
+    assert!(offset_of!(PopVehSlot, pop_type) == 11);
+    assert!(offset_of!(PopVehSlot, look_hash) == 12);
+    assert!(offset_of!(PopVehSlot, model_hash) == 16);
+    assert!(offset_of!(PopVehSlot, age_ms) == 60);
     assert!(size_of::<ZoneControlState>() == 16);
+    assert!(offset_of!(ZoneControlState, ped_count) == 8);
+    assert!(offset_of!(ZoneControlState, veh_count) == 10);
+    assert!(offset_of!(ZoneControlState, pop_epoch) == 12);
+    assert!(size_of::<PopFunnelCounters>() == 128);
+    assert!(align_of::<PopFunnelCounters>() == 8);
     assert!(size_of::<ActivityState>() == 96);
-    assert!(size_of::<LocalPopSnapshot>() == 3304);
+    assert!(size_of::<LocalPopSnapshot>() == 90_256);
+    assert!(align_of::<LocalPopSnapshot>() == 8);
     assert!(size_of::<LocalPopSnapshot>().is_multiple_of(8));
-    assert!(size_of::<RemotePopSnapshot>() == 3408);
+    assert!(offset_of!(LocalPopSnapshot, telemetry) == 16);
+    assert!(offset_of!(LocalPopSnapshot, peds) == 144);
+    assert!(offset_of!(LocalPopSnapshot, vehs) == 41_104);
+    assert!(size_of::<RemotePopSnapshot>() == 90_352);
+    assert!(align_of::<RemotePopSnapshot>() == 8);
     assert!(size_of::<RemotePopSnapshot>().is_multiple_of(8));
+    assert!(offset_of!(RemotePopSnapshot, telemetry) == 112);
+    assert!(offset_of!(RemotePopSnapshot, peds) == 240);
+    assert!(offset_of!(RemotePopSnapshot, vehs) == 41_200);
     assert!(size_of::<PoseBone>() == 8);
     assert!(size_of::<PoseSlot>() == 384);
     assert!(size_of::<PoseSlot>().is_multiple_of(8));
     assert!(size_of::<RemotePoseTable>() == 1536);
     assert!(size_of::<RemotePoseTable>().is_multiple_of(8));
-    // Every seqlock payload fits inside the 4 KiB stack buffer of `Region::read`.
+    // Stack-buffered `Region::read` payloads strictly <= 4 KiB; large pop snapshots use heap `read_into`/`read_boxed`.
     assert!(size_of::<ClientState>() <= 4096 && size_of::<LocalSnapshot>() <= 4096);
-    assert!(size_of::<LocalPopSnapshot>() <= 4096 && size_of::<RemotePopSnapshot>() <= 4096);
     assert!(size_of::<PoseSlot>() <= 4096 && size_of::<RemotePoseTable>() <= 4096);
     assert!(offset_of!(IpcFile, header) == 0);
-    assert!(offset_of!(Header, bot_cam_orbit) == 92);
-    assert!(offset_of!(IpcFile, local) == 128);
-    assert!(offset_of!(IpcFile, client) == 1280);
-    assert!(offset_of!(IpcFile, pop_local) == 4800);
-    assert!(offset_of!(IpcFile, pop_remote) == 8192);
-    assert!(offset_of!(IpcFile, game_to_client) == 11712);
-    assert!(offset_of!(IpcFile, client_to_game) == 16960);
-    assert!(offset_of!(IpcFile, pose_local) == 22208);
-    assert!(offset_of!(IpcFile, pose_remote) == 22656);
+    assert!(offset_of!(IpcFile, local) == 192);
+    assert!(offset_of!(IpcFile, client) == 1_344);
+    assert!(offset_of!(IpcFile, pop_local) == 4_864);
+    assert!(offset_of!(IpcFile, pop_remote) == 95_232);
+    assert!(offset_of!(IpcFile, game_to_client) == 185_664);
+    assert!(offset_of!(IpcFile, client_to_game) == 196_032);
+    assert!(offset_of!(IpcFile, pose_local) == 206_400);
+    assert!(offset_of!(IpcFile, pose_remote) == 206_848);
     assert!(size_of::<VehLookSlot>() == 784);
     assert!(size_of::<VehLookSlot>().is_multiple_of(8));
-    assert!(size_of::<VehLookQueue>() == 25_216);
-    assert!(offset_of!(IpcFile, veh_look_g2c) == 24_256);
-    assert!(offset_of!(IpcFile, veh_look_c2g) == 49_472);
+    assert!(size_of::<VehLookQueue>() == 50_304);
+    assert!(offset_of!(IpcFile, veh_look_g2c) == 208_448);
+    assert!(offset_of!(IpcFile, veh_look_c2g) == 258_752);
     assert!(size_of::<StorySnapshot>() == 64);
     assert!(align_of::<StorySnapshot>() == 8);
     assert!(size_of::<StorySnapshot>().is_multiple_of(8));
@@ -1889,8 +2332,56 @@ const _: () = {
     assert!(offset_of!(StorySnapshot, last_outcome_attempt_seq) == 28);
     assert!(offset_of!(StorySnapshot, objective_pos) == 32);
     assert!(offset_of!(StorySnapshot, _reserved) == 44);
-    assert!(offset_of!(IpcFile, story) == 74_688);
-    assert!(FILE_SIZE == 74_816);
+    assert!(offset_of!(IpcFile, story) == 309_056);
+    // Option B animation regions preserved byte-for-byte.
+    assert!(size_of::<AnimActionSlot>() == 12);
+    assert!(align_of::<AnimActionSlot>() == 4);
+    assert!(offset_of!(AnimActionSlot, layer) == 0);
+    assert!(offset_of!(AnimActionSlot, kind) == 1);
+    assert!(offset_of!(AnimActionSlot, phase) == 2);
+    assert!(offset_of!(AnimActionSlot, flags) == 3);
+    assert!(offset_of!(AnimActionSlot, instance_id) == 4);
+    assert!(offset_of!(AnimActionSlot, elapsed_ms) == 6);
+    assert!(offset_of!(AnimActionSlot, param_hash) == 8);
+    assert!(size_of::<LocalAnimSlot>() == 128);
+    assert!(align_of::<LocalAnimSlot>() == 8);
+    assert!(size_of::<LocalAnimSlot>().is_multiple_of(8));
+    assert!(size_of::<LocalAnimSlot>() <= 4096);
+    assert!(offset_of!(LocalAnimSlot, valid) == 0);
+    assert!(offset_of!(LocalAnimSlot, snap_flags) == 1);
+    assert!(offset_of!(LocalAnimSlot, active_len) == 2);
+    assert!(offset_of!(LocalAnimSlot, edge_len) == 3);
+    assert!(offset_of!(LocalAnimSlot, epoch) == 4);
+    assert!(offset_of!(LocalAnimSlot, time_ms) == 8);
+    assert!(offset_of!(LocalAnimSlot, seq) == 12);
+    assert!(offset_of!(LocalAnimSlot, active) == 16);
+    assert!(offset_of!(LocalAnimSlot, edges) == 64);
+    assert!(offset_of!(LocalAnimSlot, _reserved) == 112);
+    assert!(size_of::<RemoteAnimSlot>() == 128);
+    assert!(align_of::<RemoteAnimSlot>() == 8);
+    assert!(offset_of!(RemoteAnimSlot, active_peer) == 0);
+    assert!(offset_of!(RemoteAnimSlot, valid) == 1);
+    assert!(offset_of!(RemoteAnimSlot, player_id) == 2);
+    assert!(offset_of!(RemoteAnimSlot, snap_flags) == 3);
+    assert!(offset_of!(RemoteAnimSlot, active_len) == 4);
+    assert!(offset_of!(RemoteAnimSlot, edge_len) == 5);
+    assert!(offset_of!(RemoteAnimSlot, transit_ms) == 6);
+    assert!(offset_of!(RemoteAnimSlot, epoch) == 8);
+    assert!(offset_of!(RemoteAnimSlot, seq) == 12);
+    assert!(offset_of!(RemoteAnimSlot, age_ms) == 16);
+    assert!(offset_of!(RemoteAnimSlot, time_ms) == 20);
+    assert!(offset_of!(RemoteAnimSlot, active) == 24);
+    assert!(offset_of!(RemoteAnimSlot, edges) == 72);
+    assert!(offset_of!(RemoteAnimSlot, _reserved) == 120);
+    assert!(size_of::<RemoteAnimTable>() == 512);
+    assert!(align_of::<RemoteAnimTable>() == 8);
+    assert!(size_of::<RemoteAnimTable>().is_multiple_of(8));
+    assert!(size_of::<RemoteAnimTable>() <= 4096);
+    assert!(size_of::<Region<LocalAnimSlot>>() == 192);
+    assert!(size_of::<Region<RemoteAnimTable>>() == 576);
+    assert!(offset_of!(IpcFile, anim_local) == 309_184);
+    assert!(offset_of!(IpcFile, anim_remote) == 309_376);
+    assert!(FILE_SIZE == 309_952);
     // `scenario_hash` reuses the 4-byte pad right after `deck_offset`; v23 appends `tasks` to both records.
     assert!(offset_of!(LocalSnapshot, scenario_hash) == offset_of!(LocalSnapshot, deck_offset) + 12);
     assert!(offset_of!(LocalSnapshot, owned) == offset_of!(LocalSnapshot, scenario_hash) + 4);
@@ -2024,6 +2515,17 @@ impl Ipc {
             zone_role: h.zone_role.load(Ordering::Relaxed),
             world_pop_peds_live: h.world_pop_peds_live.load(Ordering::Relaxed),
             world_pop_vehs_live: h.world_pop_vehs_live.load(Ordering::Relaxed),
+            world_pop_peds_registered: h.world_pop_peds_registered.load(Ordering::Relaxed),
+            world_pop_vehs_registered: h.world_pop_vehs_registered.load(Ordering::Relaxed),
+            world_pop_peds_pending: h.world_pop_peds_pending.load(Ordering::Relaxed),
+            world_pop_vehs_pending: h.world_pop_vehs_pending.load(Ordering::Relaxed),
+            script_veh_used: h.script_veh_used.load(Ordering::Relaxed),
+            script_veh_cap: h.script_veh_cap.load(Ordering::Relaxed),
+            pending_veh_used: h.pending_veh_used.load(Ordering::Relaxed),
+            pending_veh_cap: h.pending_veh_cap.load(Ordering::Relaxed),
+            world_pop_overflow_peds: h.world_pop_overflow_peds.load(Ordering::Relaxed),
+            world_pop_overflow_vehs: h.world_pop_overflow_vehs.load(Ordering::Relaxed),
+            pop_epoch: h.pop_epoch.load(Ordering::Relaxed),
             pop_pool_hits: h.pop_pool_hits.load(Ordering::Relaxed),
             activity_state: h.activity_state.load(Ordering::Relaxed),
             activity_kind: h.activity_kind.load(Ordering::Relaxed),
@@ -2051,16 +2553,30 @@ impl Ipc {
         self.file().client.write(value);
     }
 
-    pub fn read_pop_local(&self) -> Option<LocalPopSnapshot> {
-        self.file().pop_local.read()
+    /// Stack-safe seqlock read of `LocalPopSnapshot` directly into a caller-owned heap buffer (`0 B` stack).
+    pub fn read_pop_local_into(&self, dst: &mut LocalPopSnapshot) -> bool {
+        self.file().pop_local.read_into(dst)
+    }
+
+    /// Stack-safe heap-allocating seqlock read of `LocalPopSnapshot` (`0 B` stack).
+    pub fn read_pop_local_boxed(&self) -> Option<Box<LocalPopSnapshot>> {
+        // SAFETY: all-zeros is valid for `LocalPopSnapshot`.
+        unsafe { self.file().pop_local.read_boxed_zeroed() }
     }
 
     pub fn write_pop_local(&self, value: &LocalPopSnapshot) {
         self.file().pop_local.write(value);
     }
 
-    pub fn read_pop_remote(&self) -> Option<RemotePopSnapshot> {
-        self.file().pop_remote.read()
+    /// Stack-safe seqlock read of `RemotePopSnapshot` directly into a caller-owned heap buffer (`0 B` stack).
+    pub fn read_pop_remote_into(&self, dst: &mut RemotePopSnapshot) -> bool {
+        self.file().pop_remote.read_into(dst)
+    }
+
+    /// Stack-safe heap-allocating seqlock read of `RemotePopSnapshot` (`0 B` stack).
+    pub fn read_pop_remote_boxed(&self) -> Option<Box<RemotePopSnapshot>> {
+        // SAFETY: all-zeros is valid for `RemotePopSnapshot`.
+        unsafe { self.file().pop_remote.read_boxed_zeroed() }
     }
 
     pub fn write_pop_remote(&self, value: &RemotePopSnapshot) {
@@ -2089,6 +2605,22 @@ impl Ipc {
 
     pub fn write_story(&self, value: &StorySnapshot) {
         self.file().story.write(value);
+    }
+
+    pub fn read_local_anim(&self) -> Option<LocalAnimSlot> {
+        self.file().anim_local.read()
+    }
+
+    pub fn write_local_anim(&self, value: &LocalAnimSlot) {
+        self.file().anim_local.write(value);
+    }
+
+    pub fn read_remote_anim(&self) -> Option<RemoteAnimTable> {
+        self.file().anim_remote.read()
+    }
+
+    pub fn write_remote_anim(&self, value: &RemoteAnimTable) {
+        self.file().anim_remote.write(value);
     }
 
     /// Game -> client: enqueue one vehicle recipe appearance snapshot.
@@ -2607,10 +3139,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v25_layout_and_feature_flags_are_exact() {
-        assert_eq!(MAGIC, *b"LARPC25\0");
-        assert_eq!(VERSION, 25);
-        assert_eq!(FILE_SIZE, 74_816);
+    fn v27_layout_and_feature_flags_are_exact() {
+        assert_eq!(MAGIC, *b"LARPC27\0");
+        assert_eq!(VERSION, 27);
+        assert_eq!(FILE_SIZE, 309_952);
+        assert_eq!(MAX_POP_PEDS, 640);
+        assert_eq!(MAX_POP_VEHS, 768);
+        assert_eq!(VEH_LOOK_QUEUE_CAP, 64);
+        assert_eq!(QUEUE_CAP, 128);
         assert_eq!(feature::DEFAULT & feature::CLIMB_ASSIST, 0, "climb assist stays OFF");
         for f in [
             feature::VEHICLES,
@@ -2827,6 +3363,329 @@ mod tests {
         assert!(!g.step(false, 101, true, 1710.0, 1000.0));
         assert!(g.step(true, 102, true, 1720.0, 1000.0));
         assert!(!g.step(true, 102, false, 1730.0, 1000.0), "disconnect immediately restores controls");
+    }
+
+    #[test]
+    fn v27_full_pool_census_stack_safe_read_into_and_v26_rejection() {
+        let path = std::env::temp_dir().join(format!("coop-ipc-v27-full-pop-{}.ipc", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        // 1. Legacy v26 file (`LARPC26\0`, 75_584 B) must be rejected by open_existing and cleanly reset by open.
+        let mut legacy = vec![0u8; 75_584];
+        legacy[0..8].copy_from_slice(b"LARPC26\0");
+        legacy[8..12].copy_from_slice(&26u32.to_le_bytes());
+        legacy[12..16].copy_from_slice(&75_584u32.to_le_bytes());
+        std::fs::write(&path, &legacy).unwrap();
+        let err = Ipc::open_existing(&path).err().expect("open_existing must reject v26");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let ipc = Ipc::open(&path).unwrap();
+        assert_eq!(ipc.header().magic, *b"LARPC27\0");
+        assert_eq!(ipc.header().version, 27);
+        assert_eq!(ipc.header().struct_size, 309_952);
+
+        // 2. Full-pool (> 255!) census roundtrip on a tight 64 KiB thread stack proving zero stack overflow
+        //    AND measuring real seqlock write + read_into latency!
+        let path_clone = path.clone();
+        let handle = std::thread::Builder::new()
+            .name("ipc-v27-64k-stack".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let h = Ipc::open_existing(&path_clone).unwrap();
+                let mut loc = LocalPopSnapshot::boxed_default();
+                loc.ped_count = 600;
+                loc.veh_count = 700;
+                loc.pop_epoch = 17;
+                loc.scan_seq = 99;
+                loc.telemetry.peds_detected = 650;
+                loc.telemetry.peds_eligible = 650;
+                loc.telemetry.peds_registered = 640;
+                loc.telemetry.excl_census_overflow_peds = 10;
+                loc.telemetry.vehs_detected = 780;
+                loc.telemetry.vehs_eligible = 780;
+                loc.telemetry.vehs_registered = 768;
+                loc.telemetry.excl_census_overflow_vehs = 12;
+                for i in 0..600usize {
+                    loc.peds[i] = PopPedSlot {
+                        active: 1,
+                        kind: (i % 4) as u8,
+                        seat: -1,
+                        priority_tier: (i % 4) as u8,
+                        net_id: (i + 1) as u16,
+                        entity_gen: 3,
+                        flags: 0x0010,
+                        health: 200,
+                        veh_net_id: (i + 1) as u32,
+                        weapon: 0x1234,
+                        variation_hash: 0,
+                        model_hash: 0xdead_0000 + i as u64,
+                        pos: [i as f32, -(i as f32), 10.0],
+                        vel: [1.0, 0.0, 0.0],
+                        heading: 1.25,
+                        age_ms: 40,
+                    };
+                }
+                for i in 0..700usize {
+                    loc.vehs[i] = PopVehSlot {
+                        active: 1,
+                        kind: (i % 3) as u8,
+                        veh_kind: 0,
+                        steer_i8: -12,
+                        net_id: (i + 1) as u16,
+                        entity_gen: 5,
+                        flags: 0x0001,
+                        priority_tier: (i % 4) as u8,
+                        pop_type: 4,
+                        look_hash: 0xabcd_0000 + i as u32,
+                        model_hash: 0xbeef_0000 + i as u64,
+                        pos: [i as f32 * 0.5, 20.0, 5.0],
+                        vel: [5.0, 0.0, 0.0],
+                        rot: [0.0, 0.0, 1.5],
+                        age_ms: 20,
+                    };
+                }
+                let t0 = std::time::Instant::now();
+                h.write_pop_local(&loc);
+                let mut rx = LocalPopSnapshot::boxed_default();
+                assert!(h.read_pop_local_into(&mut rx));
+                let elapsed_us = t0.elapsed().as_micros();
+                assert!(elapsed_us < 50_000, "seqlock write+read_into took {elapsed_us} us");
+                assert_eq!((rx.ped_count, rx.veh_count, rx.pop_epoch), (600, 700, 17));
+                assert_eq!(rx.peds[599].net_id, 600);
+                assert_eq!(rx.vehs[699].net_id, 700);
+                assert_eq!(rx.telemetry.excl_census_overflow_peds, 10);
+                assert_eq!(rx.telemetry.excl_census_overflow_vehs, 12);
+
+                let boxed = h.read_pop_local_boxed().expect("boxed read");
+                assert_eq!(boxed.peds[599], loc.peds[599]);
+                assert_eq!(boxed.vehs[699], loc.vehs[699]);
+
+                let mut rem = RemotePopSnapshot::boxed_default();
+                rem.zone = ZoneControlState {
+                    cell_x: -3,
+                    cell_y: 8,
+                    owner_id: 1,
+                    profile: 4,
+                    solo: 0,
+                    is_owner: 0,
+                    ped_count: 600,
+                    veh_count: 700,
+                    pop_epoch: 17,
+                };
+                rem.peds[599] = loc.peds[599];
+                rem.vehs[699] = loc.vehs[699];
+                h.write_pop_remote(&rem);
+                let mut rem_rx = RemotePopSnapshot::boxed_default();
+                assert!(h.read_pop_remote_into(&mut rem_rx));
+                assert_eq!((rem_rx.zone.ped_count, rem_rx.zone.veh_count, rem_rx.zone.profile), (600, 700, 4));
+                assert_eq!(rem_rx.peds[599], loc.peds[599]);
+                assert_eq!(rem_rx.vehs[699], loc.vehs[699]);
+
+                // Measure real 90.3 KiB seqlock write + stack-safe `read_into` latency (100 iterations).
+                const ITERS: u32 = 100;
+                let t0 = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    h.write_pop_local(&loc);
+                    assert!(h.read_pop_local_into(&mut rx));
+                }
+                let local_pair_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(ITERS);
+
+                let t1 = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    h.write_pop_remote(&rem);
+                    assert!(h.read_pop_remote_into(&mut rem_rx));
+                }
+                let remote_pair_us = t1.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(ITERS);
+                eprintln!(
+                    "[ipc-v27-bench] LocalPopSnapshot ({} B) write+read_into avg={local_pair_us:.1} us | RemotePopSnapshot ({} B) write+read_into avg={remote_pair_us:.1} us",
+                    size_of::<LocalPopSnapshot>(),
+                    size_of::<RemotePopSnapshot>()
+                );
+                assert!(local_pair_us < 10_000.0, "seqlock local pair unexpectedly slow: {local_pair_us:.1} us");
+                assert!(remote_pair_us < 10_000.0, "seqlock remote pair unexpectedly slow: {remote_pair_us:.1} us");
+            })
+            .unwrap();
+        handle.join().expect("64 KiB stack thread completed without stack overflow");
+
+        // 3. Header u16 telemetry atomics hold > 255 without truncation.
+        ipc.header_raw().world_pop_peds_live.store(320, Ordering::Relaxed);
+        ipc.header_raw().world_pop_vehs_live.store(280, Ordering::Relaxed);
+        ipc.header_raw().world_pop_peds_registered.store(600, Ordering::Relaxed);
+        ipc.header_raw().world_pop_vehs_registered.store(700, Ordering::Relaxed);
+        ipc.header_raw().world_pop_peds_pending.store(280, Ordering::Relaxed);
+        ipc.header_raw().world_pop_vehs_pending.store(420, Ordering::Relaxed);
+        ipc.header_raw().world_pop_overflow_peds.store(10, Ordering::Relaxed);
+        ipc.header_raw().world_pop_overflow_vehs.store(12, Ordering::Relaxed);
+        let hs = ipc.header();
+        assert_eq!((hs.world_pop_peds_live, hs.world_pop_vehs_live), (320, 280));
+        assert_eq!((hs.world_pop_peds_registered, hs.world_pop_vehs_registered), (600, 700));
+        assert_eq!((hs.world_pop_peds_pending, hs.world_pop_vehs_pending), (280, 420));
+        assert_eq!((hs.world_pop_overflow_peds, hs.world_pop_overflow_vehs), (10, 12));
+
+        // 4. LocalAnimSlot and RemoteAnimTable (Beta.2 Option B) remain 100% intact on IPC v27.
+        let mut local_anim = LocalAnimSlot {
+            valid: 1,
+            snap_flags: 0x01,
+            active_len: 2,
+            edge_len: 1,
+            epoch: 42,
+            time_ms: 9_876,
+            seq: 7,
+            ..LocalAnimSlot::default()
+        };
+        local_anim.active[0] = AnimActionSlot {
+            layer: 1,
+            kind: 6,
+            phase: 1,
+            flags: 0x10,
+            instance_id: 3,
+            elapsed_ms: 500,
+            param_hash: 0x1122_3344,
+        };
+        local_anim.active[1] = AnimActionSlot {
+            layer: 3,
+            kind: 16,
+            phase: 1,
+            flags: 0x10,
+            instance_id: 4,
+            elapsed_ms: 120,
+            param_hash: 0x1368_4847,
+        };
+        local_anim.edges[0] = AnimActionSlot {
+            layer: 2,
+            kind: 10,
+            phase: 2,
+            flags: 0,
+            instance_id: 9,
+            elapsed_ms: 80,
+            param_hash: 0,
+        };
+        ipc.write_local_anim(&local_anim);
+        let read_local = ipc.read_local_anim().expect("consistent LocalAnimSlot");
+        assert_eq!(read_local, local_anim);
+        assert!(read_local.is_valid());
+        assert_eq!(read_local.active_slice().len(), 2);
+        assert_eq!(read_local.edge_slice().len(), 1);
+
+        let mut table = RemoteAnimTable::default();
+        table.slots[0] = RemoteAnimSlot {
+            active_peer: 1,
+            valid: 1,
+            player_id: 2,
+            snap_flags: 0x04,
+            active_len: 1,
+            edge_len: 1,
+            transit_ms: 135,
+            epoch: 77,
+            seq: 19,
+            age_ms: 25,
+            time_ms: 9_900,
+            active: local_anim.active,
+            edges: local_anim.edges,
+            _reserved: [0; 8],
+        };
+        ipc.write_remote_anim(&table);
+        let read_remote = ipc.read_remote_anim().expect("consistent RemoteAnimTable");
+        assert_eq!(read_remote, table);
+        assert!(read_remote.slots[0].is_valid());
+        assert!(!read_remote.slots[1].is_valid());
+
+        drop(ipc);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v27_seqlock_contended_90k_coherence_and_dead_writer_never_applies_empty() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let path = std::env::temp_dir().join(format!("coop-ipc-v27-seqlock-contended-{}.ipc", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let ipc = Arc::new(Ipc::open(&path).expect("create IPC v27"));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Seed initial consistent snapshot (gen = 1) before writer thread starts hammering.
+        let make_snap = |g: u16| {
+            let mut s = RemotePopSnapshot::boxed_default();
+            s.zone = ZoneControlState {
+                owner_id: 1,
+                profile: 4,
+                ped_count: MAX_POP_PEDS as u16,
+                veh_count: MAX_POP_VEHS as u16,
+                pop_epoch: u32::from(g),
+                ..ZoneControlState::default()
+            };
+            s.telemetry.snapshot_seq = u32::from(g);
+            s.peds[0].active = 1;
+            s.peds[0].net_id = g;
+            s.peds[MAX_POP_PEDS - 1].active = 1;
+            s.peds[MAX_POP_PEDS - 1].net_id = g;
+            s.vehs[0].active = 1;
+            s.vehs[0].net_id = g;
+            s.vehs[MAX_POP_VEHS - 1].active = 1;
+            s.vehs[MAX_POP_VEHS - 1].net_id = g;
+            s
+        };
+        ipc.write_pop_remote(&make_snap(1));
+
+        // 1. Concurrent writer hammering 90.3 KiB `write_pop_remote` at ~16 ms pacing + bursts.
+        let w_ipc = Arc::clone(&ipc);
+        let w_stop = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut g = 2u16;
+            while !w_stop.load(Ordering::Relaxed) {
+                let snap = make_snap(g);
+                w_ipc.write_pop_remote(&snap);
+                g = g.wrapping_add(1).max(2);
+                if g.is_multiple_of(4) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        // Double-buffered reader contract (matching DLL `game.rs`): swap `last_valid` ONLY on `true`.
+        let mut scratch = RemotePopSnapshot::boxed_default();
+        let mut last_valid = RemotePopSnapshot::boxed_default();
+        assert!(ipc.read_pop_remote_into(&mut last_valid));
+        let mut ok_reads = 0u32;
+        let mut total_reads = 0u32;
+        for _ in 0..400 {
+            total_reads += 1;
+            if ipc.read_pop_remote_into(&mut scratch) {
+                std::mem::swap(&mut last_valid, &mut scratch);
+                ok_reads += 1;
+            }
+            // Active cached snapshot MUST ALWAYS be 100% internally coherent and non-empty!
+            let g = last_valid.zone.pop_epoch as u16;
+            assert!(g >= 1, "active snapshot must never revert to zeroed/empty");
+            assert_eq!(last_valid.zone.ped_count, MAX_POP_PEDS as u16);
+            assert_eq!(last_valid.zone.veh_count, MAX_POP_VEHS as u16);
+            assert_eq!(last_valid.telemetry.snapshot_seq, u32::from(g));
+            assert_eq!(last_valid.peds[0].net_id, g);
+            assert_eq!(last_valid.peds[MAX_POP_PEDS - 1].net_id, g);
+            assert_eq!(last_valid.vehs[0].net_id, g);
+            assert_eq!(last_valid.vehs[MAX_POP_VEHS - 1].net_id, g);
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer joined cleanly");
+        assert!(
+            ok_reads * 100 >= total_reads * 99,
+            "expected >=99% consistent 90.3 KiB seqlock reads under contention, got {ok_reads}/{total_reads}"
+        );
+
+        // 2. Simulated crashed writer (stuck odd `seq`): reader bounds out <= 20 ms, returns `false`/`None`,
+        //    and double-buffered `last_valid` retains prior consistent snapshot without applying empty data.
+        let prev_epoch = last_valid.zone.pop_epoch;
+        ipc.file().pop_remote.seq.store(1, Ordering::Release);
+        let t0 = Instant::now();
+        assert!(!ipc.read_pop_remote_into(&mut scratch));
+        assert!(t0.elapsed() < Duration::from_millis(20), "dead-writer seqlock read stalled: {:?}", t0.elapsed());
+        assert!(ipc.read_pop_remote_boxed().is_none());
+        assert_eq!(last_valid.zone.pop_epoch, prev_epoch);
+        assert_eq!(last_valid.vehs[MAX_POP_VEHS - 1].net_id, prev_epoch as u16);
+
+        drop(ipc);
+        let _ = std::fs::remove_file(&path);
     }
 }
 

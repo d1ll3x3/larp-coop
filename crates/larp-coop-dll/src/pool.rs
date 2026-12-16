@@ -14,7 +14,7 @@ use crate::vehicle::{self, RotationPlan};
 use crate::walk::{self, Vec3};
 
 /// Maximum dormant peds kept in the recycle pool (0-allocation reuse).
-pub const MAX_DORMANT_PEDS: usize = 16;
+pub const MAX_DORMANT_PEDS: usize = 32;
 /// Maximum dormant vehicles kept in the recycle pool (0-allocation reuse).
 pub const MAX_DORMANT_VEHS: usize = 8;
 /// Maximum time a dormant pooled entity stays parked before eviction (ms).
@@ -666,8 +666,26 @@ impl EntityRecyclePool {
     /// Parks a released vehicle into the dormant recycle bin, queueing the oldest
     /// entry for paced destruction if the bin exceeds [`MAX_DORMANT_VEHS`].
     pub fn park_veh(&mut self, entry: DormantEntity) {
+        self.park_veh_with_cap(entry, MAX_DORMANT_VEHS);
+    }
+
+    /// Parks a released vehicle while respecting a dynamic `max_dormant_vehs` ceiling
+    /// (e.g. shrinking `8 -> 4 -> 0` as `VEHICLE_SCRIPT_COUNT` approaches build `1.0.2.1`'s
+    /// hard `100`-script-vehicle limit so invisible dormant cars never starve live traffic).
+    pub fn park_veh_with_cap(&mut self, entry: DormantEntity, max_dormant_vehs: usize) {
+        let cap = max_dormant_vehs.min(MAX_DORMANT_VEHS);
+        if cap == 0 {
+            self.evict_queue.push_back(entry);
+            return;
+        }
         self.dormant_vehs.push_back(entry);
-        while self.dormant_vehs.len() > MAX_DORMANT_VEHS {
+        self.trim_dormant_vehs(cap);
+    }
+
+    /// Moves excess dormant vehicles above `max_dormant_vehs` into the paced destroy queue.
+    pub fn trim_dormant_vehs(&mut self, max_dormant_vehs: usize) {
+        let cap = max_dormant_vehs.min(MAX_DORMANT_VEHS);
+        while self.dormant_vehs.len() > cap {
             if let Some(old) = self.dormant_vehs.pop_front() {
                 self.evict_queue.push_back(old);
             }

@@ -89,23 +89,24 @@ fn creates_attaches_and_roundtrips_header_seqlocks_and_events() {
     assert_eq!((h.alloc_frag_pct, h.alloc_list_ok, h.pop_profile, h.zone_role), (27, true, 2, 2));
     assert_eq!((h.world_pop_peds_live, h.world_pop_vehs_live, h.pop_pool_hits), (11, 5, 19));
 
-    // Phase 4 seqlock population regions + activity mailbox.
-    let mut pop_loc = LocalPopSnapshot { ped_count: 1, veh_count: 1, ..LocalPopSnapshot::default() };
-    pop_loc.peds[0] = PopPedSlot { active: 1, kind: 1, seat: -1, net_id: 7, veh_net_id: 3, model_hash: 0x1234, pos: [1.0, 2.0, 3.0], ..PopPedSlot::default() };
-    pop_loc.vehs[0] = PopVehSlot { active: 1, kind: 1, veh_kind: 0, steer_i8: -30, net_id: 3, model_hash: 0x5678, pos: [1.0, 2.0, 3.0], ..PopVehSlot::default() };
+    // Full-pool seqlock population regions + activity mailbox (stack-safe heap read_into / boxed).
+    let mut pop_loc = LocalPopSnapshot::boxed_default();
+    pop_loc.ped_count = 1;
+    pop_loc.veh_count = 1;
+    pop_loc.pop_epoch = 3;
+    pop_loc.peds[0] = PopPedSlot { active: 1, kind: 1, seat: -1, net_id: 7, entity_gen: 1, veh_net_id: 3, model_hash: 0x1234, pos: [1.0, 2.0, 3.0], ..PopPedSlot::default() };
+    pop_loc.vehs[0] = PopVehSlot { active: 1, kind: 1, veh_kind: 0, steer_i8: -30, net_id: 3, entity_gen: 1, model_hash: 0x5678, pos: [1.0, 2.0, 3.0], ..PopVehSlot::default() };
     a.write_pop_local(&pop_loc);
-    assert_eq!(b.read_pop_local(), Some(pop_loc));
+    assert_eq!(b.read_pop_local_boxed().as_deref(), Some(&*pop_loc));
 
-    let mut pop_rem = RemotePopSnapshot {
-        zone: ZoneControlState { cell_x: -2, cell_y: 5, owner_id: 1, profile: 1, solo: 0, is_owner: 0, ped_count: 1, veh_count: 1, _pad: [0; 6] },
-        activity: ActivityState { state: 3, kind: 2, progress_pct: 50, timer_sec: 18, score: 500, target_pos: [10.0, 20.0, 3.0], ..ActivityState::default() },
-        ..RemotePopSnapshot::default()
-    };
+    let mut pop_rem = RemotePopSnapshot::boxed_default();
+    pop_rem.zone = ZoneControlState { cell_x: -2, cell_y: 5, owner_id: 1, profile: 4, solo: 0, is_owner: 0, ped_count: 1, veh_count: 1, pop_epoch: 3 };
+    pop_rem.activity = ActivityState { state: 3, kind: 2, progress_pct: 50, timer_sec: 18, score: 500, target_pos: [10.0, 20.0, 3.0], ..ActivityState::default() };
     put_str(&mut pop_rem.activity.label, "Checkpoint 2/3");
     pop_rem.peds[0] = pop_loc.peds[0];
     pop_rem.vehs[0] = pop_loc.vehs[0];
     b.write_pop_remote(&pop_rem);
-    assert_eq!(a.read_pop_remote(), Some(pop_rem));
+    assert_eq!(a.read_pop_remote_boxed().as_deref(), Some(&*pop_rem));
 
     assert_eq!(a.poll_activity_cmd(0), None);
     b.submit_activity_cmd(1, 3, 42);

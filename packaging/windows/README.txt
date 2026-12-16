@@ -1,4 +1,4 @@
-larp-coop v2.0.0-beta.1 (Windows x86_64)
+larp-coop v2.0.0-beta.3 (Windows x86_64)
 ========================================
 
 Independent, open-source (GPL-3.0-or-later) Client-Server co-op mod for build 1.0.2.1
@@ -10,15 +10,18 @@ What is included
 - coop-launcher.exe   Desktop GUI (Host Server + Play, Connect to Server, Dedicated Server,
                       1-click DLL install, live telemetry bar, Export Logs, Check Updates).
 - coop-server.exe     Authoritative dedicated co-op server (UDP, BLAKE3-sealed dual-channel).
-- coop-client.exe     Symmetric co-op client bridge (IPC v25 SPSC queues, protocol v26 <-> coop-server).
+- coop-client.exe     Symmetric co-op client bridge (IPC v27 SPSC queues, protocol v28 <-> coop-server).
 - mods\larp_coop.dll  Offline game-side mod DLL with VEH Crash Guard (larp-coop-crash.log):
                       player sync (roles, outfits, blips, waypoints, held server clock/weather),
-                      shared vehicles with network ownership, combat impacts, revive, shared
-                      wanted level, OneSync open-world cell sync and co-op activities HUD.
+                      4-layer native animation sync (set LARP_COOP_ANIM_V2=0 for Beta.1 fallback),
+                      shared vehicles with network ownership & zero-duplicate promotion, combat
+                      impacts, revive, shared wanted level, Full shared-zone open-world population
+                      sync (640p/768v full-pool census with bounded physical engine safety;
+                      legacy Light/Medium/Heavy/Off profiles preserved), and co-op activities HUD.
 - host-primary.bat    CLI shortcut: starts local coop-server.exe + coop-client.exe.
 - join-secondary.bat  CLI shortcut: connects coop-client.exe to a server.
 - run-server.bat      CLI shortcut: runs a dedicated headless coop-server.exe.
-- check-status.bat    Inspects the live IPC v25 shared file (LARPC25, 74816 B).
+- check-status.bat    Inspects the live IPC v27 shared file (LARPC27, 309952 B).
 
 Quick start (GUI)
 -----------------

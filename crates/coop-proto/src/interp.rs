@@ -261,6 +261,12 @@ impl Track {
                             back.flags = state.flags;
                             back.vel = state.vel;
                             back.move_speed = state.move_speed;
+                            back.move_sub = state.move_sub;
+                            back.scenario_hash = state.scenario_hash;
+                            back.weapon_hash = state.weapon_hash;
+                            back.shots = state.shots;
+                            back.tasks = state.tasks;
+                            back.anim = state.anim;
                         }
                         self.heard_ms = now_ms;
                     }

@@ -30,6 +30,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use coop_ipc::Ipc;
+use coop_proto::anim::{
+    ActionKind, ActionPhase, ActionRecord, AnimLayer, AnimWireSnapshot, EDGE_REDUNDANCY_MS, LAYER_COUNT,
+    LocalAnimObservation, MAX_ACTION_ELAPSED_MS, MAX_ANIM_WIRE_BYTES, MAX_RECENT_EDGES, SenderAnimTracker, anim_flag,
+    snap_flag,
+};
 use coop_proto::{
     DECK_SEAT, DRIVER_SEAT, Impact, ImpactKind, Key, Packet, PlayerState, PopPedKind, PopPedState, PopVehKind, PopVehState,
     Protagonist, ReliableChannel, ReliableMsg, ReplayGuard, ReviveKind, UnreliableMsg, VERSION, VehicleKind, VehicleState,
@@ -66,6 +71,15 @@ const RECORDING_MAGIC_V3: &[u8; 8] = b"LCRBOT03";
 const RECORDING_MAGIC_V4_RETIRED: &[u8; 8] = b"LCRBOT04";
 /// Task-signature recordings (`LCRBOT03` frame + per-frame native task signature).
 const RECORDING_MAGIC_V5: &[u8; 8] = b"LCRBOT05";
+/// Layered Option B animation recordings (`LCRBOT05` frame + `[anim_len: u8][encoded AnimWireSnapshot]`).
+const RECORDING_MAGIC_V6: &[u8; 8] = b"LCRBOT06";
+/// Hard upper bound on frames accepted or saved in a single recording (~55 min at 30 Hz).
+pub const MAX_RECORDING_FRAMES: usize = 100_000;
+/// Maximum allowed clock skew between `PlayerState::time_ms` and IPC `LocalAnimSlot::time_ms` when
+/// pairing a direct IPC snapshot during recording (matches `coop-client`'s 2 s window).
+const IPC_ANIM_MAX_SKEW_MS: u32 = 2_000;
+/// Explicit `ActionPhase::Cancelled` tail sent after `StopReplay` on Option B recordings (~130 ms at 30 Hz).
+const STOP_REPLAY_CANCEL_TICKS: u8 = 4;
 /// Verified live unarmed melee action hash (build `1.0.2.1`): sent while the Bot
 /// swings without a recorded one, so stand-ins play a real punch at props or air.
 pub const DEFAULT_MELEE_ACTION_HASH: u32 = 0x1368_4847;
@@ -1023,7 +1037,11 @@ pub struct BotStatus {
     pub real_player_vehicle_net_id: u32,
     pub recording: bool,
     pub recorded_frames: usize,
+    /// Number of frames in the active recording carrying verified Option B layered animation snapshots (`LCRBOT06`).
+    pub recorded_anim_frames: usize,
     pub replaying: bool,
+    /// True when the Bot is currently emitting verified Option B layered animation snapshots over Wire v27.
+    pub replay_anim_v2_active: bool,
     pub replay_progress: (usize, usize),
     pub gamepad_target: GamepadTarget,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1077,7 +1095,9 @@ impl Default for BotStatus {
             real_player_vehicle_net_id: 0,
             recording: false,
             recorded_frames: 0,
+            recorded_anim_frames: 0,
             replaying: false,
+            replay_anim_v2_active: false,
             replay_progress: (0, 0),
             gamepad_target: GamepadTarget::Player,
             gamepad_index: if cfg!(target_os = "linux") { Some(0) } else { None },
@@ -1254,6 +1274,8 @@ pub struct RecordedFrame {
     pub pose: RecordedPose,
     /// Native task type ids the real player's ped ran (`LCRBOT05`; empty in older recordings).
     pub tasks: coop_proto::TaskSig,
+    /// Verified Option B concurrent layered animation snapshot (`LCRBOT06`; always empty in `LCRBOT01..05`).
+    pub anim: AnimWireSnapshot,
 }
 
 impl Default for RecordedFrame {
@@ -1284,6 +1306,7 @@ impl Default for RecordedFrame {
             vehicle_yaw_rate_mrad: 0,
             pose: RecordedPose::default(),
             tasks: coop_proto::TaskSig::default(),
+            anim: AnimWireSnapshot::default(),
         }
     }
 }
@@ -1326,6 +1349,91 @@ pub fn bot_carried_hash(flags: u16, move_sub: u8, recorded: Option<u32>) -> u32 
     }
 }
 
+/// Strictly converts a live IPC v26 [`coop_ipc::LocalAnimSlot`] into a validated [`AnimWireSnapshot`].
+///
+/// Rejects invalid slots, zero epochs, unknown flags, unknown enum variants, layer/kind mismatches,
+/// duplicate layers, out-of-range elapsed durations, or disallowed parameter hashes (zero arbitrary actions).
+pub fn local_ipc_slot_to_wire(slot: &coop_ipc::LocalAnimSlot) -> Option<AnimWireSnapshot> {
+    if !slot.is_valid()
+        || slot.epoch == 0
+        || slot.snap_flags & !snap_flag::KNOWN != 0
+        || usize::from(slot.active_len) > LAYER_COUNT
+        || usize::from(slot.edge_len) > MAX_RECENT_EDGES
+    {
+        return None;
+    }
+    let convert_action = |raw: &coop_ipc::AnimActionSlot| -> Option<ActionRecord> {
+        let layer = AnimLayer::from_u8(raw.layer)?;
+        let kind = ActionKind::from_u8(raw.kind)?;
+        let phase = ActionPhase::from_u8(raw.phase)?;
+        let rec = ActionRecord {
+            layer,
+            kind,
+            instance_id: raw.instance_id,
+            phase,
+            elapsed_ms: raw.elapsed_ms,
+            param_hash: raw.param_hash,
+            flags: raw.flags,
+        };
+        rec.is_well_formed().then_some(rec)
+    };
+    let mut out = AnimWireSnapshot {
+        epoch: slot.epoch,
+        flags: slot.snap_flags & snap_flag::KNOWN,
+        active_len: slot.active_len,
+        edge_len: slot.edge_len,
+        active: [ActionRecord::default(); LAYER_COUNT],
+        edges: [ActionRecord::default(); MAX_RECENT_EDGES],
+    };
+    for (idx, raw) in slot.active_slice().iter().enumerate() {
+        out.active[idx] = convert_action(raw)?;
+    }
+    for (idx, raw) in slot.edge_slice().iter().enumerate() {
+        out.edges[idx] = convert_action(raw)?;
+    }
+    (!out.is_empty() && out.is_well_formed()).then_some(out)
+}
+
+/// Resolves the Option B animation snapshot to record for `ps`, enforcing player identity,
+/// IPC clock freshness, pause sanitization, and strict well-formedness.
+///
+/// - Prefers a validated `ps.anim` already attached to the player's Wire v27 `PlayerState`.
+/// - Falls back to reading the local game's IPC v26 `LocalAnimSlot` ONLY when the IPC header
+///   confirms `server_connected` and `local_player_id == ps.player_id` (never mixing peers)
+///   and the slot is fresh relative to `ps.time_ms` (or paused).
+/// - Never invents Option B data when neither source carries a valid snapshot.
+pub fn resolve_recorded_anim(
+    ps: &PlayerState,
+    ipc_local_player_id: u8,
+    ipc_connected: bool,
+    ipc_local_anim: Option<&coop_ipc::LocalAnimSlot>,
+) -> AnimWireSnapshot {
+    let paused = ps.has(pflag::PAUSED);
+    let mut anim = if !ps.anim.is_empty() && ps.anim.is_well_formed() {
+        ps.anim
+    } else if ipc_connected
+        && ipc_local_player_id != 0
+        && ipc_local_player_id == ps.player_id
+        && let Some(la) = ipc_local_anim
+        && la.is_valid()
+        && (paused
+            || (la.snap_flags & snap_flag::PAUSED == 0
+                && (ps.time_ms == 0 || la.time_ms == 0 || ps.time_ms.wrapping_sub(la.time_ms) <= IPC_ANIM_MAX_SKEW_MS)))
+    {
+        local_ipc_slot_to_wire(la).unwrap_or_default()
+    } else {
+        AnimWireSnapshot::default()
+    };
+    if paused && !anim.is_empty() && !anim.is_paused() {
+        anim = anim.freeze_for_pause();
+    }
+    if !anim.is_empty() && anim.is_well_formed() {
+        anim
+    } else {
+        AnimWireSnapshot::default()
+    }
+}
+
 /// One recorded frame of the real player's state `ps`, with the engine state of the vehicle
 /// they ride (from `vehicles`; else `fallback` model and kind, riding where they are).
 pub fn record_frame(
@@ -1337,6 +1445,7 @@ pub fn record_frame(
 ) -> RecordedFrame {
     let in_vehicle = ps.has(pflag::IN_VEHICLE) && ps.vehicle_net_id != 0;
     let on_deck = ps.has(pflag::ON_DECK) && !in_vehicle && ps.vehicle_net_id != 0;
+    let anim = resolve_recorded_anim(ps, 0, false, None);
     let mut f = RecordedFrame {
         dt_ms,
         pos: ps.pos,
@@ -1354,6 +1463,7 @@ pub fn record_frame(
         deck_vehicle_net_id: if on_deck { ps.vehicle_net_id } else { 0 },
         in_vehicle,
         tasks: ps.tasks,
+        anim,
         ..RecordedFrame::default()
     };
     if in_vehicle {
@@ -1513,6 +1623,7 @@ impl RecordedFrame {
             vehicle_yaw_rate_mrad,
             pose: RecordedPose::default(),
             tasks: coop_proto::TaskSig::default(),
+            anim: AnimWireSnapshot::default(),
         })
     }
 
@@ -1541,6 +1652,58 @@ impl RecordedFrame {
         let n = usize::from(t[0]).min(coop_proto::MAX_TASK_SIG);
         frame.tasks = coop_proto::TaskSig::from_ids((0..n).map(|k| u16::from_le_bytes([t[1 + 2 * k], t[2 + 2 * k]])));
         Some(frame)
+    }
+
+    /// Encodes one `LCRBOT06` frame: `LCRBOT05` payload followed by `[anim_len: u8][encoded AnimWireSnapshot]`.
+    /// Only well-formed non-empty Option B snapshots are written; empty/invalid snapshots write `0u8`.
+    pub fn encode_v6(&self, out: &mut Vec<u8>) {
+        self.encode_v5(out);
+        if let Some(encoded) = self.anim.encode()
+            && encoded.len() <= MAX_ANIM_WIRE_BYTES
+        {
+            out.push(encoded.len() as u8);
+            out.extend_from_slice(&encoded);
+        } else {
+            out.push(0);
+        }
+    }
+
+    /// Strictly decodes one `LCRBOT06` frame and returns `(frame, bytes_consumed)`.
+    /// Rejects truncated buffers, non-finite kinematics, oversized `anim_len`, malformed snapshots,
+    /// unknown enums, or any trailing garbage inside the Option B slice.
+    pub fn decode_v6(b: &[u8]) -> Option<(RecordedFrame, usize)> {
+        if b.len() < Self::WIRE_BYTES_V5 + 1 {
+            return None;
+        }
+        let mut frame = Self::decode_v5(&b[..Self::WIRE_BYTES_V5])?;
+        let finite_ok = frame.pos.iter().all(|c| c.is_finite())
+            && frame.vel.iter().all(|c| c.is_finite())
+            && frame.heading.is_finite()
+            && frame.move_speed.is_finite()
+            && frame.aim_at.iter().all(|c| c.is_finite())
+            && frame.deck_offset.iter().all(|c| c.is_finite())
+            && frame.vehicle_pos.iter().all(|c| c.is_finite())
+            && frame.vehicle_vel.iter().all(|c| c.is_finite())
+            && frame.vehicle_rot.iter().all(|c| c.is_finite());
+        if !finite_ok {
+            return None;
+        }
+        let anim_len = usize::from(b[Self::WIRE_BYTES_V5]);
+        if anim_len > MAX_ANIM_WIRE_BYTES {
+            return None;
+        }
+        let total = Self::WIRE_BYTES_V5 + 1 + anim_len;
+        if b.len() < total {
+            return None;
+        }
+        if anim_len > 0 {
+            let anim = AnimWireSnapshot::decode(&b[Self::WIRE_BYTES_V5 + 1..total]).ok()?;
+            if anim.is_empty() || !anim.is_well_formed() {
+                return None;
+            }
+            frame.anim = anim;
+        }
+        Some((frame, total))
     }
 
     /// One retired `LCRBOT04` frame: the full `LCRBOT02` frame followed by 12 bytes that
@@ -1643,8 +1806,15 @@ fn mix_signed_angle_rad(a: f32, b: f32, t: f32) -> f32 {
 
 /// True when `next` repeats the exact same moving vehicle coordinates (`< 2 mm`) as `prev`,
 /// which happens if a `PlayerState` was sampled before the matching `VehicleState` arrived.
+/// Never coalesces frames that carry Option B animation edges or active-layer changes.
 pub fn is_frozen_vehicle_duplicate(prev: &RecordedFrame, next: &RecordedFrame) -> bool {
     if !prev.in_vehicle || !next.in_vehicle || prev.vehicle_model != next.vehicle_model {
+        return false;
+    }
+    if !next.anim.edge_slice().is_empty()
+        || prev.anim.active_slice() != next.anim.active_slice()
+        || prev.anim.is_empty() != next.anim.is_empty()
+    {
         return false;
     }
     let speed = next.vehicle_vel[0].hypot(next.vehicle_vel[1]);
@@ -1698,6 +1868,10 @@ impl ReplayTimeline {
     }
 
     /// Advances playback by `advance_ms` and returns `(resampled_frame, shots_delta, wrapped)`.
+    ///
+    /// Preserves Option B `recent_edges` from any skipped intermediate frames (cleared on loop wrap
+    /// so Loop #1 edges never leak into Loop #2) and keeps `out.anim` anchored strictly to `self.idx`
+    /// so monotonic `elapsed_ms` advancement never oscillates across frame boundaries.
     pub fn step(&mut self, frames: &[RecordedFrame], advance_ms: f64) -> Option<(RecordedFrame, u8, bool)> {
         if frames.is_empty() {
             return None;
@@ -1708,6 +1882,7 @@ impl ReplayTimeline {
         }
         let mut shots: u8 = 0;
         let mut wrapped = false;
+        let mut skipped_edges: Vec<(u32, ActionRecord)> = Vec::new();
         if !self.started {
             self.started = true;
             shots = frames[self.idx].shots_delta;
@@ -1716,7 +1891,8 @@ impl ReplayTimeline {
             let mut guard = 0usize;
             while guard < frames.len() {
                 let next_idx = (self.idx + 1) % frames.len();
-                let step_ms = f64::from(frames[next_idx].dt_ms.clamp(8, 500));
+                let step_ms_u32 = frames[next_idx].dt_ms.clamp(8, 500);
+                let step_ms = f64::from(step_ms_u32);
                 if self.offset_ms < step_ms {
                     break;
                 }
@@ -1724,12 +1900,54 @@ impl ReplayTimeline {
                 self.idx = next_idx;
                 if self.idx == 0 {
                     wrapped = true;
+                    skipped_edges.clear();
+                } else {
+                    for (_, rec) in &mut skipped_edges {
+                        rec.elapsed_ms = rec
+                            .elapsed_ms
+                            .saturating_add(step_ms_u32.min(u32::from(MAX_ACTION_ELAPSED_MS)) as u16)
+                            .min(MAX_ACTION_ELAPSED_MS);
+                    }
+                    let cur_anim = frames[self.idx].anim;
+                    if !cur_anim.is_empty() && cur_anim.is_well_formed() {
+                        for &edge in cur_anim.edge_slice() {
+                            if let Some((_, existing)) = skipped_edges.iter_mut().find(|(ep, e)| {
+                                *ep == cur_anim.epoch
+                                    && e.layer == edge.layer
+                                    && e.instance_id == edge.instance_id
+                                    && e.phase == edge.phase
+                            }) {
+                                existing.elapsed_ms = existing.elapsed_ms.max(edge.elapsed_ms);
+                            } else {
+                                skipped_edges.push((cur_anim.epoch, edge));
+                            }
+                        }
+                    }
                 }
                 shots = shots.wrapping_add(frames[self.idx].shots_delta);
                 guard += 1;
             }
         }
-        let a = frames[self.idx];
+        let mut a = frames[self.idx];
+        if !a.anim.is_empty() && a.anim.is_well_formed() && !skipped_edges.is_empty() {
+            let mut merged = a.anim;
+            for (ep, edge) in skipped_edges {
+                if ep != merged.epoch || u64::from(edge.elapsed_ms) > EDGE_REDUNDANCY_MS || !edge.is_well_formed() {
+                    continue;
+                }
+                let dup = merged
+                    .edge_slice()
+                    .iter()
+                    .any(|e| e.layer == edge.layer && e.instance_id == edge.instance_id && e.phase == edge.phase);
+                if !dup && usize::from(merged.edge_len) < MAX_RECENT_EDGES {
+                    merged.edges[usize::from(merged.edge_len)] = edge;
+                    merged.edge_len += 1;
+                }
+            }
+            if merged.is_well_formed() {
+                a.anim = merged;
+            }
+        }
         let next_idx = (self.idx + 1) % frames.len();
         let step_ms = f64::from(frames[next_idx].dt_ms.clamp(8, 500));
         let t = (self.offset_ms / step_ms).clamp(0.0, 1.0) as f32;
@@ -1742,6 +1960,7 @@ impl ReplayTimeline {
             return Some((a, shots, wrapped));
         }
         let mut out = if t < 0.5 { a } else { b };
+        out.anim = a.anim;
         out.pos = mix_vec3(a.pos, b.pos, t);
         out.vel = mix_vec3(a.vel, b.vel, t);
         out.heading = mix_angle_rad(a.heading, b.heading, t);
@@ -1774,7 +1993,278 @@ impl ReplayTimeline {
     }
 }
 
+/// Seeds a non-zero initial animation epoch from the Bot's session `run_id`.
+pub const fn seed_bot_anim_epoch(run_id: u32) -> u32 {
+    let mixed = run_id ^ 0x5a3c_91d7;
+    if mixed == 0 { 1 } else { mixed }
+}
+
+/// Pure, deterministic Option B animation replay projector for `TestBot`.
+///
+/// Guarantees coherent identity, monotonic session/loop epochs, monotonic `elapsed_ms` clock
+/// progression, pause freezing/resume without stale edge replay, explicit cancellation tails
+/// on `StopReplay`, strict `AnimWireSnapshot::is_well_formed()` bounds, and exact Fallback A
+/// (`AnimWireSnapshot::default()`) for legacy `LCRBOT01..05` recordings without inventing data.
+#[derive(Debug, Clone)]
+pub struct ReplayAnimProjector {
+    epoch: u32,
+    prev_source_epoch: Option<u32>,
+    last_active: [Option<ActionRecord>; LAYER_COUNT],
+    last_emitted: Option<AnimWireSnapshot>,
+    paused_frozen: Option<AnimWireSnapshot>,
+    paused_at_idx: Option<usize>,
+    cancel_tail: Option<(AnimWireSnapshot, u8)>,
+    was_downed: bool,
+}
+
+impl ReplayAnimProjector {
+    pub fn new(seed_epoch: u32) -> Self {
+        Self {
+            epoch: seed_epoch.max(1),
+            prev_source_epoch: None,
+            last_active: [None; LAYER_COUNT],
+            last_emitted: None,
+            paused_frozen: None,
+            paused_at_idx: None,
+            cancel_tail: None,
+            was_downed: false,
+        }
+    }
+
+    pub const fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn bump_epoch(&mut self) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.prev_source_epoch = None;
+        self.last_active = [None; LAYER_COUNT];
+        self.last_emitted = None;
+        self.paused_frozen = None;
+        self.paused_at_idx = None;
+        self.cancel_tail = None;
+        self.epoch
+    }
+
+    /// Starts a fresh replay loop with a guaranteed new epoch so receivers reset cleanly.
+    pub fn start_replay(&mut self) {
+        self.was_downed = false;
+        let _ = self.bump_epoch();
+    }
+
+    /// Stops replay and arms a brief bounded `ActionPhase::Cancelled` tail for any active layers
+    /// on the current replay epoch so receivers cancel scenarios/clipsets/melee/reloads immediately.
+    pub fn stop_replay(&mut self) {
+        let mut cancel = AnimWireSnapshot {
+            epoch: self.epoch,
+            flags: 0,
+            active_len: 0,
+            edge_len: 0,
+            active: [ActionRecord::default(); LAYER_COUNT],
+            edges: [ActionRecord::default(); MAX_RECENT_EDGES],
+        };
+        let order = [
+            AnimLayer::FullBodyAction,
+            AnimLayer::UpperBodyAction,
+            AnimLayer::StanceModifier,
+            AnimLayer::BaseLocomotion,
+        ];
+        for layer in order {
+            if let Some(prev) = self.last_active[layer.index()]
+                && usize::from(cancel.edge_len) < MAX_RECENT_EDGES
+            {
+                let mut rec = prev;
+                rec.phase = ActionPhase::Cancelled;
+                rec.flags &= !(anim_flag::PAUSED_FROZEN | anim_flag::FROM_SNAPSHOT);
+                if rec.is_well_formed() {
+                    cancel.edges[usize::from(cancel.edge_len)] = rec;
+                    cancel.edge_len += 1;
+                }
+            }
+        }
+        self.prev_source_epoch = None;
+        self.last_active = [None; LAYER_COUNT];
+        self.last_emitted = None;
+        self.paused_frozen = None;
+        self.paused_at_idx = None;
+        self.was_downed = false;
+        if cancel.edge_len > 0 && cancel.is_well_formed() {
+            self.cancel_tail = Some((cancel, STOP_REPLAY_CANCEL_TICKS));
+        } else {
+            self.cancel_tail = None;
+        }
+    }
+
+    /// Emits the next tick of the `StopReplay` explicit cancellation tail, or `None` once done.
+    pub fn step_stop_tail(&mut self) -> Option<AnimWireSnapshot> {
+        let (snap, left) = self.cancel_tail?;
+        if left <= 1 {
+            self.cancel_tail = None;
+        } else {
+            self.cancel_tail = Some((snap, left - 1));
+        }
+        Some(snap)
+    }
+
+    /// Projects one replayed [`RecordedFrame`] into a coherent, validated [`AnimWireSnapshot`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_replay(
+        &mut self,
+        frame: &RecordedFrame,
+        frame_idx: usize,
+        offset_ms: f64,
+        wrapped: bool,
+        bot_flags: u16,
+        bot_in_vehicle: bool,
+        bot_paused: bool,
+        bot_downed: bool,
+    ) -> AnimWireSnapshot {
+        self.cancel_tail = None;
+        if bot_downed {
+            self.was_downed = true;
+            self.last_active = [None; LAYER_COUNT];
+            self.last_emitted = None;
+            self.paused_frozen = None;
+            self.paused_at_idx = None;
+            return AnimWireSnapshot::default();
+        }
+        if self.was_downed {
+            self.was_downed = false;
+            let _ = self.bump_epoch();
+        }
+        if bot_paused {
+            self.paused_at_idx = Some(frame_idx);
+            if let Some(frozen) = self.paused_frozen {
+                return frozen;
+            }
+            let base = self.last_emitted.or_else(|| {
+                (!frame.anim.is_empty() && frame.anim.is_well_formed()).then(|| {
+                    let mut s = frame.anim;
+                    s.epoch = self.epoch;
+                    s
+                })
+            });
+            let frozen = base.map(|s| s.freeze_for_pause()).unwrap_or_default();
+            if !frozen.is_empty() && frozen.is_well_formed() {
+                self.paused_frozen = Some(frozen);
+                return frozen;
+            }
+            return AnimWireSnapshot::default();
+        }
+
+        let suppress_pre_pause_edges = self.paused_at_idx == Some(frame_idx);
+        if self.paused_frozen.is_some() {
+            self.paused_frozen = None;
+        }
+        if !suppress_pre_pause_edges {
+            self.paused_at_idx = None;
+        }
+
+        // Legacy LCRBOT01..05 or empty frames: strict Fallback A, never invent Option B data!
+        if frame.anim.is_empty() || !frame.anim.is_well_formed() {
+            self.prev_source_epoch = None;
+            self.last_active = [None; LAYER_COUNT];
+            self.last_emitted = None;
+            return AnimWireSnapshot::default();
+        }
+
+        let source_epoch_changed = self.prev_source_epoch.is_some_and(|prev| prev != frame.anim.epoch);
+        if wrapped || source_epoch_changed {
+            self.epoch = self.epoch.wrapping_add(1).max(1);
+            self.last_active = [None; LAYER_COUNT];
+        }
+        self.prev_source_epoch = Some(frame.anim.epoch);
+
+        let extra_ms = offset_ms.clamp(0.0, 500.0).round() as u16;
+        let allow_record = |rec: &ActionRecord| -> bool {
+            match rec.kind {
+                ActionKind::Downed | ActionKind::Ragdoll => false,
+                ActionKind::OnDeck => bot_flags & pflag::ON_DECK != 0,
+                ActionKind::VehicleSeat => bot_in_vehicle,
+                _ => true,
+            }
+        };
+
+        let mut out = AnimWireSnapshot {
+            epoch: self.epoch,
+            flags: frame.anim.flags & snap_flag::KNOWN & !(snap_flag::PAUSED | snap_flag::INITIAL_SNAPSHOT),
+            active_len: 0,
+            edge_len: 0,
+            active: [ActionRecord::default(); LAYER_COUNT],
+            edges: [ActionRecord::default(); MAX_RECENT_EDGES],
+        };
+
+        let mut next_active = [None; LAYER_COUNT];
+        for &src in frame.anim.active_slice() {
+            if !allow_record(&src) || src.phase != ActionPhase::Active {
+                continue;
+            }
+            let mut rec = src;
+            rec.flags &= !(anim_flag::PAUSED_FROZEN | anim_flag::FROM_SNAPSHOT);
+            let mut elapsed = rec.elapsed_ms.saturating_add(extra_ms).min(MAX_ACTION_ELAPSED_MS);
+            if let Some(prev) = self.last_active[rec.layer.index()]
+                && prev.kind == rec.kind
+                && prev.instance_id == rec.instance_id
+            {
+                elapsed = elapsed.max(prev.elapsed_ms);
+            }
+            rec.elapsed_ms = elapsed;
+            if rec.is_well_formed() && usize::from(out.active_len) < LAYER_COUNT {
+                next_active[rec.layer.index()] = Some(rec);
+                out.active[usize::from(out.active_len)] = rec;
+                out.active_len += 1;
+            }
+        }
+
+        if !suppress_pre_pause_edges {
+            for &src in frame.anim.edge_slice() {
+                if !allow_record(&src) {
+                    continue;
+                }
+                if wrapped && src.elapsed_ms > 100 {
+                    continue;
+                }
+                let mut edge = src;
+                edge.flags &= !(anim_flag::PAUSED_FROZEN | anim_flag::FROM_SNAPSHOT);
+                edge.elapsed_ms = edge.elapsed_ms.saturating_add(extra_ms).min(MAX_ACTION_ELAPSED_MS);
+                if u64::from(edge.elapsed_ms) > EDGE_REDUNDANCY_MS || !edge.is_well_formed() {
+                    continue;
+                }
+                let dup = out
+                    .edge_slice()
+                    .iter()
+                    .any(|e| e.layer == edge.layer && e.instance_id == edge.instance_id && e.phase == edge.phase);
+                if !dup && usize::from(out.edge_len) < MAX_RECENT_EDGES {
+                    out.edges[usize::from(out.edge_len)] = edge;
+                    out.edge_len += 1;
+                }
+            }
+        }
+
+        self.last_active = next_active;
+        if out.is_well_formed() {
+            self.last_emitted = Some(out);
+            out
+        } else {
+            self.last_emitted = None;
+            AnimWireSnapshot::default()
+        }
+    }
+}
+
 pub fn save_recording(path: &Path, frames: &[RecordedFrame]) -> Result<(), String> {
+    if frames.len() > MAX_RECORDING_FRAMES {
+        return Err(format!("recording exceeds maximum frame limit ({MAX_RECORDING_FRAMES})"));
+    }
+    if frames.iter().any(|f| !f.anim.is_empty() && f.anim.is_well_formed()) {
+        let mut bytes = Vec::with_capacity(12 + frames.len() * (RecordedFrame::WIRE_BYTES_V5 + 16));
+        bytes.extend_from_slice(RECORDING_MAGIC_V6);
+        bytes.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+        for f in frames {
+            f.encode_v6(&mut bytes);
+        }
+        return fs::write(path, bytes).map_err(|e| format!("failed to save recording: {e}"));
+    }
     if frames.iter().any(|f| !f.tasks.is_empty()) {
         let mut bytes = Vec::with_capacity(12 + frames.len() * RecordedFrame::WIRE_BYTES_V5);
         bytes.extend_from_slice(RECORDING_MAGIC_V5);
@@ -1803,14 +2293,35 @@ pub fn save_recording(path: &Path, frames: &[RecordedFrame]) -> Result<(), Strin
     fs::write(path, bytes).map_err(|e| format!("failed to save recording: {e}"))
 }
 
-/// Reads a recording: `LCRBOT05` (with native task signatures), retired `LCRBOT04` (trailing per-frame bytes skipped), `LCRBOT03` (with
-/// universal skeletal pose), `LCRBOT02` (full fidelity), or legacy `LCRBOT01`.
+/// Reads a recording: `LCRBOT06` (with strictly validated Option B layered animation snapshots),
+/// `LCRBOT05` (with native task signatures), retired `LCRBOT04` (trailing per-frame bytes skipped),
+/// `LCRBOT03` (with universal skeletal pose), `LCRBOT02` (full fidelity), or legacy `LCRBOT01`.
+///
+/// Legacy `LCRBOT01..05` frames ALWAYS decode with empty `anim` (`AnimWireSnapshot::default()`);
+/// Option B data is never invented for older recordings.
 pub fn load_recording(path: &Path) -> Result<Vec<RecordedFrame>, String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read recording: {e}"))?;
     if bytes.len() < 12 {
         return Err("invalid recording file".into());
     }
     let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4])) as usize;
+    if &bytes[0..8] == RECORDING_MAGIC_V6 {
+        if count == 0 || count > MAX_RECORDING_FRAMES {
+            return Err("invalid LCRBOT06 frame count".into());
+        }
+        let mut out = Vec::with_capacity(count.min(4_096));
+        let mut off = 12usize;
+        for idx in 0..count {
+            let (frame, used) = RecordedFrame::decode_v6(&bytes[off..])
+                .ok_or_else(|| format!("malformed or truncated LCRBOT06 frame #{idx}"))?;
+            out.push(frame);
+            off += used;
+        }
+        if off != bytes.len() {
+            return Err("unexpected trailing bytes in LCRBOT06 recording".into());
+        }
+        return Ok(out);
+    }
     let payload = bytes.len() - 12;
     type Decode = fn(&[u8]) -> Option<RecordedFrame>;
     let (frame_bytes, decode): (usize, Decode) = match &bytes[0..8] {
@@ -1828,7 +2339,7 @@ pub fn load_recording(path: &Path) -> Result<Vec<RecordedFrame>, String> {
         m if m == RECORDING_MAGIC_V1 => (RecordedFrame::WIRE_BYTES_V1, RecordedFrame::decode_v1),
         _ => return Err("invalid recording file".into()),
     };
-    let mut out = Vec::with_capacity(count.min(100_000));
+    let mut out = Vec::with_capacity(count.min(MAX_RECORDING_FRAMES));
     let mut off = 12;
     for _ in 0..count {
         if off + frame_bytes > bytes.len() {
@@ -1923,8 +2434,14 @@ pub struct BotController {
 impl BotController {
     pub fn new(launcher_dir: &Path) -> BotController {
         let recording_path = launcher_dir.join("bot-recording.bin");
-        let existing_frames = load_recording(&recording_path).map(|v| v.len()).unwrap_or(0);
-        let status = BotStatus { recorded_frames: existing_frames, ..Default::default() };
+        let existing = load_recording(&recording_path).unwrap_or_default();
+        let existing_frames = existing.len();
+        let existing_anim_frames = existing.iter().filter(|f| !f.anim.is_empty()).count();
+        let status = BotStatus {
+            recorded_frames: existing_frames,
+            recorded_anim_frames: existing_anim_frames,
+            ..Default::default()
+        };
         BotController {
             shared: Arc::new(Mutex::new(SharedControl {
                 kb: BotKeyboardInput::default(),
@@ -1996,6 +2513,9 @@ impl BotController {
         let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         g.status.running = false;
         g.status.connected = false;
+        g.status.recording = false;
+        g.status.replaying = false;
+        g.status.replay_anim_v2_active = false;
         g.status.in_vehicle = false;
         g.status.vehicle_net_id = 0;
         g.status.vehicle_owned = false;
@@ -2424,6 +2944,7 @@ fn run_bot_loop(
 
     // Recording / Replay
     let mut recording = false;
+    let mut rec_source_player_id: Option<u8> = None;
     let mut recorded: Vec<RecordedFrame> = load_recording(&rec_path).map(|f| clean_replay_frames(&f)).unwrap_or_default();
     let mut rec_last_at: Option<Instant> = None;
     let mut rec_last_ps_time_ms: Option<u32> = None;
@@ -2433,11 +2954,19 @@ fn run_bot_loop(
     let mut veh_time_ms: BTreeMap<u32, u32> = BTreeMap::new();
     let mut replaying = false;
     let mut replay_timeline = ReplayTimeline::default();
-    // The frame being replayed now (its weapon, aim, scenario/melee hash, deck, vehicle state).
+    // The frame being replayed now (its weapon, aim, scenario/melee hash, deck, vehicle state, Option B anim).
     let mut replay_frame: Option<RecordedFrame> = None;
+    let mut replay_wrapped = false;
     let mut replay_veh_id: u32 = 0;
     let mut pending_replay_spawn = false;
     let mut rec_last_shots: Option<u8> = None;
+    // Option B animation state: coherent ReplayAnimProjector + live TestBot SenderAnimTracker.
+    let mut replay_anim = ReplayAnimProjector::new(seed_bot_anim_epoch(run_id));
+    let mut live_anim_tracker = SenderAnimTracker::new(replay_anim.epoch());
+    let mut live_anim_needs_epoch_bump = false;
+    let mut prev_live_shots: Option<u8> = None;
+    let mut prev_live_smoking = false;
+    let mut last_sent_anim_v2 = false;
 
     // Exclusive 1-gamepad isolation (`/dev/input/js0` default on Linux, target defaults to Player)
     let mut gamepad_index: Option<u8> = if cfg!(target_os = "linux") { Some(0) } else { None };
@@ -2449,6 +2978,7 @@ fn run_bot_loop(
     let mut sim_world = SimWorldBubble::new();
     let mut last_sim_world = Instant::now();
     let mut sim_pop_seq: u16 = 1;
+    let mut sim_pop_epoch: u32 = 0;
     let mut sim_pop_hits: u32 = 0;
 
     let mut last_event = format!("Connecting to {addr}...");
@@ -2478,7 +3008,7 @@ fn run_bot_loop(
                     {
                         match pkt {
                             Packet::Unreliable(u) => match u {
-                                UnreliableMsg::PlayerState(ps) => {
+                                UnreliableMsg::PlayerState(mut ps) => {
                                     if ps.player_id != 0 && ps.player_id != player_id {
                                         real_player_id = ps.player_id;
                                         real_player = Some(ps);
@@ -2488,76 +3018,97 @@ fn run_bot_loop(
                                             real_teleported_once = true;
                                             last_event = format!("Placed beside Player #{}", ps.player_id);
                                         }
-                                        if recording {
-                                            let shots_delta = rec_last_shots.map_or(0, |prev| ps.shots.wrapping_sub(prev));
-                                            rec_last_shots = Some(ps.shots);
-                                            if let Some((old_ps, old_shots, _)) = pending_rec.take() {
-                                                let dt_base = rec_last_ps_time_ms
-                                                    .and_then(|pt| {
-                                                        let d = old_ps.time_ms.wrapping_sub(pt);
-                                                        (10..=250).contains(&d).then_some(d)
-                                                    })
-                                                    .or_else(|| {
-                                                        rec_last_at.map(|t| now.duration_since(t).as_millis().clamp(16, 250) as u32)
-                                                    })
-                                                    .unwrap_or(TICK_MS as u32);
-                                                rec_last_ps_time_ms = Some(old_ps.time_ms);
-                                                rec_last_at = Some(now);
-                                                let dt_ms = dt_base.saturating_add(rec_skipped_dt_ms).min(500);
-                                                let mut f = record_frame(
-                                                    &old_ps,
-                                                    dt_ms,
-                                                    old_shots.saturating_add(rec_skipped_shots),
-                                                    &vehicles,
-                                                    (last_real_veh_model, last_real_veh_kind),
-                                                );
-                                                if !f.in_vehicle && last_real_pose.active != 0 {
-                                                    f.pose = last_real_pose;
+                                        if recording && recorded.len() < MAX_RECORDING_FRAMES {
+                                            // Lock recording identity to one remote player so multi-player
+                                            // sessions never interleave packets or mix local IPC into another peer.
+                                            let src_id = *rec_source_player_id.get_or_insert(ps.player_id);
+                                            if ps.player_id == src_id {
+                                                if ipc_handle.is_none() {
+                                                    ipc_handle = Ipc::open_existing(&ipc_path).ok();
                                                 }
-                                                if recorded.last().is_some_and(|prev| is_frozen_vehicle_duplicate(prev, &f)) {
-                                                    rec_skipped_dt_ms = dt_ms;
-                                                    rec_skipped_shots = f.shots_delta;
-                                                } else {
-                                                    rec_skipped_dt_ms = 0;
-                                                    rec_skipped_shots = 0;
-                                                    recorded.push(f);
-                                                }
-                                            }
-                                            let need_veh = ps.has(pflag::IN_VEHICLE)
-                                                && ps.vehicle_net_id != 0
-                                                && veh_time_ms.get(&ps.vehicle_net_id).copied().unwrap_or(0) < ps.time_ms;
-                                            if need_veh {
-                                                pending_rec = Some((ps, shots_delta, now));
-                                            } else {
-                                                let dt_base = rec_last_ps_time_ms
-                                                    .and_then(|pt| {
-                                                        let d = ps.time_ms.wrapping_sub(pt);
-                                                        (10..=250).contains(&d).then_some(d)
-                                                    })
-                                                    .or_else(|| {
-                                                        rec_last_at.map(|t| now.duration_since(t).as_millis().clamp(16, 250) as u32)
-                                                    })
-                                                    .unwrap_or(TICK_MS as u32);
-                                                rec_last_ps_time_ms = Some(ps.time_ms);
-                                                rec_last_at = Some(now);
-                                                let dt_ms = dt_base.saturating_add(rec_skipped_dt_ms).min(500);
-                                                let mut f = record_frame(
+                                                let (ipc_local_id, ipc_connected, ipc_local_anim) = match &ipc_handle {
+                                                    Some(ipc) => {
+                                                        let h = ipc.header();
+                                                        (h.local_player_id, h.server_connected, ipc.read_local_anim())
+                                                    }
+                                                    None => (0, false, None),
+                                                };
+                                                ps.anim = resolve_recorded_anim(
                                                     &ps,
-                                                    dt_ms,
-                                                    shots_delta.saturating_add(rec_skipped_shots),
-                                                    &vehicles,
-                                                    (last_real_veh_model, last_real_veh_kind),
+                                                    ipc_local_id,
+                                                    ipc_connected,
+                                                    ipc_local_anim.as_ref(),
                                                 );
-                                                if !f.in_vehicle && last_real_pose.active != 0 {
-                                                    f.pose = last_real_pose;
+                                                let shots_delta = rec_last_shots.map_or(0, |prev| ps.shots.wrapping_sub(prev));
+                                                rec_last_shots = Some(ps.shots);
+                                                if let Some((old_ps, old_shots, _)) = pending_rec.take() {
+                                                    let dt_base = rec_last_ps_time_ms
+                                                        .and_then(|pt| {
+                                                            let d = old_ps.time_ms.wrapping_sub(pt);
+                                                            (10..=250).contains(&d).then_some(d)
+                                                        })
+                                                        .or_else(|| {
+                                                            rec_last_at.map(|t| now.duration_since(t).as_millis().clamp(16, 250) as u32)
+                                                        })
+                                                        .unwrap_or(TICK_MS as u32);
+                                                    rec_last_ps_time_ms = Some(old_ps.time_ms);
+                                                    rec_last_at = Some(now);
+                                                    let dt_ms = dt_base.saturating_add(rec_skipped_dt_ms).min(500);
+                                                    let mut f = record_frame(
+                                                        &old_ps,
+                                                        dt_ms,
+                                                        old_shots.saturating_add(rec_skipped_shots),
+                                                        &vehicles,
+                                                        (last_real_veh_model, last_real_veh_kind),
+                                                    );
+                                                    if !f.in_vehicle && last_real_pose.active != 0 {
+                                                        f.pose = last_real_pose;
+                                                    }
+                                                    if recorded.last().is_some_and(|prev| is_frozen_vehicle_duplicate(prev, &f)) {
+                                                        rec_skipped_dt_ms = dt_ms;
+                                                        rec_skipped_shots = f.shots_delta;
+                                                    } else if recorded.len() < MAX_RECORDING_FRAMES {
+                                                        rec_skipped_dt_ms = 0;
+                                                        rec_skipped_shots = 0;
+                                                        recorded.push(f);
+                                                    }
                                                 }
-                                                if recorded.last().is_some_and(|prev| is_frozen_vehicle_duplicate(prev, &f)) {
-                                                    rec_skipped_dt_ms = dt_ms;
-                                                    rec_skipped_shots = f.shots_delta;
+                                                let need_veh = ps.has(pflag::IN_VEHICLE)
+                                                    && ps.vehicle_net_id != 0
+                                                    && veh_time_ms.get(&ps.vehicle_net_id).copied().unwrap_or(0) < ps.time_ms;
+                                                if need_veh {
+                                                    pending_rec = Some((ps, shots_delta, now));
                                                 } else {
-                                                    rec_skipped_dt_ms = 0;
-                                                    rec_skipped_shots = 0;
-                                                    recorded.push(f);
+                                                    let dt_base = rec_last_ps_time_ms
+                                                        .and_then(|pt| {
+                                                            let d = ps.time_ms.wrapping_sub(pt);
+                                                            (10..=250).contains(&d).then_some(d)
+                                                        })
+                                                        .or_else(|| {
+                                                            rec_last_at.map(|t| now.duration_since(t).as_millis().clamp(16, 250) as u32)
+                                                        })
+                                                        .unwrap_or(TICK_MS as u32);
+                                                    rec_last_ps_time_ms = Some(ps.time_ms);
+                                                    rec_last_at = Some(now);
+                                                    let dt_ms = dt_base.saturating_add(rec_skipped_dt_ms).min(500);
+                                                    let mut f = record_frame(
+                                                        &ps,
+                                                        dt_ms,
+                                                        shots_delta.saturating_add(rec_skipped_shots),
+                                                        &vehicles,
+                                                        (last_real_veh_model, last_real_veh_kind),
+                                                    );
+                                                    if !f.in_vehicle && last_real_pose.active != 0 {
+                                                        f.pose = last_real_pose;
+                                                    }
+                                                    if recorded.last().is_some_and(|prev| is_frozen_vehicle_duplicate(prev, &f)) {
+                                                        rec_skipped_dt_ms = dt_ms;
+                                                        rec_skipped_shots = f.shots_delta;
+                                                    } else if recorded.len() < MAX_RECORDING_FRAMES {
+                                                        rec_skipped_dt_ms = 0;
+                                                        rec_skipped_shots = 0;
+                                                        recorded.push(f);
+                                                    }
                                                 }
                                             }
                                         }
@@ -2612,7 +3163,7 @@ fn run_bot_loop(
                                         if recorded.last().is_some_and(|prev| is_frozen_vehicle_duplicate(prev, &f)) {
                                             rec_skipped_dt_ms = dt_ms;
                                             rec_skipped_shots = f.shots_delta;
-                                        } else {
+                                        } else if recorded.len() < MAX_RECORDING_FRAMES {
                                             rec_skipped_dt_ms = 0;
                                             rec_skipped_shots = 0;
                                             recorded.push(f);
@@ -2633,7 +3184,8 @@ fn run_bot_loop(
                                 }
                                 UnreliableMsg::WorldTick(_)
                                 | UnreliableMsg::PopPedBatch { .. }
-                                | UnreliableMsg::PopVehBatch { .. } => {}
+                                | UnreliableMsg::PopVehBatch { .. }
+                                | UnreliableMsg::PopPresenceManifest { .. } => {}
                             },
                             Packet::Reliable { rel_seq, ack, ack_bits, msg } => {
                                 reliable.on_ack(ack, ack_bits);
@@ -2643,6 +3195,9 @@ fn run_bot_loop(
                                             player_id = pid;
                                             role = assigned_role;
                                             connected = true;
+                                            let ep = replay_anim.bump_epoch();
+                                            live_anim_tracker.reset(ep);
+                                            live_anim_needs_epoch_bump = false;
                                             last_event = format!("Connected as #{pid} ({})", assigned_role.name());
                                         }
                                         ReliableMsg::Refuse { reason } => {
@@ -2786,6 +3341,9 @@ fn run_bot_loop(
                                         ReliableMsg::Impact(imp) if imp.target_id == player_id => {
                                             last_event = format!("Hit by Player #{} ({}, {} dmg)", imp.attacker_id, imp.kind.name(), imp.damage);
                                         }
+                                        ReliableMsg::ZoneAssignment { pop_epoch, .. } => {
+                                            sim_pop_epoch = pop_epoch;
+                                        }
                                         ReliableMsg::PopEntityImpact { is_vehicle, net_id, damage, .. } => {
                                             if sim_open_world {
                                                 sim_pop_hits = sim_pop_hits.saturating_add(1);
@@ -2834,7 +3392,7 @@ fn run_bot_loop(
             if recorded.last().is_some_and(|prev| is_frozen_vehicle_duplicate(prev, &f)) {
                 rec_skipped_dt_ms = dt_ms;
                 rec_skipped_shots = f.shots_delta;
-            } else {
+            } else if recorded.len() < MAX_RECORDING_FRAMES {
                 rec_skipped_dt_ms = 0;
                 rec_skipped_shots = 0;
                 recorded.push(f);
@@ -3029,13 +3587,13 @@ fn run_bot_loop(
                 BotAction::SpawnVehicle => {
                     if connected && bot_veh_id == 0 {
                         let local_snap = ipc_handle.as_ref().and_then(|i| i.read_local());
-                        let pop_snap = ipc_handle.as_ref().and_then(|i| i.read_pop_local());
+                        let pop_snap = ipc_handle.as_ref().and_then(|i| i.read_pop_local_boxed());
                         let mut spawn_pos = if gamepad_router.target() == GamepadTarget::Bot {
                             beside_point(pos, heading + std::f32::consts::FRAC_PI_2, 3.5)
                         } else {
                             real_player.map_or(beside_point(pos, heading, 4.5), |rp| beside_point(rp.pos, rp.heading, 5.5))
                         };
-                        if let Some(hz) = sample_ground_z_hint(spawn_pos, local_snap.as_ref(), pop_snap.as_ref(), real_player.as_ref()) {
+                        if let Some(hz) = sample_ground_z_hint(spawn_pos, local_snap.as_ref(), pop_snap.as_deref(), real_player.as_ref()) {
                             spawn_pos[2] = hz;
                         }
                         let spawn_h = if gamepad_router.target() == GamepadTarget::Bot {
@@ -3054,6 +3612,7 @@ fn run_bot_loop(
                                 kind: last_real_veh_kind,
                                 pos: spawn_pos,
                                 heading: spawn_h,
+                                promoted_pop_net_id: 0,
                             },
                             &mut reliable,
                         );
@@ -3114,6 +3673,7 @@ fn run_bot_loop(
                                     kind: last_real_veh_kind,
                                     pos: spawn_pos,
                                     heading: spawn_h,
+                                    promoted_pop_net_id: 0,
                                 },
                                 &mut reliable,
                             );
@@ -3193,7 +3753,7 @@ fn run_bot_loop(
                         let kind_lbl = if kind == VehicleKind::Boat { "Boat" } else { "Vehicle" };
                         last_event = format!("Standing on {kind_lbl} #{target_net_id} deck");
                     } else {
-                        let pop_snap = ipc_handle.as_ref().and_then(|i| i.read_pop_local());
+                        let pop_snap = ipc_handle.as_ref().and_then(|i| i.read_pop_local_boxed());
                         let street_slice: &[coop_ipc::PopVehSlot] = pop_snap
                             .as_ref()
                             .map_or(&[], |p| &p.vehs[..usize::from(p.veh_count).min(coop_ipc::MAX_POP_VEHS).min(p.vehs.len())]);
@@ -3226,6 +3786,7 @@ fn run_bot_loop(
                                     kind: VehicleKind::Boat,
                                     pos: b_pos,
                                     heading: b_h,
+                                    promoted_pop_net_id: 0,
                                 },
                                 &mut reliable,
                             );
@@ -3332,7 +3893,7 @@ fn run_bot_loop(
                     }
                 }
                 BotAction::SmartVehicle => {
-                    let pop_snap = ipc_handle.as_ref().and_then(|i| i.read_pop_local());
+                    let pop_snap = ipc_handle.as_ref().and_then(|i| i.read_pop_local_boxed());
                     let street_slice: &[coop_ipc::PopVehSlot] = pop_snap
                         .as_ref()
                         .map_or(&[], |p| &p.vehs[..usize::from(p.veh_count).min(coop_ipc::MAX_POP_VEHS).min(p.vehs.len())]);
@@ -3433,6 +3994,7 @@ fn run_bot_loop(
                                         kind,
                                         pos: veh_pos,
                                         heading: veh_h,
+                                        promoted_pop_net_id: 0,
                                     },
                                     &mut reliable,
                                 );
@@ -3452,7 +4014,7 @@ fn run_bot_loop(
                                 car_kin = VehicleKinematics::default();
                                 let local_snap = ipc_handle.as_ref().and_then(|i| i.read_local());
                                 let mut spawn_pos = beside_point(pos, heading + std::f32::consts::FRAC_PI_2, 3.0);
-                                if let Some(hz) = sample_ground_z_hint(spawn_pos, local_snap.as_ref(), pop_snap.as_ref(), real_player.as_ref()) {
+                                if let Some(hz) = sample_ground_z_hint(spawn_pos, local_snap.as_ref(), pop_snap.as_deref(), real_player.as_ref()) {
                                     spawn_pos[2] = hz;
                                 }
                                 let tag = (u32::from(player_id) << 24) | next_reg_tag;
@@ -3465,6 +4027,7 @@ fn run_bot_loop(
                                         kind: last_real_veh_kind,
                                         pos: spawn_pos,
                                         heading,
+                                        promoted_pop_net_id: 0,
                                     },
                                     &mut reliable,
                                 );
@@ -3508,7 +4071,7 @@ fn run_bot_loop(
                             let kind_lbl = if kind == VehicleKind::Boat { "Boat" } else { "Vehicle" };
                             last_event = format!("Standing on {kind_lbl} #{target_net_id} deck (hold Y / G to step off)");
                         } else {
-                            let pop_snap = ipc_handle.as_ref().and_then(|i| i.read_pop_local());
+                            let pop_snap = ipc_handle.as_ref().and_then(|i| i.read_pop_local_boxed());
                             let street_slice: &[coop_ipc::PopVehSlot] = pop_snap
                                 .as_ref()
                                 .map_or(&[], |p| &p.vehs[..usize::from(p.veh_count).min(coop_ipc::MAX_POP_VEHS).min(p.vehs.len())]);
@@ -3541,6 +4104,7 @@ fn run_bot_loop(
                                         kind: VehicleKind::Boat,
                                         pos: b_pos,
                                         heading: b_h,
+                                        promoted_pop_net_id: 0,
                                     },
                                     &mut reliable,
                                 );
@@ -3634,7 +4198,12 @@ fn run_bot_loop(
                     last_event = format!("Simulated outbound latency: {ms} ms");
                 }
                 BotAction::StartRecording => {
+                    if replaying {
+                        replay_anim.stop_replay();
+                        live_anim_needs_epoch_bump = true;
+                    }
                     recorded.clear();
+                    rec_source_player_id = None;
                     rec_last_at = None;
                     rec_last_ps_time_ms = None;
                     rec_skipped_dt_ms = 0;
@@ -3643,11 +4212,16 @@ fn run_bot_loop(
                     rec_last_shots = None;
                     recording = true;
                     replaying = false;
-                    last_event = "Recording real player movement & driving...".into();
+                    replay_frame = None;
+                    replay_wrapped = false;
+                    last_event = "Recording real player movement & Option B layers...".into();
                 }
                 BotAction::StopRecording => {
                     recording = false;
-                    if let Some((ps, shots_delta, _)) = pending_rec.take() {
+                    rec_source_player_id = None;
+                    if let Some((ps, shots_delta, _)) = pending_rec.take()
+                        && recorded.len() < MAX_RECORDING_FRAMES
+                    {
                         let dt_ms = rec_skipped_dt_ms.max(TICK_MS as u32);
                         recorded.push(record_frame(
                             &ps,
@@ -3659,8 +4233,14 @@ fn run_bot_loop(
                     }
                     recorded = clean_replay_frames(&recorded);
                     if !recorded.is_empty() {
+                        let anim_n = recorded.iter().filter(|f| !f.anim.is_empty()).count();
                         match save_recording(&rec_path, &recorded) {
-                            Ok(()) => last_event = format!("Saved {} recorded frames", recorded.len()),
+                            Ok(()) if anim_n > 0 => {
+                                last_event = format!("Saved {} frames (LCRBOT06, {anim_n} Option B anim)", recorded.len());
+                            }
+                            Ok(()) => {
+                                last_event = format!("Saved {} recorded frames (Fallback A)", recorded.len());
+                            }
                             Err(e) => last_event = e,
                         }
                     } else {
@@ -3685,6 +4265,7 @@ fn run_bot_loop(
                             replay_veh_id = 0;
                         }
                         recording = false;
+                        rec_source_player_id = None;
                         pending_rec = None;
                         following = false;
                         deck_ride = None;
@@ -3693,16 +4274,29 @@ fn run_bot_loop(
                         replaying = true;
                         pending_replay_spawn = false;
                         replay_timeline.reset();
+                        replay_anim.start_replay();
+                        live_anim_needs_epoch_bump = true;
                         replay_frame = None;
-                        last_event = format!("Replaying {} frames at 1.00x", recorded.len());
+                        replay_wrapped = false;
+                        let anim_n = recorded.iter().filter(|f| !f.anim.is_empty()).count();
+                        last_event = if anim_n > 0 {
+                            format!("Replaying {} frames at 1.00x (LCRBOT06 Option B, {anim_n}f)", recorded.len())
+                        } else {
+                            format!("Replaying {} frames at 1.00x (legacy Fallback A)", recorded.len())
+                        };
                     } else {
                         last_event = "No recording found — click Record first".into();
                     }
                 }
                 BotAction::StopReplay => {
+                    if replaying {
+                        replay_anim.stop_replay();
+                        live_anim_needs_epoch_bump = true;
+                    }
                     replaying = false;
                     pending_replay_spawn = false;
                     replay_frame = None;
+                    replay_wrapped = false;
                     deck_ride = None;
                     if connected
                         && let Some(old_id) = replay_vehicle_to_despawn(replay_veh_id, player_id, &vehicles, real_player.as_ref())
@@ -3753,7 +4347,15 @@ fn run_bot_loop(
                         if connected {
                             let (peds, vehicles) = sim_world.all_ids();
                             if !peds.is_empty() || !vehicles.is_empty() {
-                                queue_rel(&ReliableMsg::PopDespawn { peds, vehicles }, &mut reliable);
+                                queue_rel(
+                                    &ReliableMsg::PopDespawn {
+                                        pop_epoch: sim_pop_epoch,
+                                        reason: coop_proto::pop_despawn_reason::EXPLICIT_OWNER,
+                                        peds,
+                                        vehicles,
+                                    },
+                                    &mut reliable,
+                                );
                             }
                             queue_rel(
                                 &ReliableMsg::ActivityCmd { action: activity::ACTION_CLAIM_SIM_OWNER, kind: 0, param: 0 },
@@ -3792,7 +4394,7 @@ fn run_bot_loop(
                 ipc.set_bot_cam_orbit(cam_orbit.0, cam_orbit.1);
             }
             let local_snap = ipc_handle.as_ref().and_then(|i| i.read_local());
-            let pop_local = ipc_handle.as_ref().and_then(|i| i.read_pop_local());
+            let pop_local = ipc_handle.as_ref().and_then(|i| i.read_pop_local_boxed());
 
             // The driver-seat claim: re-ask while the wheel is free, ride along only when
             // you actually drive, get out cleanly if the server never hands it over.
@@ -3888,6 +4490,7 @@ fn run_bot_loop(
                                     kind: last_real_veh_kind,
                                     pos: spawn_pos,
                                     heading: spawn_h,
+                                    promoted_pop_net_id: 0,
                                 },
                                 &mut reliable,
                             );
@@ -4019,7 +4622,9 @@ fn run_bot_loop(
                     vel = [0.0; 3];
                 }
             } else if replaying && !recorded.is_empty() {
-                if let Some((f, shot_delta, _wrapped)) = replay_timeline.step(&recorded, f64::from(dt) * 1000.0) {
+                replay_wrapped = false;
+                if let Some((f, shot_delta, wrapped)) = replay_timeline.step(&recorded, f64::from(dt) * 1000.0) {
+                    replay_wrapped = wrapped;
                     pos = f.pos;
                     vel = f.vel;
                     heading = f.heading;
@@ -4052,7 +4657,14 @@ fn run_bot_loop(
                                 pending_reg_tag = Some(tag);
                                 pending_replay_spawn = true;
                                 queue_rel(
-                                    &ReliableMsg::VehicleRegister { tag, model: m, kind: f.vehicle_kind, pos: spawn_pos, heading: f.heading },
+                                    &ReliableMsg::VehicleRegister {
+                                        tag,
+                                        model: m,
+                                        kind: f.vehicle_kind,
+                                        pos: spawn_pos,
+                                        heading: f.heading,
+                                        promoted_pop_net_id: 0,
+                                    },
                                     &mut reliable,
                                 );
                             }
@@ -4062,7 +4674,14 @@ fn run_bot_loop(
                                 pending_reg_tag = Some(tag);
                                 pending_replay_spawn = true;
                                 queue_rel(
-                                    &ReliableMsg::VehicleRegister { tag, model: m, kind: f.vehicle_kind, pos: spawn_pos, heading: f.heading },
+                                    &ReliableMsg::VehicleRegister {
+                                        tag,
+                                        model: m,
+                                        kind: f.vehicle_kind,
+                                        pos: spawn_pos,
+                                        heading: f.heading,
+                                        promoted_pop_net_id: 0,
+                                    },
                                     &mut reliable,
                                 );
                             }
@@ -4104,7 +4723,7 @@ fn run_bot_loop(
                 circle_angle = nangle;
                 move_speed = car_kin.speed.abs();
                 if bot_veh_wheeled {
-                    let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_ref(), real_player.as_ref());
+                    let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_deref(), real_player.as_ref());
                     pos[2] = slew_ground_z(pos[2], z_hint, move_speed, dt);
                     circle_center[2] = pos[2];
                 }
@@ -4115,7 +4734,7 @@ fn run_bot_loop(
                 heading = nh;
                 move_speed = spd;
                 if bot_veh_wheeled {
-                    let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_ref(), real_player.as_ref());
+                    let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_deref(), real_player.as_ref());
                     pos[2] = slew_ground_z(pos[2], z_hint, move_speed, dt);
                 }
             } else if bot_owns_vehicle && drive_mode == DriveMode::DriveToMe {
@@ -4127,7 +4746,7 @@ fn run_bot_loop(
                     heading = nh;
                     move_speed = spd;
                     if bot_veh_wheeled {
-                        let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_ref(), real_player.as_ref());
+                        let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_deref(), real_player.as_ref());
                         pos[2] = slew_ground_z(pos[2], z_hint, move_speed, dt);
                     }
                     if arrived {
@@ -4143,7 +4762,7 @@ fn run_bot_loop(
                 heading = nh;
                 move_speed = spd;
                 if bot_veh_wheeled {
-                    let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_ref(), real_player.as_ref());
+                    let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_deref(), real_player.as_ref());
                     pos[2] = slew_ground_z(pos[2], z_hint, move_speed, dt);
                 }
             } else if bot_veh_id != 0 {
@@ -4166,7 +4785,7 @@ fn run_bot_loop(
                 vel = nvel;
                 move_speed = spd;
                 flags |= pflag::CLIMBING;
-                let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_ref(), real_player.as_ref());
+                let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_deref(), real_player.as_ref());
                 pos[2] = slew_ground_z(pos[2], z_hint, move_speed, dt);
             } else if bot_veh_id == 0 && following {
                 if let Some(rp) = real_player {
@@ -4199,7 +4818,7 @@ fn run_bot_loop(
                 } else {
                     vel = [0.0; 3];
                 }
-                let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_ref(), real_player.as_ref());
+                let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_deref(), real_player.as_ref());
                 pos[2] = slew_ground_z(pos[2], z_hint, move_speed, dt);
             } else if bot_veh_id == 0 {
                 let eff_fwd = if demo_fwd.abs() > 0.01 { demo_fwd } else { forward_in };
@@ -4219,7 +4838,7 @@ fn run_bot_loop(
                 vel = nvel;
                 heading = nh;
                 move_speed = spd;
-                let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_ref(), real_player.as_ref());
+                let z_hint = sample_ground_z_hint(pos, local_snap.as_ref(), pop_local.as_deref(), real_player.as_ref());
                 pos[2] = slew_ground_z(pos[2], z_hint, move_speed, dt);
                 if sprint_in && spd > 0.2 {
                     flags |= pflag::SPRINT;
@@ -4310,6 +4929,7 @@ fn run_bot_loop(
                         replay_now.map(|f| f.scenario_hash),
                     ),
                     tasks: replay_now.map_or(coop_proto::TaskSig::default(), |f| f.tasks),
+                    anim: coop_proto::anim::AnimWireSnapshot::default(),
                 };
                 if let Some(f) = replay_now
                     && flags & pflag::ON_DECK != 0
@@ -4321,6 +4941,55 @@ fn run_bot_loop(
                 if let Some(dr) = &deck_ride {
                     dr.apply_to_player_state(&mut ps);
                 }
+                // Populate Option B layered animation snapshot:
+                // - During LCRBOT06 replay: project recorded Option B snapshots via ReplayAnimProjector
+                //   (coherent epoch on start/loop, monotonic elapsed_ms, pause freeze, clean cancel).
+                // - During legacy LCRBOT01..05 replay: strictly empty (Fallback A, zero invented data).
+                // - After StopReplay: brief explicit cancellation tail, then bump epoch for live TestBot.
+                // - During live TestBot: drive SenderAnimTracker directly from the Bot's live state.
+                ps.anim = if replaying {
+                    prev_live_shots = Some(ps.shots);
+                    prev_live_smoking = false;
+                    if let Some(f) = replay_now {
+                        replay_anim.project_replay(
+                            &f,
+                            replay_timeline.idx,
+                            replay_timeline.offset_ms,
+                            replay_wrapped,
+                            ps.flags,
+                            ps.has(pflag::IN_VEHICLE) && ps.vehicle_net_id != 0,
+                            paused,
+                            downed,
+                        )
+                    } else {
+                        AnimWireSnapshot::default()
+                    }
+                } else if let Some(cancel_snap) = replay_anim.step_stop_tail() {
+                    prev_live_shots = Some(ps.shots);
+                    prev_live_smoking = false;
+                    cancel_snap
+                } else {
+                    if live_anim_needs_epoch_bump {
+                        let ep = replay_anim.bump_epoch();
+                        live_anim_tracker.reset(ep);
+                        live_anim_needs_epoch_bump = false;
+                    }
+                    let mut obs = LocalAnimObservation::from_beta1_player_state(&ps, prev_live_shots);
+                    obs.full_abrupt_cancel |= prev_live_smoking && !smoking && (punching || armed_now || crouching);
+                    prev_live_shots = Some(ps.shots);
+                    prev_live_smoking = smoking;
+                    let snap = live_anim_tracker.step(now_ms, &obs);
+                    let wire = AnimWireSnapshot::from_snapshot(&snap);
+                    if paused && !wire.is_paused() {
+                        wire.freeze_for_pause()
+                    } else if wire.is_well_formed() {
+                        wire
+                    } else {
+                        AnimWireSnapshot::default()
+                    }
+                };
+                replay_wrapped = false;
+                last_sent_anim_v2 = !ps.anim.is_empty();
                 state_seq = state_seq.wrapping_add(1);
                 send_unrel(player_id, &UnreliableMsg::PlayerState(ps), &mut wire_seq, &mut outq, now);
                 if let Some(f) = replay_now
@@ -4383,24 +5052,32 @@ fn run_bot_loop(
                     last_sim_world = now;
                     let (anchor, anchor_heading) = real_player.map_or((pos, heading), |rp| (rp.pos, rp.heading));
                     let street = if sim_world.corridor().is_none_or(|c| dist2d(c.origin, anchor) > SIM_RELATCH_M) {
-                        nearest_street_lane(pop_local.as_ref(), anchor)
+                        nearest_street_lane(pop_local.as_deref(), anchor)
                     } else {
                         None
                     };
-                    let ground = |at: [f32; 3]| sample_ground_z_hint(at, local_snap.as_ref(), pop_local.as_ref(), real_player.as_ref());
+                    let ground = |at: [f32; 3]| sample_ground_z_hint(at, local_snap.as_ref(), pop_local.as_deref(), real_player.as_ref());
                     let (sim_vehs, sim_peds, despawn_peds, despawn_vehs) =
                         sim_world.step(anchor, anchor_heading, street, &ground, sim_dt, now_ms);
                     let anchor = sim_world.corridor().map_or(anchor, |c| c.origin);
                     if !despawn_peds.is_empty() || !despawn_vehs.is_empty() {
-                        queue_rel(&ReliableMsg::PopDespawn { peds: despawn_peds, vehicles: despawn_vehs }, &mut reliable);
+                        queue_rel(
+                            &ReliableMsg::PopDespawn {
+                                pop_epoch: sim_pop_epoch,
+                                reason: coop_proto::pop_despawn_reason::EXPLICIT_OWNER,
+                                peds: despawn_peds,
+                                vehicles: despawn_vehs,
+                            },
+                            &mut reliable,
+                        );
                     }
                     let (cx, cy) = sim_cell_of(anchor);
                     let seq = sim_pop_seq;
                     sim_pop_seq = sim_pop_seq.wrapping_add(1);
-                    for batch in pop_veh_batches(cx, cy, seq, &sim_vehs) {
+                    for batch in pop_veh_batches(sim_pop_epoch, cx, cy, seq, &sim_vehs) {
                         send_unrel(player_id, &batch, &mut wire_seq, &mut outq, now);
                     }
-                    for batch in pop_ped_batches(cx, cy, seq, &sim_peds) {
+                    for batch in pop_ped_batches(sim_pop_epoch, cx, cy, seq, &sim_peds) {
                         send_unrel(player_id, &batch, &mut wire_seq, &mut outq, now);
                     }
                 }
@@ -4456,7 +5133,9 @@ fn run_bot_loop(
                     .map_or(0, |rp| rp.vehicle_net_id),
                 recording,
                 recorded_frames: recorded.len(),
+                recorded_anim_frames: recorded.iter().filter(|f| !f.anim.is_empty()).count(),
                 replaying,
+                replay_anim_v2_active: last_sent_anim_v2,
                 replay_progress: (replay_timeline.idx, recorded.len()),
                 gamepad_target: gamepad_router.target(),
                 gamepad_index,
@@ -4487,7 +5166,15 @@ fn run_bot_loop(
         if sim_open_world {
             let (peds, vehicles) = sim_world.all_ids();
             if !peds.is_empty() || !vehicles.is_empty() {
-                queue_rel(&ReliableMsg::PopDespawn { peds, vehicles }, &mut reliable);
+                queue_rel(
+                    &ReliableMsg::PopDespawn {
+                        pop_epoch: sim_pop_epoch,
+                        reason: coop_proto::pop_despawn_reason::SESSION_RESET,
+                        peds,
+                        vehicles,
+                    },
+                    &mut reliable,
+                );
             }
             queue_rel(
                 &ReliableMsg::ActivityCmd { action: activity::ACTION_CLAIM_SIM_OWNER, kind: 0, param: 0 },
@@ -5381,9 +6068,13 @@ impl SimWorldBubble {
             }
             out_vehs.push(PopVehState {
                 net_id: v.net_id,
+                entity_gen: 1,
                 kind: v.kind,
                 veh_kind: VehicleKind::Ground,
+                priority_tier: 0,
+                pop_type: 0,
                 model_hash: if send_model { DEFAULT_BOT_VEHICLE_MODEL } else { 0 },
+                look_hash: 0,
                 pos: vp,
                 vel: vv,
                 rot: [0.0, 0.0, vh],
@@ -5398,15 +6089,18 @@ impl SimWorldBubble {
             };
             out_peds.push(PopPedState {
                 net_id: v.driver_id,
+                entity_gen: 1,
                 kind: driver_kind,
+                priority_tier: 0,
                 model_hash: if send_model { PRIMARY_MODEL_KEY } else { 0 },
                 pos: vp,
                 vel: vv,
                 heading: vh,
                 health: 200,
                 weapon: driver_weapon,
+                variation_hash: 0,
                 flags: driver_flags,
-                veh_net_id: v.net_id,
+                veh_net_id: u32::from(v.net_id),
                 seat: DRIVER_SEAT,
             });
         }
@@ -5447,13 +6141,16 @@ impl SimWorldBubble {
             }
             out_peds.push(PopPedState {
                 net_id: p.net_id,
+                entity_gen: 1,
                 kind: p.kind,
+                priority_tier: 0,
                 model_hash: if send_model { p.model_hash } else { 0 },
                 pos: pp,
                 vel: pv,
                 heading: ph,
                 health: p.hp,
                 weapon,
+                variation_hash: 0,
                 flags,
                 veh_net_id: 0,
                 seat: -1,
@@ -6409,11 +7106,11 @@ mod tests {
         // Verify MTU safety of sealed batches.
         let key = Key::from_secret("sim-world-test");
         let (cx, cy) = sim_cell_of(anchor);
-        for b in pop_veh_batches(cx, cy, 1, &vehs) {
+        for b in pop_veh_batches(1, cx, cy, 1, &vehs) {
             let wire = seal_unreliable(&key, 2, 1, 1, &b);
             assert!(wire.len() <= 1050, "veh batch {} B > 1050 B", wire.len());
         }
-        for b in pop_ped_batches(cx, cy, 2, &peds) {
+        for b in pop_ped_batches(1, cx, cy, 2, &peds) {
             let wire = seal_unreliable(&key, 2, 1, 2, &b);
             assert!(wire.len() <= 1050, "ped batch {} B > 1050 B", wire.len());
         }
@@ -6944,5 +7641,726 @@ mod tests {
         assert!(dx_drv < -1.0 && dy_drv.abs() < 1e-4, "driver exits left door: ({dx_drv}, {dy_drv})");
         let (dx_pass, dy_pass) = exit_door_offset(0, 0.0);
         assert!(dx_pass > 1.0 && dy_pass.abs() < 1e-4, "front passenger exits right door: ({dx_pass}, {dy_pass})");
+    }
+
+    fn sample_option_b_snapshot(epoch: u32, clipset: u32, melee_hash: u32, melee_id: u16, elapsed_ms: u16) -> AnimWireSnapshot {
+        let mut active = [ActionRecord::default(); LAYER_COUNT];
+        active[0] = ActionRecord {
+            layer: AnimLayer::BaseLocomotion,
+            kind: ActionKind::Move,
+            instance_id: 1,
+            phase: ActionPhase::Active,
+            elapsed_ms,
+            param_hash: 0,
+            flags: 0,
+        };
+        active[1] = ActionRecord {
+            layer: AnimLayer::StanceModifier,
+            kind: ActionKind::Clipset,
+            instance_id: 2,
+            phase: ActionPhase::Active,
+            elapsed_ms,
+            param_hash: clipset,
+            flags: anim_flag::HAS_PARAM,
+        };
+        active[2] = ActionRecord {
+            layer: AnimLayer::FullBodyAction,
+            kind: ActionKind::MeleeSwing,
+            instance_id: melee_id,
+            phase: ActionPhase::Active,
+            elapsed_ms,
+            param_hash: melee_hash,
+            flags: anim_flag::HAS_PARAM,
+        };
+        let mut edges = [ActionRecord::default(); MAX_RECENT_EDGES];
+        edges[0] = active[2];
+        let snap = AnimWireSnapshot {
+            epoch,
+            flags: 0,
+            active_len: 3,
+            edge_len: 1,
+            active,
+            edges,
+        };
+        assert!(snap.is_well_formed());
+        snap
+    }
+
+    #[test]
+    fn lcrbot06_roundtrip_and_legacy_v1_to_v5_import_without_inventing_anim() {
+        let dir = std::env::temp_dir().join(format!("larp-coop-v6-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let clip = 0xCAFE_1122;
+        let melee = 0xBEEF_3344;
+        let snap1 = sample_option_b_snapshot(42, clip, melee, 3, 25);
+        let mut snap2 = sample_option_b_snapshot(42, clip, melee, 4, 80);
+        snap2.edges[1] = ActionRecord {
+            layer: AnimLayer::StanceModifier,
+            kind: ActionKind::Clipset,
+            instance_id: 2,
+            phase: ActionPhase::Cancelled,
+            elapsed_ms: 80,
+            param_hash: clip,
+            flags: anim_flag::HAS_PARAM,
+        };
+        snap2.edge_len = 2;
+        assert!(snap2.is_well_formed());
+
+        let frames = vec![
+            RecordedFrame {
+                dt_ms: 33,
+                pos: [10.0, 20.0, 2.0],
+                vel: [2.0, 0.0, 0.0],
+                flags: pflag::MELEE,
+                scenario_hash: melee,
+                tasks: coop_proto::TaskSig::from_ids([0x010, 0x035]),
+                anim: snap1,
+                ..RecordedFrame::default()
+            },
+            // Mixed empty-anim frame inside LCRBOT06 must stay strictly empty (0 extra bytes).
+            RecordedFrame {
+                dt_ms: 33,
+                pos: [11.0, 20.0, 2.0],
+                anim: AnimWireSnapshot::default(),
+                ..RecordedFrame::default()
+            },
+            RecordedFrame {
+                dt_ms: 33,
+                pos: [12.0, 20.0, 2.0],
+                flags: pflag::MELEE,
+                scenario_hash: melee,
+                anim: snap2,
+                ..RecordedFrame::default()
+            },
+        ];
+
+        let p6 = dir.join("rec-v6.bin");
+        save_recording(&p6, &frames).unwrap();
+        let raw = fs::read(&p6).unwrap();
+        assert_eq!(&raw[0..8], b"LCRBOT06");
+        let loaded = load_recording(&p6).unwrap();
+        assert_eq!(loaded, frames);
+        assert!(loaded[1].anim.is_empty(), "empty frame in LCRBOT06 must remain empty");
+        assert_eq!(loaded[0].anim.active_slice()[1].param_hash, clip);
+        assert_eq!(loaded[0].anim.active_slice()[2].param_hash, melee);
+
+        // Legacy LCRBOT05 without anim stays LCRBOT05 and never invents Option B data on load or save.
+        let legacy_frames = vec![RecordedFrame {
+            dt_ms: 33,
+            pos: [1.0, 2.0, 3.0],
+            flags: pflag::MELEE | pflag::CROUCH,
+            scenario_hash: melee,
+            tasks: coop_proto::TaskSig::from_ids([0x010, 0x035]),
+            anim: AnimWireSnapshot::default(),
+            ..RecordedFrame::default()
+        }];
+        let p5 = dir.join("rec-v5.bin");
+        save_recording(&p5, &legacy_frames).unwrap();
+        let raw5 = fs::read(&p5).unwrap();
+        assert_eq!(&raw5[0..8], b"LCRBOT05", "legacy recording without Option B data must remain LCRBOT05");
+        let loaded5 = load_recording(&p5).unwrap();
+        assert!(loaded5.iter().all(|f| f.anim.is_empty()), "LCRBOT05 import must never invent Option B anim");
+
+        // clean_replay_frames must never coalesce moving-vehicle frames that carry Option B edges or active changes.
+        let veh_base = RecordedFrame {
+            dt_ms: 28,
+            pos: [0.0, 0.0, 0.0],
+            vel: [10.0, 0.0, 0.0],
+            in_vehicle: true,
+            vehicle_model: 0x1234,
+            vehicle_pos: [0.0, 0.0, 0.0],
+            vehicle_vel: [10.0, 0.0, 0.0],
+            anim: AnimWireSnapshot::default(),
+            ..RecordedFrame::default()
+        };
+        let veh_with_edge = RecordedFrame { anim: snap1, ..veh_base };
+        assert!(!is_frozen_vehicle_duplicate(&veh_base, &veh_with_edge));
+        assert_eq!(clean_replay_frames(&[veh_base, veh_with_edge]).len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lcrbot06_rejects_malformed_truncated_oversized_and_arbitrary_actions() {
+        let dir = std::env::temp_dir().join(format!("larp-coop-v6-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid_frame = RecordedFrame {
+            dt_ms: 33,
+            pos: [5.0, 6.0, 1.0],
+            anim: sample_option_b_snapshot(9, 0x1234_5678, 0x8765_4321, 1, 10),
+            ..RecordedFrame::default()
+        };
+        let p = dir.join("good.bin");
+        save_recording(&p, &[valid_frame]).unwrap();
+        let good = fs::read(&p).unwrap();
+
+        let check_err = |name: &str, data: &[u8]| {
+            let path = dir.join(name);
+            fs::write(&path, data).unwrap();
+            assert!(load_recording(&path).is_err(), "expected Err for malformed case '{name}'");
+        };
+
+        // 1. Zero frame count & oversized frame count (> MAX_RECORDING_FRAMES).
+        let mut zero_cnt = good.clone();
+        zero_cnt[8..12].copy_from_slice(&0u32.to_le_bytes());
+        check_err("zero-count.bin", &zero_cnt);
+
+        let mut huge_cnt = good.clone();
+        huge_cnt[8..12].copy_from_slice(&((MAX_RECORDING_FRAMES as u32) + 1).to_le_bytes());
+        check_err("huge-count.bin", &huge_cnt);
+
+        // 2. Truncated mid-anim payload.
+        check_err("truncated.bin", &good[..good.len() - 3]);
+
+        // 3. Trailing unconsumed garbage bytes.
+        let mut trailing = good.clone();
+        trailing.push(0xAA);
+        check_err("trailing.bin", &trailing);
+
+        // 4. Oversized anim_len (> MAX_ANIM_WIRE_BYTES = 94).
+        let mut huge_anim = Vec::new();
+        huge_anim.extend_from_slice(RECORDING_MAGIC_V6);
+        huge_anim.extend_from_slice(&1u32.to_le_bytes());
+        valid_frame.encode_v5(&mut huge_anim);
+        huge_anim.push((MAX_ANIM_WIRE_BYTES as u8) + 1);
+        huge_anim.extend_from_slice(&[0u8; MAX_ANIM_WIRE_BYTES + 1]);
+        check_err("oversized-anim.bin", &huge_anim);
+
+        // 5. Arbitrary / unknown ActionKind inside encoded Option B payload.
+        let anim_len_off = 12 + RecordedFrame::WIRE_BYTES_V5;
+        let anim_off = anim_len_off + 1;
+        let mut bad_kind = good.clone();
+        // Anim wire header: [epoch:4][flags:1][counts:1] -> first ActionRecord starts at +6: [layer_phase:1][kind:1]
+        bad_kind[anim_off + 7] = 0xFF;
+        check_err("arbitrary-kind.bin", &bad_kind);
+
+        // 6. Zero epoch inside Option B payload.
+        let mut bad_epoch = good.clone();
+        bad_epoch[anim_off..anim_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        check_err("zero-epoch.bin", &bad_epoch);
+
+        // 7. Non-finite float inside LCRBOT06 frame (NaN pos.x at offset 16).
+        let mut nan_pos = good.clone();
+        nan_pos[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
+        check_err("nan-pos.bin", &nan_pos);
+
+        // 8. Oversized save_recording frame count rejected.
+        let mut bogus_slot = coop_ipc::LocalAnimSlot {
+            valid: 1,
+            epoch: 5,
+            active_len: 1,
+            ..Default::default()
+        };
+        bogus_slot.active[0] = coop_ipc::AnimActionSlot {
+            layer: AnimLayer::FullBodyAction as u8,
+            kind: 250, // unknown arbitrary action kind
+            phase: ActionPhase::Active as u8,
+            flags: 0,
+            instance_id: 1,
+            elapsed_ms: 0,
+            param_hash: 0,
+        };
+        assert!(local_ipc_slot_to_wire(&bogus_slot).is_none(), "IPC converter must reject arbitrary ActionKind");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_anim_enforces_ipc_identity_freshness_pause_and_rejects_malformed_slots() {
+        let clip = 0x55AA_1122;
+        let mut valid_ipc = coop_ipc::LocalAnimSlot {
+            valid: 1,
+            snap_flags: 0,
+            active_len: 1,
+            edge_len: 0,
+            epoch: 12,
+            time_ms: 5_000,
+            seq: 7,
+            active: [coop_ipc::AnimActionSlot::default(); coop_ipc::MAX_ANIM_LAYERS],
+            edges: [coop_ipc::AnimActionSlot::default(); coop_ipc::MAX_ANIM_EDGES],
+            _reserved: [0; 16],
+        };
+        valid_ipc.active[0] = coop_ipc::AnimActionSlot {
+            layer: AnimLayer::StanceModifier as u8,
+            kind: ActionKind::Clipset as u8,
+            phase: ActionPhase::Active as u8,
+            flags: anim_flag::HAS_PARAM,
+            instance_id: 4,
+            elapsed_ms: 150,
+            param_hash: clip,
+        };
+
+        let ps_p1 = PlayerState { player_id: 1, time_ms: 5_200, ..PlayerState::default() };
+
+        // 1. Matching local_player_id + connected + fresh (200 ms skew <= 2000 ms) -> captured cleanly.
+        let ok = resolve_recorded_anim(&ps_p1, 1, true, Some(&valid_ipc));
+        assert!(!ok.is_empty() && ok.is_well_formed());
+        assert_eq!(ok.active_slice()[0].param_hash, clip);
+
+        // 2. Identity mismatch (recording player #2 while local IPC belongs to player #1) -> NEVER mixes!
+        let ps_p2 = PlayerState { player_id: 2, time_ms: 5_200, ..PlayerState::default() };
+        assert!(resolve_recorded_anim(&ps_p2, 1, true, Some(&valid_ipc)).is_empty());
+
+        // 3. Disconnected IPC -> rejected.
+        assert!(resolve_recorded_anim(&ps_p1, 1, false, Some(&valid_ipc)).is_empty());
+
+        // 4. Stale unpaused IPC slot (> 2_000 ms skew) -> rejected.
+        let ps_stale = PlayerState { player_id: 1, time_ms: 8_500, ..PlayerState::default() };
+        assert!(resolve_recorded_anim(&ps_stale, 1, true, Some(&valid_ipc)).is_empty());
+
+        // 5. Paused PlayerState sanitizes via freeze_for_pause (keeps sustained Clipset, drops finite Melee, clears edges).
+        let mut ps_paused = PlayerState {
+            player_id: 1,
+            time_ms: 5_200,
+            flags: pflag::PAUSED,
+            anim: sample_option_b_snapshot(12, clip, 0xABCD, 9, 40),
+            ..PlayerState::default()
+        };
+        let frozen = resolve_recorded_anim(&ps_paused, 1, true, Some(&valid_ipc));
+        assert!(frozen.is_paused());
+        assert_eq!(frozen.edge_len, 0, "paused snapshot must drop edges");
+        assert!(
+            frozen.active_slice().iter().all(|r| r.kind.policy().sustained && r.flags & anim_flag::PAUSED_FROZEN != 0),
+            "paused snapshot must keep only PAUSED_FROZEN sustained layers"
+        );
+
+        // 6. Malformed wire anim falls back safely (never leaks malformed record).
+        ps_paused.flags = 0;
+        ps_paused.anim.epoch = 0;
+        let recovered = resolve_recorded_anim(&ps_paused, 1, true, Some(&valid_ipc));
+        assert_eq!(recovered.epoch, 12, "malformed ps.anim falls back safely to valid matching IPC slot");
+    }
+
+    #[test]
+    fn replay_anim_projector_coherence_across_loop_clock_pause_cancel_downed_and_legacy() {
+        let clip = 0xCAFE_1122;
+        let melee = 0xBEEF_3344;
+        let snap_f0 = sample_option_b_snapshot(77, clip, melee, 1, 0);
+        let mut snap_f1 = sample_option_b_snapshot(77, clip, melee, 1, 20);
+        snap_f1.edges[0] = ActionRecord {
+            layer: AnimLayer::FullBodyAction,
+            kind: ActionKind::Jump,
+            instance_id: 2,
+            phase: ActionPhase::Active,
+            elapsed_ms: 0,
+            param_hash: 0,
+            flags: 0,
+        };
+        snap_f1.edge_len = 1;
+        let mut snap_f2 = sample_option_b_snapshot(77, clip, melee, 1, 40);
+        snap_f2.edge_len = 0;
+
+        // 1. ReplayTimeline preserves skipped intermediate edges (60 Hz frames stepped at 33 ms)
+        //    and never flips anim prematurely to next frame at t >= 0.5.
+        let frames = vec![
+            RecordedFrame { dt_ms: 16, pos: [0.0, 0.0, 0.0], anim: snap_f0, ..RecordedFrame::default() },
+            RecordedFrame { dt_ms: 16, pos: [0.2, 0.0, 0.0], anim: snap_f1, ..RecordedFrame::default() },
+            RecordedFrame { dt_ms: 16, pos: [0.4, 0.0, 0.0], anim: snap_f2, ..RecordedFrame::default() },
+        ];
+        let mut tl = ReplayTimeline::default();
+        let (r0, _, w0) = tl.step(&frames, 33.0).unwrap();
+        assert!(!w0 && r0.anim == snap_f0);
+        // Advance 33 ms: crosses f1 (16 ms) + f2 (16 ms) in one 30 Hz tick while preserving f1's Jump edge!
+        let (r1, _, w1) = tl.step(&frames, 33.0).unwrap();
+        assert!(!w1 && tl.idx == 2);
+        assert!(
+            r1.anim.edge_slice().iter().any(|e| e.kind == ActionKind::Jump && e.instance_id == 2),
+            "skipped intermediate frame Jump edge must survive 60->30 Hz resampling"
+        );
+
+        // 2. ReplayAnimProjector: epoch coherence, monotonic clock, pause freeze, loop wrap + ReceiverAnimReconciler, cancel tail.
+        let mut proj = ReplayAnimProjector::new(seed_bot_anim_epoch(0x1234_5678));
+        let mut rec = coop_proto::anim::ReceiverAnimReconciler::new();
+        proj.start_replay();
+        let ep1 = proj.epoch();
+
+        // Loop #1 frame 0 at offset 0 ms -> then offset 25 ms (monotonic elapsed_ms).
+        let p0 = proj.project_replay(&frames[0], 0, 0.0, false, pflag::MELEE, false, false, false);
+        assert_eq!(p0.epoch, ep1);
+        assert_eq!(rec.ingest(Some(1), 1_000, 15, &p0.to_snapshot()), coop_proto::anim::IngestOutcome::Accepted);
+        let d0 = rec.step(1_000);
+        assert!(matches!(d0.full, coop_proto::anim::LayerCommand::Start(r) if r.kind == ActionKind::MeleeSwing && r.instance_id == 1));
+
+        let p0_held = proj.project_replay(&frames[0], 0, 25.0, false, pflag::MELEE, false, false, false);
+        assert_eq!(p0_held.epoch, ep1);
+        assert_eq!(p0_held.active_slice()[0].elapsed_ms, 25);
+
+        // Pause freezes elapsed_ms, sets PAUSED + PAUSED_FROZEN, strips non-sustained MeleeSwing and edges!
+        let paused1 = proj.project_replay(&frames[0], 0, 25.0, false, pflag::PAUSED, false, true, false);
+        let paused2 = proj.project_replay(&frames[0], 0, 99.0, false, pflag::PAUSED, false, true, false);
+        assert_eq!(paused1, paused2, "elapsed_ms and flags must stay strictly frozen while paused");
+        assert!(paused1.is_paused() && paused1.edge_len == 0);
+        assert!(paused1.active_slice().iter().all(|r| r.kind.policy().sustained));
+
+        // Resume on the SAME frame suppresses pre-pause edges; advancing to next frame delivers fresh edges.
+        let resumed_same = proj.project_replay(&frames[0], 0, 25.0, false, pflag::MELEE, false, false, false);
+        assert!(!resumed_same.is_paused() && resumed_same.edge_len == 0, "pre-pause edges on same frame must not re-fire");
+        let resumed_next = proj.project_replay(&frames[1], 1, 0.0, false, pflag::MELEE, false, false, false);
+        assert!(resumed_next.edge_slice().iter().any(|e| e.kind == ActionKind::Jump));
+
+        // Loop wrap bumps epoch -> ReceiverAnimReconciler sees EpochReset, cancels Loop #1's active
+        // MeleeSwing on step 1, and immediately starts Loop #2's fresh instance_id == 1 on the zero-dt micro-step!
+        let loop2 = proj.project_replay(&frames[0], 0, 0.0, true, pflag::MELEE, false, false, false);
+        assert_ne!(loop2.epoch, ep1, "loop wrap must bump replay epoch");
+        assert_eq!(rec.ingest(Some(2), 2_000, 15, &loop2.to_snapshot()), coop_proto::anim::IngestOutcome::EpochReset);
+        let d_loop1_cancel = rec.step(2_000);
+        assert!(matches!(d_loop1_cancel.full, coop_proto::anim::LayerCommand::Cancel(_)));
+        let d_loop2 = rec.step(2_000);
+        assert!(
+            matches!(d_loop2.full, coop_proto::anim::LayerCommand::Start(r) if r.kind == ActionKind::MeleeSwing && r.instance_id == 1),
+            "Loop #2 must re-trigger fresh instance_id == 1 cleanly after epoch bump"
+        );
+
+        // StopReplay emits explicit ActionPhase::Cancelled tail for STOP_REPLAY_CANCEL_TICKS, then stops.
+        proj.stop_replay();
+        let mut cancel_ticks = 0u8;
+        while let Some(c) = proj.step_stop_tail() {
+            assert_eq!(c.epoch, loop2.epoch);
+            assert_eq!(c.active_len, 0);
+            assert!(c.edge_len > 0 && c.edge_slice().iter().all(|e| e.phase == ActionPhase::Cancelled));
+            cancel_ticks += 1;
+        }
+        assert_eq!(cancel_ticks, STOP_REPLAY_CANCEL_TICKS);
+
+        // Downed returns empty; legacy LCRBOT01..05 empty frame returns strictly empty (zero invented data).
+        proj.start_replay();
+        assert!(proj.project_replay(&frames[0], 0, 0.0, false, pflag::DEAD, false, false, true).is_empty());
+        let legacy_frame = RecordedFrame { flags: pflag::MELEE | pflag::CROUCH, anim: AnimWireSnapshot::default(), ..RecordedFrame::default() };
+        assert!(
+            proj.project_replay(&legacy_frame, 0, 0.0, false, pflag::MELEE | pflag::CROUCH, false, false, false).is_empty(),
+            "legacy recording must stay strictly Fallback A (empty anim)"
+        );
+    }
+
+    #[test]
+    fn e2e_real_server_and_client_record_replay_lcrbot06_and_legacy_fallback() {
+        use std::process::{Child, Command, Stdio};
+
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = exe.parent().and_then(|p| p.parent()).unwrap();
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        let srv_bin = bin_dir.join(format!("coop-server{ext}"));
+        let cli_bin = bin_dir.join(format!("coop-client{ext}"));
+        if !srv_bin.is_file() || !cli_bin.is_file() {
+            if std::env::var_os("COOP_REQUIRE_REAL_E2E").is_some() {
+                panic!(
+                    "COOP_REQUIRE_REAL_E2E=1 set but binaries missing at {} / {} (run `cargo build --locked --offline -p coop-server -p coop-client`)",
+                    srv_bin.display(),
+                    cli_bin.display()
+                );
+            }
+            return;
+        }
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("larp-coop-bot-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ipc_path = dir.join("player1.ipc");
+
+        // Reserve an ephemeral UDP port on loopback.
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let addr = format!("127.0.0.1:{port}");
+        let secret = "e2e-lcrbot06-secret";
+
+        // 1. Spawn REAL coop-server & REAL coop-client (Primary #1 mapped to player1.ipc).
+        let _srv = ChildGuard(
+            Command::new(&srv_bin)
+                .args(["--bind", &addr, "--secret", secret, "--duration", "25"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn coop-server"),
+        );
+        thread::sleep(Duration::from_millis(200));
+
+        let _cli = ChildGuard(
+            Command::new(&cli_bin)
+                .args([
+                    "--server",
+                    &addr,
+                    "--secret",
+                    secret,
+                    "--name",
+                    "RealHost",
+                    "--role",
+                    "primary",
+                    "--ipc",
+                    &ipc_path.to_string_lossy(),
+                    "--duration",
+                    "25",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn coop-client"),
+        );
+
+        // Wait for real coop-client to open IPC v26 and connect to real coop-server.
+        let mut p1_ipc: Option<Ipc> = None;
+        for _ in 0..80 {
+            if let Ok(ipc) = Ipc::open_existing(&ipc_path) {
+                let h = ipc.header();
+                if h.server_connected && h.local_player_id == 1 {
+                    p1_ipc = Some(ipc);
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let p1_ipc = p1_ipc.expect("real coop-client connected to real coop-server on IPC v27");
+        assert_eq!(p1_ipc.header().magic, *b"LARPC27\0");
+        assert_eq!(p1_ipc.header().version, 27);
+        assert_eq!(p1_ipc.header().struct_size, 309_952);
+
+        // Helper simulating larp_coop.dll writing LocalSnapshot + Option B LocalAnimSlot to player1.ipc.
+        let clip_hash = 0xCAFE_1122u32;
+        let melee_hash = 0xBEEF_3344u32;
+        let publish_local = |tick: u32, x: f32, melee_id: u16| {
+            let t_ms = 1_000 + tick * 33;
+            let snap = coop_ipc::LocalSnapshot {
+                valid: 1,
+                role: Protagonist::Primary as u8,
+                engine_ok: 1,
+                time_ms: t_ms,
+                flags: pflag::MELEE,
+                health: 200,
+                max_health: 200,
+                move_speed: 2.5,
+                pos: [x, 12.0, 2.0],
+                vel: [2.5, 0.0, 0.0],
+                heading: 0.2,
+                scenario_hash: melee_hash,
+                model_key: PRIMARY_MODEL_KEY,
+                ..coop_ipc::LocalSnapshot::default()
+            };
+            let mut anim = coop_ipc::LocalAnimSlot {
+                valid: 1,
+                snap_flags: 0,
+                active_len: 3,
+                edge_len: 1,
+                epoch: 88,
+                time_ms: t_ms,
+                seq: tick + 1,
+                active: [coop_ipc::AnimActionSlot::default(); coop_ipc::MAX_ANIM_LAYERS],
+                edges: [coop_ipc::AnimActionSlot::default(); coop_ipc::MAX_ANIM_EDGES],
+                _reserved: [0; 16],
+            };
+            anim.active[0] = coop_ipc::AnimActionSlot {
+                layer: AnimLayer::BaseLocomotion as u8,
+                kind: ActionKind::Move as u8,
+                phase: ActionPhase::Active as u8,
+                flags: 0,
+                instance_id: 1,
+                elapsed_ms: (tick * 33) as u16,
+                param_hash: 0,
+            };
+            anim.active[1] = coop_ipc::AnimActionSlot {
+                layer: AnimLayer::StanceModifier as u8,
+                kind: ActionKind::Clipset as u8,
+                phase: ActionPhase::Active as u8,
+                flags: anim_flag::HAS_PARAM,
+                instance_id: 2,
+                elapsed_ms: (tick * 33) as u16,
+                param_hash: clip_hash,
+            };
+            anim.active[2] = coop_ipc::AnimActionSlot {
+                layer: AnimLayer::FullBodyAction as u8,
+                kind: ActionKind::MeleeSwing as u8,
+                phase: ActionPhase::Active as u8,
+                flags: anim_flag::HAS_PARAM,
+                instance_id: melee_id,
+                elapsed_ms: 0,
+                param_hash: melee_hash,
+            };
+            anim.edges[0] = anim.active[2];
+            p1_ipc.write_local(&snap);
+            p1_ipc.write_local_anim(&anim);
+            p1_ipc.header_raw().game_heartbeat.fetch_add(1, Ordering::Release);
+            p1_ipc.header_raw().attach_state.store(coop_ipc::AttachState::Attached as u8, Ordering::Release);
+        };
+
+        // 2. Connect REAL BotController (TestBot #2) and record Player #1's Option B IPC frames!
+        let bot_dir = dir.join("bot-v6");
+        fs::create_dir_all(&bot_dir).unwrap();
+        let mut bot = BotController::new(&bot_dir);
+        bot.start(addr.clone(), secret.into(), "TestBot".into(), ipc_path.clone()).unwrap();
+
+        let mut bot_ready = false;
+        for tick in 0..80u32 {
+            publish_local(tick, 10.0 + tick as f32 * 0.08, 1);
+            let st = bot.status();
+            if st.connected && st.real_player_seen {
+                bot_ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(33));
+        }
+        assert!(bot_ready, "TestBot failed to connect and observe RealHost");
+
+        bot.send_action(BotAction::StartRecording);
+        for tick in 80..95u32 {
+            publish_local(tick, 10.0 + tick as f32 * 0.08, if tick < 88 { 1 } else { 2 });
+            thread::sleep(Duration::from_millis(33));
+        }
+        bot.send_action(BotAction::StopRecording);
+
+        // Wait for LCRBOT06 file to be written.
+        let rec_file = bot_dir.join("bot-recording.bin");
+        let mut saved_ok = false;
+        for _ in 0..50 {
+            if rec_file.is_file() && !bot.status().recording && bot.status().recorded_anim_frames > 0 {
+                saved_ok = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(saved_ok, "expected LCRBOT06 recording with Option B frames (status={:?})", bot.status());
+        let raw_rec = fs::read(&rec_file).unwrap();
+        assert_eq!(&raw_rec[0..8], b"LCRBOT06", "new Option B recording must use LCRBOT06 header");
+        let loaded = load_recording(&rec_file).unwrap();
+        assert!(
+            loaded.iter().any(|f| {
+                f.anim.active_slice().iter().any(|r| r.kind == ActionKind::Clipset && r.param_hash == clip_hash)
+                    && f.anim.active_slice().iter().any(|r| r.kind == ActionKind::MeleeSwing && r.param_hash == melee_hash)
+            }),
+            "saved LCRBOT06 must preserve concurrent Clipset + MeleeSwing Option B layers from IPC"
+        );
+
+        // 3. Replay LCRBOT06 from TestBot -> REAL coop-server -> REAL coop-client -> player1.ipc RemoteAnimTable!
+        bot.send_action(BotAction::StartReplay);
+        let mut saw_remote_b = None;
+        for _ in 0..80 {
+            if let Some(ra) = p1_ipc.read_remote_anim()
+                && let Some(slot) = ra.slots.iter().find(|s| s.active_peer != 0 && s.player_id == 2 && s.is_valid())
+                && slot.active_slice().iter().any(|a| a.kind == ActionKind::Clipset as u8 && a.param_hash == clip_hash)
+                && slot.active_slice().iter().any(|a| a.kind == ActionKind::MeleeSwing as u8 && a.param_hash == melee_hash)
+            {
+                saw_remote_b = Some(*slot);
+                break;
+            }
+            thread::sleep(Duration::from_millis(33));
+        }
+        let first_slot = saw_remote_b.expect("real coop-client must receive TestBot LCRBOT06 Option B layers into RemoteAnimSlot");
+        let first_epoch = first_slot.epoch;
+        assert_ne!(first_epoch, 0);
+
+        // Confirm via REAL `coop-client inspect --once --json` too!
+        let inspect_out = Command::new(&cli_bin)
+            .args(["inspect", "--ipc", &ipc_path.to_string_lossy(), "--once", "--json"])
+            .output()
+            .expect("run coop-client inspect");
+        assert!(inspect_out.status.success());
+        let json_txt = String::from_utf8_lossy(&inspect_out.stdout);
+        assert!(json_txt.contains("\"magic\":\"LARPC27\"") && json_txt.contains("\"struct_size\":309952"));
+        assert!(json_txt.contains("\"local_anim\":{") && json_txt.contains("\"anim\":{"));
+        assert!(
+            json_txt.contains("\"kind\":17")
+                && json_txt.contains("\"param_hash\":\"0xcafe1122\"")
+                && json_txt.contains("\"kind\":52")
+                && json_txt.contains("\"param_hash\":\"0xbeef3344\""),
+            "unexpected inspect json: {json_txt}"
+        );
+
+        // 4. Verify Pause freeze on live replay over real server & client.
+        bot.send_action(BotAction::TogglePause);
+        let mut saw_paused = false;
+        for _ in 0..50 {
+            if let Some(ra) = p1_ipc.read_remote_anim()
+                && let Some(slot) = ra.slots.iter().find(|s| s.active_peer != 0 && s.player_id == 2 && s.is_valid())
+                && slot.snap_flags & snap_flag::PAUSED != 0
+                && slot.edge_len == 0
+            {
+                saw_paused = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(33));
+        }
+        assert!(saw_paused, "pausing TestBot during LCRBOT06 replay must propagate PAUSED + empty edges to real coop-client");
+        bot.send_action(BotAction::TogglePause);
+
+        // 5. Verify loop wrap bumps RemoteAnimSlot.epoch monotonically!
+        let mut saw_epoch_bump = false;
+        for _ in 0..80 {
+            if let Some(ra) = p1_ipc.read_remote_anim()
+                && let Some(slot) = ra.slots.iter().find(|s| s.active_peer != 0 && s.player_id == 2 && s.is_valid())
+                && slot.epoch != first_epoch
+            {
+                saw_epoch_bump = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(33));
+        }
+        assert!(saw_epoch_bump, "looping LCRBOT06 replay must bump RemoteAnimSlot.epoch across wraps");
+
+        bot.send_action(BotAction::StopReplay);
+        thread::sleep(Duration::from_millis(120));
+        bot.stop();
+
+        // 6. Verify untouched legacy LCRBOT05 import & pure Fallback A replay (RemoteAnimSlot clears to valid == 0).
+        let legacy_dir = dir.join("bot-v5-legacy");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_path = legacy_dir.join("bot-recording.bin");
+        let legacy_frames = vec![
+            RecordedFrame {
+                dt_ms: 33,
+                pos: [15.0, 12.0, 2.0],
+                flags: pflag::MELEE,
+                scenario_hash: melee_hash,
+                tasks: coop_proto::TaskSig::from_ids([0x010, 0x035]),
+                ..RecordedFrame::default()
+            };
+            4
+        ];
+        save_recording(&legacy_path, &legacy_frames).unwrap();
+        let legacy_bytes_before = fs::read(&legacy_path).unwrap();
+        assert_eq!(&legacy_bytes_before[0..8], b"LCRBOT05");
+
+        let mut legacy_bot = BotController::new(&legacy_dir);
+        assert_eq!(legacy_bot.status().recorded_frames, 4);
+        assert_eq!(legacy_bot.status().recorded_anim_frames, 0);
+        legacy_bot.start(addr, secret.into(), "LegacyBot".into(), ipc_path).unwrap();
+        for _ in 0..60 {
+            if legacy_bot.status().connected {
+                break;
+            }
+            thread::sleep(Duration::from_millis(33));
+        }
+        assert!(legacy_bot.status().connected);
+        let legacy_pid = legacy_bot.status().player_id;
+        legacy_bot.send_action(BotAction::StartReplay);
+        let mut saw_fallback_a = false;
+        for _ in 0..60 {
+            if let Some(ra) = p1_ipc.read_remote_anim()
+                && let Some(slot) = ra.slots.iter().find(|s| s.active_peer != 0 && s.player_id == legacy_pid)
+                && !slot.is_valid()
+            {
+                saw_fallback_a = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(33));
+        }
+        assert!(saw_fallback_a, "replaying legacy LCRBOT05 must keep RemoteAnimSlot valid==0 (Fallback A)");
+        legacy_bot.stop();
+        assert_eq!(
+            fs::read(&legacy_path).unwrap(),
+            legacy_bytes_before,
+            "legacy LCRBOT05 file on disk must never be overwritten or migrated"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

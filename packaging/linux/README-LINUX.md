@@ -1,4 +1,4 @@
-# larp-coop v2.0.0-beta.1 (Linux x86_64)
+# larp-coop v2.0.0-beta.3 (Linux x86_64)
 
 Independent, open-source (`GPL-3.0-or-later`) Client–Server co-op mod for build `1.0.2.1`
 (title binary BLAKE3: `b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`).
@@ -8,8 +8,8 @@ Not affiliated with or endorsed by any game publisher or rights holder.
 
 - `coop-launcher` — Desktop GUI (`Host Server + Play`, `Connect to Server`, `Dedicated Server Only`, 1-click DLL install, live telemetry bar, `Export Logs`, `Check Updates`).
 - `coop-server` — Dedicated authoritative co-op server (can also run headless on a VPS).
-- `coop-client` — Symmetric co-op client bridge (`coop-ipc` v25 / `LARPC25`, protocol v26 <-> `coop-server`).
-- `mods/larp_coop.dll` — Offline game-side mod DLL (exact same PE32+ binary as Windows) with the VEH Crash Guard (`larp-coop-crash.log`), player sync, shared vehicles with network ownership, combat impacts, revive and a shared wanted level (each switchable in the launcher).
+- `coop-client` — Symmetric co-op client bridge (`coop-ipc` v27 / `LARPC27`, `309_952` B, protocol v28 <-> `coop-server`).
+- `mods/larp_coop.dll` — Offline game-side mod DLL (exact same PE32+ binary as Windows) with the VEH Crash Guard (`larp-coop-crash.log`), Full shared-zone world population sync (`640p/768v` full-pool census separated from verified physical engine limits; legacy `Light`/`Medium`/`Heavy`/`Off` profiles preserved), 4-layer native animation sync (`LARP_COOP_ANIM_V2=0` restores exact Beta.1 fallback), player sync, shared vehicles with atomic promotion, combat impacts, revive, and a shared wanted level (each switchable in the launcher).
 - `host-primary.sh`, `join-secondary.sh`, `run-server.sh`, `check-status.sh` — CLI launch & inspection helpers.
 
 ## Quick start

@@ -292,9 +292,26 @@ impl ClipsetSync {
         cached_crouch_clipset: u32,
         on_foot: bool,
     ) -> ClipsetAction {
+        self.step_layered(flags, move_sub, carried_hash, cached_crouch_clipset, 0, on_foot)
+    }
+
+    /// Layered clipset step: keeps an orthogonal `layered_clipset_override` active even while
+    /// transient `pflag::MELEE` borrows `scenario_hash` under Option A, while still clearing on
+    /// blocking full-body modes (`DEAD`, `SWIMMING`, `CLIMBING`, `SCENARIO`, `IN_VEHICLE`).
+    pub fn step_layered(
+        &mut self,
+        flags: u16,
+        move_sub: u8,
+        carried_hash: u32,
+        cached_crouch_clipset: u32,
+        layered_clipset_override: u32,
+        on_foot: bool,
+    ) -> ClipsetAction {
         let blocked = !on_foot || (flags & (pflag::DEAD | pflag::SWIMMING | pflag::CLIMBING | pflag::SCENARIO | pflag::IN_VEHICLE) != 0);
         let desired = if blocked {
             0
+        } else if layered_clipset_override != 0 {
+            layered_clipset_override
         } else if move_sub & mflag::CLIPSET != 0 && flags & pflag::HASH_CARRIERS == 0 && carried_hash != 0 {
             carried_hash
         } else if flags & pflag::CROUCH != 0 && cached_crouch_clipset != 0 {
@@ -1543,5 +1560,17 @@ mod tests {
         assert_eq!(post_grace_warps, 1, "genuine block after 1800 ms grace + STUCK_MS must recover once");
         assert_eq!(genuine_post_exit_jumps, 1, "genuine jump after suppression window must fire cleanly");
         assert!(t_detach + POST_VEH_EXIT_GRACE_MS + STUCK_MS < t_detach + 5_500.0);
+    }
+
+    #[test]
+    fn clipset_step_layered_preserves_orthogonal_clipset_across_melee() {
+        let mut cs = ClipsetSync::default();
+        assert_eq!(cs.step_layered(0, mflag::CLIPSET, 0x1122_3344, 0, 0x1122_3344, true), ClipsetAction::Apply(0x1122_3344));
+        // During transient melee, scenario_hash carries melee action hash, but layered override keeps clipset intact!
+        assert_eq!(cs.step_layered(pflag::MELEE, 0, 0x22f2_c915, 0, 0x1122_3344, true), ClipsetAction::None);
+        assert_eq!(cs.applied(), 0x1122_3344);
+        // Entering water still clears clipset cleanly.
+        assert_eq!(cs.step_layered(pflag::SWIMMING, 0, 0, 0, 0x1122_3344, true), ClipsetAction::Reset);
+        assert_eq!(cs.applied(), 0);
     }
 }

@@ -38,12 +38,18 @@ def _is_executable_file(path):
 
 
 def find_real_binaries():
-    """Locate real Linux coop-client and coop-server binaries without building."""
-    candidate_dirs = [
-        REPO_ROOT / "dist" / "linux",
-        REPO_ROOT / "target" / "release",
-        REPO_ROOT / "target" / "debug",
-    ]
+    """Locate freshly compiled Linux coop-client and coop-server binaries without building.
+
+    Prefers `target/debug` then `target/release` so tests never silently exercise a stale
+    pre-packaged `dist/linux/` build; set `COOP_QA_USE_DIST=1` to target `dist/linux/` explicitly.
+    """
+    if os.environ.get("COOP_QA_USE_DIST") == "1":
+        candidate_dirs = [REPO_ROOT / "dist" / "linux"]
+    else:
+        candidate_dirs = [
+            REPO_ROOT / "target" / "debug",
+            REPO_ROOT / "target" / "release",
+        ]
     for directory in candidate_dirs:
         client = directory / "coop-client"
         server = directory / "coop-server"
@@ -344,7 +350,7 @@ class FreeRoamLauncherIntegrationTests(unittest.TestCase):
         if cls.client_bin is None or cls.server_bin is None:
             raise unittest.SkipTest(
                 "real Linux coop-client and coop-server binaries not found "
-                "(expected in dist/linux, target/release, or target/debug)"
+                "(expected in target/debug or target/release; set COOP_QA_USE_DIST=1 for dist/linux)"
             )
 
     def _run_launcher_cli(self, session, extra_args, *, env_override=None):
@@ -1326,9 +1332,11 @@ class TargetDebugMovementMatrixIntegrationTests(unittest.TestCase):
             fake_pos="10,20,30",
         ) as session:
             pri_info = bot_launcher.inspect_ipc(self.client_bin, session.game_ipc)
-            self.assertEqual(pri_info["magic"], "LARPC25")
-            self.assertEqual(pri_info["version"], 25)
-            self.assertEqual(pri_info["struct_size"], 74816)
+            self.assertEqual(pri_info["magic"], "LARPC27")
+            self.assertEqual(pri_info["version"], 27)
+            self.assertEqual(pri_info["struct_size"], 309952)
+            self.assertIn("local_anim", pri_info)
+            self.assertIn("pop_funnel", pri_info)
             story_info = pri_info.get("story")
             self.assertIsInstance(story_info, dict)
             for key in (

@@ -1,9 +1,9 @@
-//! Non-blocking reader for the `coop-ipc` v25 shared file, turning atomic
-//! header values and seqlock snapshots into clean UI telemetry.
+//! Non-blocking reader for the `coop-ipc` v27 shared file, turning atomic
+//! header values and heap-safe seqlock snapshots into clean UI telemetry.
 
 use std::path::{Path, PathBuf};
 
-use coop_ipc::{AttachState, Ipc, Liveness, POOL_PCT_UNKNOWN, get_str};
+use coop_ipc::{AttachState, Ipc, Liveness, POOL_PCT_UNKNOWN, RemotePopSnapshot, get_str};
 use coop_proto::{Protagonist, ReviveKind, activity, pflag};
 
 const LIVE_WINDOW_MS: u64 = 2500;
@@ -91,13 +91,35 @@ pub struct LiveStatus {
     /// Phase 4: streaming allocator fragmentation probe (`0..=100`, `None` if unavailable).
     pub alloc_frag_pct: Option<u8>,
     pub alloc_list_ok: bool,
-    /// Phase 4: active population profile (`0=Off, 1=Light, 2=Medium, 3=Heavy`).
+    /// Phase 4 / Beta.3: active population profile (`0=Off, 1=Light, 2=Medium, 3=Heavy, 4=Full`).
     pub pop_profile: u8,
-    /// Phase 4: zone role (`0=Solo, 1=Owner, 2=Mirror`).
+    /// Phase 4 / Beta.3: zone role (`0=Solo, 1=Owner, 2=Mirror`).
     pub zone_role: u8,
-    /// Phase 4: live mirrored/owned world peds and vehicles.
-    pub world_pop_peds_live: u8,
-    pub world_pop_vehs_live: u8,
+    /// Beta.3 v27: live materialized (Mirror) or emitted (Owner) world peds and vehicles (`u16`, no 255 cap).
+    pub world_pop_peds_live: u16,
+    pub world_pop_vehs_live: u16,
+    /// Beta.3 v27: total registered shared-zone census counts (`0..=640`, `0..=768`).
+    pub world_pop_peds_registered: u16,
+    pub world_pop_vehs_registered: u16,
+    /// Beta.3 v27: registered entities pending physical materialization (`registered - live`).
+    pub world_pop_peds_pending: u16,
+    pub world_pop_vehs_pending: u16,
+    /// Beta.3 v27: verified live engine `VEHICLE_SCRIPT_COUNT` and `PENDING_VEH_SET` occupancy.
+    pub script_veh_used: u16,
+    pub script_veh_cap: u16,
+    pub pending_veh_used: u16,
+    pub pending_veh_cap: u16,
+    /// Beta.3 v27: measurable eligible entities exceeding `640 / 768` census capacity.
+    pub world_pop_overflow_peds: u16,
+    pub world_pop_overflow_vehs: u16,
+    /// Beta.3 v27: active shared-zone population epoch.
+    pub pop_epoch: u32,
+    /// Beta.3 v27: police coverage & top physical deferral reasons from `PopFunnelCounters`.
+    pub pop_police_detected: u16,
+    pub pop_police_synced: u16,
+    pub pop_defer_script_veh: u16,
+    pub pop_defer_ped_pool: u16,
+    pub pop_defer_other: u16,
     /// Phase 4: cumulative object-pool recycle hits.
     pub pop_pool_hits: u16,
     /// Phase 4: active co-op activity status.
@@ -115,6 +137,9 @@ pub struct LiveStatus {
     /// Session options mirrored in IPC header.
     pub friendly_fire: bool,
     pub nameplates_enabled: bool,
+    /// IPC v26 Option B layered animation telemetry (read-only).
+    pub local_anim_valid: bool,
+    pub remote_anim_valid_count: u8,
 }
 
 impl Default for LiveStatus {
@@ -153,6 +178,22 @@ impl Default for LiveStatus {
             zone_role: 0,
             world_pop_peds_live: 0,
             world_pop_vehs_live: 0,
+            world_pop_peds_registered: 0,
+            world_pop_vehs_registered: 0,
+            world_pop_peds_pending: 0,
+            world_pop_vehs_pending: 0,
+            script_veh_used: 0,
+            script_veh_cap: 0,
+            pending_veh_used: 0,
+            pending_veh_cap: 0,
+            world_pop_overflow_peds: 0,
+            world_pop_overflow_vehs: 0,
+            pop_epoch: 0,
+            pop_police_detected: 0,
+            pop_police_synced: 0,
+            pop_defer_script_veh: 0,
+            pop_defer_ped_pool: 0,
+            pop_defer_other: 0,
             pop_pool_hits: 0,
             activity_state: 0,
             activity_kind: 0,
@@ -166,6 +207,8 @@ impl Default for LiveStatus {
             world_weather_hash: 0,
             friendly_fire: true,
             nameplates_enabled: true,
+            local_anim_valid: false,
+            remote_anim_valid_count: 0,
         }
     }
 }
@@ -182,11 +225,25 @@ pub struct IpcMonitor {
     client_live: Liveness,
     game_live: Liveness,
     status: LiveStatus,
+    /// Double-buffered heap snapshots for stack-safe v27 `RemotePopSnapshot` reads:
+    /// a contended/failed seqlock read NEVER corrupts or blanks `last_pop_remote`.
+    pop_remote_scratch: Box<RemotePopSnapshot>,
+    last_pop_remote: Box<RemotePopSnapshot>,
+    has_pop_remote: bool,
 }
 
 impl IpcMonitor {
     pub fn new(path: PathBuf) -> IpcMonitor {
-        IpcMonitor { path, ipc: None, client_live: Liveness::new(), game_live: Liveness::new(), status: LiveStatus::default() }
+        IpcMonitor {
+            path,
+            ipc: None,
+            client_live: Liveness::new(),
+            game_live: Liveness::new(),
+            status: LiveStatus::default(),
+            pop_remote_scratch: RemotePopSnapshot::boxed_default(),
+            last_pop_remote: RemotePopSnapshot::boxed_default(),
+            has_pop_remote: false,
+        }
     }
 
     pub fn set_path(&mut self, path: PathBuf) {
@@ -196,6 +253,39 @@ impl IpcMonitor {
             self.client_live = Liveness::new();
             self.game_live = Liveness::new();
             self.status = LiveStatus::default();
+            self.has_pop_remote = false;
+        }
+    }
+
+    /// Commits `scratch` into `last` ONLY on a coherent seqlock read (`fresh_ok == true`),
+    /// then projects the last valid snapshot onto `st` so a contended seqlock read never
+    /// corrupts or blanks launcher census/activity/deferral telemetry.
+    fn apply_pop_remote_buf(
+        fresh_ok: bool,
+        scratch: &mut Box<RemotePopSnapshot>,
+        last: &mut Box<RemotePopSnapshot>,
+        has_last: &mut bool,
+        st: &mut LiveStatus,
+    ) {
+        if fresh_ok {
+            std::mem::swap(last, scratch);
+            *has_last = true;
+        }
+        if *has_last {
+            st.activity_label = get_str(&last.activity.label);
+            let t = &last.telemetry;
+            st.pop_police_detected = t.police_detected;
+            st.pop_police_synced = t.police_synced;
+            st.pop_defer_script_veh = t.defer_script_veh_headroom;
+            st.pop_defer_ped_pool = t.defer_ped_pool_watermark;
+            st.pop_defer_other = t
+                .defer_loading_model
+                .saturating_add(t.defer_asking_vehicle)
+                .saturating_add(t.defer_waiting_parent_veh)
+                .saturating_add(t.defer_pending_veh_guard)
+                .saturating_add(t.defer_model_budget_busy)
+                .saturating_add(t.defer_spawn_rate_queued)
+                .saturating_add(t.defer_cutscene);
         }
     }
 
@@ -306,9 +396,21 @@ impl IpcMonitor {
                 st.activity_progress_pct = h.activity_progress_pct.min(100);
                 st.activity_timer_sec = h.activity_timer_sec;
                 st.activity_score = h.activity_score;
-                if let Some(pr) = ipc.read_pop_remote() {
-                    st.activity_label = get_str(&pr.activity.label);
-                }
+                st.world_pop_peds_registered = h.world_pop_peds_registered;
+                st.world_pop_vehs_registered = h.world_pop_vehs_registered;
+                st.world_pop_peds_pending = h.world_pop_peds_pending;
+                st.world_pop_vehs_pending = h.world_pop_vehs_pending;
+                st.world_pop_overflow_peds = h.world_pop_overflow_peds;
+                st.world_pop_overflow_vehs = h.world_pop_overflow_vehs;
+                st.pop_epoch = h.pop_epoch;
+                let fresh_pop = ipc.read_pop_remote_into(&mut self.pop_remote_scratch);
+                Self::apply_pop_remote_buf(
+                    fresh_pop,
+                    &mut self.pop_remote_scratch,
+                    &mut self.last_pop_remote,
+                    &mut self.has_pop_remote,
+                    &mut st,
+                );
                 if let Some(cs) = ipc.read_client() {
                     if cs.world.valid != 0 {
                         st.world_valid = true;
@@ -331,8 +433,19 @@ impl IpcMonitor {
                         });
                     }
                 }
+                if let Some(ra) = ipc.read_remote_anim() {
+                    st.remote_anim_valid_count = ra
+                        .slots
+                        .iter()
+                        .filter(|s| s.active_peer != 0 && s.is_valid())
+                        .count()
+                        .min(usize::from(u8::MAX)) as u8;
+                }
+            } else {
+                self.has_pop_remote = false;
             }
             if st.game_live {
+                st.local_anim_valid = ipc.read_local_anim().is_some_and(|la| la.is_valid());
                 st.attach_state = h.attach_state;
                 st.ped_pool_pct = (h.ped_pool_pct != POOL_PCT_UNKNOWN).then(|| h.ped_pool_pct.min(100));
                 st.veh_pool_pct = (h.veh_pool_pct != POOL_PCT_UNKNOWN).then(|| h.veh_pool_pct.min(100));
@@ -340,6 +453,17 @@ impl IpcMonitor {
                 st.alloc_list_ok = h.alloc_list_ok;
                 st.world_pop_peds_live = h.world_pop_peds_live;
                 st.world_pop_vehs_live = h.world_pop_vehs_live;
+                st.world_pop_peds_registered = h.world_pop_peds_registered;
+                st.world_pop_vehs_registered = h.world_pop_vehs_registered;
+                st.world_pop_peds_pending = h.world_pop_peds_pending;
+                st.world_pop_vehs_pending = h.world_pop_vehs_pending;
+                st.script_veh_used = h.script_veh_used;
+                st.script_veh_cap = h.script_veh_cap;
+                st.pending_veh_used = h.pending_veh_used;
+                st.pending_veh_cap = h.pending_veh_cap;
+                st.world_pop_overflow_peds = h.world_pop_overflow_peds;
+                st.world_pop_overflow_vehs = h.world_pop_overflow_vehs;
+                st.pop_epoch = h.pop_epoch;
                 st.pop_pool_hits = h.pop_pool_hits;
                 st.veh_guard_armed = h.veh_guard_armed;
                 if let Some(loc) = ipc.read_local() {
@@ -372,8 +496,9 @@ pub fn party_line(st: &LiveStatus) -> String {
     format!("Vehicles: {} shared · Revive: {revive} · Wanted {stars}", st.vehicles)
 }
 
-/// Phase 4 open-world & allocator telemetry line:
-/// `Pop: N peds · M cars (Owner/Mirror/Solo) | Pools P%/V% · Alloc F%`.
+/// Phase 4 / Beta.3 open-world coverage & physical engine pool telemetry line:
+/// shows `live/registered` census coverage, pending counts, verified `ScriptVeh` headroom,
+/// pool fill percentages, allocator fragmentation, and any measurable census overflow.
 pub fn pop_telemetry_line(st: &LiveStatus) -> String {
     let fmt_pct = |p: Option<u8>| p.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
     let role = match st.zone_role {
@@ -381,14 +506,45 @@ pub fn pop_telemetry_line(st: &LiveStatus) -> String {
         2 => "Mirror",
         _ => "Solo",
     };
-    let mut line = format!(
-        "Pop: {} peds · {} cars ({role}) | Pools {}/{} · Alloc {}",
-        st.world_pop_peds_live,
-        st.world_pop_vehs_live,
-        fmt_pct(st.ped_pool_pct),
-        fmt_pct(st.veh_pool_pct),
-        fmt_pct(st.alloc_frag_pct),
-    );
+    let mut line = if st.world_pop_peds_registered > 0 || st.world_pop_vehs_registered > 0 {
+        let pend_total = st.world_pop_peds_pending.saturating_add(st.world_pop_vehs_pending);
+        let mut s = format!(
+            "Pop: {}/{} peds · {}/{} cars ({role}",
+            st.world_pop_peds_live,
+            st.world_pop_peds_registered,
+            st.world_pop_vehs_live,
+            st.world_pop_vehs_registered,
+        );
+        if pend_total > 0 {
+            s.push_str(&format!(", {pend_total} pending"));
+        }
+        s.push_str(") | ");
+        if st.script_veh_cap > 0 {
+            s.push_str(&format!("ScriptVeh {}/{} · ", st.script_veh_used, st.script_veh_cap));
+        }
+        s.push_str(&format!(
+            "Pools {}/{} · Alloc {}",
+            fmt_pct(st.ped_pool_pct),
+            fmt_pct(st.veh_pool_pct),
+            fmt_pct(st.alloc_frag_pct),
+        ));
+        if st.world_pop_overflow_peds > 0 || st.world_pop_overflow_vehs > 0 {
+            s.push_str(&format!(" · Overflow {}p/{}v", st.world_pop_overflow_peds, st.world_pop_overflow_vehs));
+        }
+        s
+    } else {
+        format!(
+            "Pop: {} peds · {} cars ({role}) | Pools {}/{} · Alloc {}",
+            st.world_pop_peds_live,
+            st.world_pop_vehs_live,
+            fmt_pct(st.ped_pool_pct),
+            fmt_pct(st.veh_pool_pct),
+            fmt_pct(st.alloc_frag_pct),
+        )
+    };
+    if st.pop_police_detected > 0 {
+        line.push_str(&format!(" · Police {}/{}", st.pop_police_synced, st.pop_police_detected));
+    }
     if st.pop_pool_hits > 0 {
         line.push_str(&format!(" · Pool hits {}", st.pop_pool_hits));
     }
@@ -542,20 +698,31 @@ mod tests {
     }
 
     #[test]
-    fn ipc_monitor_maps_live_v25_shared_file_with_expected_magic_and_size() {
-        let dir = std::env::temp_dir().join(format!("coop-launcher-ipc25-{}", std::process::id()));
+    fn ipc_monitor_maps_live_v27_shared_file_with_full_pool_u16_counts() {
+        let dir = std::env::temp_dir().join(format!("coop-launcher-ipc27-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ipc_path = dir.join(coop_ipc::FILE_NAME);
-        let ipc = Ipc::open(&ipc_path).expect("open fresh v25 IPC");
+        let ipc = Ipc::open(&ipc_path).expect("open fresh v27 IPC");
         let hdr = ipc.header();
-        assert_eq!(hdr.magic, *b"LARPC25\0");
-        assert_eq!(hdr.version, 25);
-        assert_eq!(hdr.struct_size, 74_816);
-        ipc.header_raw().client_heartbeat.store(1, std::sync::atomic::Ordering::Release);
-        ipc.header_raw().server_connected.store(1, std::sync::atomic::Ordering::Release);
-        ipc.header_raw().assigned_role.store(Protagonist::Primary as u8, std::sync::atomic::Ordering::Release);
-        ipc.header_raw().local_player_id.store(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(hdr.magic, *b"LARPC27\0");
+        assert_eq!(hdr.version, 27);
+        assert_eq!(hdr.struct_size, 309_952);
+        let raw = ipc.header_raw();
+        raw.client_heartbeat.store(1, std::sync::atomic::Ordering::Release);
+        raw.game_heartbeat.store(1, std::sync::atomic::Ordering::Release);
+        raw.server_connected.store(1, std::sync::atomic::Ordering::Release);
+        raw.assigned_role.store(Protagonist::Primary as u8, std::sync::atomic::Ordering::Release);
+        raw.local_player_id.store(1, std::sync::atomic::Ordering::Release);
+        raw.zone_role.store(2, std::sync::atomic::Ordering::Relaxed);
+        raw.world_pop_peds_live.store(320, std::sync::atomic::Ordering::Relaxed);
+        raw.world_pop_vehs_live.store(76, std::sync::atomic::Ordering::Relaxed);
+        raw.world_pop_peds_registered.store(320, std::sync::atomic::Ordering::Relaxed);
+        raw.world_pop_vehs_registered.store(420, std::sync::atomic::Ordering::Relaxed);
+        raw.world_pop_vehs_pending.store(344, std::sync::atomic::Ordering::Relaxed);
+        raw.script_veh_used.store(80, std::sync::atomic::Ordering::Relaxed);
+        raw.script_veh_cap.store(100, std::sync::atomic::Ordering::Relaxed);
+        raw.world_pop_overflow_vehs.store(12, std::sync::atomic::Ordering::Relaxed);
 
         let mut mon = IpcMonitor::new(ipc_path.clone());
         mon.poll(true, true, None);
@@ -563,6 +730,49 @@ mod tests {
         assert!(mon.status().server_connected);
         assert_eq!(mon.status().local_role, "Primary");
         assert_eq!(mon.status().overall, OverallStatus::Connected);
+        // Verify u16 counts > 255 flow intact into LiveStatus and telemetry line!
+        assert_eq!(mon.status().world_pop_peds_live, 320);
+        assert_eq!(mon.status().world_pop_vehs_registered, 420);
+        assert_eq!(mon.status().world_pop_vehs_pending, 344);
+        let line = pop_telemetry_line(mon.status());
+        assert!(line.contains("320/320 peds"), "{line}");
+        assert!(line.contains("76/420 cars"), "{line}");
+        assert!(line.contains("344 pending"), "{line}");
+        assert!(line.contains("ScriptVeh 80/100"), "{line}");
+        assert!(line.contains("Overflow 0p/12v"), "{line}");
+
+        // Verify double-buffered seqlock read: a failed/contended read NEVER blanks or corrupts telemetry!
+        let mut pop = RemotePopSnapshot::boxed_default();
+        coop_ipc::put_str(&mut pop.activity.label, "Patrol 3/5");
+        pop.telemetry.police_detected = 14;
+        pop.telemetry.police_synced = 12;
+        pop.telemetry.defer_script_veh_headroom = 48;
+        pop.telemetry.defer_ped_pool_watermark = 9;
+        ipc.write_pop_remote(&pop);
+        raw.client_heartbeat.fetch_add(1, std::sync::atomic::Ordering::Release);
+        mon.poll(true, true, None);
+        assert_eq!(mon.status().activity_label, "Patrol 3/5");
+        assert_eq!(mon.status().pop_police_detected, 14);
+        assert_eq!(mon.status().pop_police_synced, 12);
+        assert_eq!(mon.status().pop_defer_script_veh, 48);
+        assert_eq!(mon.status().pop_defer_ped_pool, 9);
+
+        // Simulate a torn/contended scratch read (`fresh_ok = false` after corrupting scratch):
+        mon.pop_remote_scratch.clear_in_place();
+        mon.pop_remote_scratch.telemetry.police_detected = 9999;
+        let mut st_after_contention = LiveStatus::default();
+        IpcMonitor::apply_pop_remote_buf(
+            false,
+            &mut mon.pop_remote_scratch,
+            &mut mon.last_pop_remote,
+            &mut mon.has_pop_remote,
+            &mut st_after_contention,
+        );
+        assert_eq!(st_after_contention.activity_label, "Patrol 3/5");
+        assert_eq!(st_after_contention.pop_police_detected, 14);
+        assert_eq!(st_after_contention.pop_police_synced, 12);
+        assert_eq!(st_after_contention.pop_defer_script_veh, 48);
+        assert_eq!(st_after_contention.pop_defer_ped_pool, 9);
 
         drop(mon);
         drop(ipc);

@@ -268,6 +268,111 @@ pub struct Steer {
     pub handbrake: bool,
 }
 
+/// Verified presence of ECS Component `0x0C` (Vehicle Control) on a live vehicle record.
+///
+/// Both `SET_VEHICLE_STEER_BIAS` (`+0x4a94900`) and `SET_VEHICLE_HANDBRAKE` (`+0x4a93540`)
+/// dereference the result of `GetVehControlComp` (`+0x4ec2d10`) without a `NULL` check
+/// (`title+0x4ec2f65`). Callers must fail closed whenever the component is [`Self::Absent`]
+/// or [`Self::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VehicleControlComp {
+    /// Verified non-null ECS Component `0x0C` pointer (`>= 0x1_0000`).
+    Present,
+    /// Verified ECS probe completed, but this vehicle lacks Component `0x0C`
+    /// (non-vehicle archetype or component table slot `0xFFFF`).
+    Absent,
+    /// Record pointer invalid/unreadable or ECS lookup site unavailable.
+    Unknown,
+}
+
+/// Result of attempting a direct ECS Component `0x0C` vehicle control write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VehicleControlWrite {
+    /// `(steer, throttle, brake, handbrake)` written directly into Component `0x0C`.
+    Applied,
+    /// Vehicle confirmed to lack Component `0x0C` (fail closed: never call unchecked natives).
+    NoControlComponent,
+    /// Record or ECS sites unavailable/unverified (fail closed: never call unchecked natives).
+    UnknownOrUnavailable,
+}
+
+/// Local capabilities probed directly from a live vehicle record (never trusting wire defaults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalVehicleCaps {
+    /// Known engine vehicle motion class (`None` when unknown, trailer, rail, or unreadable).
+    pub known_kind: Option<VehicleKind>,
+    /// Verified presence of ECS Component `0x0C` on the live vehicle record.
+    pub control_comp: VehicleControlComp,
+}
+
+impl LocalVehicleCaps {
+    pub const fn from_probes(known_kind: Option<VehicleKind>, control_comp: VehicleControlComp) -> Self {
+        Self { known_kind, control_comp }
+    }
+
+    /// True ONLY when ECS Component `0x0C` is confirmed present (fail closed on `Absent` & `Unknown`).
+    pub const fn can_use_control_natives(self) -> bool {
+        allow_vehicle_control_native(self.control_comp)
+    }
+
+    /// True ONLY when the local vehicle is confirmed wheeled (`Ground`/`Bike`) — never assumes
+    /// an unknown vehicle type is a car.
+    pub fn is_verified_wheeled(self) -> bool {
+        self.known_kind.is_some_and(VehicleKind::on_wheels)
+    }
+
+    /// True ONLY when confirmed wheeled AND confirmed to own ECS Component `0x0C`.
+    pub fn can_use_wheeled_drivetrain(self) -> bool {
+        self.is_verified_wheeled() && self.can_use_control_natives()
+    }
+
+    /// True ONLY when confirmed to be a boat locally.
+    pub const fn is_verified_boat(self) -> bool {
+        matches!(self.known_kind, Some(VehicleKind::Boat))
+    }
+}
+
+/// Fail-closed gate for unchecked vehicle control natives (`SET_VEHICLE_STEER_BIAS` /
+/// `SET_VEHICLE_HANDBRAKE`): permits invocation ONLY when Component `0x0C` is confirmed present.
+pub const fn allow_vehicle_control_native(comp: VehicleControlComp) -> bool {
+    matches!(comp, VehicleControlComp::Present)
+}
+
+/// Whether `SET_VEHICLE_STEER_BIAS` fallback may run after `set_vehicle_controls`.
+///
+/// Always `false` (fail closed): on [`VehicleControlWrite::Applied`], steer/throttle/brake/handbrake
+/// were already written directly; on [`VehicleControlWrite::NoControlComponent`] or
+/// [`VehicleControlWrite::UnknownOrUnavailable`], invoking `SET_VEHICLE_STEER_BIAS` risks a fatal
+/// `NULL + 0x28` read at `+0x4ec2f65`.
+pub const fn should_invoke_steer_bias_fallback(_write: VehicleControlWrite) -> bool {
+    false
+}
+
+/// Whether `SET_VEHICLE_HANDBRAKE` may run:
+/// - After `set_vehicle_controls` (`Some(_)`): always `false` (`Applied` already wrote
+///   `VEH_PROP_HANDBRAKE`; `NoControlComponent` and `UnknownOrUnavailable` fail closed).
+/// - For standalone handbrake calls (`None`, e.g. boarding or local mute-freeze): `true` ONLY
+///   when `comp == VehicleControlComp::Present` (fail closed on `Absent` and `Unknown`).
+pub const fn should_invoke_handbrake_native(write: Option<VehicleControlWrite>, comp: VehicleControlComp) -> bool {
+    match write {
+        Some(_) => false,
+        None => allow_vehicle_control_native(comp),
+    }
+}
+
+/// Resolves a vehicle's local motion class from the engine's raw `vehicle_type` field first,
+/// else an explicit model probe — NEVER silently assuming `None` is a wheeled car (`Ground`).
+pub fn resolve_live_vehicle_kind(raw_vehicle_type: Option<u32>, fallback_model_kind: Option<VehicleKind>) -> Option<VehicleKind> {
+    raw_vehicle_type.and_then(VehicleKind::from_vehicle_type).or(fallback_model_kind)
+}
+
+/// Validates that a cached vehicle pool record pointer still backs `expected_id`
+/// (prevents stale pool-slot reuse mismatches across `Owner -> Mirror` adoption,
+/// dormant pool recycling, and shared-vehicle handoffs).
+pub fn record_matches_entity(record: usize, record_script_id: Option<Entity>, expected_id: Entity) -> bool {
+    record >= 0x1_0000 && expected_id != [0, 0] && record_script_id == Some(expected_id)
+}
+
 /// Native drivetrain and wheel-spin controls derived for a vehicle proxy this tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProxyDriveControls {
@@ -3311,5 +3416,177 @@ mod tests {
         // When no vehicles wait, clears active key and returns None.
         sched.begin_tick(me, 1_300.0);
         assert_eq!(sched.finish_tick(), None);
+    }
+
+    #[test]
+    fn vehicle_control_native_policy_fails_closed_on_absent_and_unknown_component() {
+        // 1. Standalone handbrake native (boarding / mute-freeze): ONLY Present allows it.
+        assert!(allow_vehicle_control_native(VehicleControlComp::Present));
+        assert!(!allow_vehicle_control_native(VehicleControlComp::Absent));
+        assert!(!allow_vehicle_control_native(VehicleControlComp::Unknown));
+
+        assert!(should_invoke_handbrake_native(None, VehicleControlComp::Present));
+        assert!(!should_invoke_handbrake_native(None, VehicleControlComp::Absent));
+        assert!(!should_invoke_handbrake_native(None, VehicleControlComp::Unknown));
+
+        // 2. Post-ECS steer/handbrake fallback: NEVER invokes SetVehicleSteerBias or redundant/unsafe SetVehicleHandbrake.
+        for write in [
+            VehicleControlWrite::Applied,
+            VehicleControlWrite::NoControlComponent,
+            VehicleControlWrite::UnknownOrUnavailable,
+        ] {
+            assert!(!should_invoke_steer_bias_fallback(write), "SteerBias fallback must stay disabled for {write:?}");
+            for comp in [VehicleControlComp::Present, VehicleControlComp::Absent, VehicleControlComp::Unknown] {
+                assert!(
+                    !should_invoke_handbrake_native(Some(write), comp),
+                    "Post-ECS handbrake native must never run for ({write:?}, {comp:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_vehicle_type_is_never_assumed_to_be_a_wheeled_car() {
+        // Known engine vehicle types resolve accurately without losing valid controls.
+        assert_eq!(resolve_live_vehicle_kind(Some(0), None), Some(VehicleKind::Ground));
+        assert_eq!(resolve_live_vehicle_kind(Some(2), None), Some(VehicleKind::Ground));
+        assert_eq!(resolve_live_vehicle_kind(Some(7), None), Some(VehicleKind::Bike));
+        assert_eq!(resolve_live_vehicle_kind(Some(10), None), Some(VehicleKind::Boat));
+        assert_eq!(resolve_live_vehicle_kind(Some(5), None), Some(VehicleKind::Air));
+
+        // Unknown types (trailers, rail cars = 14, unreadable = None) stay None — never Ground!
+        assert_eq!(resolve_live_vehicle_kind(Some(3), None), None);
+        assert_eq!(resolve_live_vehicle_kind(Some(12), None), None);
+        assert_eq!(resolve_live_vehicle_kind(Some(14), None), None);
+        assert_eq!(resolve_live_vehicle_kind(None, None), None);
+
+        // Capability checks fail closed on unknown type OR absent/unknown Component 0x0C.
+        let valid_car = LocalVehicleCaps::from_probes(Some(VehicleKind::Ground), VehicleControlComp::Present);
+        assert!(valid_car.can_use_control_natives());
+        assert!(valid_car.is_verified_wheeled());
+        assert!(valid_car.can_use_wheeled_drivetrain());
+        assert!(!valid_car.is_verified_boat());
+
+        let valid_boat = LocalVehicleCaps::from_probes(Some(VehicleKind::Boat), VehicleControlComp::Present);
+        assert!(valid_boat.can_use_control_natives());
+        assert!(!valid_boat.is_verified_wheeled());
+        assert!(!valid_boat.can_use_wheeled_drivetrain());
+        assert!(valid_boat.is_verified_boat());
+
+        let unknown_type_with_comp = LocalVehicleCaps::from_probes(None, VehicleControlComp::Present);
+        assert!(!unknown_type_with_comp.is_verified_wheeled(), "unknown vehicle must not be treated as wheeled car");
+        assert!(!unknown_type_with_comp.can_use_wheeled_drivetrain());
+        assert!(!unknown_type_with_comp.is_verified_boat());
+
+        let car_without_comp = LocalVehicleCaps::from_probes(Some(VehicleKind::Ground), VehicleControlComp::Absent);
+        assert!(car_without_comp.is_verified_wheeled());
+        assert!(!car_without_comp.can_use_control_natives());
+        assert!(!car_without_comp.can_use_wheeled_drivetrain());
+
+        let car_unknown_comp = LocalVehicleCaps::from_probes(Some(VehicleKind::Ground), VehicleControlComp::Unknown);
+        assert!(!car_unknown_comp.can_use_control_natives());
+        assert!(!car_unknown_comp.can_use_wheeled_drivetrain());
+    }
+
+    #[test]
+    fn record_matches_entity_rejects_null_zero_and_reused_pool_slots() {
+        let target: Entity = [0x305a_ea23_6207_7106, 0x0002_0014_6b22_818b];
+        let intruder: Entity = [0x305a_ea23_6207_7106, 0x0002_0014_9999_0001];
+
+        assert!(record_matches_entity(0x20_0000, Some(target), target));
+        assert!(!record_matches_entity(0, Some(target), target), "null record rejected");
+        assert!(!record_matches_entity(0xffff, Some(target), target), "below valid pointer floor rejected");
+        assert!(!record_matches_entity(0x20_0000, Some(intruder), target), "reused pool slot rejected");
+        assert!(!record_matches_entity(0x20_0000, None, target), "unreadable script id rejected");
+        assert!(!record_matches_entity(0x20_0000, Some([0, 0]), [0, 0]), "zero entity handle rejected");
+    }
+
+    #[test]
+    fn owner_to_mirror_rotation_and_shared_vehicle_transitions_never_invoke_unsafe_control_natives() {
+        #[derive(Clone, Copy)]
+        struct SimVeh {
+            record: usize,
+            id: Entity,
+            raw_type: Option<u32>,
+            comp: VehicleControlComp,
+            sites_ok: bool,
+        }
+
+        let mut ecs_writes = 0usize;
+        let mut steer_bias_calls = 0usize;
+        let mut handbrake_native_calls = 0usize;
+        let mut wheeled_drivetrain_wakes = 0usize;
+        let mut stale_slot_rejections = 0usize;
+
+        // Build a 66-vehicle Owner -> Mirror batch:
+        // - 63 normal wheeled cars (type 0, Component 0x0C Present)
+        // - 1 normal car whose cached record was reused by another entity (stale prev_rec!)
+        // - 1 trailer / non-0x0C vehicle (type 12 -> None, Component 0x0C Absent)
+        // - 1 vehicle under unavailable ECS sites (Component 0x0C Unknown)
+        let mut pool: Vec<SimVeh> = (0..63u64)
+            .map(|i| SimVeh {
+                record: 0x20_0000 + (i as usize) * 0x100,
+                id: [0x305a_ea23_6207_7106, 0x1000 + i],
+                raw_type: Some(0),
+                comp: VehicleControlComp::Present,
+                sites_ok: true,
+            })
+            .collect();
+        let trailer = SimVeh {
+            record: 0x30_0000,
+            id: [0x305a_ea23_6207_7106, 0x0002_0014_6b22_818b],
+            raw_type: Some(12),
+            comp: VehicleControlComp::Absent,
+            sites_ok: true,
+        };
+        let unknown_sites = SimVeh {
+            record: 0x30_0100,
+            id: [0x305a_ea23_6207_7106, 0x2002],
+            raw_type: Some(0),
+            comp: VehicleControlComp::Unknown,
+            sites_ok: false,
+        };
+        pool.push(trailer);
+        pool.push(unknown_sites);
+
+        // Simulate stale prev_rec slot reuse for vehicle 0:
+        let intruder_id: Entity = [0x305a_ea23_6207_7106, 0x9999];
+        if !record_matches_entity(pool[0].record, Some(intruder_id), pool[0].id) {
+            stale_slot_rejections += 1;
+        }
+
+        for v in &pool {
+            let live_kind = resolve_live_vehicle_kind(v.raw_type, None);
+            let caps = LocalVehicleCaps::from_probes(live_kind, v.comp);
+            let write = if !v.sites_ok || v.record < 0x1_0000 {
+                VehicleControlWrite::UnknownOrUnavailable
+            } else if v.comp != VehicleControlComp::Present {
+                VehicleControlWrite::NoControlComponent
+            } else {
+                ecs_writes += 1;
+                VehicleControlWrite::Applied
+            };
+
+            if should_invoke_steer_bias_fallback(write) {
+                steer_bias_calls += 1;
+            }
+            if should_invoke_handbrake_native(Some(write), v.comp) {
+                handbrake_native_calls += 1;
+            }
+            if caps.can_use_wheeled_drivetrain() {
+                wheeled_drivetrain_wakes += 1;
+            }
+
+            // Standalone mute-freeze / boarding handbrake check:
+            if should_invoke_handbrake_native(None, v.comp) {
+                assert_eq!(v.comp, VehicleControlComp::Present, "standalone handbrake only allowed on Present");
+            }
+        }
+
+        assert_eq!(stale_slot_rejections, 1);
+        assert_eq!(ecs_writes, 63, "all 63 valid cars keep full ECS controls");
+        assert_eq!(wheeled_drivetrain_wakes, 63, "only verified wheeled cars with Component 0x0C wake drivetrain");
+        assert_eq!(steer_bias_calls, 0, "zero SetVehicleSteerBias fallbacks");
+        assert_eq!(handbrake_native_calls, 0, "zero redundant or unsafe SetVehicleHandbrake calls after ECS write");
     }
 }

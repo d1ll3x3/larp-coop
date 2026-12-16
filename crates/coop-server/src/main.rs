@@ -42,8 +42,8 @@ struct Cli {
     #[arg(long, default_value = "clear")]
     weather: String,
 
-    /// Phase 4 open-world population profile (off, light, medium, heavy).
-    #[arg(long, default_value = "medium")]
+    /// Open-world population profile (off, light, medium, heavy, full).
+    #[arg(long, default_value = "full")]
     pop_profile: String,
 
     /// Optional log file path (appended and flushed on every event).
@@ -95,7 +95,7 @@ fn main() -> Result<()> {
     }
     let (clock_hour, clock_min) = parse_clock_start(&cli.clock_start).map_err(anyhow::Error::msg)?;
     let Some(pop_profile) = PopProfile::parse(&cli.pop_profile) else {
-        bail!("--pop-profile must be one of: off, light, medium, heavy");
+        bail!("--pop-profile must be one of: off, light, medium, heavy, full");
     };
     install_signal_handler();
 

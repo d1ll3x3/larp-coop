@@ -77,9 +77,9 @@ pub enum BridgeAction {
         #[arg(long)]
         friendly_fire: Option<bool>,
     },
-    /// Drive a second `coop-client`'s IPC file as a scripted live QA peer (`standin-combat`, `mirror-host`, `follow-owner`, `movement-matrix`).
+    /// Drive a second `coop-client`'s IPC file as a scripted live QA peer (`standin-combat`, `mirror-host`, `full-pop`, `follow-owner`, `movement-matrix`, `anim-matrix`).
     QaPeer {
-        /// Scenario name: `standin-combat`, `mirror-host`, `follow-owner`, or `movement-matrix`.
+        /// Scenario name: `standin-combat`, `mirror-host`, `full-pop`, `follow-owner`, `movement-matrix`, or `anim-matrix`.
         #[arg(long)]
         scenario: String,
         /// Origin coordinates `x,y,z` around which to stage the scenario.
@@ -88,7 +88,7 @@ pub enum BridgeAction {
         /// Total duration in seconds.
         #[arg(long, default_value_t = 36)]
         duration: u64,
-        /// Optional host IPC path to track live player coordinates (`follow-owner`, `movement-matrix`, or live aim).
+        /// Optional host IPC path to track live player coordinates (`follow-owner`, `movement-matrix`, `anim-matrix`, or live aim).
         #[arg(long)]
         follow_ipc: Option<PathBuf>,
     },
@@ -270,7 +270,9 @@ fn run_qa_peer(
     if let Some(path) = follow_ipc_path {
         anyhow::ensure!(path.canonicalize()? != ipc_path.canonicalize()?, "QA and game IPC must differ");
     }
-    let _lease = qa::Lease::claim(&ipc)?;
+    let mut lease = qa::Lease::claim(&ipc)?;
+    let want_sim_owner = qa::claims_sim_owner(scenario);
+    let mut was_connected = false;
     let initial = ipc.header();
     let mut last_tick = initial.server_tick;
     let mut last_client = initial.client_heartbeat;
@@ -315,6 +317,10 @@ fn run_qa_peer(
     let mut wanted_raised = false;
     let mut wanted_cleared = false;
     let mut guest_dmg_received = 0u32;
+    let mut anim_tracker = coop_proto::anim::SenderAnimTracker::new(1);
+    let mut anim_seq = 0u32;
+    let mut prev_anim_shot = 0u8;
+    let mut pop_buf = LocalPopSnapshot::boxed_default();
 
     eprintln!("[qa-peer] started scenario='{scenario}' origin={origin:.2?} duration={duration_secs}s");
 
@@ -325,6 +331,10 @@ fn run_qa_peer(
         let h = ipc.header();
         anyhow::ensure!(h.game_pid == std::process::id(), "lost QA IPC ownership");
         anyhow::ensure!(drops() == initial_drops, "IPC queue overflow");
+        if want_sim_owner && h.server_connected && !was_connected {
+            lease.claim_sim_owner();
+        }
+        was_connected = h.server_connected;
         if h.server_connected && h.remote_count > 0 && h.server_tick != last_tick && h.client_heartbeat != last_client {
             last_tick = h.server_tick;
             last_client = h.client_heartbeat;
@@ -360,7 +370,7 @@ fn run_qa_peer(
 
         let mut local = LocalSnapshot {
             valid: 1,
-            role: if scenario == "mirror-host" { 1 } else { 2 },
+            role: if scenario == "mirror-host" || scenario == "full-pop" { 1 } else { 2 },
             engine_ok: 1,
             natives_found: 296,
             natives_total: 296,
@@ -520,7 +530,7 @@ fn run_qa_peer(
                 local.pos = [origin[0] + 7.5, origin[1] + 2.0, origin[2]];
                 local.heading = 1.57;
 
-                let mut pop = LocalPopSnapshot::default();
+                let pop = &mut *pop_buf;
                 // 2 OneSync street vehicles: #1 moving coupe, #2 parked damaged sedan.
                 let car1_x = origin[0] + 6.0 + (t * 0.5).sin() * 8.0;
                 let car1_vx = (t * 0.5).cos() * 4.0;
@@ -530,13 +540,16 @@ fn run_qa_peer(
                     veh_kind: VehicleKind::Ground as u8,
                     steer_i8: 0,
                     net_id: 1,
+                    entity_gen: 1,
                     flags: vflag::ENGINE_ON,
+                    priority_tier: 0,
+                    pop_type: 5,
+                    look_hash: 0,
                     model_hash: MODEL_COUPE,
                     pos: [car1_x, origin[1] + 9.0, origin[2] + 0.3],
                     vel: [car1_vx, 0.0, 0.0],
                     rot: [0.0, 0.0, if car1_vx >= 0.0 { 4.71 } else { 1.57 }],
                     age_ms: 0,
-                    _pad0: 0,
                 };
                 pop.vehs[1] = PopVehSlot {
                     active: 1,
@@ -544,13 +557,16 @@ fn run_qa_peer(
                     veh_kind: VehicleKind::Ground as u8,
                     steer_i8: 0,
                     net_id: 2,
+                    entity_gen: 1,
                     flags: vflag::HANDBRAKE,
+                    priority_tier: 0,
+                    pop_type: 5,
+                    look_hash: 0,
                     model_hash: MODEL_SEDAN,
                     pos: [origin[0] + 5.5, origin[1] - 4.0, origin[2] + 0.3],
                     vel: [0.0; 3],
                     rot: [0.0, 0.0, 0.0],
                     age_ms: 0,
-                    _pad0: 0,
                 };
                 pop.veh_count = 2;
 
@@ -574,12 +590,14 @@ fn run_qa_peer(
                         active: 1,
                         kind: PopPedKind::Ambient as u8,
                         seat: 0,
-                        _pad0: 0,
+                        priority_tier: 0,
                         net_id: (101 + i) as u16,
-                        veh_net_id: 0,
+                        entity_gen: 1,
                         flags: 0,
                         health: 200,
+                        veh_net_id: 0,
                         weapon: 0,
+                        variation_hash: 0,
                         model_hash,
                         pos: [px, origin[1] + 4.5 + (i as f32) * 1.2, origin[2]],
                         vel: [vx, 0.0, 0.0],
@@ -608,12 +626,14 @@ fn run_qa_peer(
                     active: 1,
                     kind: PopPedKind::Police as u8,
                     seat: 0,
-                    _pad0: 0,
+                    priority_tier: 0,
                     net_id: 104,
-                    veh_net_id: 0,
+                    entity_gen: 1,
                     flags: if cop_hostile { pop_pflag::COMBAT } else { 0 },
                     health: 200,
+                    veh_net_id: 0,
                     weapon: WEAPON_PISTOL,
+                    variation_hash: 0,
                     model_hash: PED_MODELS[3],
                     pos: [origin[0] + 6.5, origin[1] + 0.5, origin[2]],
                     vel: [0.0; 3],
@@ -621,7 +641,87 @@ fn run_qa_peer(
                     age_ms: 0,
                 };
                 pop.ped_count = 4;
-                ipc.write_pop_local(&pop);
+                ipc.write_pop_local(pop);
+            }
+            "full-pop" => {
+                // Beta.3 Full-Population synthetic QA host: emits 64 peds + 36 vehicles (exceeding
+                // legacy Heavy 36/20 caps!), police cruisers, seated drivers, mid-run births & despawns.
+                local.pos = [origin[0] + 5.0, origin[1] + 2.0, origin[2]];
+                local.heading = 0.0;
+                let pop = &mut *pop_buf;
+                let mut v_idx = 0usize;
+                let veh_target = if t < 6.0 { 32 } else if t < 12.0 { 36 } else { 30 };
+                for i in 0..veh_target {
+                    let is_police = i < 4;
+                    let ang = t * 0.4 + (i as f32) * 0.25;
+                    let radius = 12.0 + (i as f32) * 2.8;
+                    let vx = if i < 16 { -ang.sin() * 6.0 } else { 0.0 };
+                    let vy = if i < 16 { ang.cos() * 6.0 } else { 0.0 };
+                    pop.vehs[v_idx] = PopVehSlot {
+                        active: 1,
+                        kind: if is_police { PopVehKind::Police as u8 } else { PopVehKind::Ambient as u8 },
+                        veh_kind: VehicleKind::Ground as u8,
+                        steer_i8: 0,
+                        net_id: (1 + i) as u16,
+                        entity_gen: 1,
+                        flags: vflag::ENGINE_ON | vflag::ON_WHEELS | if is_police { vflag::POLICE_UNIT | vflag::SIRENS } else { 0 },
+                        priority_tier: 0,
+                        pop_type: 5,
+                        look_hash: 0,
+                        model_hash: if i % 2 == 0 { MODEL_COUPE } else { MODEL_SEDAN },
+                        pos: [origin[0] + ang.cos() * radius, origin[1] + ang.sin() * radius, origin[2] + 0.3],
+                        vel: [vx, vy, 0.0],
+                        rot: [0.0, 0.0, ang.rem_euclid(std::f32::consts::TAU)],
+                        age_ms: 0,
+                    };
+                    v_idx += 1;
+                }
+                for slot in pop.vehs[v_idx..40].iter_mut() {
+                    *slot = PopVehSlot::default();
+                }
+                pop.veh_count = v_idx as u16;
+
+                let mut p_idx = 0usize;
+                let ped_target = if t < 6.0 { 56 } else if t < 12.0 { 64 } else { 52 };
+                for i in 0..ped_target {
+                    let is_police = i < 6;
+                    let seated = i < 16 && i < veh_target;
+                    let px = origin[0] + 6.0 + (i % 16) as f32 * 5.0;
+                    let py = origin[1] + 4.0 + (i / 16) as f32 * 8.0 + (t * 0.5 + i as f32).sin() * 2.0;
+                    pop.peds[p_idx] = PopPedSlot {
+                        active: 1,
+                        kind: if is_police { PopPedKind::Police as u8 } else { PopPedKind::Ambient as u8 },
+                        seat: if seated { DRIVER_SEAT } else { 0 },
+                        priority_tier: 0,
+                        net_id: (101 + i) as u16,
+                        entity_gen: 1,
+                        flags: if seated { pop_pflag::IN_VEH } else { 0 },
+                        health: 200,
+                        veh_net_id: if seated { (1 + i) as u32 } else { 0 },
+                        weapon: if is_police { WEAPON_PISTOL } else { 0 },
+                        variation_hash: 0,
+                        model_hash: PED_MODELS[i % PED_MODELS.len()],
+                        pos: [px, py, origin[2]],
+                        vel: [if seated { 0.0 } else { 1.2 }, 0.0, 0.0],
+                        heading: 0.0,
+                        age_ms: 0,
+                    };
+                    p_idx += 1;
+                }
+                for slot in pop.peds[p_idx..72].iter_mut() {
+                    *slot = PopPedSlot::default();
+                }
+                pop.ped_count = p_idx as u16;
+                pop.telemetry.peds_detected = p_idx as u16;
+                pop.telemetry.peds_eligible = p_idx as u16;
+                pop.telemetry.vehs_detected = v_idx as u16;
+                pop.telemetry.vehs_eligible = v_idx as u16;
+                pop.telemetry.police_detected = 10;
+                pop.telemetry.police_synced = 10;
+                if p_idx >= 64 && v_idx >= 36 {
+                    evidence.full_pop_peak = true;
+                }
+                ipc.write_pop_local(pop);
             }
             "follow-owner" => {
                 // Continuously follow the live Host player read from `follow_ipc` at +12 m.
@@ -729,8 +829,153 @@ fn run_qa_peer(
                     }
                 }
             }
+            "anim-matrix" => {
+                if let Some(host) = follow_ipc.as_ref() {
+                    let beat = host.header().game_heartbeat;
+                    if Some(beat) != last_host
+                        && let Some(l) = host.read_local()
+                        && l.valid != 0
+                        && l.pos.iter().all(|v| v.is_finite())
+                        && l.pos[0].abs() + l.pos[1].abs() > 1.0
+                    {
+                        last_host = Some(beat);
+                        qa::update_matrix_follow_anchor(
+                            evidence.followed,
+                            &mut origin,
+                            &mut fwd,
+                            &mut right,
+                            l.pos,
+                            l.heading,
+                        );
+                        evidence.followed = true;
+                        owner_at = t;
+                    }
+                    anyhow::ensure!(t - owner_at < 4.0, "owner stopped publishing valid positions");
+                }
+
+                let sample = qa::anim_matrix_sample(t, origin, fwd, right, veh_net_id);
+                if sample.phase_bit != 0 && logged_matrix_phase != sample.phase_bit {
+                    logged_matrix_phase = sample.phase_bit;
+                    let label = match sample.phase_bit {
+                        qa::anim_phase::BRIEF_JUMP_REENTRY => "1/6 sprint + two brief 150ms jumps (re-entry)",
+                        qa::anim_phase::MULTI_LAYER_COMBAT => "2/6 crouch-walk + aim + shots + reload task 0x154 (3 concurrent layers)",
+                        qa::anim_phase::MELEE_REENTRY => "3/6 back-to-back unarmed melee re-entry + clean idle exit",
+                        qa::anim_phase::SCENARIO_CANCEL => "4/6 smoking scenario -> abrupt cancel into aim",
+                        qa::anim_phase::PAUSE_RESUME => "5/6 pause/resume hold with sustained crouch",
+                        qa::anim_phase::VEHICLE_DRIVEBY_EXIT => "6/6 shared sedan + drive-by aim/fire + calm door exit",
+                        _ => "transition",
+                    };
+                    eprintln!("[qa-peer t={t:.1}s] anim-matrix phase {label}");
+                }
+                evidence.anim_phases |= sample.phase_bit;
+
+                if sample.want_vehicle_register && !veh_registered {
+                    veh_registered = true;
+                    let _ = unsafe {
+                        ipc.game_to_client().push(IpcEvent::vehicle_register(
+                            77,
+                            MODEL_SEDAN,
+                            VehicleKind::Ground as u8,
+                            sample.car_pos,
+                            sample.car_heading,
+                        ))
+                    };
+                }
+
+                local.pos = sample.pos;
+                local.vel = sample.vel;
+                local.move_speed = sample.move_speed;
+                local.heading = sample.heading;
+                local.flags = sample.flags;
+                local.weapon_hash = sample.weapon_hash;
+                local.aim_at = sample.aim_at;
+                local.scenario_hash = sample.scenario_hash;
+                local.shots = sample.shot_index;
+                let mut tslot = TaskSigSlot { len: sample.task_len, ..TaskSigSlot::default() };
+                for (dst, &src) in tslot.ids.iter_mut().zip(sample.tasks.iter()).take(usize::from(sample.task_len)) {
+                    *dst = src;
+                }
+                local.tasks = tslot;
+
+                // Option B (IPC v26 / Wire v27): drive real SenderAnimTracker into LocalAnimSlot
+                // using only verified build 1.0.2.1 actions & hashes (zero fabricated clips).
+                let fired_now = sample.shot_index != prev_anim_shot;
+                prev_anim_shot = sample.shot_index;
+                let has_reload_task = sample.tasks[..usize::from(sample.task_len)]
+                    .contains(&coop_proto::anim::TASK_RELOAD_ID);
+                let obs = coop_proto::anim::LocalAnimObservation {
+                    base_kind: if sample.in_vehicle {
+                        coop_proto::anim::ActionKind::VehicleSeat
+                    } else if sample.move_speed >= coop_proto::anim::BETA1_MOVE_SPEED_EPS {
+                        coop_proto::anim::ActionKind::Move
+                    } else {
+                        coop_proto::anim::ActionKind::None
+                    },
+                    stance_kind: if sample.flags & pflag::CROUCH != 0 {
+                        coop_proto::anim::ActionKind::Crouch
+                    } else {
+                        coop_proto::anim::ActionKind::None
+                    },
+                    stance_hash: 0,
+                    upper_kind: if has_reload_task {
+                        coop_proto::anim::ActionKind::Reload
+                    } else if fired_now {
+                        coop_proto::anim::ActionKind::FireBurst
+                    } else if sample.flags & pflag::AIM != 0 {
+                        coop_proto::anim::ActionKind::Aim
+                    } else {
+                        coop_proto::anim::ActionKind::None
+                    },
+                    upper_hash: sample.weapon_hash,
+                    full_kind: if sample.flags & pflag::JUMPING != 0 {
+                        coop_proto::anim::ActionKind::Jump
+                    } else if sample.flags & pflag::MELEE != 0 {
+                        coop_proto::anim::ActionKind::MeleeSwing
+                    } else if sample.flags & pflag::SCENARIO != 0 {
+                        coop_proto::anim::ActionKind::Scenario
+                    } else {
+                        coop_proto::anim::ActionKind::None
+                    },
+                    full_hash: if sample.flags & (pflag::MELEE | pflag::SCENARIO) != 0 {
+                        sample.scenario_hash
+                    } else {
+                        0
+                    },
+                    paused: sample.flags & pflag::PAUSED != 0,
+                    beta1_derived: false,
+                    ..coop_proto::anim::LocalAnimObservation::default()
+                };
+                let anim_snap = anim_tracker.step(u64::from(elapsed_ms), &obs);
+                let wire_anim = coop_proto::anim::AnimWireSnapshot::from_snapshot(&anim_snap);
+                anim_seq = anim_seq.wrapping_add(1).max(1);
+                let local_anim = coop_client::client::wire_anim_to_local_slot(local.time_ms, anim_seq, &wire_anim);
+                ipc.write_local_anim(&local_anim);
+                if veh_net_id != 0 {
+                    if sample.in_vehicle {
+                        local.vehicle_net_id = veh_net_id;
+                        local.seat = DRIVER_SEAT;
+                    }
+                    local.owned[0] = OwnedVehicle {
+                        net_id: veh_net_id,
+                        flags: vflag::HANDBRAKE,
+                        kind: VehicleKind::Ground as u8,
+                        active: 1,
+                        time_ms: elapsed_ms.max(1),
+                        pos: sample.car_pos,
+                        vel: [0.0; 3],
+                        rot: [0.0, 0.0, sample.car_heading],
+                        steer_i8: 0,
+                        _pad0: 0,
+                        yaw_rate_mrad: 0,
+                        _pad1: 0,
+                    };
+                    if sample.vehicle_exited {
+                        evidence.exited = true;
+                    }
+                }
+            }
             other => bail!(
-                "unknown qa-peer scenario '{other}' (expected standin-combat, mirror-host, follow-owner, or movement-matrix)"
+                "unknown qa-peer scenario '{other}' (expected standin-combat, mirror-host, full-pop, follow-owner, movement-matrix, or anim-matrix)"
             ),
         }
 

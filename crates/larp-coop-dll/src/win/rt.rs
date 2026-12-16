@@ -19,6 +19,7 @@ use crate::native::{self, Args, CELLS, Context, Entity, Handler, NATIVES, Native
 use crate::outfit;
 use crate::protagonist::{self, OutfitProbe, classify_outfit};
 use crate::shield::ModelBudget;
+use crate::vehicle::{self, LocalVehicleCaps, VehicleControlComp, VehicleControlWrite};
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -873,6 +874,20 @@ pub fn entity_number(entity: usize) -> Option<u32> {
         return None;
     }
     read::<u32>(entity + ENTITY_NUMBER)
+}
+
+/// Strictly read-only world position decoded directly from `[entity + ENTITY_POS]` (`+0x70`,
+/// verified via `GetEntityCoords` `0x3c0_9d00` -> `0x035_01b0` -> `0x4dc_3790` across all
+/// `CEntity` subclasses: `CVehicle`, `CPed`, and `CObject` in build `1.0.2.1`).
+///
+/// Pre-filtering distant pool records with `entity_pos` avoids allocating `SCRIPT_REF_POOL`
+/// handles via `script_id` for out-of-range entities.
+pub fn entity_pos(entity: usize) -> Option<[f32; 3]> {
+    if entity < 0x1_0000 || !readable(entity + layout::ENTITY_POS, 16) {
+        return None;
+    }
+    let raw = read::<[u8; 16]>(entity + layout::ENTITY_POS)?;
+    layout::decode_entity_pos(raw)
 }
 
 /// Checks whether `entity` can be cleanly enqueued for deferred destruction **before**
@@ -2099,22 +2114,48 @@ pub fn vehicle_controls(veh_ptr: usize) -> (f32, f32, f32) {
     (steer, throttle, brake)
 }
 
+/// Probes whether vehicle pool record `veh_ptr` owns a live ECS Component `0x0C`
+/// (Vehicle Control). Fails closed ([`VehicleControlComp::Unknown`] or
+/// [`VehicleControlComp::Absent`]) whenever the record, archetype, or lookup site is invalid.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn vehicle_control_comp(veh_ptr: usize) -> VehicleControlComp {
+    if veh_ptr < 0x1_0000 || !site(Site::GetVehControlComp) {
+        return VehicleControlComp::Unknown;
+    }
+    let Some(entity_num) = read::<u32>(veh_ptr + ENTITY_NUMBER) else {
+        return VehicleControlComp::Unknown;
+    };
+    if entity_num & layout::ECS_VEH_ARCHETYPE_MASK != layout::ECS_VEH_ARCHETYPE {
+        return VehicleControlComp::Absent;
+    }
+    // SAFETY: called under `SCRIPT_LOCK` on the script thread with verified prologue.
+    let comp = unsafe { locked(|| at::<unsafe extern "system" fn(u32) -> usize>(Site::GetVehControlComp)(entity_num)) };
+    if comp < 0x1_0000 { VehicleControlComp::Absent } else { VehicleControlComp::Present }
+}
+
 /// Injects live per-frame `(steering, throttle, brake, handbrake)` control inputs into a
 /// vehicle's ECS Component `0x0C` (`0x1002` script override flags, matching
 /// `SET_VEHICLE_STEER_BIAS`) so proxies drive their wheels, drivetrain, and suspension
 /// squat/dive natively without an idle AI driver dragging the handbrake.
 ///
+/// Returns [`VehicleControlWrite::NoControlComponent`] or
+/// [`VehicleControlWrite::UnknownOrUnavailable`] without writing when Component `0x0C` is
+/// absent or unverified; callers must fail closed rather than falling back to unchecked
+/// `SET_VEHICLE_STEER_BIAS` / `SET_VEHICLE_HANDBRAKE`.
+///
 /// # Safety
 /// On the script thread.
-pub unsafe fn set_vehicle_controls(veh_ptr: usize, steer: f32, throttle: f32, brake: f32, handbrake: f32) -> bool {
+pub unsafe fn set_vehicle_controls(veh_ptr: usize, steer: f32, throttle: f32, brake: f32, handbrake: f32) -> VehicleControlWrite {
     if veh_ptr < 0x1_0000 || !layout::VEHICLE_CONTROLS.iter().all(|s| site(*s)) {
-        return false;
+        return VehicleControlWrite::UnknownOrUnavailable;
     }
     let Some(entity_num) = read::<u32>(veh_ptr + ENTITY_NUMBER) else {
-        return false;
+        return VehicleControlWrite::UnknownOrUnavailable;
     };
     if entity_num & layout::ECS_VEH_ARCHETYPE_MASK != layout::ECS_VEH_ARCHETYPE {
-        return false;
+        return VehicleControlWrite::NoControlComponent;
     }
     // SAFETY: called under `SCRIPT_LOCK` on the script thread with verified prologues;
     // `SetVehControlProp` clamps values internally and ignores unknown keys.
@@ -2122,7 +2163,7 @@ pub unsafe fn set_vehicle_controls(veh_ptr: usize, steer: f32, throttle: f32, br
         locked(|| {
             let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::GetVehControlComp)(entity_num);
             if comp < 0x1_0000 {
-                return false;
+                return VehicleControlWrite::NoControlComponent;
             }
             let set = at::<unsafe extern "system" fn(usize, u64, *const [u32; 2], u32, u32)>(Site::SetVehControlProp);
             let write = |key: u32, val: f32, flags: u32| {
@@ -2140,9 +2181,74 @@ pub unsafe fn set_vehicle_controls(veh_ptr: usize, steer: f32, throttle: f32, br
             write(layout::VEH_PROP_THROTTLE, throttle.clamp(-1.0, 1.0), 0);
             write(layout::VEH_PROP_BRAKE, brake.clamp(0.0, 1.0), 0);
             write(layout::VEH_PROP_HANDBRAKE, handbrake.clamp(0.0, 1.0), 0);
-            true
+            VehicleControlWrite::Applied
         })
     }
+}
+
+/// Validates a cached vehicle pool record pointer against script handle `id`, falling back
+/// to a fresh pool scan only if the cached record is absent or no longer backs `id`.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn live_vehicle_record(cached_record: usize, id: Entity) -> Option<usize> {
+    if id == [0, 0] {
+        return None;
+    }
+    // SAFETY: as this function's.
+    if cached_record >= 0x1_0000 && vehicle::record_matches_entity(cached_record, unsafe { script_id(cached_record) }, id) {
+        return Some(cached_record);
+    }
+    unsafe { vehicle_record_of(id) }
+}
+
+/// Probes live local vehicle motion class and ECS Component `0x0C` presence directly from a
+/// verified vehicle record, never silently assuming an unknown vehicle type is a car.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn local_vehicle_caps(record: Option<usize>, fallback_model_kind: Option<coop_proto::VehicleKind>) -> LocalVehicleCaps {
+    match record.filter(|&r| r >= 0x1_0000) {
+        Some(rec) => {
+            let known_kind = vehicle::resolve_live_vehicle_kind(vehicle_type_of_record(rec), fallback_model_kind);
+            // SAFETY: as this function's.
+            let control_comp = unsafe { vehicle_control_comp(rec) };
+            LocalVehicleCaps::from_probes(known_kind, control_comp)
+        }
+        None => LocalVehicleCaps::from_probes(fallback_model_kind, VehicleControlComp::Unknown),
+    }
+}
+
+/// Fail-closed wrapper for standalone `SET_VEHICLE_HANDBRAKE` calls (boarding hold, local
+/// mute-freeze): invokes the native ONLY when the live vehicle record is verified to own
+/// ECS Component `0x0C` ([`VehicleControlComp::Present`]).
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn set_vehicle_handbrake_safe(cached_record: Option<usize>, id: Entity, on: bool) -> bool {
+    // SAFETY: as this function's.
+    let Some(rec) = (unsafe { live_vehicle_record(cached_record.unwrap_or(0), id) }) else {
+        return false;
+    };
+    let comp = unsafe { vehicle_control_comp(rec) };
+    if !vehicle::should_invoke_handbrake_native(None, comp) {
+        return false;
+    }
+    unsafe { call(Native::SetVehicleHandbrake, Args::new().entity(id).flag(on)) }.is_some()
+}
+
+/// Fail-closed control clear (`steer = throttle = brake = handbrake = 0.0`) on vehicle release,
+/// handoff, or role transition. Uses verified ECS Component `0x0C` directly and never calls
+/// unchecked `SET_VEHICLE_STEER_BIAS` or `SET_VEHICLE_HANDBRAKE` on absent/unknown vehicles.
+///
+/// # Safety
+/// On the script thread.
+pub unsafe fn clear_vehicle_controls_safe(cached_record: Option<usize>, id: Entity) -> VehicleControlWrite {
+    // SAFETY: as this function's.
+    let Some(rec) = (unsafe { live_vehicle_record(cached_record.unwrap_or(0), id) }) else {
+        return VehicleControlWrite::UnknownOrUnavailable;
+    };
+    unsafe { set_vehicle_controls(rec, 0.0, 0.0, 0.0, 0.0) }
 }
 
 /// Finds the vehicle pool record backing script handle `id`.

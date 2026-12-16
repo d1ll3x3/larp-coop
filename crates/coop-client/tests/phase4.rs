@@ -139,27 +139,31 @@ fn phase4_zones_population_wingman_impact_and_activities_end_to_end() {
     // 1. Both players in cell (0,0) -> shared zone, Owner (#1) owns, Mirror (#2) mirrors.
     wait_until(4_000, "shared cell assignment", || {
         tick_both(None);
-        let z1 = ipc1.read_pop_remote().map(|r| r.zone);
-        let z2 = ipc2.read_pop_remote().map(|r| r.zone);
+        let z1 = ipc1.read_pop_remote_boxed().map(|r| r.zone);
+        let z2 = ipc2.read_pop_remote_boxed().map(|r| r.zone);
         z1.is_some_and(|z| z.solo == 0 && z.is_owner == 1 && z.owner_id == 1 && z.profile == PopProfile::Light as u8)
             && z2.is_some_and(|z| z.solo == 0 && z.is_owner == 0 && z.owner_id == 1 && z.profile == PopProfile::Light as u8)
     });
 
     // 2. Owner publishes 1 police vehicle (#100) + seated cop driver (#200) + hostile mission ped (#201) + friendly mission ped (#202).
-    let mut pop1 = LocalPopSnapshot { veh_count: 1, ..LocalPopSnapshot::default() };
+    let mut pop1 = LocalPopSnapshot::boxed_default();
+    pop1.veh_count = 1;
     pop1.vehs[0] = PopVehSlot {
         active: 1,
         kind: PopVehKind::Police as u8,
         veh_kind: VehicleKind::Ground as u8,
         steer_i8: 35,
         net_id: 100,
+        entity_gen: 1,
         flags: vflag::SIRENS | vflag::ENGINE_ON | vflag::ON_WHEELS | vflag::POLICE_UNIT,
+        priority_tier: 0,
+        pop_type: 5,
+        look_hash: 0,
         model_hash: 0x3d45_e1e6_9ec0_9232,
         pos: [24.0, 22.0, 5.0],
         vel: [4.0, 0.0, 0.0],
         rot: [0.0, 0.0, 1.0],
         age_ms: 0,
-        _pad0: 0,
     };
     pop1.ped_count = 3;
     pop1.peds[0] = PopPedSlot {
@@ -210,13 +214,13 @@ fn phase4_zones_population_wingman_impact_and_activities_end_to_end() {
     let mut friendly_canon_id = 0u16;
     wait_until(5_000, "Mirror receives linked police car, seated driver, hostile & friendly mission peds", || {
         tick_both(Some(&pop1));
-        if let Some(rem) = ipc2.read_pop_remote() {
+        if let Some(rem) = ipc2.read_pop_remote_boxed() {
             let veh = rem.vehs.iter().find(|v| v.active != 0 && v.kind == PopVehKind::Police as u8);
             let driver = rem.peds.iter().find(|p| p.active != 0 && p.kind == PopPedKind::Police as u8 && p.seat == DRIVER_SEAT);
             let hostile = rem.peds.iter().find(|p| p.active != 0 && p.kind == PopPedKind::MissionHostile as u8);
             let friendly = rem.peds.iter().find(|p| p.active != 0 && p.flags & pop_pflag::MISSION_FRIENDLY != 0);
             if let (Some(v), Some(d), Some(h), Some(f)) = (veh, driver, hostile, friendly)
-                && d.veh_net_id == v.net_id
+                && d.veh_net_id == u32::from(v.net_id)
             {
                 veh_canon_id = v.net_id;
                 hostile_canon_id = h.net_id;
@@ -358,40 +362,47 @@ fn phase4_50hz_ipc_interpolation_eliminates_10hz_batch_staircase_and_snaps_telep
 
     wait_until(4_000, "shared cell active", || {
         publish(&ipc1, &ipc2, &mut hb, &mut sim_ms, None);
-        ipc2.read_pop_remote().is_some_and(|r| r.zone.solo == 0 && r.zone.is_owner == 0 && r.zone.owner_id == 1)
+        ipc2.read_pop_remote_boxed().is_some_and(|r| r.zone.solo == 0 && r.zone.is_owner == 0 && r.zone.owner_id == 1)
     });
 
-    let make_pop = |veh_x: f32, veh_vx: f32, ped_x: f32, ped_vx: f32| -> LocalPopSnapshot {
-        let mut pop = LocalPopSnapshot { veh_count: 1, ped_count: 1, ..LocalPopSnapshot::default() };
+    let make_pop = |veh_x: f32, veh_vx: f32, ped_x: f32, ped_vx: f32| -> Box<LocalPopSnapshot> {
+        let mut pop = LocalPopSnapshot::boxed_default();
+        pop.veh_count = 1;
+        pop.ped_count = 1;
         pop.vehs[0] = PopVehSlot {
             active: 1,
             kind: PopVehKind::Ambient as u8,
             veh_kind: VehicleKind::Ground as u8,
             steer_i8: 0,
             net_id: 301,
+            entity_gen: 1,
             flags: vflag::ENGINE_ON | vflag::ON_WHEELS,
+            priority_tier: 0,
+            pop_type: 5,
+            look_hash: 0,
             model_hash: 0x3d45_e1e6_9ec0_9232,
             pos: [veh_x, 20.0, 5.0],
             vel: [veh_vx, 0.0, 0.0],
             rot: [0.0, 0.0, 4.712],
             age_ms: 0,
-            _pad0: 0,
         };
         pop.peds[0] = PopPedSlot {
             active: 1,
             kind: PopPedKind::Ambient as u8,
             seat: 0,
+            priority_tier: 0,
             net_id: 401,
+            entity_gen: 1,
             veh_net_id: 0,
             flags: 0,
             health: 200,
             weapon: 0,
+            variation_hash: 0,
             model_hash: 0xfbf1_dae4_1545_b75d,
             pos: [ped_x, 22.0, 5.0],
             vel: [ped_vx, 0.0, 0.0],
             heading: 4.712,
             age_ms: 0,
-            _pad0: 0,
         };
         pop
     };
@@ -400,7 +411,7 @@ fn phase4_50hz_ipc_interpolation_eliminates_10hz_batch_staircase_and_snaps_telep
     let init_pop = make_pop(15.0, 14.0, 20.0, 2.0);
     wait_until(4_000, "mirror receives initial traffic vehicle and ambient ped", || {
         publish(&ipc1, &ipc2, &mut hb, &mut sim_ms, Some(&init_pop));
-        ipc2.read_pop_remote().is_some_and(|r| {
+        ipc2.read_pop_remote_boxed().is_some_and(|r| {
             r.vehs.iter().any(|v| v.active != 0) && r.peds.iter().any(|p| p.active != 0)
         })
     });
@@ -413,7 +424,7 @@ fn phase4_50hz_ipc_interpolation_eliminates_10hz_batch_staircase_and_snaps_telep
         let dt = drive_start.elapsed().as_secs_f32();
         let cur_pop = make_pop(15.0 + 14.0 * dt, 14.0, 20.0 + 2.0 * dt, 2.0);
         publish(&ipc1, &ipc2, &mut hb, &mut sim_ms, Some(&cur_pop));
-        if let Some(rem) = ipc2.read_pop_remote() {
+        if let Some(rem) = ipc2.read_pop_remote_boxed() {
             if let Some(v) = rem.vehs.iter().find(|v| v.active != 0) {
                 veh_xs.push(v.pos[0]);
             }
@@ -472,7 +483,7 @@ fn phase4_50hz_ipc_interpolation_eliminates_10hz_batch_staircase_and_snaps_telep
     let mut saw_mid_map_slide = false;
     wait_until(2_000, "vehicle snaps cleanly across > 25 m jump", || {
         publish(&ipc1, &ipc2, &mut hb, &mut sim_ms, Some(&teleport_pop));
-        if let Some(rem) = ipc2.read_pop_remote()
+        if let Some(rem) = ipc2.read_pop_remote_boxed()
             && let Some(v) = rem.vehs.iter().find(|v| v.active != 0)
         {
             if v.pos[0] > last_veh_x + 8.0 && v.pos[0] < 70.0 {

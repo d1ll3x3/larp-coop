@@ -169,8 +169,8 @@ for _ in $(seq 1 40); do
 done
 kill -TERM "$C1_PID" "$C2_PID" "$SRV_PID" 2>/dev/null || true
 wait "$C1_PID" "$C2_PID" "$SRV_PID" 2>/dev/null || true
-if [ -n "$found" ] && echo "$found" | grep -q '"magic":"LARPC25"' && echo "$found" | grep -q '"version":25' && echo "$found" | grep -q '"struct_size":74816' && echo "$found" | grep -q '"story":'; then
-  ok "extracted package smoke: coop-server + 2 coop-clients connected, IPC v25 (LARPC25, 74816 B) inspect verified"
+if [ -n "$found" ] && echo "$found" | grep -q '"magic":"LARPC27"' && echo "$found" | grep -q '"version":27' && echo "$found" | grep -q '"struct_size":309952' && echo "$found" | grep -q '"pop_funnel":' && echo "$found" | grep -q '"story":' && echo "$found" | grep -q '"local_anim":'; then
+  ok "extracted package smoke: coop-server + 2 coop-clients connected, IPC v27 (LARPC27, 309952 B) inspect verified"
 else
   bad "extracted package smoke failed (see $X/*.out)"
 fi

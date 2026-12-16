@@ -339,15 +339,243 @@ pub(super) fn movement_matrix_sample(
     }
 }
 
+/// Verified unarmed melee action hash from build `1.0.2.1` (`layout::DEFAULT_HUMAN_MELEE_ACTIONS[0]`).
+pub(super) const MELEE_UNARMED_HASH: u32 = 0x1368_4847;
+/// Verified pistol weapon hash from build `1.0.2.1`.
+pub(super) const WEAPON_PISTOL_HASH: u32 = 0x362c_337e;
+
+/// Phase bitmask recorded by `anim-matrix` as each deterministic animation & lifecycle phase runs.
+pub(super) mod anim_phase {
+    pub const BRIEF_JUMP_REENTRY: u8 = 1 << 0;
+    pub const MULTI_LAYER_COMBAT: u8 = 1 << 1;
+    pub const MELEE_REENTRY: u8 = 1 << 2;
+    pub const SCENARIO_CANCEL: u8 = 1 << 3;
+    pub const PAUSE_RESUME: u8 = 1 << 4;
+    pub const VEHICLE_DRIVEBY_EXIT: u8 = 1 << 5;
+    pub const ALL: u8 = BRIEF_JUMP_REENTRY
+        | MULTI_LAYER_COMBAT
+        | MELEE_REENTRY
+        | SCENARIO_CANCEL
+        | PAUSE_RESUME
+        | VEHICLE_DRIVEBY_EXIT;
+}
+
+/// Pure single-tick sample produced for the `anim-matrix` animation coverage scenario.
+///
+/// Emits strictly verified build `1.0.2.1` signals (flags, hashes, and verified live task IDs);
+/// never fabricates clip names, clipset hashes, or geometry-dependent ladder/swim flags.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct AnimMatrixSample {
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub move_speed: f32,
+    pub heading: f32,
+    pub flags: u16,
+    pub weapon_hash: u32,
+    pub aim_at: [f32; 3],
+    pub scenario_hash: u32,
+    pub tasks: [u16; 3],
+    pub task_len: u8,
+    pub shot_index: u8,
+    pub want_vehicle_register: bool,
+    pub in_vehicle: bool,
+    pub car_pos: [f32; 3],
+    pub car_heading: f32,
+    pub phase_bit: u8,
+    pub vehicle_exited: bool,
+}
+
+/// Deterministic Beta.2 animation coverage choreography (`0..24+ s`) covering:
+/// 1. Sprint + two brief mid-run jumps (re-entry + concurrent base/full layers).
+/// 2. Simultaneous crouch-walk + firearm aim + gunfire + verified reload task `0x154` (3 concurrent layers).
+/// 3. Back-to-back unarmed melee re-entry (`0x13684847`, tasks `0x089`/`0x08b`) + clean idle exit.
+/// 4. Verified smoking scenario (`0x0072`) + abrupt cancel into aim.
+/// 5. Pause/resume hold with sustained crouch stance.
+/// 6. Shared vehicle ride + concurrent drive-by aim/fire + calm door settle and exit.
+pub(super) fn anim_matrix_sample(
+    t: f32,
+    origin: [f32; 3],
+    fwd: [f32; 2],
+    right: [f32; 2],
+    veh_net_id: u32,
+) -> AnimMatrixSample {
+    let h_right = heading_of(right);
+    let h_left = heading_of([-right[0], -right[1]]);
+    let h_face_player = heading_of([-fwd[0], -fwd[1]]);
+    let aim_target = rel_pos(origin, fwd, right, 22.0, 10.0, 1.4);
+    let car_pos = rel_pos(origin, fwd, right, 6.0, 2.5, 0.0);
+    let car_heading = h_left;
+
+    let mut f = 4.5_f32;
+    let r: f32;
+    let mut vf = 0.0_f32;
+    let mut vr = 0.0_f32;
+    let mut vz = 0.0_f32;
+    let heading: f32;
+    let mut flags: u16 = 0;
+    let mut weapon_hash: u32 = 0;
+    let mut aim_at = [0.0_f32; 3];
+    let mut scenario_hash: u32 = 0;
+    let mut tasks = [0u16; 3];
+    let mut task_len = 0u8;
+    let mut shot_index = 0u8;
+    let mut want_vehicle_register = false;
+    let mut in_vehicle = false;
+    let phase_bit: u8;
+    let mut vehicle_exited = false;
+
+    if t < 3.0 {
+        // Phase 1 (0.00..3.00 s): sprint + two brief 150 ms mid-run jumps (re-entry).
+        r = -6.0 + 4.0 * t;
+        vr = 4.0;
+        heading = h_right;
+        flags = pflag::SPRINT;
+        if (1.0..1.15).contains(&t) || (1.9..2.05).contains(&t) {
+            flags |= pflag::JUMPING;
+            vz = 2.2;
+        }
+        phase_bit = anim_phase::BRIEF_JUMP_REENTRY;
+    } else if t < 8.0 {
+        // Phase 2 (3.00..8.00 s): simultaneous crouch-walk + pistol aim + shots + reload task 0x154.
+        let u = t - 3.0;
+        r = 6.0 - 1.2 * u;
+        vr = -1.2;
+        heading = h_left;
+        weapon_hash = WEAPON_PISTOL_HASH;
+        aim_at = aim_target;
+        flags = pflag::CROUCH | pflag::AIM;
+        if t >= 3.8 {
+            shot_index = 1;
+        }
+        if t >= 4.4 {
+            shot_index = 2;
+        }
+        if (5.0..6.6).contains(&t) {
+            tasks = [coop_proto::anim::TASK_AIM_FIRE_ID, coop_proto::anim::TASK_RELOAD_ID, 0];
+            task_len = 2;
+        } else {
+            tasks = [coop_proto::anim::TASK_AIM_FIRE_ID, 0, 0];
+            task_len = 1;
+        }
+        phase_bit = anim_phase::MULTI_LAYER_COMBAT;
+    } else if t < 11.5 {
+        // Phase 3 (8.00..11.50 s): unarmed back-to-back melee re-entry + clean exit.
+        r = 0.0;
+        heading = h_face_player;
+        shot_index = 2;
+        if (8.2..8.7).contains(&t) || (9.0..9.5).contains(&t) {
+            flags = pflag::MELEE;
+            scenario_hash = MELEE_UNARMED_HASH;
+            tasks = [coop_proto::anim::TASK_MELEE_COMBAT_ID, coop_proto::anim::TASK_MELEE_ACTION_ID, 0];
+            task_len = 2;
+        }
+        phase_bit = anim_phase::MELEE_REENTRY;
+    } else if t < 15.0 {
+        // Phase 4 (11.50..15.00 s): verified smoking scenario -> abrupt cancel into firearm aim -> settle.
+        r = 0.0;
+        heading = h_face_player;
+        shot_index = 2;
+        if t < 13.2 {
+            flags = pflag::SCENARIO;
+            scenario_hash = SCENARIO_SMOKING_HASH;
+            tasks = [coop_proto::anim::TASK_SCENARIO_ID, 0, 0];
+            task_len = 1;
+        } else if t < 14.1 {
+            flags = pflag::AIM;
+            weapon_hash = WEAPON_PISTOL_HASH;
+            aim_at = aim_target;
+            tasks = [coop_proto::anim::TASK_AIM_FIRE_ID, 0, 0];
+            task_len = 1;
+        }
+        phase_bit = anim_phase::SCENARIO_CANCEL;
+    } else if t < 17.5 {
+        // Phase 5 (15.00..17.50 s): pause with sustained crouch stance, then clean unpause.
+        r = 0.0;
+        heading = h_face_player;
+        shot_index = 2;
+        flags = pflag::CROUCH | if t < 16.5 { pflag::PAUSED } else { 0 };
+        phase_bit = anim_phase::PAUSE_RESUME;
+    } else if t < 21.5 {
+        // Phase 6a (17.50..21.50 s): shared vehicle ride + concurrent drive-by aim & shot.
+        f = 6.0;
+        r = 2.5;
+        heading = car_heading;
+        want_vehicle_register = true;
+        weapon_hash = WEAPON_PISTOL_HASH;
+        aim_at = aim_target;
+        shot_index = if t >= 19.6 && veh_net_id != 0 { 3 } else { 2 };
+        if veh_net_id != 0 {
+            in_vehicle = true;
+            flags = pflag::IN_VEHICLE;
+            if (19.0..20.8).contains(&t) {
+                flags |= pflag::AIM;
+                tasks = [coop_proto::anim::TASK_AIM_FIRE_ID, 0, 0];
+                task_len = 1;
+            }
+        }
+        phase_bit = anim_phase::VEHICLE_DRIVEBY_EXIT;
+    } else if t < 22.1 {
+        // Phase 6b (21.50..22.10 s): calm door-step-out settle beat (> EXIT_SETTLE_HOLD_MS = 350 ms).
+        f = 6.0;
+        r = 2.5;
+        heading = car_heading;
+        shot_index = if veh_net_id != 0 { 3 } else { 2 };
+        vehicle_exited = veh_net_id != 0;
+        phase_bit = anim_phase::VEHICLE_DRIVEBY_EXIT;
+    } else {
+        // Phase 6c (22.10..end): walk smoothly away after vehicle exit.
+        let u = (t - 22.1).min(2.0);
+        f = 6.0 - 0.75 * u;
+        r = 2.5 - 1.0 * u;
+        vf = -0.75;
+        vr = -1.0;
+        let dir = [fwd[0] * vf + right[0] * vr, fwd[1] * vf + right[1] * vr];
+        heading = heading_of(dir);
+        shot_index = if veh_net_id != 0 { 3 } else { 2 };
+        vehicle_exited = veh_net_id != 0;
+        phase_bit = anim_phase::VEHICLE_DRIVEBY_EXIT;
+    }
+
+    let pos = if in_vehicle { car_pos } else { rel_pos(origin, fwd, right, f, r, 0.0) };
+    let vel = if in_vehicle || (flags & pflag::PAUSED != 0) {
+        [0.0; 3]
+    } else {
+        rel_vel(fwd, right, vf, vr, vz)
+    };
+    let move_speed = vel[0].hypot(vel[1]);
+
+    AnimMatrixSample {
+        pos,
+        vel,
+        move_speed,
+        heading,
+        flags,
+        weapon_hash,
+        aim_at,
+        scenario_hash,
+        tasks,
+        task_len,
+        shot_index,
+        want_vehicle_register,
+        in_vehicle,
+        car_pos,
+        car_heading,
+        phase_bit,
+        vehicle_exited,
+    }
+}
+
 pub(super) fn validate(scenario: &str, seconds: u64, follows: bool) -> Result<()> {
     let minimum = match scenario {
         "standin-combat" => 31,
         "mirror-host" => 26,
+        "full-pop" => 15,
         "follow-owner" => {
             ensure!(follows, "follow-owner requires --follow-ipc");
             5
         }
         "movement-matrix" => 34,
+        "anim-matrix" => 24,
         _ => bail!("unknown qa-peer scenario '{scenario}'"),
     };
     ensure!(
@@ -357,7 +585,17 @@ pub(super) fn validate(scenario: &str, seconds: u64, follows: bool) -> Result<()
     Ok(())
 }
 
-pub(super) struct Lease<'a>(&'a Ipc);
+/// Only synthetic world-hosting scenarios (`mirror-host`, `full-pop`) explicitly claim
+/// `ACTION_CLAIM_SIM_OWNER`; movement, animation, follow, and combat stand-in peers stay
+/// non-population guests so they never suppress a real game's ambient world.
+pub(super) fn claims_sim_owner(scenario: &str) -> bool {
+    matches!(scenario, "mirror-host" | "full-pop")
+}
+
+pub(super) struct Lease<'a> {
+    ipc: &'a Ipc,
+    claimed_sim_owner: bool,
+}
 
 impl<'a> Lease<'a> {
     pub fn claim(ipc: &'a Ipc) -> Result<Self> {
@@ -372,16 +610,24 @@ impl<'a> Lease<'a> {
         h.game_pid
             .compare_exchange(0, std::process::id(), Ordering::AcqRel, Ordering::Acquire)
             .map_err(|pid| anyhow::anyhow!("refusing occupied QA IPC (game PID {pid})"))?;
-        Ok(Self(ipc))
+        Ok(Self { ipc, claimed_sim_owner: false })
+    }
+
+    pub fn claim_sim_owner(&mut self) {
+        self.claimed_sim_owner = true;
+        self.ipc.submit_activity_cmd(coop_proto::activity::ACTION_CLAIM_SIM_OWNER, 0, 1);
     }
 }
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        let h = self.0.header_raw();
+        let h = self.ipc.header_raw();
         if h.game_pid.load(Ordering::Acquire) == std::process::id() {
-            self.0.write_local(&LocalSnapshot::default());
-            self.0.write_pop_local(&LocalPopSnapshot::default());
+            if self.claimed_sim_owner {
+                self.ipc.submit_activity_cmd(coop_proto::activity::ACTION_CLAIM_SIM_OWNER, 0, 0);
+            }
+            self.ipc.write_local(&LocalSnapshot::default());
+            self.ipc.write_pop_local(&LocalPopSnapshot::boxed_default());
             h.attach_state
                 .store(AttachState::Stopped as u8, Ordering::Release);
             h.game_pid.store(0, Ordering::Release);
@@ -394,7 +640,9 @@ pub(super) struct Evidence {
     pub registered: bool,
     pub exited: bool,
     pub followed: bool,
+    pub full_pop_peak: bool,
     pub matrix_phases: u8,
+    pub anim_phases: u8,
     raised: bool,
     cleared: bool,
 }
@@ -419,6 +667,7 @@ impl Evidence {
                 ensure!(self.exited, "vehicle sequence incomplete");
             }
             "mirror-host" => ensure!(self.cleared, "server did not confirm wanted 2 then 0"),
+            "full-pop" => ensure!(self.full_pop_peak, "full-pop never reached peak 64 peds / 36 vehicles"),
             "follow-owner" => ensure!(self.followed, "no live owner position"),
             "movement-matrix" => {
                 if follows {
@@ -436,6 +685,22 @@ impl Evidence {
                 );
                 ensure!(self.exited, "parked vehicle exit phase incomplete");
             }
+            "anim-matrix" => {
+                if follows {
+                    ensure!(self.followed, "no live owner position");
+                }
+                ensure!(
+                    self.anim_phases == anim_phase::ALL,
+                    "anim-matrix phases incomplete (mask={:#x}, want={:#x})",
+                    self.anim_phases,
+                    anim_phase::ALL
+                );
+                ensure!(
+                    self.registered,
+                    "missing vehicle registration acknowledgement"
+                );
+                ensure!(self.exited, "vehicle drive-by exit phase incomplete");
+            }
             _ => bail!("unknown scenario"),
         }
         Ok(())
@@ -452,6 +717,7 @@ mod tests {
             ("mirror-host", 26),
             ("follow-owner", 5),
             ("movement-matrix", 34),
+            ("anim-matrix", 24),
         ] {
             assert!(validate(name, seconds - 1, true).is_err());
             assert!(validate(name, seconds, true).is_ok());
@@ -459,6 +725,7 @@ mod tests {
         }
         assert!(validate("follow-owner", 30, false).is_err());
         assert!(validate("movement-matrix", 34, false).is_ok());
+        assert!(validate("anim-matrix", 24, false).is_ok());
     }
     #[test]
     fn requires_both_server_transitions_in_order() {
@@ -688,15 +955,106 @@ mod tests {
         assert!((fwd[0] + 1.0).abs() < 1e-4 && fwd[1].abs() < 1e-4);
     }
     #[test]
+    fn anim_matrix_exercises_concurrent_layers_brief_reentry_tasks_and_never_fabricates_clips() {
+        let origin = [100.0, 200.0, 30.0];
+        let fwd = [0.0, 1.0];
+        let right = [1.0, 0.0];
+        let mut phases = 0u8;
+        let mut jump_runs = 0u32;
+        let mut prev_jump = false;
+        let mut saw_three_layer_reload = false;
+        let mut melee_runs = 0u32;
+        let mut prev_melee = false;
+        let mut saw_scenario_cancel_to_aim = false;
+        let mut prev_scenario = false;
+        let mut saw_paused_crouch = false;
+        let mut saw_vehicle_driveby = false;
+        let mut saw_vehicle_exit = false;
+
+        for tick in 0..=720 {
+            let t = tick as f32 / 30.0;
+            let veh_id = if t >= 17.7 { 42 } else { 0 };
+            let s = anim_matrix_sample(t, origin, fwd, right, veh_id);
+            phases |= s.phase_bit;
+            assert!(s.pos.iter().chain(&s.vel).all(|v| v.is_finite()));
+            assert_eq!(s.flags & (pflag::CLIMBING | pflag::SWIMMING), 0);
+
+            let jumping = s.flags & pflag::JUMPING != 0;
+            if jumping && !prev_jump {
+                jump_runs += 1;
+            }
+            prev_jump = jumping;
+
+            if s.flags & pflag::CROUCH != 0
+                && s.flags & pflag::AIM != 0
+                && s.move_speed >= 1.0
+                && s.tasks[..usize::from(s.task_len)].contains(&coop_proto::anim::TASK_RELOAD_ID)
+            {
+                saw_three_layer_reload = true;
+            }
+
+            let melee = s.flags & pflag::MELEE != 0;
+            if melee && !prev_melee {
+                melee_runs += 1;
+                assert_eq!(s.scenario_hash, MELEE_UNARMED_HASH);
+            }
+            prev_melee = melee;
+
+            let sc = s.flags & pflag::SCENARIO != 0;
+            if prev_scenario && !sc && s.flags & pflag::AIM != 0 {
+                saw_scenario_cancel_to_aim = true;
+            }
+            prev_scenario = sc;
+
+            if s.flags & pflag::PAUSED != 0 && s.flags & pflag::CROUCH != 0 {
+                saw_paused_crouch = true;
+            }
+            if s.in_vehicle && s.flags & pflag::IN_VEHICLE != 0 && s.flags & pflag::AIM != 0 {
+                saw_vehicle_driveby = true;
+            }
+            if s.vehicle_exited && !s.in_vehicle && s.move_speed >= 1.0 {
+                saw_vehicle_exit = true;
+            }
+        }
+
+        assert_eq!(phases, anim_phase::ALL);
+        assert_eq!(jump_runs, 2, "must exercise two brief mid-run jumps for re-entry");
+        assert!(saw_three_layer_reload, "must exercise simultaneous crouch-walk + aim + reload task");
+        assert_eq!(melee_runs, 2, "must exercise two distinct melee swings for re-entry");
+        assert!(saw_scenario_cancel_to_aim, "must exercise scenario cancel directly into aim");
+        assert!(saw_paused_crouch, "must exercise pause hold with sustained crouch");
+        assert!(saw_vehicle_driveby, "must exercise vehicle seat + concurrent drive-by aim");
+        assert!(saw_vehicle_exit, "must exercise calm door exit");
+    }
+
+    #[test]
     fn lease_is_exclusive_and_released_after_failure() {
         let path = std::env::temp_dir().join(format!("qa-lease-{}.ipc", std::process::id()));
         let ipc = Ipc::open(&path).unwrap();
-        let lease = Lease::claim(&ipc).unwrap();
+        let mut lease = Lease::claim(&ipc).unwrap();
         assert!(Lease::claim(&ipc).is_err());
+        let seq0 = ipc.header_raw().activity_cmd_seq.load(Ordering::Acquire);
+        lease.claim_sim_owner();
+        let (seq1, act1, _, param1) = ipc.poll_activity_cmd(seq0).expect("sim_owner claim queued");
+        assert_eq!(act1, coop_proto::activity::ACTION_CLAIM_SIM_OWNER);
+        assert_eq!(param1, 1);
         drop(lease);
+        let (_, act2, _, param2) = ipc.poll_activity_cmd(seq1).expect("sim_owner release queued on drop");
+        assert_eq!(act2, coop_proto::activity::ACTION_CLAIM_SIM_OWNER);
+        assert_eq!(param2, 0);
         assert_eq!(ipc.header().game_pid, 0);
         assert_eq!(ipc.header().attach_state, AttachState::Stopped);
         drop(ipc);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn only_world_hosting_scenarios_claim_sim_owner() {
+        assert!(claims_sim_owner("mirror-host"));
+        assert!(claims_sim_owner("full-pop"));
+        assert!(!claims_sim_owner("movement-matrix"));
+        assert!(!claims_sim_owner("anim-matrix"));
+        assert!(!claims_sim_owner("follow-owner"));
+        assert!(!claims_sim_owner("standin-combat"));
     }
 }

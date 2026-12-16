@@ -587,6 +587,10 @@ natives! {
     // Reload mirror (build 1.0.2.1; verified against decompiled handlers).
     // (ped: Entity [2], out_guid_ptr: *mut [u32; 4] [1]): three cells; packs primary-hand weapon inventory GUID (`FUN_14213c840`).
     GetCurrentPedWeaponGuid = 0x4507_ab24_f1a1_bd0e @ 0x4a8_5010;
+    // (weapon_obj: Entity [2], out_guid_ptr: *mut [u32; 4] [1]) -> bool: three cells; packs held weapon object GUID (`FUN_144a99350`).
+    GetWeaponObjectGuid = 0xead9_3914_f4f2_ae6f @ 0x4a9_6890;
+    // (ped: Entity [2], out_guid_ptr: *mut [u32; 4] [1], weapon_hash_or_0: u32 [1], include_holstered: bool [1]): five cells; packs inventory GUID (`FUN_144aade80`).
+    GetPedInventoryWeaponGuid = 0x9baa_b367_846c_7be1 @ 0x4a8_5740;
     // (ped: Entity [2], guid_ptr: *const [u32; 4] [1], ammo: i32 [1]) -> bool: four cells; empties/sets clip by inventory GUID (`FUN_144aa3f60`).
     SetAmmoInClip = 0x29a3_4b68_232d_56cb @ 0x4a8_e1c0;
     // (ped: Entity [2]) -> bool: two cells; resolves the ped and asks its weapon to reload (`0x144aa6150`),
@@ -662,6 +666,8 @@ natives! {
     GetFrameCount = 0x030e_ff3e_8820_56a7 @ 0x3e8_5700;
     // (ped: Entity [2], running_only: bool [1]) -> bool: three cells; true when ped runs item-interaction / mobile phone task 0x162.
     IsPedInItemInteraction = 0x0742_f412_1381_b7f0 @ 0x44c_08d0;
+    // (ped: Entity [2], except_use_weapon: bool [1], p2: bool [1]) -> bool: four cells; true when ped is in cover (`FUN_1444f3ef0`).
+    IsPedInCover = 0x9f0e_5aaa_c37e_c2b4 @ 0x44c_0af0;
     // (ped: Entity [2]): two cells; clears secondary upper-body task without interrupting locomotion.
     ClearPedSecondaryTask = 0x06df_28f8_e893_1309 @ 0x44b_d4d0;
     // (mult: f32 [1]): one cell; scales ambient road vehicle density multiplier (`DAT_14a4a7d18`).
@@ -827,7 +833,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 296);
+        assert_eq!(NATIVES.len(), 299);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

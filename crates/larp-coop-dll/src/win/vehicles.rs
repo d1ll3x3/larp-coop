@@ -16,7 +16,7 @@ use crate::native::{Args, Entity, Native, entity_of, vector_of};
 use crate::shield::RateGate;
 use crate::vehicle::{
     self, Boarding, Car, CarWorld, CollisionGate, CollisionMode, ControlAsk, Nearby, OrientationDrive, Registrar, Role, RotationPlan, SeatFix,
-    WarpWatch,
+    VehicleControlWrite, WarpWatch,
 };
 use crate::walk::{Vec3, far};
 
@@ -41,6 +41,8 @@ struct Proxy {
     net_id: u32,
     model: u64,
     kind: VehicleKind,
+    /// Verified local motion class from the live vehicle record (`None` when unknown — never assumed to be a car).
+    local_kind: Option<VehicleKind>,
     car: Car,
     record: usize,
     gate: CollisionGate,
@@ -66,6 +68,7 @@ impl Proxy {
             net_id,
             model,
             kind,
+            local_kind: None,
             car: Car::None,
             record: 0,
             gate: CollisionGate::default(),
@@ -137,6 +140,9 @@ pub struct Ctx<'a> {
     /// Open-world mirrored street vehicles here `(entity, record, model)`: a shared
     /// vehicle of the same model right there takes the mirror itself (no duplicate).
     pub mirrors: &'a [(Entity, usize, u64)],
+    /// Live `(entity, pop_net_id)` lookup for mirrored world vehicles so boarding one emits
+    /// `vehicle_register_promoted` and retires the population mirror atomically on the server.
+    pub mirror_pop_ids: &'a [(Entity, u16)],
     /// Vehicle the local player is currently boarding as a passenger via [`crate::vehicle::PassengerBoardGuard`].
     pub boarding_veh: Option<Entity>,
     pub now: f64,
@@ -294,14 +300,10 @@ pub(super) unsafe fn unanchor_boat(vid: Entity) {
 
 /// The world's again, as it would be: unfrozen, no handbrake, throttle, brake or steer bias left on, gravity on.
 unsafe fn let_go(id: Entity) {
-    // SAFETY: script commands and verified ECS sites on the script thread.
+    // SAFETY: script commands and verified fail-closed ECS control clear on the script thread.
     unsafe {
         freeze(id, false);
-        call(Native::SetVehicleHandbrake, Args::new().entity(id).flag(false));
-        if let Some(rec) = rt::vehicle_record_of(id) {
-            rt::set_vehicle_controls(rec, 0.0, 0.0, 0.0, 0.0);
-        }
-        call(Native::SetVehicleSteerBias, Args::new().entity(id).float(0.0));
+        let _ = rt::clear_vehicle_controls_safe(None, id);
         call(Native::SetVehicleBrakeLights, Args::new().entity(id).flag(false));
         call(Native::SetVehicleGravity, Args::new().entity(id).flag(true));
     }
@@ -442,6 +444,17 @@ impl Vehicles {
     /// All vehicle entities currently tracked by Phase 2 shared vehicles (owned + proxies).
     pub fn bound_entities(&self) -> Vec<Entity> {
         self.owned.iter().map(|o| o.id).chain(self.proxies.iter().filter_map(|p| p.car.here())).collect()
+    }
+
+    /// Live `(entity, shared_net_id)` bindings for all owned and proxy shared vehicles
+    /// so NPC occupants seated inside a shared vehicle link via `pop_pflag::PARENT_SHARED_VEH`.
+    pub fn shared_bindings(&self) -> Vec<(Entity, u32)> {
+        self.owned
+            .iter()
+            .filter(|o| o.net_id != 0)
+            .map(|o| (o.id, o.net_id))
+            .chain(self.proxies.iter().filter_map(|p| p.car.here().map(|id| (id, p.net_id))))
+            .collect()
     }
 
     /// Live owned shared vehicles `(net_id, entity, record)` eligible for appearance capture.
@@ -831,7 +844,19 @@ impl Vehicles {
             // SAFETY: as `tick`.
             let (at, h) = unsafe { (coords(vid), heading(vid)) };
             if let Some(at) = at {
-                push_game_event(IpcEvent::vehicle_register(tag, model, kind as u8, at, h.unwrap_or(0.0)));
+                let promoted_pop_net_id = c
+                    .mirror_pop_ids
+                    .iter()
+                    .find_map(|&(e, nid)| (e == vid).then_some(nid))
+                    .unwrap_or(0);
+                push_game_event(IpcEvent::vehicle_register_promoted(
+                    tag,
+                    model,
+                    kind as u8,
+                    at,
+                    h.unwrap_or(0.0),
+                    promoted_pop_net_id,
+                ));
             }
         }
     }
@@ -1109,7 +1134,16 @@ impl Vehicles {
                     // hold, physics from this very tick (engine, rotation, velocity below), so the
                     // car moves with real wheel spin and suspension from frame 0.
                     call(Native::SetEntityLoadCollisionFlag, Args::new().entity(id).flag(true));
-                    if vehicle::may_ground(p.kind, false, false) && slot.vel[0].hypot(slot.vel[1]) < vehicle::SETTLE_GROUND_MAX_SPEED_MS {
+                    let spawn_rec = rt::live_vehicle_record(p.record, id);
+                    p.record = spawn_rec.unwrap_or(0);
+                    let spawn_caps = rt::local_vehicle_caps(spawn_rec, p.local_kind);
+                    if spawn_caps.known_kind.is_some() {
+                        p.local_kind = spawn_caps.known_kind;
+                    }
+                    if spawn_caps.is_verified_wheeled()
+                        && vehicle::may_ground(p.kind, false, false)
+                        && slot.vel[0].hypot(slot.vel[1]) < vehicle::SETTLE_GROUND_MAX_SPEED_MS
+                    {
                         call(Native::SetVehicleOnGroundProperly, Args::new().entity(id).flag(false).int(0).flag(false));
                     }
                     p.gate = CollisionGate::adopted_settled(id);
@@ -1121,6 +1155,7 @@ impl Vehicles {
             if !exists(vid) {
                 p.car = Car::None;
                 p.record = 0;
+                p.local_kind = None;
                 p.warp.reset();
                 p.steer_bias = f32::NAN;
                 p.last_step_ms = None;
@@ -1129,9 +1164,14 @@ impl Vehicles {
                 p.unanchored = false;
                 return;
             }
-            if p.record == 0 {
-                p.record = p.car.record().or_else(|| rt::vehicle_record_of(vid)).unwrap_or(0);
+            let live_rec = rt::live_vehicle_record(p.record.max(p.car.record().unwrap_or(0)), vid);
+            p.record = live_rec.unwrap_or(0);
+            let caps = rt::local_vehicle_caps(live_rec, p.local_kind);
+            if caps.known_kind.is_some() {
+                p.local_kind = caps.known_kind;
             }
+            let verified_wheeled = caps.is_verified_wheeled();
+            let wheeled_drivetrain = caps.can_use_wheeled_drivetrain();
             let Some(here) = coords(vid) else { return };
             let dt_s = match p.last_step_ms.replace(c.now) {
                 Some(prev) if c.now > prev => ((c.now - prev) / 1000.0).clamp(0.001, 0.10) as f32,
@@ -1150,7 +1190,7 @@ impl Vehicles {
                     Args::new().entity(vid).flag(want_engine).flag(true).flag(!want_engine),
                 );
             }
-            if p.kind == VehicleKind::Boat && !p.unanchored {
+            if caps.is_verified_boat() && !p.unanchored {
                 unanchor_boat(vid);
                 p.unanchored = true;
             }
@@ -1172,7 +1212,7 @@ impl Vehicles {
             if let Some(f) = gate.set_frozen {
                 freeze(vid, f);
             }
-            if gate.ground_now && vehicle::may_ground(p.kind, p.car.adopted(), local_inside) {
+            if gate.ground_now && verified_wheeled && vehicle::may_ground(p.kind, p.car.adopted(), local_inside) {
                 call(Native::SetVehicleOnGroundProperly, Args::new().entity(vid).flag(false).int(0).flag(false));
             }
             if matches!(gate.mode, CollisionMode::SpawnHold | CollisionMode::RuntimeHold) {
@@ -1194,13 +1234,9 @@ impl Vehicles {
             // 2. The local player drives it: control is being handed over; clear ECS controls & never steer.
             if local_driver {
                 p.warp.reset();
-                if p.record != 0 {
-                    rt::set_vehicle_controls(p.record, 0.0, 0.0, 0.0, 0.0);
-                }
-                if p.steer_bias.is_finite() && p.steer_bias != 0.0 {
-                    p.steer_bias = 0.0;
-                    call(Native::SetVehicleSteerBias, Args::new().entity(vid).float(0.0));
-                }
+                let _ = rt::clear_vehicle_controls_safe(live_rec, vid);
+                p.steer_bias = 0.0;
+                p.handbrake = Some(false);
                 return;
             }
 
@@ -1251,7 +1287,7 @@ impl Vehicles {
                     log!("vehicle #{}: proxy {:.1} m off; put in place ({}x)", p.net_id, warp_gap, p.warps);
                 }
                 let mut target_pos = slot.pos;
-                if p.kind.on_wheels()
+                if verified_wheeled
                     && let Some(gz) = probe_ground_z([slot.pos[0], slot.pos[1], slot.pos[2] + 1.5])
                     && (gz - slot.pos[2]).abs() < 4.0
                 {
@@ -1259,7 +1295,7 @@ impl Vehicles {
                 }
                 p.steer_bias = vehicle::dequantize_steer(slot.steer_i8);
                 place(vid, target_pos, target_heading);
-                if vehicle::may_ground(p.kind, false, local_inside) {
+                if verified_wheeled && vehicle::may_ground(p.kind, false, local_inside) {
                     call(Native::SetVehicleOnGroundProperly, Args::new().entity(vid).flag(false).int(0).flag(false));
                 }
                 set_rotation(vid, [slot.rot[0], slot.rot[1], target_heading]);
@@ -1320,9 +1356,9 @@ impl Vehicles {
             }
 
             // 6. Drive wheeled proxies natively: inject ECS controls (`steering`, `throttle`,
-            // `brake`), wake wheel spin via `SET_VEHICLE_FORWARD_SPEED`, then apply 3D velocity
-            // preserving grounded suspension Z bounce and lateral drift velocity.
-            let on_ground = if p.kind.on_wheels() {
+            // `brake`, `handbrake`) fail-closed, wake wheel spin via `SET_VEHICLE_FORWARD_SPEED`,
+            // then apply 3D velocity preserving grounded suspension Z bounce and lateral drift velocity.
+            let on_ground = if verified_wheeled {
                 vehicle::is_wheeled_grounded(p.kind, wheels_down(vid), here[2], slot.pos[2], slot.rot, slot.vel[2])
             } else {
                 true
@@ -1331,12 +1367,15 @@ impl Vehicles {
             let s = vehicle::steer_with_dt(p.kind, slot.pos, slot.vel, here, current, on_ground, dt_s);
             let drive = vehicle::proxy_drive_controls(p.kind, slot.flags, slot.vel, current, s.velocity, cur_heading, on_ground, s.handbrake);
             let handbrake_f = if s.handbrake { 1.0 } else { 0.0 };
-            let wrote_controls = p.record != 0 && rt::set_vehicle_controls(p.record, p.steer_bias, drive.throttle, drive.brake, handbrake_f);
-            if !wrote_controls {
-                call(Native::SetVehicleSteerBias, Args::new().entity(vid).float(p.steer_bias));
+            let write = match live_rec {
+                Some(rec) => rt::set_vehicle_controls(rec, p.steer_bias, drive.throttle, drive.brake, handbrake_f),
+                None => VehicleControlWrite::UnknownOrUnavailable,
+            };
+            debug_assert!(!vehicle::should_invoke_steer_bias_fallback(write));
+            if write == VehicleControlWrite::Applied {
+                p.handbrake = Some(s.handbrake);
             }
-            set_handbrake(p, vid, s.handbrake);
-            let airborne = p.kind.on_wheels() && !on_ground;
+            let airborne = verified_wheeled && !on_ground;
             // Orientation via non-warp inertia-scaled angular impulse (`forceType = 5`) so
             // grounded cars & bikes never hit `SetEntityRotation(bWarp = 1)` (which resets
             // vehicle wheel-contact state in 1.0.2.1); falls back to `SetEntityRotation`
@@ -1383,7 +1422,7 @@ impl Vehicles {
             // Linear convergence: wake drivetrain from dead stop once; while rolling on wheels
             // or floating on water, apply a non-interrupting linear impulse (`dvz = 0` inside
             // the suspension/buoyancy window) so wheel springs, hull buoyancy & deck footing run untouched.
-            if let Some(fwd_speed) = drive.wheel_wake_speed {
+            if wheeled_drivetrain && let Some(fwd_speed) = drive.wheel_wake_speed {
                 call(Native::SetVehicleForwardSpeed, Args::new().entity(vid).float(fwd_speed).flag(false));
             } else if let Some(dv) = vehicle::linear_impulse_delta(
                 p.kind,
@@ -1467,14 +1506,15 @@ impl Vehicles {
                     }
                 }
 
-                if o.record == 0 {
-                    o.record = rt::vehicle_record_of(o.id).unwrap_or(0);
-                }
-                let (steer_f, throttle_f, brake_f) = if o.record != 0 { rt::vehicle_controls(o.record) } else { (0.0, 0.0, 0.0) };
-                let in_burnout = o.kind.on_wheels() && asks(Native::IsVehicleInBurnout, o.id);
+                let live_rec = rt::live_vehicle_record(o.record, o.id);
+                o.record = live_rec.unwrap_or(0);
+                let own_caps = rt::local_vehicle_caps(live_rec, None);
+                let own_wheeled = own_caps.is_verified_wheeled();
+                let (steer_f, throttle_f, brake_f) = if let Some(rec) = live_rec { rt::vehicle_controls(rec) } else { (0.0, 0.0, 0.0) };
+                let in_burnout = own_wheeled && asks(Native::IsVehicleInBurnout, o.id);
 
                 let mut flags = vflag::pack_throttle(throttle_f);
-                if o.kind.on_wheels() && wheels_down(o.id) {
+                if own_wheeled && wheels_down(o.id) {
                     flags |= vflag::ON_WHEELS;
                 }
                 if in_seat(o.id, DRIVER_SEAT).is_some() || in_burnout {
@@ -1548,9 +1588,10 @@ impl Vehicles {
 
 fn set_handbrake(p: &mut Proxy, vid: Entity, on: bool) {
     if p.handbrake != Some(on) {
-        p.handbrake = Some(on);
-        // SAFETY: on the script thread (every caller is).
-        unsafe { call(Native::SetVehicleHandbrake, Args::new().entity(vid).flag(on)) };
+        // SAFETY: on the script thread (every caller is); fail-closed on absent/unknown Component 0x0C.
+        if unsafe { rt::set_vehicle_handbrake_safe((p.record >= 0x1_0000).then_some(p.record), vid, on) } {
+            p.handbrake = Some(on);
+        }
     }
 }
 

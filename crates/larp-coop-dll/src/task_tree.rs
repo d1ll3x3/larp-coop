@@ -76,6 +76,48 @@ pub struct TaskTreeSnapshot {
     pub trees: [TreeSnapshot; TREE_COUNT],
 }
 
+/// Logical layer corresponding to each entry in [`TASK_TREE_OFFSETS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum TreeLayer {
+    /// Primary exclusive/script task tree (`+0x650`).
+    Primary = 0,
+    /// Secondary concurrent upper-body task tree (`+0x658`).
+    Secondary = 1,
+    /// Movement task tree (`+0x660`).
+    Movement = 2,
+    /// Internal motion blend tree (`+0x668`, read-only).
+    Motion = 3,
+}
+
+impl TaskTreeSnapshot {
+    /// Returns the snapshot for one specific task tree layer.
+    pub fn tree(&self, layer: TreeLayer) -> &TreeSnapshot {
+        &self.trees[layer as usize]
+    }
+
+    /// True when the secondary / upper-body task tree (`+0x658`) has at least one active task.
+    pub fn has_secondary_active(&self) -> bool {
+        let sec = self.tree(TreeLayer::Secondary);
+        sec.active.is_some() && !sec.nodes.is_empty()
+    }
+
+    /// True when task type `ty` is currently active in `layer`.
+    pub fn has_task_in(&self, layer: TreeLayer, ty: u16) -> bool {
+        self.tree(layer).nodes.iter().any(|n| n.ty == ty)
+    }
+}
+
+/// Bit shift and mask of the task FSM state integer inside `CTask + 0xd0`
+/// (verified against build `1.0.2.1` state queries `(*(u32*)(task + 0xd0) >> 18) & 0x7f`).
+pub const TASK_STATE_SHIFT: u32 = 18;
+pub const TASK_STATE_MASK: u32 = 0x7f;
+
+/// Decodes the read-only FSM state integer from a task's `+0xd0` type word.
+pub const fn task_state(raw: u32) -> u8 {
+    ((raw >> TASK_STATE_SHIFT) & TASK_STATE_MASK) as u8
+}
+
 /// Decodes a task type word; `None` for the invalid marker.
 pub const fn task_type(raw: u32) -> Option<u16> {
     let t = raw & TASK_TYPE_MASK;
@@ -285,6 +327,11 @@ mod tests {
         assert_eq!(TASK_MAX_CHILDREN, 9);
         assert_eq!(task_type(0x0012_0152), Some(0x152));
         assert_eq!(task_type(0x7ff), None);
+        // Verified build 1.0.2.1 FSM state bits `(raw >> 18) & 0x7f`.
+        assert_eq!(task_state(0x0000_c089), 0);
+        assert_eq!(task_state(0x0008_c162), 2);
+        assert_eq!(task_state(0x0028_c089), 10);
+        assert_eq!(task_state(0x142c_c089), 11);
         assert_eq!(active_slot(-1), None);
         assert_eq!(active_slot(5), Some(5));
         assert_eq!(active_slot(6), None);
@@ -364,6 +411,9 @@ mod tests {
         assert_eq!(s.trees[1], TreeSnapshot::default());
         assert_eq!(s.trees[2], TreeSnapshot::default());
         assert_eq!(s.trees[3].nodes[0].ty, 0x10d);
+        assert!(s.has_task_in(TreeLayer::Primary, 0x152));
+        assert!(!s.has_secondary_active());
+        assert!(s.has_task_in(TreeLayer::Motion, 0x10d));
     }
 
     #[test]
