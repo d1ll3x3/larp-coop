@@ -2326,11 +2326,10 @@ pub unsafe fn vehicle_category_recipes(id: Entity) -> Vec<u32> {
     let mut out = Vec::with_capacity(crate::veh_look::FALLBACK_CATEGORIES.len());
     for cat in crate::veh_look::FALLBACK_CATEGORIES {
         // SAFETY: verified 3-cell native (`0x5f92_5840_40af_fa8b`).
-        if let Some(r) = unsafe { call(Native::GetVehicleRecipeInCategory, Args::new().entity(id).cell(u64::from(cat))) } {
-            let h = r[0] as u32;
-            if h != 0 {
-                out.push(h);
-            }
+        if let Some(r) = unsafe { call(Native::GetVehicleRecipeInCategory, Args::new().entity(id).cell(u64::from(cat))) }
+            && let Some(h) = crate::veh_look::is_valid_category_recipe(cat, r[0] as i32)
+        {
+            out.push(h);
         }
     }
     out
@@ -2342,8 +2341,8 @@ pub unsafe fn vehicle_category_recipes(id: Entity) -> Vec<u32> {
 /// # Safety
 /// On the script thread; `id` is a live vehicle script handle (`record` may be `0`).
 pub unsafe fn capture_vehicle_look(id: Entity, record: usize) -> Option<(u8, Vec<u32>)> {
-    // SAFETY: as this function's.
-    let rec = if record >= 0x1_0000 { Some(record) } else { unsafe { vehicle_record_of(id) } };
+    // SAFETY: validate cached record against live entity handle before inspecting component.
+    let rec = unsafe { live_vehicle_record(record, id) };
     if let Some(r) = rec
         && let Some(full) = unsafe { vehicle_fitted_recipes(r) }
     {
@@ -2361,8 +2360,8 @@ pub unsafe fn capture_vehicle_look(id: Entity, record: usize) -> Option<(u8, Vec
 /// # Safety
 /// On the script thread; `id` is a live vehicle script handle (`record` may be `0`).
 pub unsafe fn apply_vehicle_look(id: Entity, record: usize, target: &crate::veh_look::DesiredLook) -> Option<(usize, usize)> {
-    // SAFETY: as this function's.
-    let rec = if record >= 0x1_0000 { Some(record) } else { unsafe { vehicle_record_of(id) } };
+    // SAFETY: validate cached record against live entity handle before inspecting component.
+    let rec = unsafe { live_vehicle_record(record, id) };
     let (diff_mode, current) = if target.mode == coop_proto::VEH_LOOK_FULL {
         if let Some(r) = rec
             && let Some(full) = unsafe { vehicle_fitted_recipes(r) }

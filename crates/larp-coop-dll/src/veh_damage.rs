@@ -5,11 +5,85 @@
 //! 8 tyres, 8 windows, 8 doors, dirt level, and full-repair epochs for both shared
 //! player vehicles (`is_pop == false`) and OneSync world vehicles (`is_pop == true`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use coop_proto::VehicleDamageState;
+use coop_proto::{VehicleDamageState, door_lock};
 
 use crate::native::Entity;
+
+/// Minimum door angle ratio (`0.0..=1.0`) counted as an open door (avoids micro-rattle chatter).
+pub const DOOR_OPEN_ANGLE_MIN: f32 = 0.25;
+/// Maximum tracked coop-applied remote door locks (bounded above active vehicle pools).
+pub const MAX_APPLIED_REMOTE_LOCKS: usize = 512;
+
+/// True when `status` is a non-default locked door state worth replicating on spawn.
+pub const fn is_locked_door_state(status: u8) -> bool {
+    door_lock::is_safe_replicated(status) && status != door_lock::UNLOCKED
+}
+
+/// Normalizes `NONE` (`0`) and `UNLOCKED` (`1`) to `UNLOCKED` (`1`) for change detection
+/// so pristine unlocked vehicles never spam packets when transitioning `0 <-> 1`.
+pub const fn canonical_lock(status: u8) -> u8 {
+    if is_locked_door_state(status) { status } else { door_lock::UNLOCKED }
+}
+
+/// Player- and boarding-safe lock apply policy (fail-closed):
+/// - Never locks a vehicle while `local_inside` is true (guarantees exit is never blocked); if a
+///   remote lock was previously applied, actively unlocks to `UNLOCKED` (`1`).
+/// - Never locks a vehicle while `door_busy` (local or remote boarding/exiting within `3 s`).
+/// - Never applies non-whitelisted lock values (`4` `LOCKED_PLAYER_INSIDE`, `5`, `11`
+///   `INDIVIDUAL_DOORS`, `20`, or out-of-range values).
+pub const fn safe_door_lock_for_apply(
+    requested: u8,
+    prev_applied: u8,
+    local_inside: bool,
+    door_busy: bool,
+) -> Option<u8> {
+    if local_inside {
+        return if is_locked_door_state(prev_applied) { Some(door_lock::UNLOCKED) } else { None };
+    }
+    if door_busy {
+        return if !is_locked_door_state(requested) && is_locked_door_state(prev_applied) {
+            Some(door_lock::UNLOCKED)
+        } else {
+            None
+        };
+    }
+    if is_locked_door_state(requested) {
+        if requested != prev_applied { Some(requested) } else { None }
+    } else if (requested == door_lock::UNLOCKED || requested == door_lock::NONE) && is_locked_door_state(prev_applied) {
+        Some(door_lock::UNLOCKED)
+    } else {
+        None
+    }
+}
+
+/// Pure release/handoff unlock policy (strictly never alters unrelated/native vehicles):
+/// - If co-op never applied a remote lock to this vehicle (`!was_coop_locked`), returns `false`
+///   so native parked cars, story mission vehicles, and untouched street cars are never altered.
+/// - If the local player is seated inside or actively entering (`local_inside_or_entering`),
+///   returns `true` to guarantee co-op never traps the player.
+/// - If the vehicle is mission-protected (`is_mission_protected`) and the player is outside,
+///   returns `false`.
+/// - On disconnect or `Mirror -> Solo` release (`is_disconnect_or_solo_release`), returns `true`
+///   to clean up our own remote lock; on passive empty ownership handoff, preserves the lock.
+pub const fn should_unlock_on_vehicle_release(
+    was_coop_locked: bool,
+    local_inside_or_entering: bool,
+    is_mission_protected: bool,
+    is_disconnect_or_solo_release: bool,
+) -> bool {
+    if !was_coop_locked {
+        return false;
+    }
+    if local_inside_or_entering {
+        return true;
+    }
+    if is_mission_protected {
+        return false;
+    }
+    is_disconnect_or_solo_release
+}
 
 /// Minimum interval (ms) between owner-side damage polls per vehicle (4 Hz).
 pub const DAMAGE_POLL_MS: f64 = 250.0;
@@ -68,6 +142,8 @@ pub fn damage_changed(prev: VehicleDamageState, next: VehicleDamageState) -> boo
         || prev.tyre_burst_mask != next.tyre_burst_mask
         || prev.window_broken_mask != next.window_broken_mask
         || prev.door_broken_mask != next.door_broken_mask
+        || (prev.door_open_mask & !prev.door_broken_mask) != (next.door_open_mask & !next.door_broken_mask)
+        || canonical_lock(prev.door_lock_status) != canonical_lock(next.door_lock_status)
     {
         return true;
     }
@@ -100,6 +176,12 @@ pub struct VehDamagePlan {
     pub smash_windows: u8,
     /// Door bits `0..=7` to break (`SET_VEHICLE_DOOR_BROKEN`).
     pub break_doors: u8,
+    /// Intact door bits `0..=7` to swing open (`SET_VEHICLE_DOOR_OPEN`, guarded by `DoesVehicleHaveDoor`).
+    pub open_doors: u8,
+    /// Intact door bits `0..=7` to close (`SET_VEHICLE_DOOR_SHUT`, guarded by `DoesVehicleHaveDoor`).
+    pub shut_doors: u8,
+    /// Safe whole-vehicle door lock state (`SET_VEHICLE_DOORS_LOCKED`, never `4`/`11` and never locking a seated player).
+    pub set_door_lock: Option<u8>,
     pub set_dirt_tenths: Option<u8>,
     /// Trigger `EXPLODE_VEHICLE` once when a vehicle transitions into completely destroyed state.
     pub explode_vehicle: bool,
@@ -116,6 +198,9 @@ impl VehDamagePlan {
             && self.fix_tyres == 0
             && self.smash_windows == 0
             && self.break_doors == 0
+            && self.open_doors == 0
+            && self.shut_doors == 0
+            && self.set_door_lock.is_none()
             && self.set_dirt_tenths.is_none()
             && !self.explode_vehicle
     }
@@ -157,6 +242,12 @@ pub fn plan_damage_apply(prev: Option<VehicleDamageState>, target: VehicleDamage
     plan.fix_tyres = if call_fixed { 0 } else { base.tyre_burst_mask & !target.tyre_burst_mask };
     plan.smash_windows = target.window_broken_mask & !base.window_broken_mask;
     plan.break_doors = target.door_broken_mask & !base.door_broken_mask;
+    let base_open = if call_fixed { 0 } else { base.door_open_mask & !base.door_broken_mask };
+    let target_open = target.door_open_mask & !target.door_broken_mask;
+    plan.open_doors = target_open & !base_open;
+    plan.shut_doors = (base_open & !target_open) & !target.door_broken_mask;
+    let prev_lock = prev.map_or(door_lock::NONE, |p| p.door_lock_status);
+    plan.set_door_lock = safe_door_lock_for_apply(target.door_lock_status, prev_lock, false, false);
     if base.dirt_tenths.abs_diff(target.dirt_tenths) >= DIRT_DELTA_THRESHOLD
         || (call_fixed && target.dirt_tenths > 0)
     {
@@ -180,6 +271,8 @@ struct OwnedTrack {
     /// 2-door coupes report `0x3c` when pristine because `IS_VEHICLE_WINDOW_INTACT` returns
     /// `false` for absent windows). Masked out of every subsequent poll.
     baseline_missing_windows: u8,
+    /// Guest-inflicted broken door bits deferred while boarding/exiting (`BoardingDoorHold`).
+    deferred_broken_doors: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -190,6 +283,9 @@ struct RemoteTrack {
     applied_entity: Option<Entity>,
     applied_state: Option<VehicleDamageState>,
     last_apply_ms: f64,
+    /// Timestamp of the last guest->owner proxy damage poll so unchanged shared proxies are
+    /// never sampled at 60 FPS.
+    last_proxy_poll_ms: f64,
     /// Non-existent window bits captured on first pristine proxy observation for `applied_entity`.
     baseline_missing_windows: Option<u8>,
 }
@@ -206,9 +302,84 @@ fn structurally_pristine(st: VehicleDamageState) -> bool {
 }
 
 /// Returns `true` when an ambient OneSync vehicle (`is_pop == true`) has actual damage
-/// worth broadcasting reliably (ambient dirt alone on pristine traffic must not spam packets).
+/// or non-default open/locked door state worth broadcasting reliably
+/// (ambient dirt or ordinary unlocked closed traffic must not spam packets).
 fn is_ambient_damaged(st: VehicleDamageState) -> bool {
-    !structurally_pristine(st) || st.window_broken_mask != 0
+    !structurally_pristine(st)
+        || st.window_broken_mask != 0
+        || (st.door_open_mask & !st.door_broken_mask) != 0
+        || is_locked_door_state(st.door_lock_status)
+}
+
+/// Returns `true` when a shared vehicle (`is_pop == false`) matches pristine unlocked closed defaults.
+fn is_shared_pristine(st: VehicleDamageState) -> bool {
+    let normalized = VehicleDamageState {
+        fixed_epoch: 0,
+        door_open_mask: st.door_open_mask & !st.door_broken_mask,
+        door_lock_status: if is_locked_door_state(st.door_lock_status) { st.door_lock_status } else { 0 },
+        ..st
+    };
+    normalized == VehicleDamageState::default()
+}
+
+/// Hold window (ms) after a ped starts boarding or exiting a vehicle during which
+/// door-affecting damage operations (`SetVehicleFixed`, `SetVehicleDoorBroken`) are
+/// deferred so doors never slam shut or detach mid-animation.
+pub const BOARDING_DOOR_HOLD_MS: f64 = 3_000.0;
+
+/// Tracks vehicles with active or recent ped boarding/exiting animations so door
+/// mutations wait cleanly until boarding settles.
+#[derive(Debug, Default)]
+pub struct BoardingDoorHold {
+    busy_until: HashMap<Entity, (f64, bool)>,
+    deferred_ops: u32,
+}
+
+impl BoardingDoorHold {
+    pub fn clear(&mut self) {
+        self.busy_until.clear();
+    }
+
+    pub fn deferred_ops(&self) -> u32 {
+        self.deferred_ops
+    }
+
+    /// Marks `vid` as busy with an active door/boarding animation for [`BOARDING_DOOR_HOLD_MS`].
+    pub fn mark_busy(&mut self, vid: Entity, now_ms: f64) {
+        if vid == [0, 0] {
+            return;
+        }
+        let until = now_ms + BOARDING_DOOR_HOLD_MS;
+        let entry = self.busy_until.entry(vid).or_insert((until, false));
+        if until > entry.0 {
+            entry.0 = until;
+        }
+    }
+
+    /// Returns `true` while `vid` is inside its boarding-safe door suppression window.
+    pub fn is_busy(&self, vid: Entity, now_ms: f64) -> bool {
+        self.busy_until.get(&vid).is_some_and(|&(until, _)| now_ms < until)
+    }
+
+    /// Drops expired hold entries to keep memory bounded.
+    pub fn prune(&mut self, now_ms: f64) {
+        self.busy_until.retain(|_, &mut (until, _)| now_ms < until);
+    }
+
+    /// Records at most one deferred repair/door-break episode per active hold window
+    /// for `vid`, returning `true` on the first deferral during that window.
+    pub fn note_deferred_for(&mut self, vid: Entity) -> bool {
+        if let Some((_, counted)) = self.busy_until.get_mut(&vid) {
+            if !*counted {
+                *counted = true;
+                self.deferred_ops = self.deferred_ops.saturating_add(1);
+                return true;
+            }
+            return false;
+        }
+        self.deferred_ops = self.deferred_ops.saturating_add(1);
+        true
+    }
 }
 
 /// Per-session ledger coordinating owner damage captures and proxy damage applies.
@@ -216,12 +387,32 @@ fn is_ambient_damaged(st: VehicleDamageState) -> bool {
 pub struct VehDamageLedger {
     owned: HashMap<Key, OwnedTrack>,
     remote: HashMap<Key, RemoteTrack>,
+    /// Exact vehicle handles to which this client actively applied a remote locked state (`>= 2`).
+    /// Never contains untouched native or mission vehicles.
+    applied_remote_locks: HashSet<Entity>,
 }
 
 impl VehDamageLedger {
     pub fn clear(&mut self) {
         self.owned.clear();
         self.remote.clear();
+        self.applied_remote_locks.clear();
+    }
+
+    pub fn has_remote_lock(&self, entity: Entity) -> bool {
+        entity != [0, 0] && self.applied_remote_locks.contains(&entity)
+    }
+
+    pub fn take_remote_lock(&mut self, entity: Entity) -> bool {
+        entity != [0, 0] && self.applied_remote_locks.remove(&entity)
+    }
+
+    pub fn drain_remote_locks(&mut self) -> Vec<Entity> {
+        self.applied_remote_locks.drain().collect()
+    }
+
+    pub fn remote_lock_count(&self) -> usize {
+        self.applied_remote_locks.len()
     }
 
     pub fn forget(&mut self, is_pop: bool, net_id: u32) {
@@ -233,6 +424,19 @@ impl VehDamageLedger {
         match self.owned.get(&(is_pop, net_id)) {
             None => true,
             Some(t) => t.entity != entity || now_ms - t.last_poll_ms >= DAMAGE_POLL_MS,
+        }
+    }
+
+    /// Returns `true` when a shared proxy vehicle is due for a 4 Hz guest->owner damage poll
+    /// (prevents sampling ~47 native getters per shared proxy at 60 FPS).
+    pub fn should_poll_proxy(&self, net_id: u32, entity: Entity, now_ms: f64) -> bool {
+        match self.remote.get(&(false, net_id)) {
+            None => true,
+            Some(tr) => {
+                tr.applied_entity == Some(entity)
+                    && now_ms - tr.last_apply_ms >= DAMAGE_POLL_MS
+                    && now_ms - tr.last_proxy_poll_ms >= DAMAGE_POLL_MS
+            }
         }
     }
 
@@ -251,15 +455,13 @@ impl VehDamageLedger {
             Some(tr) if tr.entity == entity => {
                 tr.last_poll_ms = now_ms;
                 sampled.window_broken_mask &= !tr.baseline_missing_windows;
+                sampled.door_open_mask &= !sampled.door_broken_mask;
                 sampled.fixed_epoch = tr.last_sent.fixed_epoch;
                 if tr.sent_once && detected_full_repair(tr.last_sent, sampled) {
                     sampled.fixed_epoch = tr.last_sent.fixed_epoch.wrapping_add(1);
+                    tr.deferred_broken_doors = 0;
                 }
-                let is_pristine = if is_pop {
-                    !is_ambient_damaged(sampled)
-                } else {
-                    sampled == VehicleDamageState { fixed_epoch: sampled.fixed_epoch, ..VehicleDamageState::default() }
-                };
+                let is_pristine = if is_pop { !is_ambient_damaged(sampled) } else { is_shared_pristine(sampled) };
                 let changed = if is_pop {
                     let prev_no_dirt = VehicleDamageState { dirt_tenths: sampled.dirt_tenths, ..tr.last_sent };
                     damage_changed(prev_no_dirt, sampled)
@@ -279,11 +481,8 @@ impl VehDamageLedger {
                 // so pristine vehicles never spam false `VehicleDamage` packets on spawn.
                 let baseline_missing_windows = if structurally_pristine(sampled) { sampled.window_broken_mask } else { 0 };
                 sampled.window_broken_mask &= !baseline_missing_windows;
-                let is_pristine = if is_pop {
-                    !is_ambient_damaged(sampled)
-                } else {
-                    sampled == VehicleDamageState::default()
-                };
+                sampled.door_open_mask &= !sampled.door_broken_mask;
+                let is_pristine = if is_pop { !is_ambient_damaged(sampled) } else { is_shared_pristine(sampled) };
                 self.owned.insert(
                     key,
                     OwnedTrack {
@@ -292,6 +491,7 @@ impl VehDamageLedger {
                         last_poll_ms: now_ms,
                         sent_once: !is_pristine,
                         baseline_missing_windows,
+                        deferred_broken_doors: 0,
                     },
                 );
                 (!is_pristine).then_some(sampled)
@@ -316,6 +516,7 @@ impl VehDamageLedger {
                         applied_entity: None,
                         applied_state: None,
                         last_apply_ms: f64::MIN,
+                        last_proxy_poll_ms: f64::MIN,
                         baseline_missing_windows: None,
                     },
                 );
@@ -325,14 +526,92 @@ impl VehDamageLedger {
 
     /// Returns the apply plan if a proxy/mirror entity needs damage synced this tick.
     pub fn next_apply(&self, is_pop: bool, net_id: u32, entity: Entity, now_ms: f64) -> Option<(VehDamagePlan, VehicleDamageState)> {
+        self.next_apply_with_door_hold(is_pop, net_id, entity, false, now_ms)
+            .map(|(plan, committed, _)| (plan, committed))
+    }
+
+    /// Like [`Self::next_apply`], respecting active boarding door holds (`door_busy`).
+    pub fn next_apply_with_door_hold(
+        &self,
+        is_pop: bool,
+        net_id: u32,
+        entity: Entity,
+        door_busy: bool,
+        now_ms: f64,
+    ) -> Option<(VehDamagePlan, VehicleDamageState, bool)> {
+        self.next_apply_with_door_policy(is_pop, net_id, entity, door_busy, false, now_ms)
+    }
+
+    /// Full door- and player-safe apply planner:
+    /// - When `door_busy` is `true` (boarding/exiting within [`BOARDING_DOOR_HOLD_MS`]), defers
+    ///   `call_fixed_first`, `break_doors`, `open_doors`, `shut_doors`, and any locking
+    ///   `set_door_lock >= 2`, while still applying non-door mechanical damage and unlocks.
+    /// - When `local_inside` is `true` (local player is seated inside), NEVER locks the vehicle
+    ///   and actively unlocks (`UNLOCKED = 1`) if a remote lock was previously applied so exit is
+    ///   never blocked.
+    pub fn next_apply_with_door_policy(
+        &self,
+        is_pop: bool,
+        net_id: u32,
+        entity: Entity,
+        door_busy: bool,
+        local_inside: bool,
+        now_ms: f64,
+    ) -> Option<(VehDamagePlan, VehicleDamageState, bool)> {
         let tr = self.remote.get(&(is_pop, net_id))?;
         let same_ent = tr.applied_entity == Some(entity);
         let prev = if same_ent { tr.applied_state } else { None };
-        if same_ent && prev == Some(tr.target) && now_ms - tr.last_apply_ms < DAMAGE_VERIFY_MS {
+        let prev_lock = prev.map_or(door_lock::NONE, |p| p.door_lock_status);
+        let need_inside_unlock = local_inside && is_locked_door_state(prev_lock);
+        if same_ent && prev == Some(tr.target) && !need_inside_unlock && now_ms - tr.last_apply_ms < DAMAGE_VERIFY_MS {
             return None;
         }
-        let plan = plan_damage_apply(prev, tr.target);
-        if plan.is_empty() { None } else { Some((plan, tr.target)) }
+        let mut plan = plan_damage_apply(prev, tr.target);
+        let mut committed = tr.target;
+        let mut deferred = false;
+
+        // Recompute lock with live `local_inside` + `door_busy` policy (fail closed).
+        let raw_lock_wanted = is_locked_door_state(tr.target.door_lock_status) && tr.target.door_lock_status != prev_lock;
+        plan.set_door_lock = safe_door_lock_for_apply(tr.target.door_lock_status, prev_lock, local_inside, door_busy);
+        if let Some(applied_lock) = plan.set_door_lock {
+            committed.door_lock_status = applied_lock;
+        } else if local_inside || (door_busy && raw_lock_wanted) {
+            committed.door_lock_status = prev_lock;
+            if door_busy && raw_lock_wanted {
+                deferred = true;
+            }
+        } else if !door_lock::is_safe_replicated(tr.target.door_lock_status) {
+            committed.door_lock_status = prev_lock;
+        }
+
+        if door_busy {
+            if plan.call_fixed_first {
+                // Defer full repair (`SetVehicleFixed` slams open doors shut) until boarding finishes,
+                // EXCEPT never defer an immediate anti-trap / remote unlock (`UNLOCKED`).
+                let mut deferred_plan = VehDamagePlan::default();
+                let mut deferred_committed = prev.unwrap_or_default();
+                if plan.set_door_lock == Some(door_lock::UNLOCKED) {
+                    deferred_plan.set_door_lock = Some(door_lock::UNLOCKED);
+                    deferred_committed.door_lock_status = door_lock::UNLOCKED;
+                }
+                return Some((deferred_plan, deferred_committed, true));
+            }
+            if plan.break_doors != 0 {
+                plan.break_doors = 0;
+                deferred = true;
+                committed.door_broken_mask = prev.map_or(0, |p| p.door_broken_mask);
+            }
+            if plan.open_doors != 0 || plan.shut_doors != 0 {
+                plan.open_doors = 0;
+                plan.shut_doors = 0;
+                deferred = true;
+                committed.door_open_mask = prev.map_or(0, |p| p.door_open_mask);
+            }
+        }
+        if plan.is_empty() && !deferred {
+            return None;
+        }
+        Some((plan, committed, deferred))
     }
 
     /// Marks `applied` as committed on `entity`.
@@ -340,10 +619,26 @@ impl VehDamageLedger {
         if let Some(tr) = self.remote.get_mut(&(is_pop, net_id)) {
             if tr.applied_entity != Some(entity) {
                 tr.baseline_missing_windows = None;
+                tr.last_proxy_poll_ms = f64::MIN;
             }
             tr.applied_entity = Some(entity);
             tr.applied_state = Some(applied);
             tr.last_apply_ms = now_ms;
+        }
+        if entity != [0, 0] {
+            if is_locked_door_state(applied.door_lock_status) {
+                if self.applied_remote_locks.len() >= MAX_APPLIED_REMOTE_LOCKS
+                    && !self.applied_remote_locks.contains(&entity)
+                {
+                    let live: HashSet<Entity> = self.remote.values().filter_map(|t| t.applied_entity).collect();
+                    self.applied_remote_locks.retain(|e| live.contains(e));
+                }
+                if self.applied_remote_locks.len() < MAX_APPLIED_REMOTE_LOCKS {
+                    self.applied_remote_locks.insert(entity);
+                }
+            } else {
+                self.applied_remote_locks.remove(&entity);
+            }
         }
     }
 
@@ -376,6 +671,7 @@ impl VehDamageLedger {
                     last_poll_ms: now - DAMAGE_POLL_MS,
                     sent_once: true,
                     baseline_missing_windows: remote.baseline_missing_windows.unwrap_or(0),
+                    deferred_broken_doors: 0,
                 });
             }
         } else if let Some(owner) = self.owned.remove(&key) {
@@ -385,6 +681,7 @@ impl VehDamageLedger {
                 applied_entity: Some(owner.entity),
                 applied_state: Some(owner.last_sent),
                 last_apply_ms: now,
+                last_proxy_poll_ms: now,
                 baseline_missing_windows: Some(owner.baseline_missing_windows),
             });
         }
@@ -419,11 +716,16 @@ impl VehDamageLedger {
             applied_entity: Some(entity),
             applied_state: Some(VehicleDamageState::default()),
             last_apply_ms: now_ms,
+            last_proxy_poll_ms: now_ms,
             baseline_missing_windows: None,
         });
-        if tr.applied_entity != Some(entity) || now_ms - tr.last_apply_ms < DAMAGE_POLL_MS {
+        if tr.applied_entity != Some(entity)
+            || now_ms - tr.last_apply_ms < DAMAGE_POLL_MS
+            || now_ms - tr.last_proxy_poll_ms < DAMAGE_POLL_MS
+        {
             return None;
         }
+        tr.last_proxy_poll_ms = now_ms;
         let baseline = match tr.baseline_missing_windows {
             Some(b) => b,
             None => {
@@ -447,6 +749,7 @@ impl VehDamageLedger {
         if !worse_masks && !worse_hp {
             return None;
         }
+        let broken = base.door_broken_mask | sampled.door_broken_mask;
         let merged = VehicleDamageState {
             engine_hp: base.engine_hp.min(sampled.engine_hp),
             body_hp: base.body_hp.min(sampled.body_hp),
@@ -454,9 +757,11 @@ impl VehDamageLedger {
             entity_hp: base.entity_hp.min(sampled.entity_hp),
             tyre_burst_mask: base.tyre_burst_mask | sampled.tyre_burst_mask,
             window_broken_mask: base.window_broken_mask | sampled.window_broken_mask,
-            door_broken_mask: base.door_broken_mask | sampled.door_broken_mask,
+            door_broken_mask: broken,
             dirt_tenths: base.dirt_tenths.max(sampled.dirt_tenths),
             fixed_epoch: base.fixed_epoch,
+            door_open_mask: base.door_open_mask & !broken,
+            door_lock_status: base.door_lock_status,
         };
         tr.target = merged;
         tr.applied_state = Some(merged);
@@ -473,12 +778,40 @@ impl VehDamageLedger {
         incoming: VehicleDamageState,
         now_ms: f64,
     ) -> Option<VehDamagePlan> {
+        self.apply_guest_damage_on_owner_with_door_hold(net_id, entity, incoming, false, now_ms).0
+    }
+
+    /// Like [`Self::apply_guest_damage_on_owner`], deferring `SetVehicleDoorBroken` while
+    /// `door_busy` is `true` so doors never detach mid-boarding; deferred bits flush cleanly via
+    /// [`Self::take_deferred_owner_doors`] once boarding ends.
+    pub fn apply_guest_damage_on_owner_with_door_hold(
+        &mut self,
+        net_id: u32,
+        entity: Entity,
+        incoming: VehicleDamageState,
+        door_busy: bool,
+        now_ms: f64,
+    ) -> (Option<VehDamagePlan>, bool) {
         let key = (false, net_id);
-        let tr = self.owned.get_mut(&key)?;
+        let Some(tr) = self.owned.get_mut(&key) else {
+            return (None, false);
+        };
         if tr.entity != entity || incoming.fixed_epoch != tr.last_sent.fixed_epoch {
-            return None;
+            return (None, false);
         }
         let prev = tr.last_sent;
+        let incoming_new_broken = incoming.door_broken_mask & !prev.door_broken_mask;
+        let apply_broken = if door_busy {
+            if incoming_new_broken != 0 {
+                tr.deferred_broken_doors |= incoming_new_broken;
+            }
+            prev.door_broken_mask
+        } else {
+            let combined = prev.door_broken_mask | incoming.door_broken_mask | tr.deferred_broken_doors;
+            tr.deferred_broken_doors = 0;
+            combined
+        };
+        let deferred = door_busy && incoming_new_broken != 0;
         let merged = VehicleDamageState {
             engine_hp: prev.engine_hp.min(incoming.engine_hp),
             body_hp: prev.body_hp.min(incoming.body_hp),
@@ -486,18 +819,49 @@ impl VehDamageLedger {
             entity_hp: prev.entity_hp.min(incoming.entity_hp),
             tyre_burst_mask: prev.tyre_burst_mask | incoming.tyre_burst_mask,
             window_broken_mask: prev.window_broken_mask | incoming.window_broken_mask,
-            door_broken_mask: prev.door_broken_mask | incoming.door_broken_mask,
+            door_broken_mask: apply_broken,
             dirt_tenths: prev.dirt_tenths.max(incoming.dirt_tenths),
             fixed_epoch: prev.fixed_epoch,
+            // Guest damage relay never alters owner's open doors or lock state (only clears broken doors).
+            door_open_mask: prev.door_open_mask & !apply_broken,
+            door_lock_status: prev.door_lock_status,
         };
         if merged == prev {
-            return None;
+            return (None, deferred);
         }
         tr.last_sent = merged;
         tr.sent_once = true;
         tr.last_poll_ms = now_ms;
         let plan = plan_damage_apply(Some(prev), merged);
-        if plan.is_empty() { None } else { Some(plan) }
+        let out = if plan.is_empty() { None } else { Some(plan) };
+        (out, deferred)
+    }
+
+    /// Flushes any guest-inflicted broken door bits previously deferred while boarding on an owned vehicle.
+    pub fn take_deferred_owner_doors(
+        &mut self,
+        net_id: u32,
+        entity: Entity,
+        door_busy: bool,
+        now_ms: f64,
+    ) -> Option<VehDamagePlan> {
+        if door_busy {
+            return None;
+        }
+        let tr = self.owned.get_mut(&(false, net_id))?;
+        if tr.entity != entity {
+            return None;
+        }
+        let pending = tr.deferred_broken_doors & !tr.last_sent.door_broken_mask;
+        tr.deferred_broken_doors = 0;
+        if pending == 0 {
+            return None;
+        }
+        tr.last_sent.door_broken_mask |= pending;
+        tr.last_sent.door_open_mask &= !pending;
+        tr.sent_once = true;
+        tr.last_poll_ms = now_ms;
+        Some(VehDamagePlan { break_doors: pending, ..VehDamagePlan::default() })
     }
 }
 
@@ -581,6 +945,7 @@ mod tests {
             door_broken_mask: 0b0000_0001,
             dirt_tenths: 30,
             fixed_epoch: 0,
+            ..VehicleDamageState::default()
         };
         let sent = ledger.observe_owner(false, 1, ent, hit, 400.0).expect("damage emitted");
         assert_eq!(sent, hit);
@@ -612,6 +977,7 @@ mod tests {
             door_broken_mask: 0b0000_0010,
             dirt_tenths: 60,
             fixed_epoch: 0,
+            ..VehicleDamageState::default()
         };
         ledger.receive_remote(false, 2, dmg);
         let (plan, target) = ledger.next_apply(false, 2, ent, 100.0).expect("initial apply");
@@ -717,5 +1083,307 @@ mod tests {
         assert_eq!(ledger.observe_proxy_damage(12, proxy, coupe_pristine, 400.0), None);
         let fwd = ledger.observe_proxy_damage(12, proxy, coupe_smashed, 700.0).expect("proxy smash forwarded");
         assert_eq!(fwd.window_broken_mask, 0x01);
+    }
+
+    #[test]
+    fn boarding_door_hold_defers_fixed_and_broken_doors_for_3s_then_applies_cleanly() {
+        let mut hold = BoardingDoorHold::default();
+        let mut ledger = VehDamageLedger::default();
+        let vid = [0x9999, 1];
+
+        // Seed applied damaged state.
+        let initial = VehicleDamageState { engine_hp: 700, ..VehicleDamageState::default() };
+        ledger.receive_remote(false, 5, initial);
+        ledger.mark_applied(false, 5, vid, initial, 1_000.0);
+
+        // Ped starts boarding at t=1_200 ms -> door ops held until 4_200 ms.
+        hold.mark_busy(vid, 1_200.0);
+        assert!(hold.is_busy(vid, 1_200.0));
+        assert!(hold.is_busy(vid, 4_199.0));
+        assert!(!hold.is_busy(vid, 4_200.0));
+
+        // Incoming damage breaks door 0 AND bursts tyre 1 while boarding.
+        let hit = VehicleDamageState {
+            engine_hp: 600,
+            tyre_burst_mask: 0b0010,
+            door_broken_mask: 0b0001,
+            ..VehicleDamageState::default()
+        };
+        ledger.receive_remote(false, 5, hit);
+        let (plan, committed, deferred) = ledger
+            .next_apply_with_door_hold(false, 5, vid, hold.is_busy(vid, 2_000.0), 2_000.0)
+            .expect("plan emitted");
+        assert!(deferred);
+        assert!(hold.note_deferred_for(vid), "first deferral in hold window is counted");
+        assert!(!hold.note_deferred_for(vid), "repeated deferrals in same window do not spam counter");
+        assert_eq!(hold.deferred_ops(), 1);
+        assert_eq!(plan.break_doors, 0, "door break deferred while boarding");
+        assert_eq!(plan.burst_tyres, 0b0010, "non-door tyre burst still applies");
+        assert_eq!(committed.door_broken_mask, 0);
+        ledger.mark_applied(false, 5, vid, committed, 2_000.0);
+
+        // Once 3 s boarding window expires, deferred door break applies automatically!
+        let (after_plan, after_committed, after_def) = ledger
+            .next_apply_with_door_hold(false, 5, vid, hold.is_busy(vid, 4_250.0), 4_250.0)
+            .expect("deferred door break now fires");
+        assert!(!after_def);
+        assert_eq!(after_plan.break_doors, 0b0001);
+        assert_eq!(after_committed.door_broken_mask, 0b0001);
+        ledger.mark_applied(false, 5, vid, after_committed, 4_250.0);
+
+        // Full repair (`SetVehicleFixed`) during active boarding is fully deferred (empty plan) so open door never slams.
+        hold.prune(4_300.0);
+        hold.mark_busy(vid, 5_000.0);
+        let repaired = VehicleDamageState { fixed_epoch: 1, ..VehicleDamageState::default() };
+        ledger.receive_remote(false, 5, repaired);
+        let (rep_plan, _, rep_def) = ledger
+            .next_apply_with_door_hold(false, 5, vid, hold.is_busy(vid, 5_500.0), 5_500.0)
+            .expect("repair deferred signal");
+        assert!(rep_def && rep_plan.is_empty(), "SetVehicleFixed must wait until boarding completes");
+        assert!(hold.note_deferred_for(vid), "new hold window after prune counts once");
+        assert_eq!(hold.deferred_ops(), 2);
+        let (rep_now, _, rep_now_def) = ledger
+            .next_apply_with_door_hold(false, 5, vid, hold.is_busy(vid, 8_100.0), 8_100.0)
+            .expect("repair fires once hold expires");
+        assert!(!rep_now_def && rep_now.call_fixed_first);
+    }
+
+    #[test]
+    fn open_doors_and_lock_policy_respects_boarding_and_never_traps_seated_player() {
+        let mut ledger = VehDamageLedger::default();
+        let owner_vid = [0xaaaa, 1];
+        let proxy_vid = [0xbbbb, 2];
+
+        // 1. Pristine unlocked cars (`lock 0` or `lock 1`) emit ZERO packets on spawn.
+        let unlocked_pristine = VehicleDamageState {
+            door_lock_status: door_lock::UNLOCKED,
+            ..VehicleDamageState::default()
+        };
+        assert_eq!(ledger.observe_owner(true, 10, owner_vid, unlocked_pristine, 100.0), None);
+        assert_eq!(ledger.observe_owner(false, 11, owner_vid, unlocked_pristine, 100.0), None);
+
+        // 2. Opening hood (bit 4) + locking (2) triggers owner emission immediately.
+        let hood_locked = VehicleDamageState {
+            door_open_mask: 0b0001_0000,
+            door_lock_status: door_lock::LOCKED,
+            ..VehicleDamageState::default()
+        };
+        let sent = ledger.observe_owner(false, 11, owner_vid, hood_locked, 400.0).expect("door open + lock sent");
+        assert_eq!(sent.door_open_mask, 0b0001_0000);
+        assert_eq!(sent.door_lock_status, door_lock::LOCKED);
+
+        // 3. Proxy receives hood-open + lock while boarding (`door_busy = true`): both deferred!
+        ledger.receive_remote(false, 11, sent);
+        let (busy_plan, _, busy_def) = ledger
+            .next_apply_with_door_policy(false, 11, proxy_vid, true, false, 500.0)
+            .expect("deferred signal");
+        assert!(busy_def);
+        assert_eq!(busy_plan.open_doors, 0);
+        assert_eq!(busy_plan.set_door_lock, None);
+
+        // 4. Once boarding clears (`door_busy = false, local_inside = false`), hood opens & lock applies cleanly.
+        let (apply_plan, applied, def) = ledger
+            .next_apply_with_door_policy(false, 11, proxy_vid, false, false, 4_000.0)
+            .expect("doors + lock apply");
+        assert!(!def);
+        assert_eq!(apply_plan.open_doors, 0b0001_0000);
+        assert_eq!(apply_plan.set_door_lock, Some(door_lock::LOCKED));
+        ledger.mark_applied(false, 11, proxy_vid, applied, 4_000.0);
+
+        // 5. Local player is seated inside (`local_inside = true`): NEVER keeps lock >= 2 -> actively unlocks to 1!
+        let (exit_safe_plan, exit_safe_state, _) = ledger
+            .next_apply_with_door_policy(false, 11, proxy_vid, false, true, 4_200.0)
+            .expect("must actively unlock for seated local player");
+        assert_eq!(exit_safe_plan.set_door_lock, Some(door_lock::UNLOCKED));
+        assert_eq!(exit_safe_state.door_lock_status, door_lock::UNLOCKED);
+        ledger.mark_applied(false, 11, proxy_vid, exit_safe_state, 4_200.0);
+
+        // 6. While seated inside, even a fresh remote LOCKED or LOCKED_PLAYER_INSIDE (4) NEVER locks the car!
+        ledger.receive_remote(
+            false,
+            11,
+            VehicleDamageState { door_lock_status: door_lock::LOCKED_PLAYER_INSIDE, ..hood_locked },
+        );
+        assert_eq!(
+            ledger.next_apply_with_door_policy(false, 11, proxy_vid, false, true, 6_000.0),
+            None,
+            "LOCKED_PLAYER_INSIDE must never apply"
+        );
+        assert_eq!(safe_door_lock_for_apply(door_lock::LOCKED_PLAYER_INSIDE, 0, false, false), None);
+        assert_eq!(safe_door_lock_for_apply(door_lock::INDIVIDUAL_DOORS, 0, false, false), None);
+        assert_eq!(safe_door_lock_for_apply(20, 0, false, false), None);
+        assert_eq!(safe_door_lock_for_apply(door_lock::LOCKED, 0, true, false), None);
+
+        // 7. Closing hood (bit 4 -> 0) and unlocking emits clean shut_doors = 0b0001_0000.
+        ledger.receive_remote(
+            false,
+            11,
+            VehicleDamageState { door_open_mask: 0, door_lock_status: door_lock::UNLOCKED, ..VehicleDamageState::default() },
+        );
+        let (shut_plan, _, _) = ledger
+            .next_apply_with_door_policy(false, 11, proxy_vid, false, false, 6_500.0)
+            .expect("shut hood");
+        assert_eq!(shut_plan.shut_doors, 0b0001_0000);
+        assert_eq!(shut_plan.open_doors, 0);
+    }
+
+    #[test]
+    fn remote_lock_ledger_and_release_policy_never_alters_untouched_or_mission_cars() {
+        // 1. Untouched vehicles (`was_coop_locked == false`) are NEVER unlocked under any transition.
+        for local_in in [false, true] {
+            for mission in [false, true] {
+                for disc in [false, true] {
+                    assert!(
+                        !should_unlock_on_vehicle_release(false, local_in, mission, disc),
+                        "untouched car must never be unlocked"
+                    );
+                }
+            }
+        }
+        // 2. Co-op-locked vehicles: never trap local player, never unlock outside mission cars,
+        //    preserve lock across passive empty handoff, unlock on disconnect / solo release.
+        assert!(should_unlock_on_vehicle_release(true, true, true, false));
+        assert!(should_unlock_on_vehicle_release(true, true, false, false));
+        assert!(!should_unlock_on_vehicle_release(true, false, true, true));
+        assert!(!should_unlock_on_vehicle_release(true, false, false, false));
+        assert!(should_unlock_on_vehicle_release(true, false, false, true));
+
+        // 3. `VehDamageLedger` tracks exact entities locked by co-op and survives `ZoneAssignment` wipe
+        //    (`retain_active(true, &[])`) until explicitly consumed on release or drained on disconnect.
+        let mut ledger = VehDamageLedger::default();
+        let mir_vid: Entity = [0x1234, 1];
+        let untouched_vid: Entity = [0x5678, 2];
+        let locked = VehicleDamageState { door_lock_status: door_lock::LOCKED, ..VehicleDamageState::default() };
+        ledger.receive_remote(true, 40, locked);
+        ledger.mark_applied(true, 40, mir_vid, locked, 100.0);
+        assert!(ledger.has_remote_lock(mir_vid));
+        assert!(!ledger.has_remote_lock(untouched_vid));
+        assert_eq!(ledger.remote_lock_count(), 1);
+
+        ledger.retain_active(true, &[]);
+        assert!(ledger.has_remote_lock(mir_vid), "remote lock record survives ZoneAssignment retain_active");
+        assert!(ledger.take_remote_lock(mir_vid));
+        assert!(!ledger.has_remote_lock(mir_vid));
+
+        // Explicit unlock clears the tracked entry; drain_remote_locks returns remaining entries on disconnect.
+        ledger.receive_remote(false, 41, locked);
+        ledger.mark_applied(false, 41, mir_vid, locked, 200.0);
+        let unlocked = VehicleDamageState { door_lock_status: door_lock::UNLOCKED, ..VehicleDamageState::default() };
+        ledger.mark_applied(false, 41, mir_vid, unlocked, 300.0);
+        assert!(!ledger.has_remote_lock(mir_vid));
+
+        ledger.mark_applied(false, 41, mir_vid, locked, 400.0);
+        assert_eq!(ledger.drain_remote_locks(), vec![mir_vid]);
+        assert_eq!(ledger.remote_lock_count(), 0);
+    }
+
+    #[test]
+    fn local_inside_unlock_is_never_deferred_when_repair_waits_for_boarding_hold() {
+        let mut ledger = VehDamageLedger::default();
+        let vid: Entity = [0x7777, 1];
+
+        // Car starts damaged and remotely locked.
+        let damaged_locked = VehicleDamageState {
+            engine_hp: 500,
+            door_broken_mask: 0b0001,
+            door_lock_status: door_lock::LOCKED,
+            ..VehicleDamageState::default()
+        };
+        ledger.receive_remote(false, 7, damaged_locked);
+        ledger.mark_applied(false, 7, vid, damaged_locked, 1_000.0);
+        assert!(ledger.has_remote_lock(vid));
+
+        // Simultaneous: local player is seated inside, boarding hold is active (`door_busy = true`),
+        // and a full owner repair (`fixed_epoch = 1`) arrives!
+        let repaired_locked = VehicleDamageState {
+            fixed_epoch: 1,
+            door_lock_status: door_lock::LOCKED,
+            ..VehicleDamageState::default()
+        };
+        ledger.receive_remote(false, 7, repaired_locked);
+
+        let (plan, committed, deferred) = ledger
+            .next_apply_with_door_policy(false, 7, vid, true, true, 1_200.0)
+            .expect("must emit immediate unlock even while deferring SetVehicleFixed");
+        assert!(deferred, "SetVehicleFixed must remain deferred during boarding hold");
+        assert!(!plan.call_fixed_first, "SetVehicleFixed must not slam doors during boarding");
+        assert_eq!(plan.set_door_lock, Some(door_lock::UNLOCKED), "local_inside unlock must fire immediately");
+        assert_eq!(committed.door_lock_status, door_lock::UNLOCKED);
+        assert_eq!(committed.fixed_epoch, 0, "repair epoch remains uncommitted until hold ends");
+        ledger.mark_applied(false, 7, vid, committed, 1_200.0);
+        assert!(!ledger.has_remote_lock(vid));
+
+        // Once boarding clears, full repair fires cleanly without re-locking the seated player!
+        let (rep_plan, rep_committed, rep_def) = ledger
+            .next_apply_with_door_policy(false, 7, vid, false, true, 4_500.0)
+            .expect("deferred SetVehicleFixed fires once door_busy ends");
+        assert!(!rep_def);
+        assert!(rep_plan.call_fixed_first);
+        assert_eq!(rep_plan.set_door_lock, None, "must stay unlocked while local player is still seated");
+        assert_eq!(rep_committed.fixed_epoch, 1);
+        assert_eq!(rep_committed.door_lock_status, door_lock::UNLOCKED);
+    }
+
+    #[test]
+    fn proxy_damage_poll_paces_at_250ms_and_guest_door_break_respects_owner_boarding_hold() {
+        let mut ledger = VehDamageLedger::default();
+        let proxy: Entity = [0x2222, 3];
+        let owner: Entity = [0x3333, 4];
+
+        // 1. Proxy damage poll is strictly paced at DAMAGE_POLL_MS (250 ms), never 60 FPS!
+        assert!(ledger.should_poll_proxy(15, proxy, 1_000.0));
+        assert_eq!(ledger.observe_proxy_damage(15, proxy, VehicleDamageState::default(), 1_000.0), None);
+        assert!(!ledger.should_poll_proxy(15, proxy, 1_016.0));
+        assert!(!ledger.should_poll_proxy(15, proxy, 1_249.0));
+        assert!(ledger.should_poll_proxy(15, proxy, 1_250.0));
+        assert_eq!(ledger.observe_proxy_damage(15, proxy, VehicleDamageState::default(), 1_250.0), None);
+        assert!(!ledger.should_poll_proxy(15, proxy, 1_266.0), "unchanged poll still advances cooldown");
+        assert!(ledger.should_poll_proxy(15, proxy, 1_500.0));
+
+        // 2. Owner boarding hold defers guest door break, applies tyres immediately, avoids false repair epoch,
+        //    and flushes the broken door once boarding completes.
+        let pristine = VehicleDamageState::default();
+        assert_eq!(ledger.observe_owner(false, 16, owner, pristine, 100.0), None);
+        let guest_hit = VehicleDamageState {
+            tyre_burst_mask: 0b0100,
+            door_broken_mask: 0b0010,
+            ..VehicleDamageState::default()
+        };
+        let (plan_opt, deferred) =
+            ledger.apply_guest_damage_on_owner_with_door_hold(16, owner, guest_hit, true, 400.0);
+        assert!(deferred);
+        let plan = plan_opt.expect("tyre burst applies immediately");
+        assert_eq!(plan.burst_tyres, 0b0100);
+        assert_eq!(plan.break_doors, 0, "door break deferred while boarding");
+
+        // Owner polling intact door while deferred must NOT falsely detect a full repair!
+        let intact_with_tyre = VehicleDamageState { tyre_burst_mask: 0b0100, ..VehicleDamageState::default() };
+        assert_eq!(ledger.observe_owner(false, 16, owner, intact_with_tyre, 700.0), None);
+
+        // Still busy -> nothing flushes yet; once boarding ends -> deferred door break flushes cleanly.
+        assert_eq!(ledger.take_deferred_owner_doors(16, owner, true, 1_000.0), None);
+        let flush = ledger
+            .take_deferred_owner_doors(16, owner, false, 3_600.0)
+            .expect("deferred door break flushes after hold");
+        assert_eq!(flush.break_doors, 0b0010);
+        assert_eq!(ledger.take_deferred_owner_doors(16, owner, false, 3_616.0), None);
+
+        // A full owner repair cancels any queued guest door break from the prior epoch.
+        let guest_hit2 = VehicleDamageState {
+            tyre_burst_mask: 0b0100,
+            door_broken_mask: 0b0110,
+            ..VehicleDamageState::default()
+        };
+        let (_, def2) = ledger.apply_guest_damage_on_owner_with_door_hold(16, owner, guest_hit2, true, 4_000.0);
+        assert!(def2);
+        let repaired = ledger
+            .observe_owner(false, 16, owner, VehicleDamageState::default(), 4_300.0)
+            .expect("full repair increments epoch");
+        assert_eq!(repaired.fixed_epoch, 1);
+        assert_eq!(
+            ledger.take_deferred_owner_doors(16, owner, false, 7_500.0),
+            None,
+            "old deferred guest door break must not survive full owner repair"
+        );
     }
 }

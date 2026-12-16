@@ -16,7 +16,7 @@ use crate::native::{Args, Entity, Native, entity_of, vector_of};
 use crate::shield::RateGate;
 use crate::vehicle::{
     self, Boarding, Car, CarWorld, CollisionGate, CollisionMode, ControlAsk, Nearby, OrientationDrive, Registrar, Role, RotationPlan, SeatFix,
-    VehicleControlWrite, WarpWatch,
+    VehicleControlWrite, VehicleVisualPlan, VehicleVisualSync, WarpWatch,
 };
 use crate::walk::{Vec3, far};
 
@@ -53,7 +53,9 @@ struct Proxy {
     rot_vel: Vec3,
     handbrake: Option<bool>,
     siren: Option<bool>,
+    brake_lights: Option<bool>,
     engine_on: Option<bool>,
+    visuals: VehicleVisualSync,
     warps: u32,
     /// The title's boat anchor released on this proxy's current entity.
     unanchored: bool,
@@ -79,7 +81,9 @@ impl Proxy {
             rot_vel: [0.0; 3],
             handbrake: None,
             siren: None,
+            brake_lights: None,
             engine_on: None,
+            visuals: VehicleVisualSync::default(),
             warps: 0,
             unanchored: false,
             handed_away_ms: f64::MIN,
@@ -163,6 +167,7 @@ pub struct VehHealthDelta {
     pub max_warp_gap_m: f32,
     pub col_holds: u32,
     pub col_timeouts: u32,
+    pub visual_applies: u32,
 }
 
 #[derive(Default)]
@@ -256,11 +261,17 @@ impl CarWorld for LiveCars<'_> {
     }
     fn destroy(&mut self, record: usize, id: Entity) {
         unsafe {
-            if id != [0, 0] {
+            let live_rec = if id != [0, 0] {
+                let rec = rt::live_vehicle_record(record, id);
                 release_mission_entity(id);
-            }
-            if record >= 0x1_0000 {
-                rt::destroy(record);
+                rec
+            } else if record >= 0x1_0000 {
+                Some(record)
+            } else {
+                None
+            };
+            if let Some(rec) = live_rec {
+                rt::destroy(rec);
             }
         }
     }
@@ -298,13 +309,192 @@ pub(super) unsafe fn unanchor_boat(vid: Entity) {
     }
 }
 
+/// Reads build `1.0.2.1` verified vehicle light, indicator, burnout, and horn state flags.
+///
+/// # Safety
+/// On the script thread; `vid` exists.
+pub(super) unsafe fn read_vehicle_visual_flags(
+    vid: Entity,
+    driver: Option<Entity>,
+    own_wheeled: bool,
+    in_burnout: bool,
+) -> u16 {
+    // SAFETY: delegated to gated reader with indicators enabled for shared player vehicles.
+    unsafe { read_vehicle_visual_flags_gated(vid, driver, own_wheeled, in_burnout, true) }
+}
+
+/// Reads build `1.0.2.1` verified vehicle light, indicator (when `poll_indicators`), burnout,
+/// and horn state flags. Allows distant empty parked ambient vehicles to skip indicator native
+/// queries during 15 Hz Owner scans while preserving full visual fidelity nearby and on drivers.
+///
+/// # Safety
+/// On the script thread; `vid` exists.
+pub(super) unsafe fn read_vehicle_visual_flags_gated(
+    vid: Entity,
+    driver: Option<Entity>,
+    own_wheeled: bool,
+    in_burnout: bool,
+    poll_indicators: bool,
+) -> u16 {
+    let mut flags = 0u16;
+    // SAFETY: build 1.0.2.1 decomp-verified null-checked light/indicator/horn queries.
+    unsafe {
+        let lights_on = call(
+            Native::GetVehicleLightOn,
+            Args::new().entity(vid).cell(u64::from(vehicle::LIGHT_HASH_HEADLIGHTS)),
+        )
+        .is_some_and(|r| r[0] as u8 != 0);
+        if lights_on {
+            flags |= vflag::LIGHTS_ON;
+            if call(
+                Native::GetVehicleLightOn,
+                Args::new().entity(vid).cell(u64::from(vehicle::LIGHT_HASH_HIGH_BEAMS)),
+            )
+            .is_some_and(|r| r[0] as u8 != 0)
+            {
+                flags |= vflag::HIGH_BEAMS;
+            }
+        }
+        if poll_indicators {
+            if call(Native::IsVehicleIndicatorLightOn, Args::new().entity(vid).flag(true))
+                .is_some_and(|r| r[0] as u8 != 0)
+            {
+                flags |= vflag::INDICATOR_LEFT;
+            }
+            if call(Native::IsVehicleIndicatorLightOn, Args::new().entity(vid).flag(false))
+                .is_some_and(|r| r[0] as u8 != 0)
+            {
+                flags |= vflag::INDICATOR_RIGHT;
+            }
+        }
+        if own_wheeled && in_burnout {
+            flags |= vflag::BURNOUT;
+        }
+        if driver.is_some_and(|drv| exists(drv) && asks(Native::IsPedPressingHorn, drv)) {
+            flags |= vflag::HORN;
+        }
+    }
+    flags
+}
+
+/// Applies a [`VehicleVisualPlan`] to `vid` using build `1.0.2.1` verified natives.
+/// Returns the number of native writes issued (for `SyncDiagnostics::veh_visual_applies`).
+///
+/// # Safety
+/// On the script thread; `vid` exists.
+pub(super) unsafe fn apply_vehicle_visual_plan(
+    vid: Entity,
+    plan: VehicleVisualPlan,
+    verified_wheeled: bool,
+) -> u32 {
+    let mut applied = 0u32;
+    // SAFETY: build 1.0.2.1 null-checked visual natives; `SetVehicleBurnout` gated on verified wheeled only.
+    unsafe {
+        if let Some(mode) = plan.headlight_mode {
+            call(Native::SetVehicleHeadlightState, Args::new().entity(vid).int(mode).int(0).int(0));
+            applied += 1;
+        }
+        if let Some(on) = plan.fullbeam {
+            call(Native::SetVehicleFullbeam, Args::new().entity(vid).flag(on));
+            applied += 1;
+        }
+        if let Some(on) = plan.indicator_left {
+            call(Native::SetVehicleIndicatorLights, Args::new().entity(vid).flag(true).flag(on));
+            applied += 1;
+        }
+        if let Some(on) = plan.indicator_right {
+            call(Native::SetVehicleIndicatorLights, Args::new().entity(vid).flag(false).flag(on));
+            applied += 1;
+        }
+        if verified_wheeled && let Some(on) = plan.burnout {
+            call(Native::SetVehicleBurnout, Args::new().entity(vid).flag(on));
+            applied += 1;
+        }
+        if let Some(ms) = plan.horn_play_ms {
+            call(Native::PlayVehicleHornForDuration, Args::new().entity(vid).int(ms));
+            applied += 1;
+        } else if plan.horn_stop {
+            call(Native::StopVehicleHorn, Args::new().entity(vid));
+            applied += 1;
+        }
+    }
+    applied
+}
+
+/// Restores remote-driven vehicle lights, indicators, horn, and (when `clear_burnout`) wheeled
+/// burnout back to native engine defaults (`HeadlightState = 0` Auto, indicators off, horn stopped).
+///
+/// # Safety
+/// On the script thread; `id` exists.
+pub(super) unsafe fn clear_vehicle_visuals(id: Entity, clear_burnout: bool) {
+    // SAFETY: build 1.0.2.1 null-checked natives; `clear_burnout` only true for confirmed wheeled vehicles.
+    unsafe {
+        call(Native::SetVehicleHeadlightState, Args::new().entity(id).int(0).int(0).int(0));
+        call(Native::SetVehicleFullbeam, Args::new().entity(id).flag(false));
+        call(Native::SetVehicleIndicatorLights, Args::new().entity(id).flag(true).flag(false));
+        call(Native::SetVehicleIndicatorLights, Args::new().entity(id).flag(false).flag(false));
+        call(Native::StopVehicleHorn, Args::new().entity(id));
+        if clear_burnout {
+            call(Native::SetVehicleBurnout, Args::new().entity(id).flag(false));
+        }
+    }
+}
+
+/// Unlocks `id` back to `UNLOCKED` (`1`) only if it currently holds a safe replicated locked
+/// status (`2`/`3`/`7`/`10`), never touching `LOCKED_PLAYER_INSIDE` (`4`), `INDIVIDUAL_DOORS` (`11`),
+/// or already-unlocked vehicles.
+///
+/// # Safety
+/// On the script thread; `id` is a live vehicle handle.
+pub(super) unsafe fn unlock_vehicle_if_safe_locked(id: Entity) {
+    // SAFETY: build 1.0.2.1 null-checked door lock getter/setter on the script thread.
+    unsafe {
+        if exists(id)
+            && call(Native::GetVehicleDoorLockStatus, Args::new().entity(id))
+                .is_some_and(|r| crate::veh_damage::is_locked_door_state(coop_proto::door_lock::sanitize_engine_status(r[0] as i32)))
+        {
+            call(
+                Native::SetVehicleDoorsLocked,
+                Args::new().entity(id).int(i32::from(coop_proto::door_lock::UNLOCKED)),
+            );
+        }
+    }
+}
+
+/// Consumes any co-op-applied remote door lock tracked for `id` and unlocks it ONLY when
+/// [`crate::veh_damage::should_unlock_on_vehicle_release`] permits (never altering untouched
+/// native/mission cars or erasing locks across passive empty ownership handoffs).
+///
+/// # Safety
+/// On the script thread.
+pub(super) unsafe fn maybe_unlock_coop_locked(
+    id: Entity,
+    veh_damages: &mut crate::veh_damage::VehDamageLedger,
+    local_inside_or_entering: bool,
+    is_mission_protected: bool,
+    is_disconnect_or_solo_release: bool,
+) {
+    let was_coop_locked = veh_damages.take_remote_lock(id);
+    if crate::veh_damage::should_unlock_on_vehicle_release(
+        was_coop_locked,
+        local_inside_or_entering,
+        is_mission_protected,
+        is_disconnect_or_solo_release,
+    ) {
+        // SAFETY: as this function's.
+        unsafe { unlock_vehicle_if_safe_locked(id) };
+    }
+}
+
 /// The world's again, as it would be: unfrozen, no handbrake, throttle, brake or steer bias left on, gravity on.
+/// Door locks are never unconditionally altered here (handled strictly via [`maybe_unlock_coop_locked`]).
 unsafe fn let_go(id: Entity) {
     // SAFETY: script commands and verified fail-closed ECS control clear on the script thread.
     unsafe {
         freeze(id, false);
         let _ = rt::clear_vehicle_controls_safe(None, id);
         call(Native::SetVehicleBrakeLights, Args::new().entity(id).flag(false));
+        clear_vehicle_visuals(id, false);
         call(Native::SetVehicleGravity, Args::new().entity(id).flag(true));
     }
 }
@@ -581,7 +771,14 @@ impl Vehicles {
     ///
     /// # Safety
     /// On the script thread.
-    pub unsafe fn on_event(&mut self, ev: &IpcEvent, local_id: u8, now: f64) {
+    pub unsafe fn on_event(
+        &mut self,
+        ev: &IpcEvent,
+        local_id: u8,
+        in_mission: bool,
+        veh_damages: &mut crate::veh_damage::VehDamageLedger,
+        now: f64,
+    ) {
         match ev.event_kind() {
             coop_ipc::EventKind::VehicleSpawned => {
                 let (net_id, owner, tag) = (ev.u32_a, ev.player_id, ev.u32_b);
@@ -622,7 +819,16 @@ impl Vehicles {
                         // SAFETY: as this function's.
                         unsafe {
                             if exists(id) {
+                                if p.visuals.burnout_asserted()
+                                    && rt::local_vehicle_caps(rt::live_vehicle_record(p.record, id), p.local_kind)
+                                        .is_verified_wheeled()
+                                {
+                                    call(Native::SetVehicleBurnout, Args::new().entity(id).flag(false));
+                                }
                                 let_go(id);
+                                let local_in = self.local.is_some_and(|l| l.id == id) || self.entering == Some(id);
+                                let is_mission = in_mission && asks(Native::IsEntityAMissionEntity, id);
+                                maybe_unlock_coop_locked(id, veh_damages, local_in, is_mission, false);
                             }
                         }
                         log!("vehicle #{net_id}: control handed to this game (no recreation)");
@@ -659,7 +865,7 @@ impl Vehicles {
                 if let Some(i) = self.proxies.iter().position(|p| p.net_id == net_id) {
                     let mut p = self.proxies.remove(i);
                     // SAFETY: as this function's.
-                    unsafe { self.release_proxy(&mut p) };
+                    unsafe { self.release_proxy(&mut p, in_mission, veh_damages) };
                 }
             }
             _ => {}
@@ -668,13 +874,38 @@ impl Vehicles {
 
     /// Lets a proxy go: never out of the world while the local player sits
     /// in it, gets into it or stands beside it (it is left to the world).
-    unsafe fn release_proxy(&mut self, p: &mut Proxy) {
+    unsafe fn release_proxy(
+        &mut self,
+        p: &mut Proxy,
+        in_mission: bool,
+        veh_damages: &mut crate::veh_damage::VehDamageLedger,
+    ) {
         let local_pos = self.local_pos;
         let preserve = p.car.here().is_some_and(|id| {
             // SAFETY: as the caller's.
             let apart = unsafe { coords(id) }.zip(local_pos).map(|(a, b)| far(a, b));
             vehicle::should_preserve_vehicle(id, self.local.map(|l| l.id), self.entering, apart)
         });
+        if let Some(id) = p.car.here() {
+            if p.visuals.burnout_asserted()
+                && unsafe {
+                    exists(id)
+                        && rt::local_vehicle_caps(rt::live_vehicle_record(p.record, id), p.local_kind)
+                            .is_verified_wheeled()
+                }
+            {
+                unsafe { call(Native::SetVehicleBurnout, Args::new().entity(id).flag(false)) };
+            }
+            if preserve {
+                let local_in = self.local.is_some_and(|l| l.id == id) || self.entering == Some(id);
+                let is_mission = in_mission && unsafe { exists(id) && asks(Native::IsEntityAMissionEntity, id) };
+                // SAFETY: as the caller's.
+                unsafe { maybe_unlock_coop_locked(id, veh_damages, local_in, is_mission, true) };
+            } else {
+                let _ = veh_damages.take_remote_lock(id);
+            }
+        }
+        p.visuals.reset();
         let mut w = LiveCars { asked: &mut self.asked_models };
         p.car.release(&mut w, preserve);
     }
@@ -683,12 +914,17 @@ impl Vehicles {
     ///
     /// # Safety
     /// On the script thread.
-    pub unsafe fn release_all(&mut self, local_pos: Option<Vec3>) {
+    pub unsafe fn release_all(
+        &mut self,
+        local_pos: Option<Vec3>,
+        in_mission: bool,
+        veh_damages: &mut crate::veh_damage::VehDamageLedger,
+    ) {
         self.local_pos = local_pos;
         let mut proxies = std::mem::take(&mut self.proxies);
         for p in &mut proxies {
             // SAFETY: as this function's.
-            unsafe { self.release_proxy(p) };
+            unsafe { self.release_proxy(p, in_mission, veh_damages) };
         }
         if !proxies.is_empty() || !self.owned.is_empty() {
             log!("vehicles: {} proxies and {} owned vehicles let go", proxies.len(), self.owned.len());
@@ -714,7 +950,12 @@ impl Vehicles {
     ///
     /// # Safety
     /// On the script thread.
-    pub unsafe fn release_proxies_for_resync(&mut self, local_pos: Option<Vec3>) {
+    pub unsafe fn release_proxies_for_resync(
+        &mut self,
+        local_pos: Option<Vec3>,
+        in_mission: bool,
+        veh_damages: &mut crate::veh_damage::VehDamageLedger,
+    ) {
         self.local_pos = local_pos;
         let local_vid = self.local.map(|l| l.id);
         let mut keep = Vec::new();
@@ -724,7 +965,7 @@ impl Vehicles {
                 keep.push(p);
             } else {
                 // SAFETY: as this function's.
-                unsafe { self.release_proxy(&mut p) };
+                unsafe { self.release_proxy(&mut p, in_mission, veh_damages) };
                 dropped += 1;
             }
         }
@@ -738,14 +979,19 @@ impl Vehicles {
     ///
     /// # Safety
     /// On the script thread.
-    pub unsafe fn tick(&mut self, c: &Ctx, col_req: &mut vehicle::CollisionRequestScheduler) -> Published {
+    pub unsafe fn tick(
+        &mut self,
+        c: &Ctx,
+        col_req: &mut vehicle::CollisionRequestScheduler,
+        veh_damages: &mut crate::veh_damage::VehDamageLedger,
+    ) -> Published {
         // SAFETY (whole body): script commands and records of the title on its script thread.
         unsafe {
             self.local_pos = c.local_pos;
             self.read_local_ride(c);
             if !c.enabled {
                 if self.active || !self.proxies.is_empty() || !self.owned.is_empty() {
-                    self.release_all(c.local_pos);
+                    self.release_all(c.local_pos, c.in_mission, veh_damages);
                 }
                 return self.published(c);
             }
@@ -755,7 +1001,7 @@ impl Vehicles {
             }
             self.drive_handoff(c);
             self.keep_owned(c);
-            self.run_proxies(c, col_req);
+            self.run_proxies(c, col_req, veh_damages);
             self.published(c)
         }
     }
@@ -912,7 +1158,12 @@ impl Vehicles {
     }
 
     /// Every shared vehicle not simulated here: realized near, steered, let go far.
-    unsafe fn run_proxies(&mut self, c: &Ctx, col_req: &mut vehicle::CollisionRequestScheduler) {
+    unsafe fn run_proxies(
+        &mut self,
+        c: &Ctx,
+        col_req: &mut vehicle::CollisionRequestScheduler,
+        veh_damages: &mut crate::veh_damage::VehDamageLedger,
+    ) {
         // Forget proxies the registry no longer lists.
         let mut i = 0;
         while i < self.proxies.len() {
@@ -928,7 +1179,7 @@ impl Vehicles {
             if !listed || far_away {
                 let mut p = self.proxies.remove(i);
                 // SAFETY: as `tick`.
-                unsafe { self.release_proxy(&mut p) };
+                unsafe { self.release_proxy(&mut p, c.in_mission, veh_damages) };
                 continue;
             }
             i += 1;
@@ -1014,7 +1265,20 @@ impl Vehicles {
             if let (true, Some(id)) = (ours, self.proxies[i].car.here()) {
                 let p = self.proxies.remove(i);
                 // SAFETY: as `tick`.
-                unsafe { let_go(id) };
+                unsafe {
+                    if p.visuals.burnout_asserted()
+                        && rt::local_vehicle_caps(rt::live_vehicle_record(p.record, id), p.local_kind)
+                            .is_verified_wheeled()
+                    {
+                        call(Native::SetVehicleBurnout, Args::new().entity(id).flag(false));
+                    }
+                    let_go(id);
+                    let local_in = self.local.is_some_and(|l| l.id == id)
+                        || self.entering == Some(id)
+                        || c.boarding_veh == Some(id);
+                    let is_mission = c.in_mission && asks(Native::IsEntityAMissionEntity, id);
+                    maybe_unlock_coop_locked(id, veh_damages, local_in, is_mission, false);
+                }
                 log!("vehicle #{}: owned by this game now; simulated here", p.net_id);
                 self.owned.push(Owned::new(p.net_id, id, p.kind, true, c.now));
                 continue;
@@ -1061,6 +1325,7 @@ impl Vehicles {
                         p.handbrake = None;
                         p.siren = None;
                         p.engine_on = None;
+                        p.visuals.reset();
                         p.unanchored = false;
                         p.gate = if collision_loaded(id) { CollisionGate::adopted_settled(id) } else { CollisionGate::default() };
                         log!("vehicle #{}: promoted the open-world mirror {:#x} {d:.1} m away in place (no duplicate)", p.net_id, slot.model);
@@ -1098,6 +1363,7 @@ impl Vehicles {
                         p.handbrake = None;
                         p.siren = None;
                         p.engine_on = None;
+                        p.visuals.reset();
                         p.unanchored = false;
                         p.gate = if collision_loaded(n.id) {
                             CollisionGate::adopted_settled(n.id)
@@ -1124,6 +1390,7 @@ impl Vehicles {
                     p.last_step_ms = None;
                     p.prev_rot = None;
                     p.rot_vel = [0.0; 3];
+                    p.visuals.reset();
                     p.unanchored = false;
                     if !collision_loaded(id) {
                         log!("vehicle #{}: proxy here ({:#x}, {}), held until its ground loads", p.net_id, slot.model, p.kind.name());
@@ -1161,6 +1428,7 @@ impl Vehicles {
                 p.last_step_ms = None;
                 p.prev_rot = None;
                 p.rot_vel = [0.0; 3];
+                p.visuals.reset();
                 p.unanchored = false;
                 return;
             }
@@ -1231,10 +1499,14 @@ impl Vehicles {
                 return;
             }
 
-            // 2. The local player drives it: control is being handed over; clear ECS controls & never steer.
+            // 2. The local player drives it: control is being handed over; clear ECS controls & remote visuals.
             if local_driver {
                 p.warp.reset();
                 let _ = rt::clear_vehicle_controls_safe(live_rec, vid);
+                if p.visuals != VehicleVisualSync::default() {
+                    clear_vehicle_visuals(vid, p.visuals.burnout_asserted() && verified_wheeled);
+                    p.visuals.reset();
+                }
                 p.steer_bias = 0.0;
                 p.handbrake = Some(false);
                 return;
@@ -1345,14 +1617,20 @@ impl Vehicles {
                 yaw_rate,
                 dt_s,
             );
-            call(
-                Native::SetVehicleBrakeLights,
-                Args::new().entity(vid).flag(slot.flags & vflag::BRAKE_LIGHTS != 0),
-            );
+            let want_brake_lights = slot.flags & vflag::BRAKE_LIGHTS != 0;
+            if want_brake_lights || p.brake_lights == Some(true) {
+                call(Native::SetVehicleBrakeLights, Args::new().entity(vid).flag(want_brake_lights));
+                p.brake_lights = Some(want_brake_lights);
+            }
             if p.siren != Some(want_siren) {
                 p.siren = Some(want_siren);
                 call(Native::SetVehicleSiren, Args::new().entity(vid).flag(want_siren));
                 call(Native::SetSirenWithNoDriver, Args::new().entity(vid).flag(want_siren));
+            }
+            let vis_plan = p.visuals.step(slot.flags, verified_wheeled, c.now);
+            if !vis_plan.is_empty() {
+                let applied = apply_vehicle_visual_plan(vid, vis_plan, verified_wheeled);
+                self.health_delta.visual_applies = self.health_delta.visual_applies.saturating_add(applied);
             }
 
             // 6. Drive wheeled proxies natively: inject ECS controls (`steering`, `throttle`,
@@ -1511,13 +1789,14 @@ impl Vehicles {
                 let own_caps = rt::local_vehicle_caps(live_rec, None);
                 let own_wheeled = own_caps.is_verified_wheeled();
                 let (steer_f, throttle_f, brake_f) = if let Some(rec) = live_rec { rt::vehicle_controls(rec) } else { (0.0, 0.0, 0.0) };
+                let driver = in_seat(o.id, DRIVER_SEAT);
                 let in_burnout = own_wheeled && asks(Native::IsVehicleInBurnout, o.id);
 
                 let mut flags = vflag::pack_throttle(throttle_f);
                 if own_wheeled && wheels_down(o.id) {
                     flags |= vflag::ON_WHEELS;
                 }
-                if in_seat(o.id, DRIVER_SEAT).is_some() || in_burnout {
+                if driver.is_some() || in_burnout {
                     flags |= vflag::ENGINE_ON;
                 }
                 if vel[0].hypot(vel[1]) < vehicle::PARKED_SPEED_MS && !in_burnout && throttle_f.abs() < 0.08 {
@@ -1529,6 +1808,7 @@ impl Vehicles {
                 if asks(Native::IsVehicleSirenOn, o.id) {
                     flags |= vflag::SIRENS;
                 }
+                flags |= read_vehicle_visual_flags(o.id, driver, own_wheeled, in_burnout);
                 // Only a story mission's own vehicle is locked: never one this mod
                 // persisted, and never anything in free roam (the title and this mod
                 // both mark ordinary player cars as mission entities to keep them).

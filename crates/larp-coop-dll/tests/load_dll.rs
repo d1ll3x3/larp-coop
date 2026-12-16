@@ -51,8 +51,8 @@ fn the_dll_loads_starts_its_worker_and_keeps_looking_without_touching_anything()
         std::thread::sleep(Duration::from_millis(100));
     }
     let (h, loc) = later.expect("heartbeat keeps moving");
-    assert_eq!(h.magic, coop_ipc::MAGIC, "DLL must publish IPC v27 magic");
-    assert_eq!(h.version, coop_ipc::VERSION, "DLL must publish IPC v27 version");
+    assert_eq!(h.magic, coop_ipc::MAGIC, "DLL must publish IPC v28 magic");
+    assert_eq!(h.version, coop_ipc::VERSION, "DLL must publish IPC v28 version");
     assert_eq!(h.struct_size, coop_ipc::FILE_SIZE as u32, "DLL must publish exact IPC v27 size (309952 B)");
     assert_eq!(h.game_pid, std::process::id());
     assert_eq!(h.attach_state, AttachState::Searching, "no title here: still searching");

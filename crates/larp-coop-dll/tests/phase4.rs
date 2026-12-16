@@ -49,6 +49,7 @@ fn parked_vs_occupied_street_vehicles_and_multi_anchor_bot_visibility() {
         id: [77, 1],
         model_hash: 0x1234_5678,
         kind_code: 0,
+        is_vehicle: true,
         parked_at_ms: 1_000.0,
     });
     assert!(pool.is_dormant([77, 1]));

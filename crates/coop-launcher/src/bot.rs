@@ -8121,9 +8121,9 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        let p1_ipc = p1_ipc.expect("real coop-client connected to real coop-server on IPC v27");
-        assert_eq!(p1_ipc.header().magic, *b"LARPC27\0");
-        assert_eq!(p1_ipc.header().version, 27);
+        let p1_ipc = p1_ipc.expect("real coop-client connected to real coop-server on IPC v28");
+        assert_eq!(p1_ipc.header().magic, *b"LARPC28\0");
+        assert_eq!(p1_ipc.header().version, 28);
         assert_eq!(p1_ipc.header().struct_size, 309_952);
 
         // Helper simulating larp_coop.dll writing LocalSnapshot + Option B LocalAnimSlot to player1.ipc.
@@ -8265,7 +8265,7 @@ mod tests {
             .expect("run coop-client inspect");
         assert!(inspect_out.status.success());
         let json_txt = String::from_utf8_lossy(&inspect_out.stdout);
-        assert!(json_txt.contains("\"magic\":\"LARPC27\"") && json_txt.contains("\"struct_size\":309952"));
+        assert!(json_txt.contains("\"magic\":\"LARPC28\"") && json_txt.contains("\"struct_size\":309952"));
         assert!(json_txt.contains("\"local_anim\":{") && json_txt.contains("\"anim\":{"));
         assert!(
             json_txt.contains("\"kind\":17")

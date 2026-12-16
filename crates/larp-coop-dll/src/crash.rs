@@ -204,8 +204,147 @@ impl BreadcrumbRing {
     }
 }
 
+/// Default script-thread stall threshold (ms) before emitting a forensic hang snapshot.
+pub const HANG_THRESHOLD_MS: u64 = 5_000;
+/// Minimum interval (ms) between repeated hang dumps while a single freeze persists.
+pub const HANG_REPEAT_COOLDOWN_MS: u64 = 15_000;
+/// Watchdog polling period (ms).
+pub const HANG_POLL_MS: u64 = 500;
+
+/// Event emitted by the pure [`HangWatchState`] state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HangEvent {
+    Ok,
+    /// Script thread heartbeat stopped advancing for `stalled_ms` (`>= HANG_THRESHOLD_MS`).
+    Hung { stalled_ms: u64, last_phase: u16 },
+    /// Script thread resumed ticking after a previously reported stall of `total_stall_ms`.
+    Recovered { total_stall_ms: u64 },
+}
+
+/// Pure, deterministic script-thread freeze/hang detector (zero OS dependencies).
+///
+/// Ignores loading screens / pause menus (`paused == true`), fires on the first poll
+/// crossing `threshold_ms`, rate-limits repeated reports to `repeat_cooldown_ms`, and
+/// emits a single `Recovered` event once heartbeats resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HangWatchState {
+    threshold_ms: u64,
+    repeat_cooldown_ms: u64,
+    last_seen_beat_ms: u64,
+    last_dump_ms: u64,
+    currently_hung: bool,
+    hang_count: u32,
+    max_stall_ms: u64,
+}
+
+impl Default for HangWatchState {
+    fn default() -> HangWatchState {
+        HangWatchState::new(HANG_THRESHOLD_MS, HANG_REPEAT_COOLDOWN_MS)
+    }
+}
+
+impl HangWatchState {
+    pub const fn new(threshold_ms: u64, repeat_cooldown_ms: u64) -> HangWatchState {
+        HangWatchState {
+            threshold_ms,
+            repeat_cooldown_ms,
+            last_seen_beat_ms: 0,
+            last_dump_ms: 0,
+            currently_hung: false,
+            hang_count: 0,
+            max_stall_ms: 0,
+        }
+    }
+
+    pub const fn hang_count(&self) -> u32 {
+        self.hang_count
+    }
+
+    pub const fn max_stall_ms(&self) -> u64 {
+        self.max_stall_ms
+    }
+
+    pub const fn is_hung(&self) -> bool {
+        self.currently_hung
+    }
+
+    /// Evaluates one watchdog poll at monotonic wall clock `now_ms`.
+    pub fn evaluate(&mut self, now_ms: u64, beat_ms: u64, paused: bool, last_phase: u16) -> HangEvent {
+        if beat_ms == 0 || paused {
+            self.currently_hung = false;
+            self.last_seen_beat_ms = beat_ms;
+            return HangEvent::Ok;
+        }
+        if beat_ms != self.last_seen_beat_ms {
+            let was_hung = self.currently_hung;
+            let prev_beat = self.last_seen_beat_ms;
+            self.last_seen_beat_ms = beat_ms;
+            self.currently_hung = false;
+            if was_hung && prev_beat > 0 && beat_ms > prev_beat {
+                let total = beat_ms.saturating_sub(prev_beat);
+                if total > self.max_stall_ms {
+                    self.max_stall_ms = total;
+                }
+                return HangEvent::Recovered { total_stall_ms: total };
+            }
+            return HangEvent::Ok;
+        }
+        let stalled_ms = now_ms.saturating_sub(beat_ms);
+        if stalled_ms < self.threshold_ms {
+            return HangEvent::Ok;
+        }
+        if stalled_ms > self.max_stall_ms {
+            self.max_stall_ms = stalled_ms;
+        }
+        if !self.currently_hung || now_ms.saturating_sub(self.last_dump_ms) >= self.repeat_cooldown_ms {
+            let first = !self.currently_hung;
+            self.currently_hung = true;
+            self.last_dump_ms = now_ms;
+            if first {
+                self.hang_count = self.hang_count.saturating_add(1);
+            }
+            HangEvent::Hung { stalled_ms, last_phase }
+        } else {
+            HangEvent::Ok
+        }
+    }
+}
+
+/// Formats a lock-free stack-allocated hang snapshot (zero heap allocations).
+pub fn format_hang_report<const N: usize>(
+    out: &mut StackBuf<N>,
+    stalled_ms: u64,
+    last_phase: u16,
+    title_base: usize,
+    title_size: usize,
+    crumbs: &[Breadcrumb],
+) {
+    let _ = writeln!(out, "==== larp-coop script-thread hang snapshot ====");
+    let _ = writeln!(out, "dll_version   : {}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(out, "stalled_ms    : {stalled_ms}");
+    let _ = writeln!(out, "last_phase    : {} ({last_phase})", phase_name(last_phase));
+    let _ = writeln!(out, "title_image   : base={title_base:#018x} size={title_size:#x}");
+    let _ = writeln!(out, "breadcrumbs   : {} most recent (oldest -> newest)", crumbs.len());
+    for (idx, c) in crumbs.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  [{:02}] {:>8} ms  {:<15} native={:#018x} arg0={:#018x}",
+            idx,
+            c.ms_since_start,
+            phase_name(c.phase),
+            c.native_hash,
+            c.arg0
+        );
+    }
+}
+
 static RING: BreadcrumbRing = BreadcrumbRing::new();
 static ARMED: AtomicBool = AtomicBool::new(false);
+static LAST_BEAT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_BEAT_PHASE: AtomicU16 = AtomicU16::new(phase::NONE);
+static HANG_PAUSED: AtomicBool = AtomicBool::new(true);
+static HANG_COUNT: AtomicU32 = AtomicU32::new(0);
+static HANG_MAX_MS: AtomicU64 = AtomicU64::new(0);
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static TITLE_SIZE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(windows)]
@@ -217,6 +356,24 @@ static DLL_SIZE: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 pub fn push(ms_since_start: u32, phase: u16, native_hash: u64, arg0: u64) {
     RING.push(ms_since_start, phase, native_hash, arg0);
+}
+
+/// Records a script-thread heartbeat (single relaxed atomic store — zero locks/allocs).
+#[inline]
+pub fn beat(now_ms: u64, current_phase: u16) {
+    LAST_BEAT_PHASE.store(current_phase, Ordering::Relaxed);
+    LAST_BEAT_MS.store(now_ms.max(1), Ordering::Release);
+}
+
+/// Pauses or resumes hang detection (e.g. paused during loading screens or game pause).
+#[inline]
+pub fn set_hang_watch_paused(paused: bool) {
+    HANG_PAUSED.store(paused, Ordering::Release);
+}
+
+/// Returns `(hang_events, max_stall_ms)` observed by the background hang watchdog.
+pub fn hang_stats() -> (u32, u64) {
+    (HANG_COUNT.load(Ordering::Relaxed), HANG_MAX_MS.load(Ordering::Relaxed))
 }
 
 /// Whether the Windows VEH crash handler has been registered.
@@ -413,6 +570,101 @@ mod win_veh {
 #[cfg(windows)]
 pub use win_veh::init as init_veh;
 
+#[cfg(windows)]
+mod win_hang {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, CreateFileA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, WriteFile,
+    };
+
+    use super::{
+        HANG_COUNT, HANG_MAX_MS, HANG_PAUSED, HANG_POLL_MS, HangEvent, HangWatchState, LAST_BEAT_MS, LAST_BEAT_PHASE,
+        RING, StackBuf, TITLE_BASE, TITLE_SIZE, format_hang_report,
+    };
+
+    static WATCHDOG_RUNNING: AtomicBool = AtomicBool::new(false);
+    static WATCHDOG_STOP: AtomicBool = AtomicBool::new(false);
+
+    /// Starts the low-overhead background hang watchdog writing freeze snapshots to
+    /// `hang_log_path` (separate from `larp-coop-crash.log`). Safe to call once; idempotent.
+    pub fn start(hang_log_path: PathBuf, clock_origin: Instant) {
+        if WATCHDOG_RUNNING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        WATCHDOG_STOP.store(false, Ordering::Release);
+        let path_bytes: Vec<u8> = {
+            let mut b = hang_log_path.to_string_lossy().as_bytes().to_vec();
+            b.truncate(511);
+            b.push(0);
+            b
+        };
+        let _ = std::thread::Builder::new().name("larp-hangwatch".into()).spawn(move || {
+            let mut state = HangWatchState::default();
+            while !WATCHDOG_STOP.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(HANG_POLL_MS));
+                if WATCHDOG_STOP.load(Ordering::Acquire) {
+                    break;
+                }
+                let now_ms = clock_origin.elapsed().as_millis() as u64;
+                let beat_ms = LAST_BEAT_MS.load(Ordering::Acquire);
+                let paused = HANG_PAUSED.load(Ordering::Acquire);
+                let last_phase = LAST_BEAT_PHASE.load(Ordering::Relaxed);
+                match state.evaluate(now_ms, beat_ms, paused, last_phase) {
+                    HangEvent::Ok => {}
+                    HangEvent::Hung { stalled_ms, last_phase } => {
+                        HANG_COUNT.store(state.hang_count(), Ordering::Relaxed);
+                        HANG_MAX_MS.store(state.max_stall_ms(), Ordering::Relaxed);
+                        let (crumbs, count) = RING.snapshot();
+                        let mut stack = StackBuf::<8192>::new();
+                        format_hang_report(
+                            &mut stack,
+                            stalled_ms,
+                            last_phase,
+                            TITLE_BASE.load(Ordering::Acquire),
+                            TITLE_SIZE.load(Ordering::Acquire),
+                            &crumbs[..count],
+                        );
+                        let payload = stack.as_bytes();
+                        // SAFETY: Win32 raw file write using NUL-terminated path and stack buffer.
+                        unsafe {
+                            let h = CreateFileA(
+                                path_bytes.as_ptr(),
+                                GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                std::ptr::null(),
+                                CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL,
+                                std::ptr::null_mut(),
+                            );
+                            if h != INVALID_HANDLE_VALUE {
+                                let mut written = 0u32;
+                                WriteFile(h, payload.as_ptr(), payload.len() as u32, &mut written, std::ptr::null_mut());
+                                FlushFileBuffers(h);
+                                CloseHandle(h);
+                            }
+                        }
+                    }
+                    HangEvent::Recovered { .. } => {
+                        HANG_MAX_MS.store(state.max_stall_ms(), Ordering::Relaxed);
+                    }
+                }
+            }
+            WATCHDOG_RUNNING.store(false, Ordering::Release);
+        });
+    }
+
+    pub fn stop() {
+        WATCHDOG_STOP.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+pub use win_hang::{start as start_hang_watchdog, stop as stop_hang_watchdog};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +722,50 @@ mod tests {
 
         assert_eq!(resolve_rva(0x7ff8_1000_1234, info.title_base, info.title_size, info.dll_base, info.dll_size), ("larp_coop.dll", 0x1234));
         assert_eq!(resolve_rva(0x1234, info.title_base, info.title_size, info.dll_base, info.dll_size), ("external", 0x1234));
+    }
+
+    #[test]
+    fn hang_watchdog_detects_5s_freeze_ignores_loading_and_reports_recovery() {
+        let mut w = HangWatchState::default();
+        // Normal ticking produces zero false positives.
+        for t in (500u64..=10_000).step_by(500) {
+            assert_eq!(w.evaluate(t, t, false, phase::TICK_START), HangEvent::Ok);
+        }
+        assert_eq!(w.hang_count(), 0);
+
+        // Loading screen / pause for 20 s produces zero false positives.
+        assert_eq!(w.evaluate(30_000, 10_000, true, phase::TICK_START), HangEvent::Ok);
+        assert_eq!(w.hang_count(), 0);
+
+        // Real unpaused freeze starting at beat 30_500 ms.
+        assert_eq!(w.evaluate(30_500, 30_500, false, phase::WORLD_POP_MIRROR), HangEvent::Ok);
+        assert_eq!(w.evaluate(35_000, 30_500, false, phase::WORLD_POP_MIRROR), HangEvent::Ok);
+        assert_eq!(
+            w.evaluate(35_600, 30_500, false, phase::WORLD_POP_MIRROR),
+            HangEvent::Hung { stalled_ms: 5_100, last_phase: phase::WORLD_POP_MIRROR }
+        );
+        assert_eq!(w.hang_count(), 1);
+        // Inside 15 s repeat cooldown -> no spam.
+        assert_eq!(w.evaluate(40_000, 30_500, false, phase::WORLD_POP_MIRROR), HangEvent::Ok);
+        // Recovery emits once and updates max_stall_ms.
+        assert_eq!(
+            w.evaluate(41_000, 41_000, false, phase::TICK_START),
+            HangEvent::Recovered { total_stall_ms: 10_500 }
+        );
+        assert_eq!(w.max_stall_ms(), 10_500);
+        assert!(!w.is_hung());
+
+        let mut buf = StackBuf::<2048>::new();
+        format_hang_report(
+            &mut buf,
+            5_100,
+            phase::WORLD_POP_MIRROR,
+            0x7ff7_0000_0000,
+            0x0b00_0000,
+            &[Breadcrumb { ms_since_start: 30_500, phase: phase::WORLD_POP_MIRROR, native_hash: 0x1234, arg0: 7 }],
+        );
+        let text = std::str::from_utf8(buf.as_bytes()).unwrap();
+        assert!(text.contains("stalled_ms    : 5100"));
+        assert!(text.contains("WORLD_POP_MIRROR"));
     }
 }

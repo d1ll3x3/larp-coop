@@ -1,11 +1,14 @@
-//! `coop-client inspect` — reads `coop-ipc` v27 shared memory as JSON or text.
+//! `coop-client inspect` — reads `coop-ipc` v28 shared memory as JSON or text.
 
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use coop_ipc::{AnimActionSlot, Ipc, LocalAnimSlot, PopFunnelCounters, RemoteAnimSlot, StorySnapshot, get_str};
-use coop_proto::{Protagonist, ReviveKind, VehicleKind, pflag};
+use coop_ipc::{
+    AnimActionSlot, Ipc, LocalAnimSlot, LocalPopSnapshot, PopFunnelCounters, PopPedSlot, PopVehSlot, RemoteAnimSlot,
+    RemotePopSnapshot, StorySnapshot, get_str,
+};
+use coop_proto::{PopPedKind, PopVehKind, Protagonist, ReviveKind, VehicleKind, pflag, pop_pflag, vflag};
 
 fn revive_name(b: u8) -> &'static str {
     ReviveKind::from_u8(b).map_or("?", ReviveKind::name)
@@ -253,11 +256,134 @@ fn read_consistent<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
     None
 }
 
-/// Renders a single coherent JSON snapshot of the mapped `coop-ipc` v27 file.
+fn pop_ped_slot_json(p: &PopPedSlot) -> String {
+    let kind = PopPedKind::from_u8(p.kind).map_or("?", |k| match k {
+        PopPedKind::Ambient => "ambient",
+        PopPedKind::Police => "police",
+        PopPedKind::Combat => "combat",
+        PopPedKind::MissionHostile => "mission",
+    });
+    format!(
+        "{{\"net_id\":{},\"entity_gen\":{},\"kind\":{},\"tier\":{},\"flags\":{},\"model\":\"{:#x}\",\"veh_net_id\":{},\"parent_shared\":{},\"seat\":{},\"health\":{},\"weapon\":\"{:#x}\",\"pos\":{},\"vel\":{},\"heading\":{:.3},\"age_ms\":{}}}",
+        p.net_id,
+        p.entity_gen,
+        escape_json(kind),
+        p.priority_tier,
+        p.flags,
+        p.model_hash,
+        p.veh_net_id,
+        p.flags & pop_pflag::PARENT_SHARED_VEH != 0,
+        p.seat,
+        p.health,
+        p.weapon,
+        vec3_json(p.pos),
+        vec3_json(p.vel),
+        finite_or_zero(p.heading),
+        p.age_ms,
+    )
+}
+
+fn pop_veh_slot_json(v: &PopVehSlot) -> String {
+    let kind = PopVehKind::from_u8(v.kind).map_or("?", |k| match k {
+        PopVehKind::Ambient => "ambient",
+        PopVehKind::Police => "police",
+        PopVehKind::MissionLocked => "mission",
+    });
+    let speed = finite_or_zero(v.vel[0]).hypot(finite_or_zero(v.vel[1]));
+    let moving = speed >= 0.4;
+    format!(
+        "{{\"net_id\":{},\"entity_gen\":{},\"kind\":{},\"veh_kind\":{},\"tier\":{},\"pop_type\":{},\"flags\":{},\"moving\":{},\"speed\":{:.2},\"model\":\"{:#x}\",\"look\":\"{:#x}\",\"pos\":{},\"vel\":{},\"rot\":{},\"age_ms\":{}}}",
+        v.net_id,
+        v.entity_gen,
+        escape_json(kind),
+        escape_json(kind_name(v.veh_kind)),
+        v.priority_tier,
+        v.pop_type,
+        v.flags,
+        moving,
+        speed,
+        v.model_hash,
+        v.look_hash,
+        vec3_json(v.pos),
+        vec3_json(v.vel),
+        vec3_json(v.rot),
+        v.age_ms,
+    )
+}
+
+fn pop_entities_json(pop_loc: Option<&LocalPopSnapshot>, pop_rem: Option<&RemotePopSnapshot>) -> String {
+    let mut loc_vehs = Vec::new();
+    let mut loc_peds = Vec::new();
+    if let Some(l) = pop_loc {
+        let vc = usize::from(l.veh_count).min(l.vehs.len());
+        for v in l.vehs.iter().take(vc).filter(|v| v.active != 0 && v.net_id != 0) {
+            loc_vehs.push(pop_veh_slot_json(v));
+        }
+        let pc = usize::from(l.ped_count).min(l.peds.len());
+        for p in l.peds.iter().take(pc).filter(|p| p.active != 0 && p.net_id != 0) {
+            loc_peds.push(pop_ped_slot_json(p));
+        }
+    }
+    let mut rem_vehs = Vec::new();
+    let mut rem_peds = Vec::new();
+    let mut rem_moving = 0usize;
+    let mut rem_parked = 0usize;
+    let mut rem_police_vehs = 0usize;
+    let mut rem_police_peds = 0usize;
+    let mut rem_shared_parent_peds = 0usize;
+    if let Some(r) = pop_rem {
+        let vc = usize::from(r.zone.veh_count).min(r.vehs.len());
+        for v in r.vehs.iter().take(vc).filter(|v| v.active != 0 && v.net_id != 0) {
+            let speed = finite_or_zero(v.vel[0]).hypot(finite_or_zero(v.vel[1]));
+            if speed >= 0.4 {
+                rem_moving += 1;
+            } else if v.flags & (vflag::POLICE_UNIT | vflag::SIRENS | vflag::MISSION_LOCKED) == 0 {
+                rem_parked += 1;
+            }
+            if v.kind == PopVehKind::Police as u8 || (v.flags & vflag::POLICE_UNIT) != 0 {
+                rem_police_vehs += 1;
+            }
+            rem_vehs.push(pop_veh_slot_json(v));
+        }
+        let pc = usize::from(r.zone.ped_count).min(r.peds.len());
+        for p in r.peds.iter().take(pc).filter(|p| p.active != 0 && p.net_id != 0) {
+            if p.kind == PopPedKind::Police as u8 {
+                rem_police_peds += 1;
+            }
+            if p.flags & pop_pflag::PARENT_SHARED_VEH != 0 {
+                rem_shared_parent_peds += 1;
+            }
+            rem_peds.push(pop_ped_slot_json(p));
+        }
+    }
+    format!(
+        "{{\"summary\":{{\"remote_moving_vehs\":{rem_moving},\"remote_parked_vehs\":{rem_parked},\"remote_police_vehs\":{rem_police_vehs},\"remote_police_peds\":{rem_police_peds},\"remote_shared_parent_peds\":{rem_shared_parent_peds}}},\"local_vehs\":[{}],\"local_peds\":[{}],\"remote_vehs\":[{}],\"remote_peds\":[{}]}}",
+        loc_vehs.join(","),
+        loc_peds.join(","),
+        rem_vehs.join(","),
+        rem_peds.join(","),
+    )
+}
+
+/// Renders a single coherent JSON snapshot of the mapped `coop-ipc` v28 file.
 pub fn snapshot_json(ipc: &Ipc) -> String {
+    snapshot_json_with_entities(ipc, false)
+}
+
+/// Renders a single coherent JSON snapshot of the mapped `coop-ipc` v28 file,
+/// optionally embedding per-ID `pop_entities` arrays for live population diagnosis.
+pub fn snapshot_json_with_entities(ipc: &Ipc, include_entities: bool) -> String {
     let h = ipc.header();
     let loc = read_consistent(|| ipc.read_local());
     let cli = read_consistent(|| ipc.read_client());
+    let pop_loc = if include_entities {
+        read_consistent(|| {
+            let mut buf = LocalPopSnapshot::boxed_default();
+            ipc.read_pop_local_into(&mut buf).then_some(buf)
+        })
+    } else {
+        None
+    };
     let pop_rem = read_consistent(|| ipc.read_pop_remote_boxed());
     let story = read_consistent(|| ipc.read_story());
     let local_anim = read_consistent(|| ipc.read_local_anim());
@@ -395,8 +521,13 @@ pub fn snapshot_json(ipc: &Ipc) -> String {
     let pop_funnel = pop_funnel_json(pop_rem.as_deref().map(|p| &p.telemetry));
 
     let magic = String::from_utf8_lossy(&h.magic).trim_end_matches('\0').to_owned();
+    let entities_suffix = if include_entities {
+        format!(",\"pop_entities\":{}", pop_entities_json(pop_loc.as_deref(), pop_rem.as_deref()))
+    } else {
+        String::new()
+    };
     format!(
-        "{{\"magic\":{},\"version\":{},\"struct_size\":{},\"feature_flags\":{},\"game_heartbeat\":{},\"client_heartbeat\":{},\"server_connected\":{},\"local_player_id\":{},\"assigned_role\":{},\"remote_count\":{},\"rtt_ms\":{},\"interp_delay_ms\":{},\"server_tick\":{},\"ped_pool_pct\":{},\"veh_pool_pct\":{},\"alloc_frag_pct\":{},\"veh_guard_armed\":{},\"attach_state\":{},\"vehicle_count\":{},\"local_revive\":{},\"revive_pct\":{},\"party_wanted\":{},\"pop_profile\":{},\"zone_role\":{},\"world_pop_peds_live\":{},\"world_pop_vehs_live\":{},\"world_pop_peds_registered\":{},\"world_pop_vehs_registered\":{},\"world_pop_peds_pending\":{},\"world_pop_vehs_pending\":{},\"script_veh_used\":{},\"script_veh_cap\":{},\"pending_veh_used\":{},\"pending_veh_cap\":{},\"world_pop_overflow_peds\":{},\"world_pop_overflow_vehs\":{},\"pop_epoch\":{},\"queues\":{{\"g2c_len\":{},\"c2g_len\":{},\"g2c_dropped\":{},\"c2g_dropped\":{}}},\"local\":{},\"local_anim\":{},\"world\":{},\"party\":{},\"pop\":{},\"pop_funnel\":{},\"story\":{},\"remotes\":[{}],\"vehicles\":[{}]}}",
+        "{{\"magic\":{},\"version\":{},\"struct_size\":{},\"feature_flags\":{},\"game_heartbeat\":{},\"client_heartbeat\":{},\"server_connected\":{},\"local_player_id\":{},\"assigned_role\":{},\"remote_count\":{},\"rtt_ms\":{},\"interp_delay_ms\":{},\"server_tick\":{},\"ped_pool_pct\":{},\"veh_pool_pct\":{},\"alloc_frag_pct\":{},\"veh_guard_armed\":{},\"attach_state\":{},\"vehicle_count\":{},\"local_revive\":{},\"revive_pct\":{},\"party_wanted\":{},\"pop_profile\":{},\"zone_role\":{},\"world_pop_peds_live\":{},\"world_pop_vehs_live\":{},\"world_pop_peds_registered\":{},\"world_pop_vehs_registered\":{},\"world_pop_peds_pending\":{},\"world_pop_vehs_pending\":{},\"script_veh_used\":{},\"script_veh_cap\":{},\"pending_veh_used\":{},\"pending_veh_cap\":{},\"world_pop_overflow_peds\":{},\"world_pop_overflow_vehs\":{},\"pop_epoch\":{},\"queues\":{{\"g2c_len\":{},\"c2g_len\":{},\"g2c_dropped\":{},\"c2g_dropped\":{}}},\"local\":{},\"local_anim\":{},\"world\":{},\"party\":{},\"pop\":{},\"pop_funnel\":{},\"story\":{},\"remotes\":[{}],\"vehicles\":[{}]{entities_suffix}}}",
         escape_json(&magic),
         h.version,
         h.struct_size,
@@ -451,10 +582,14 @@ pub fn snapshot_json(ipc: &Ipc) -> String {
 }
 
 pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
+    inspect_with_options(path, once, as_json, false)
+}
+
+pub fn inspect_with_options(path: &Path, once: bool, as_json: bool, entities: bool) -> Result<()> {
     let ipc = Ipc::open_existing(path).with_context(|| format!("opening {}", path.display()))?;
     loop {
         if as_json {
-            println!("{}", snapshot_json(&ipc));
+            println!("{}", snapshot_json_with_entities(&ipc, entities));
         } else {
             let h = ipc.header();
             let cli = ipc.read_client();
@@ -538,6 +673,34 @@ pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
                         v.model,
                         v.pos,
                         if v.age_ms == u32::MAX { -1 } else { i64::from(v.age_ms) }
+                    );
+                }
+            }
+            if entities
+                && let Some(pr) = ipc.read_pop_remote_boxed()
+            {
+                let vc = usize::from(pr.zone.veh_count).min(pr.vehs.len());
+                let pc = usize::from(pr.zone.ped_count).min(pr.peds.len());
+                println!("   pop_remote (ep={}, vehs={}, peds={}):", pr.zone.pop_epoch, vc, pc);
+                for v in pr.vehs.iter().take(vc).filter(|v| v.active != 0 && v.net_id != 0) {
+                    println!(
+                        "     pop_veh #{} gen={} tier={} kind={} model={:#x} flags={:#x} pos={:.1?} vel={:.1?} age={}ms",
+                        v.net_id, v.entity_gen, v.priority_tier, v.kind, v.model_hash, v.flags, v.pos, v.vel, v.age_ms
+                    );
+                }
+                for p in pr.peds.iter().take(pc).filter(|p| p.active != 0 && p.net_id != 0) {
+                    println!(
+                        "     pop_ped #{} gen={} tier={} kind={} model={:#x} veh={} shared={} seat={} flags={:#x} age={}ms",
+                        p.net_id,
+                        p.entity_gen,
+                        p.priority_tier,
+                        p.kind,
+                        p.model_hash,
+                        p.veh_net_id,
+                        p.flags & pop_pflag::PARENT_SHARED_VEH != 0,
+                        p.seat,
+                        p.flags,
+                        p.age_ms
                     );
                 }
             }
@@ -658,5 +821,64 @@ mod tests {
         assert!(js.contains("\"objective\":[120.000,-45.500,11.250]"), "{js}");
         assert!(js.contains("\"last_outcome\":\"None\""), "{js}");
         assert!(!js.contains("cash") && !js.contains("reward") && !js.contains("balance"), "{js}");
+    }
+
+    #[test]
+    fn pop_entities_json_exports_per_id_fields_and_moving_parked_summary() {
+        let mut rem = RemotePopSnapshot::boxed_default();
+        rem.zone.veh_count = 2;
+        rem.zone.ped_count = 1;
+        rem.vehs[0] = PopVehSlot {
+            active: 1,
+            net_id: 10,
+            entity_gen: 2,
+            kind: PopVehKind::Police as u8,
+            veh_kind: VehicleKind::Ground as u8,
+            priority_tier: 0,
+            flags: vflag::POLICE_UNIT | vflag::SIRENS,
+            model_hash: 0xDEAD_BEEF,
+            pos: [10.0, 20.0, 3.0],
+            vel: [12.0, 0.0, 0.0],
+            age_ms: 45,
+            ..PopVehSlot::default()
+        };
+        rem.vehs[1] = PopVehSlot {
+            active: 1,
+            net_id: 11,
+            entity_gen: 1,
+            kind: PopVehKind::Ambient as u8,
+            veh_kind: VehicleKind::Ground as u8,
+            priority_tier: 2,
+            flags: vflag::HANDBRAKE,
+            model_hash: 0xCAFE_BABE,
+            pos: [15.0, 25.0, 3.0],
+            vel: [0.0; 3],
+            age_ms: 120,
+            ..PopVehSlot::default()
+        };
+        rem.peds[0] = PopPedSlot {
+            active: 1,
+            net_id: 77,
+            entity_gen: 3,
+            kind: PopPedKind::Police as u8,
+            priority_tier: 0,
+            flags: pop_pflag::IN_VEH | pop_pflag::PARENT_SHARED_VEH,
+            model_hash: 0x1234,
+            veh_net_id: 500,
+            seat: -1,
+            health: 200,
+            weapon: 0x9999,
+            age_ms: 30,
+            ..PopPedSlot::default()
+        };
+        let js = pop_entities_json(None, Some(&rem));
+        assert!(js.contains("\"remote_moving_vehs\":1"), "{js}");
+        assert!(js.contains("\"remote_parked_vehs\":1"), "{js}");
+        assert!(js.contains("\"remote_police_vehs\":1"), "{js}");
+        assert!(js.contains("\"remote_police_peds\":1"), "{js}");
+        assert!(js.contains("\"remote_shared_parent_peds\":1"), "{js}");
+        assert!(js.contains("\"net_id\":10,\"entity_gen\":2,\"kind\":\"police\""), "{js}");
+        assert!(js.contains("\"net_id\":77,\"entity_gen\":3,\"kind\":\"police\""), "{js}");
+        assert!(js.contains("\"parent_shared\":true"), "{js}");
     }
 }

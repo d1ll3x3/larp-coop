@@ -74,6 +74,20 @@ pub const REPLACE_HYSTERESIS_M: f32 = 25.0;
 pub const WARM_SPAWN_MAX_ALLOC_FRAG_PCT: u8 = 50;
 /// Maximum pending async vehicle creations allowed for faster warm-model spawn pacing.
 pub const WARM_SPAWN_MAX_PENDING_VEH: u16 = 40;
+/// Warm (already-loaded model, zero streaming alloc) fast initial-ramp ped pacing (ms)
+/// when `PED_POOL < 45%` and allocator fragmentation `< 40%`.
+pub const WARM_PED_RAMP_HEALTHY_MS: f64 = 50.0;
+/// Warm (already-loaded model, zero streaming alloc) fast initial-ramp vehicle pacing (ms)
+/// when `VEH_POOL < 50%`, `script_veh_used < ceiling - 20`, `pending_veh_used < 16`, and
+/// allocator fragmentation `< 40%`.
+pub const WARM_VEH_RAMP_HEALTHY_MS: f64 = 60.0;
+/// Maximum `PENDING_VEH_SET` entries allowed for the fast warm vehicle ramp tier.
+pub const WARM_RAMP_MAX_PENDING_VEH: u16 = 16;
+/// Maximum allocator fragmentation (%) allowed for the fast warm ramp tier.
+pub const WARM_RAMP_MAX_ALLOC_FRAG_PCT: u8 = 40;
+/// Maximum simultaneous in-flight `MirrorVehStage::Asking` async vehicle requests so
+/// warm ramp never bursts `PENDING_VEH_SET`.
+pub const MAX_CONCURRENT_MIRROR_ASKS: usize = 6;
 /// Warm (already-loaded model, zero streaming alloc) healthy ped spawn pacing (ms).
 pub const WARM_PED_SPAWN_HEALTHY_MS: f64 = 80.0;
 /// Warm (already-loaded model, zero streaming alloc) healthy vehicle spawn pacing (ms).
@@ -230,12 +244,15 @@ impl PhysicalPoolState {
 }
 
 /// Adaptive warm-vs-cold spawn pacer that speeds up already-loaded models safely when
-/// pools and allocator are healthy, while preserving conservative cold-load pacing and
-/// `MAX_INFLIGHT_MODELS = 2`.
+/// pools and allocator are healthy, while keeping cold `RequestModel` pacing on an
+/// independent gate so cold loads never starve warm initial-coverage spawns and
+/// `MAX_INFLIGHT_MODELS = 2` remains strictly intact.
 #[derive(Debug, Default)]
 pub struct AdaptiveSpawnGate {
-    ped_gate: RateGate,
-    veh_gate: RateGate,
+    ped_warm_gate: RateGate,
+    ped_cold_gate: RateGate,
+    veh_warm_gate: RateGate,
+    veh_cold_gate: RateGate,
 }
 
 impl AdaptiveSpawnGate {
@@ -250,8 +267,12 @@ impl AdaptiveSpawnGate {
         if !frag_ok {
             return POP_PED_SPAWN_MIN_MS;
         }
+        let ramp_frag_ok = pools.health.alloc_frag_pct == POOL_PCT_UNKNOWN
+            || pools.health.alloc_frag_pct < WARM_RAMP_MAX_ALLOC_FRAG_PCT;
         let pct = pools.health.ped_pool_pct;
-        if pct == POOL_PCT_UNKNOWN || pct < 50 {
+        if ramp_frag_ok && (pct == POOL_PCT_UNKNOWN || pct < 45) {
+            WARM_PED_RAMP_HEALTHY_MS
+        } else if pct == POOL_PCT_UNKNOWN || pct < 50 {
             WARM_PED_SPAWN_HEALTHY_MS
         } else if pct < POP_EVICT_EARLY_PCT {
             WARM_PED_SPAWN_MID_MS
@@ -271,9 +292,17 @@ impl AdaptiveSpawnGate {
         if !frag_ok || pools.pending_veh_used >= WARM_SPAWN_MAX_PENDING_VEH {
             return POP_VEH_SPAWN_MIN_MS;
         }
+        let ramp_frag_ok = pools.health.alloc_frag_pct == POOL_PCT_UNKNOWN
+            || pools.health.alloc_frag_pct < WARM_RAMP_MAX_ALLOC_FRAG_PCT;
         let ceiling = pools.script_veh_safe_ceiling();
         let pct = pools.health.veh_pool_pct;
-        if (pct == POOL_PCT_UNKNOWN || pct < 50) && pools.script_veh_used < ceiling.saturating_sub(20) {
+        if ramp_frag_ok
+            && pools.pending_veh_used < WARM_RAMP_MAX_PENDING_VEH
+            && (pct == POOL_PCT_UNKNOWN || pct < 50)
+            && pools.script_veh_used < ceiling.saturating_sub(20)
+        {
+            WARM_VEH_RAMP_HEALTHY_MS
+        } else if (pct == POOL_PCT_UNKNOWN || pct < 50) && pools.script_veh_used < ceiling.saturating_sub(20) {
             WARM_VEH_SPAWN_HEALTHY_MS
         } else if (pct == POOL_PCT_UNKNOWN || pct < POP_EVICT_EARLY_PCT)
             && pools.script_veh_used < ceiling.saturating_sub(8)
@@ -289,7 +318,11 @@ impl AdaptiveSpawnGate {
             return false;
         }
         let interval = Self::ped_interval_ms(is_full, model_loaded, pools);
-        self.ped_gate.take(now_ms, interval)
+        if model_loaded && is_full {
+            self.ped_warm_gate.take(now_ms, interval)
+        } else {
+            self.ped_cold_gate.take(now_ms, interval)
+        }
     }
 
     pub fn take_veh(&mut self, is_full: bool, model_loaded: bool, pools: PhysicalPoolState, now_ms: f64) -> bool {
@@ -301,13 +334,70 @@ impl AdaptiveSpawnGate {
             return false;
         }
         let interval = Self::veh_interval_ms(is_full, model_loaded, pools);
-        self.veh_gate.take(now_ms, interval)
+        if model_loaded && is_full {
+            self.veh_warm_gate.take(now_ms, interval)
+        } else {
+            self.veh_cold_gate.take(now_ms, interval)
+        }
     }
 
     pub fn reset(&mut self) {
-        self.ped_gate = RateGate::default();
-        self.veh_gate = RateGate::default();
+        self.ped_warm_gate = RateGate::default();
+        self.ped_cold_gate = RateGate::default();
+        self.veh_warm_gate = RateGate::default();
+        self.veh_cold_gate = RateGate::default();
     }
+}
+
+/// Whether `ModelBudget::can_request` (`MAX_INFLIGHT_MODELS = 2`) must gate a spawn.
+/// Already-loaded (`HasModelLoaded == true`) models consume zero streaming slots and must
+/// never be starved while two unrelated cold models are streaming.
+pub const fn should_gate_model_budget(model_loaded: bool) -> bool {
+    !model_loaded
+}
+
+/// Whether a Mirror vehicle may issue a new async `rt::ask_vehicle` request right now
+/// without exceeding [`MAX_CONCURRENT_MIRROR_ASKS`] or verified physical ceilings.
+pub fn can_launch_mirror_veh_ask(asking_inflight: usize, pools: PhysicalPoolState) -> bool {
+    asking_inflight < MAX_CONCURRENT_MIRROR_ASKS
+        && pools.script_veh_headroom() > 0
+        && !pools.pending_veh_blocked()
+        && !pools.veh_pool_blocked()
+        && !pools.alloc_blocked()
+}
+
+/// Whether an adopted `Mirror -> Owner` (or `Mirror -> Solo`) vehicle should release its
+/// script/mission-entity marker (`release_mission_entity`) so `VEHICLE_SCRIPT_COUNT` returns
+/// immediately to baseline without despawning the live vehicle or touching story objectives.
+pub const fn should_release_adopted_veh_mission_flag(kind: u8, in_mission: bool, hands_off: bool) -> bool {
+    if hands_off {
+        return false;
+    }
+    !(in_mission && kind == PopVehKind::MissionLocked as u8)
+}
+
+/// Whether an adopted `Mirror -> Owner` (or `Mirror -> Solo`) pedestrian should release its
+/// script/mission-entity marker so ambient/police/combat peds return cleanly to world control
+/// while active mission-scripted peds stay protected.
+pub const fn should_release_adopted_ped_mission_flag(
+    kind: u8,
+    mission_friendly: bool,
+    in_mission: bool,
+    protected: bool,
+) -> bool {
+    if protected {
+        return false;
+    }
+    let is_mission_ped = kind == PopPedKind::MissionHostile as u8 || mission_friendly;
+    !(in_mission && is_mission_ped)
+}
+
+/// Whether an adopted `Mirror -> Owner` pedestrian should have its Mirror AI locks cleared
+/// (`SetBlockingOfNonTemporaryEvents(false)`, `SetPedConfigFlag(294, false)`, `SetPedKeepTask(false)`).
+/// Unblocks Ambient, Police, and Combat peds alike so adopted cops never stay frozen.
+pub const fn should_unblock_adopted_ped_ai(kind: u8, mission_friendly: bool, in_mission: bool) -> bool {
+    let is_mission_ped = kind == PopPedKind::MissionHostile as u8 || mission_friendly;
+    !(in_mission && is_mission_ped)
 }
 
 // ---- Complete Funnel Accounting (1:1 with `qa/FULL_ABI.md` `PopFunnelCounters`, zero `u8` truncation) ----
@@ -744,7 +834,7 @@ pub fn should_skip_parked_steer(
     if is_frozen_in_gate || slot_changed || damaged_by_me {
         return false;
     }
-    if slot_flags & (vflag::ENGINE_ON | vflag::SIRENS) != 0 {
+    if slot_flags & (vflag::ENGINE_ON | vflag::SIRENS | vflag::HORN) != 0 {
         return false;
     }
     let speed = slot_vel[0].hypot(slot_vel[1]);
@@ -1136,6 +1226,17 @@ mod tests {
         ));
         assert!(!should_skip_parked_steer(
             false,
+            vflag::HANDBRAKE | vflag::HORN,
+            [0.0; 3],
+            [10.0, 20.0, 5.0],
+            [10.1, 20.1, 5.0],
+            false,
+            false,
+            1000.0,
+            1200.0
+        ));
+        assert!(!should_skip_parked_steer(
+            false,
             vflag::HANDBRAKE,
             [0.0; 3],
             [10.0, 20.0, 5.0],
@@ -1251,5 +1352,67 @@ mod tests {
         assert_eq!(active_slot_scan_len(999, true, 768), 768);
         assert_eq!(active_slot_scan_len(0, false, 768), 0);
         assert_eq!(active_slot_scan_len(0, true, 768), 768);
+    }
+
+    #[test]
+    fn adoption_release_frees_ambient_and_police_but_protects_active_mission_and_hands_off() {
+        // Free roam: Ambient, Police, and stale MissionLocked vehicles all release script mark.
+        assert!(should_release_adopted_veh_mission_flag(PopVehKind::Ambient as u8, false, false));
+        assert!(should_release_adopted_veh_mission_flag(PopVehKind::Police as u8, false, false));
+        assert!(should_release_adopted_veh_mission_flag(PopVehKind::MissionLocked as u8, false, false));
+        // Hands-off (ridden/shared) and active-mission vehicles stay untouched.
+        assert!(!should_release_adopted_veh_mission_flag(PopVehKind::Ambient as u8, false, true));
+        assert!(!should_release_adopted_veh_mission_flag(PopVehKind::MissionLocked as u8, true, false));
+        assert!(should_release_adopted_veh_mission_flag(PopVehKind::Police as u8, true, false));
+
+        // Peds: Ambient, Police, and Combat unblock AI and release script mark; active mission peds stay protected.
+        assert!(should_unblock_adopted_ped_ai(PopPedKind::Ambient as u8, false, false));
+        assert!(should_unblock_adopted_ped_ai(PopPedKind::Police as u8, false, false));
+        assert!(should_unblock_adopted_ped_ai(PopPedKind::Combat as u8, false, true));
+        assert!(!should_unblock_adopted_ped_ai(PopPedKind::MissionHostile as u8, false, true));
+        assert!(!should_unblock_adopted_ped_ai(PopPedKind::Ambient as u8, true, true));
+
+        assert!(should_release_adopted_ped_mission_flag(PopPedKind::Police as u8, false, false, false));
+        assert!(!should_release_adopted_ped_mission_flag(PopPedKind::Police as u8, false, false, true));
+        assert!(!should_release_adopted_ped_mission_flag(PopPedKind::MissionHostile as u8, false, true, false));
+        assert!(!should_release_adopted_ped_mission_flag(PopPedKind::Ambient as u8, true, true, false));
+    }
+
+    #[test]
+    fn full_initial_coverage_warm_gate_is_independent_of_cold_loads_and_respects_pressure() {
+        let mut pools = healthy_pools();
+        let mut gate = AdaptiveSpawnGate::default();
+
+        // Warm models do not consume ModelBudget streaming slots.
+        assert!(!should_gate_model_budget(true));
+        assert!(should_gate_model_budget(false));
+        assert!(can_launch_mirror_veh_ask(MAX_CONCURRENT_MIRROR_ASKS - 1, pools));
+        assert!(!can_launch_mirror_veh_ask(MAX_CONCURRENT_MIRROR_ASKS, pools));
+
+        // A cold vehicle load at t=1000 ms must NOT starve a warm vehicle on the same tick!
+        assert!(gate.take_veh(true, false, pools, 1_000.0));
+        assert!(gate.take_veh(true, true, pools, 1_000.0));
+        // Second cold load is still conservatively throttled (350 ms), while warm ramps at 65 ms.
+        assert!(!gate.take_veh(true, false, pools, 1_100.0));
+        assert!(gate.take_veh(true, true, pools, 1_065.0));
+        assert!(gate.take_veh(true, false, pools, 1_350.0));
+
+        // 63 warm vehicles ramp in <= 4.5 s under healthy pools (vs ~9 s previously).
+        let mut ramp_gate = AdaptiveSpawnGate::default();
+        let mut spawned = 0usize;
+        let mut t = 0.0;
+        while spawned < 63 && t <= 4_500.0 {
+            if ramp_gate.take_veh(true, true, pools, t) {
+                spawned += 1;
+            }
+            t += 16.0;
+        }
+        assert_eq!(spawned, 63, "63 warm healthy vehicles must materialize within 4.5 s");
+
+        // Under elevated fragmentation or pending vehicles, pacing steps back down immediately.
+        pools.pending_veh_used = WARM_RAMP_MAX_PENDING_VEH;
+        assert_eq!(AdaptiveSpawnGate::veh_interval_ms(true, true, pools), WARM_VEH_SPAWN_HEALTHY_MS);
+        pools.health.alloc_frag_pct = WARM_SPAWN_MAX_ALLOC_FRAG_PCT;
+        assert_eq!(AdaptiveSpawnGate::veh_interval_ms(true, true, pools), POP_VEH_SPAWN_MIN_MS);
     }
 }

@@ -38,6 +38,9 @@ pub const DEFAULT_COOLDOWN_MS: u64 = 10_000;
 pub const DEFAULT_ESCAPE_CLEAR_HOLD_MS: u64 = 5_000;
 /// Maximum wanted stars (matches `coop_proto::MAX_WANTED`).
 pub const MAX_WANTED_STARS: u8 = 6;
+/// Maximum vertical height difference (m) allowed when validating 3D objective proximity,
+/// preventing players on a different floor or overpass from falsely triggering an objective.
+pub const OBJECTIVE_MAX_DZ_M: f32 = 5.0;
 
 /// Server-authoritative revive state (matches `coop_proto::ReviveKind` wire values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -419,6 +422,7 @@ pub struct ActivityEngine {
     phase: ActivityPhase,
     pending_template: Option<ActivityTemplate>,
     ready_players: BTreeSet<u8>,
+    cutscene_viewers: BTreeSet<u8>,
     runtime: Option<ActiveRuntime>,
     last_outcome: Option<LastOutcome>,
     participants: BTreeMap<u8, Participant>,
@@ -443,6 +447,7 @@ impl ActivityEngine {
             phase: ActivityPhase::Idle,
             pending_template: None,
             ready_players: BTreeSet::new(),
+            cutscene_viewers: BTreeSet::new(),
             runtime: None,
             last_outcome: None,
             participants: BTreeMap::new(),
@@ -461,6 +466,36 @@ impl ActivityEngine {
     #[cfg(test)]
     pub fn best_time_ms(&self, activity_id: &str) -> Option<u64> {
         self.best_times_ms.get(activity_id).copied()
+    }
+
+    /// All recorded best completion times (ms), keyed by activity ID.
+    pub fn best_times(&self) -> &BTreeMap<String, u64> {
+        &self.best_times_ms
+    }
+
+    /// Merges previously persisted best completion times (keeping the fastest per activity).
+    pub fn restore_best_times(&mut self, times: BTreeMap<String, u64>) {
+        for (id, ms) in times {
+            self.best_times_ms
+                .entry(id)
+                .and_modify(|cur| *cur = (*cur).min(ms))
+                .or_insert(ms);
+        }
+    }
+
+    /// Updates whether `player_id` is currently viewing a cutscene; active activity
+    /// timers pause while at least one live participant is in a cutscene.
+    pub fn on_player_cutscene(&mut self, player_id: u8, in_cutscene: bool) {
+        if in_cutscene && self.participants.contains_key(&player_id) {
+            self.cutscene_viewers.insert(player_id);
+        } else {
+            self.cutscene_viewers.remove(&player_id);
+        }
+    }
+
+    /// Returns `true` when any live participant is watching a cutscene.
+    pub fn any_in_cutscene(&self) -> bool {
+        !self.cutscene_viewers.is_empty()
     }
 
     /// Checkpoint splits recorded during the current or most recent `CheckpointRun`.
@@ -603,6 +638,7 @@ impl ActivityEngine {
     /// Handles a player disconnecting mid-lobby or mid-activity.
     pub fn on_player_leave(&mut self, player_id: u8, _now_ms: u64) -> Vec<ActivityEffect> {
         self.participants.remove(&player_id);
+        self.cutscene_viewers.remove(&player_id);
         self.ready_players.remove(&player_id);
 
         let mut effects = Vec::new();
@@ -778,7 +814,9 @@ impl ActivityEngine {
                 }
             }
             ActivityPhase::Active { .. } => {
-                self.tick_active(dt_ms, &mut effects);
+                if !self.any_in_cutscene() {
+                    self.tick_active(dt_ms, &mut effects);
+                }
             }
             ActivityPhase::Completed { .. } | ActivityPhase::Failed { .. } => {
                 self.result_elapsed_ms += dt_ms;
@@ -939,7 +977,7 @@ impl ActivityEngine {
         let any_alive_in_zone = |center: [f32; 3], radius_m: f32| -> bool {
             self.participants.values().any(|p| {
                 p.revive == ReviveKind::Alive
-                    && p.pos.is_some_and(|pos| dist_xy(pos, center) <= radius_m)
+                    && p.pos.is_some_and(|pos| within_objective_3d(pos, center, radius_m, OBJECTIVE_MAX_DZ_M))
             })
         };
 
@@ -1110,7 +1148,7 @@ impl ActivityEngine {
                 for &pid in &participant_ids {
                     if let Some(p) = self.participants.get(&pid)
                         && p.revive == ReviveKind::Alive
-                        && p.pos.is_some_and(|pos| dist_xy(pos, cp.pos) <= cp.radius_m)
+                        && p.pos.is_some_and(|pos| within_objective_3d(pos, cp.pos, cp.radius_m, OBJECTIVE_MAX_DZ_M))
                         && arrived_this_cp.insert(pid)
                         && first_for_cp.is_none()
                     {
@@ -1309,6 +1347,14 @@ fn ascii_clean_upper(s: &str, max_len: usize) -> String {
         out.pop();
     }
     out
+}
+
+/// Returns `true` when `pos` is inside horizontal `radius_xy_m` AND within vertical
+/// height band `|dz| <= max_dz_m` of `target` (rejecting false multi-floor triggers).
+pub fn within_objective_3d(pos: [f32; 3], target: [f32; 3], radius_xy_m: f32, max_dz_m: f32) -> bool {
+    pos.iter().chain(&target).all(|c| c.is_finite())
+        && dist_xy(pos, target) <= radius_xy_m
+        && (pos[2] - target[2]).abs() <= max_dz_m
 }
 
 fn dist_xy(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -1793,5 +1839,40 @@ mod tests {
         assert_eq!(fail_cd.kind_code, 3);
         assert_eq!(fail_cd.fail_reason, FailReason::AbandonedZone as u8);
         assert!(fail_cd.objective.starts_with("FAILED - ZONE ABANDONED"));
+    }
+
+    #[test]
+    fn objective_height_guard_rejects_wrong_floor_and_cutscene_pauses_active_timers() {
+        let mut eng = ActivityEngine::new(0, 0);
+        eng.on_player_join(1, "Host");
+        eng.on_player_join(2, "Guest");
+        eng.on_command(
+            1,
+            ActivityCommand::Start { template: ActivityTemplate::CheckpointRun(sample_checkpoints(ArrivalMode::FirstArrival)), auto_countdown: true },
+            0,
+        );
+        eng.tick(0, 0);
+
+        // Standing directly over Checkpoint 1 (100, 0, 0) on a higher floor (z = 12 m -> |dz| > 5 m) must NOT trigger!
+        eng.on_player_pos(1, [100.0, 0.0, 12.0], 1_000);
+        assert_eq!(eng.snapshot().progress_pct, 0, "wrong floor (|dz|=12m) must not trigger checkpoint");
+
+        // Moving onto the matching floor (z = 4.5 m -> |dz| <= 5 m) triggers Checkpoint 1 cleanly.
+        eng.on_player_pos(1, [100.0, 0.0, 4.5], 1_500);
+        assert!(eng.snapshot().progress_pct > 0, "matching floor (|dz|=4.5m) must advance checkpoint");
+
+        // Cutscene viewer pauses active timer completely, preventing timeout until viewer exits or leaves.
+        let before = eng.snapshot().timer_ms;
+        eng.on_player_cutscene(2, true);
+        assert!(eng.any_in_cutscene());
+        eng.tick(300_000, 302_000);
+        assert_eq!(eng.snapshot().timer_ms, before, "active timer must stay paused during cutscene");
+        assert!(matches!(eng.phase(), ActivityPhase::Active { .. }));
+
+        // Viewer disconnecting clears cutscene pause cleanly so timer resumes.
+        eng.on_player_leave(2, 303_000);
+        assert!(!eng.any_in_cutscene());
+        eng.tick(2_000, 305_000);
+        assert_eq!(eng.snapshot().timer_ms, before + 2_000);
     }
 }

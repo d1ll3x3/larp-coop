@@ -479,10 +479,10 @@ fn real_two_client_140_peds_72_vehs_wan_births_despawns_police_migration_promoti
             "all 8 Police cruisers ({police_positions:?}) must rank strictly ahead of Tier 1/2/3 vehicles (start={first_non_tier0})"
         );
 
-        // Verify `inspect --json` exposes LARPC27 + `"pop_funnel"` + 140/72 cleanly.
+        // Verify `inspect --json` exposes LARPC28 + `"pop_funnel"` + 140/72 cleanly.
         let json = snapshot_json(&guest_ipc);
-        assert!(json.contains("\"magic\":\"LARPC27\""));
-        assert!(json.contains("\"version\":27"));
+        assert!(json.contains("\"magic\":\"LARPC28\""));
+        assert!(json.contains("\"version\":28"));
         assert!(json.contains("\"struct_size\":309952"));
         assert!(json.contains("\"pop_profile\":4"));
         assert!(json.contains("\"peds\":140"));

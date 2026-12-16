@@ -272,7 +272,15 @@ fn filter_log_lines(raw: &str, needle: &str) -> String {
     }
 }
 
+fn launcher_version_label() -> String {
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
 fn main() -> eframe::Result {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("coop-launcher {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("larp-coop v2 Launcher")
@@ -1527,7 +1535,7 @@ impl LauncherApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new("larp-coop").size(16.0).strong().color(TEXT_PRIMARY));
-                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).small().color(TEXT_MUTED));
+                ui.label(RichText::new(launcher_version_label()).small().color(TEXT_MUTED));
             });
         });
 
@@ -5036,5 +5044,12 @@ mod tests {
             extract_flag_value(&broken_args, "--save-dir").is_none(),
             "build_server_args must omit --save-dir when saves are in RecoveryRequired"
         );
+    }
+
+    #[test]
+    fn launcher_version_label_displays_beta4() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.0-beta.4");
+        assert_eq!(crate::updater::CURRENT_VERSION, "2.0.0-beta.4");
+        assert_eq!(launcher_version_label(), "v2.0.0-beta.4");
     }
 }

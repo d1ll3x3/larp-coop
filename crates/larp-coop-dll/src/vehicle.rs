@@ -2230,6 +2230,158 @@ impl PassengerBoardGuard {
     }
 }
 
+/// Build `1.0.2.1` PE `.rdata`-verified vehicle light hashes (`GetVehicleLightOn`).
+pub const LIGHT_HASH_HEADLIGHTS: u32 = 0xc6a2_c4f2;
+pub const LIGHT_HASH_HIGH_BEAMS: u32 = 0xe3a0_bac9;
+pub const LIGHT_HASH_INDICATOR_LEFT: u32 = 0xe91d_4563;
+pub const LIGHT_HASH_INDICATOR_RIGHT: u32 = 0xf9c8_d7fc;
+
+/// Periodic re-verification cadence (ms) for active remote vehicle lights so the engine's
+/// day/night auto-headlight logic does not drift away from the owner's explicit state.
+pub const LIGHT_VERIFY_MS: f64 = 2_000.0;
+/// Duration (ms) passed to `PlayVehicleHornForDuration` on each rising edge / sustained refresh.
+pub const HORN_PLAY_MS: i32 = 600;
+/// Refresh cadence (ms) while `vflag::HORN` stays held (`< HORN_PLAY_MS` for gap-free audio).
+pub const HORN_REFRESH_MS: f64 = 400.0;
+
+/// Native vehicle visual state writes planned for one tick by [`VehicleVisualSync`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleVisualPlan {
+    /// `Some(1)` = Off, `Some(2)` = On for `SetVehicleHeadlightState(veh, mode, 0, 0)`.
+    pub headlight_mode: Option<i32>,
+    /// `SetVehicleFullbeam(veh, on)`.
+    pub fullbeam: Option<bool>,
+    /// `SetVehicleIndicatorLights(veh, true, on)`.
+    pub indicator_left: Option<bool>,
+    /// `SetVehicleIndicatorLights(veh, false, on)`.
+    pub indicator_right: Option<bool>,
+    /// `SetVehicleBurnout(veh, on)` — emitted ONLY when `verified_wheeled` is true (fail closed).
+    pub burnout: Option<bool>,
+    /// `PlayVehicleHornForDuration(veh, ms)` on rising edge or sustained hold refresh.
+    pub horn_play_ms: Option<i32>,
+    /// `StopVehicleHorn(veh)` on falling edge.
+    pub horn_stop: bool,
+}
+
+impl VehicleVisualPlan {
+    pub const fn is_empty(self) -> bool {
+        self.headlight_mode.is_none()
+            && self.fullbeam.is_none()
+            && self.indicator_left.is_none()
+            && self.indicator_right.is_none()
+            && self.burnout.is_none()
+            && self.horn_play_ms.is_none()
+            && !self.horn_stop
+    }
+}
+
+/// Edge-cached & periodic re-verified visual sync controller for shared vehicle proxies
+/// and mirrored street vehicles (headlights, high beams, left/right/hazard indicators,
+/// horn audio pulse/stop, and wheeled-only burnout).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleVisualSync {
+    headlight_mode: Option<i32>,
+    fullbeam: Option<bool>,
+    indicator_left: Option<bool>,
+    indicator_right: Option<bool>,
+    burnout: Option<bool>,
+    horn_active: bool,
+    last_horn_ms: f64,
+    last_light_verify_ms: f64,
+}
+
+impl Default for VehicleVisualSync {
+    fn default() -> Self {
+        Self {
+            headlight_mode: None,
+            fullbeam: None,
+            indicator_left: None,
+            indicator_right: None,
+            burnout: None,
+            horn_active: false,
+            last_horn_ms: f64::MIN,
+            last_light_verify_ms: f64::MIN,
+        }
+    }
+}
+
+impl VehicleVisualSync {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// True if this controller ever asserted `SetVehicleBurnout(true)` on the current entity.
+    pub const fn burnout_asserted(&self) -> bool {
+        matches!(self.burnout, Some(true))
+    }
+
+    /// Computes minimal native visual writes for `flags` at `now_ms`.
+    ///
+    /// - Never emits `burnout` when `!verified_wheeled` (protects against unchecked `FUN_144a9ed00`).
+    /// - Re-verifies headlights & active light flags every [`LIGHT_VERIFY_MS`] when running or lit,
+    ///   while staying completely silent on dark parked cars (`0` native calls/tick after init).
+    pub fn step(&mut self, flags: u16, verified_wheeled: bool, now_ms: f64) -> VehicleVisualPlan {
+        let mut plan = VehicleVisualPlan::default();
+        let want_lights = flags & vflag::LIGHTS_ON != 0;
+        let want_fullbeam = want_lights && (flags & vflag::HIGH_BEAMS != 0);
+        let want_ind_l = flags & vflag::INDICATOR_LEFT != 0;
+        let want_ind_r = flags & vflag::INDICATOR_RIGHT != 0;
+        let want_engine = flags & (vflag::ENGINE_ON | vflag::SIRENS) != 0;
+        let want_burnout = verified_wheeled && (flags & vflag::BURNOUT != 0);
+        let want_horn = flags & vflag::HORN != 0;
+        let want_hl_mode = if want_lights { 2 } else { 1 };
+
+        let verify_due = now_ms.is_finite()
+            && (now_ms - self.last_light_verify_ms >= LIGHT_VERIFY_MS)
+            && (want_engine || want_lights || want_fullbeam || want_ind_l || want_ind_r);
+
+        if self.headlight_mode != Some(want_hl_mode) || verify_due {
+            plan.headlight_mode = Some(want_hl_mode);
+            self.headlight_mode = Some(want_hl_mode);
+        }
+        if self.fullbeam.map_or(want_fullbeam, |prev| prev != want_fullbeam) || (verify_due && want_fullbeam) {
+            plan.fullbeam = Some(want_fullbeam);
+            self.fullbeam = Some(want_fullbeam);
+        }
+        if self.indicator_left.map_or(want_ind_l, |prev| prev != want_ind_l) || (verify_due && want_ind_l) {
+            plan.indicator_left = Some(want_ind_l);
+            self.indicator_left = Some(want_ind_l);
+        }
+        if self.indicator_right.map_or(want_ind_r, |prev| prev != want_ind_r) || (verify_due && want_ind_r) {
+            plan.indicator_right = Some(want_ind_r);
+            self.indicator_right = Some(want_ind_r);
+        }
+        if verify_due || (self.last_light_verify_ms == f64::MIN && now_ms.is_finite()) {
+            self.last_light_verify_ms = now_ms;
+        }
+
+        if verified_wheeled {
+            if self.burnout.map_or(want_burnout, |prev| prev != want_burnout) {
+                plan.burnout = Some(want_burnout);
+                self.burnout = Some(want_burnout);
+            }
+        } else {
+            self.burnout = None;
+        }
+
+        if want_horn {
+            if !self.horn_active || !now_ms.is_finite() || (now_ms - self.last_horn_ms >= HORN_REFRESH_MS) {
+                plan.horn_play_ms = Some(HORN_PLAY_MS);
+                self.horn_active = true;
+                if now_ms.is_finite() {
+                    self.last_horn_ms = now_ms;
+                }
+            }
+        } else if self.horn_active {
+            plan.horn_stop = true;
+            self.horn_active = false;
+            self.last_horn_ms = f64::MIN;
+        }
+
+        plan
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3588,5 +3740,74 @@ mod tests {
         assert_eq!(wheeled_drivetrain_wakes, 63, "only verified wheeled cars with Component 0x0C wake drivetrain");
         assert_eq!(steer_bias_calls, 0, "zero SetVehicleSteerBias fallbacks");
         assert_eq!(handbrake_native_calls, 0, "zero redundant or unsafe SetVehicleHandbrake calls after ECS write");
+    }
+
+    #[test]
+    fn vehicle_visual_sync_tracks_lights_hazards_horn_and_guards_burnout() {
+        let mut vis = VehicleVisualSync::default();
+
+        // Dark parked car: sets headlights Off once, then stays completely idle across ticks.
+        let p0 = vis.step(vflag::HANDBRAKE, true, 1_000.0);
+        assert_eq!(p0.headlight_mode, Some(1));
+        assert_eq!(p0.fullbeam, None);
+        assert_eq!(p0.indicator_left, None);
+        assert_eq!(p0.indicator_right, None);
+        assert_eq!(p0.burnout, None);
+        assert_eq!(p0.horn_play_ms, None);
+        assert!(!p0.horn_stop);
+
+        assert!(vis.step(vflag::HANDBRAKE, true, 5_000.0).is_empty(), "dark parked car should stay silent");
+
+        // Headlights + high beams + hazards (both indicators) + horn press + burnout on a verified car.
+        let active_flags = vflag::ENGINE_ON
+            | vflag::LIGHTS_ON
+            | vflag::HIGH_BEAMS
+            | vflag::INDICATOR_LEFT
+            | vflag::INDICATOR_RIGHT
+            | vflag::BURNOUT
+            | vflag::HORN;
+        let p1 = vis.step(active_flags, true, 5_100.0);
+        assert_eq!(p1.headlight_mode, Some(2));
+        assert_eq!(p1.fullbeam, Some(true));
+        assert_eq!(p1.indicator_left, Some(true));
+        assert_eq!(p1.indicator_right, Some(true));
+        assert_eq!(p1.burnout, Some(true));
+        assert_eq!(p1.horn_play_ms, Some(HORN_PLAY_MS));
+        assert!(!p1.horn_stop);
+        assert!(vis.burnout_asserted());
+
+        // 200 ms later: still steady, no redundant calls.
+        assert!(vis.step(active_flags, true, 5_300.0).is_empty());
+
+        // 400 ms after horn start: refreshes horn seamlessly while lights stay cached.
+        let p_horn = vis.step(active_flags, true, 5_500.0);
+        assert_eq!(p_horn.horn_play_ms, Some(HORN_PLAY_MS));
+        assert_eq!(p_horn.headlight_mode, None);
+
+        // 2000 ms after last light verify: re-verifies active lights against engine auto-light override.
+        let p_verify = vis.step(active_flags & !vflag::HORN, true, 7_100.0);
+        assert_eq!(p_verify.headlight_mode, Some(2));
+        assert_eq!(p_verify.fullbeam, Some(true));
+        assert_eq!(p_verify.indicator_left, Some(true));
+        assert_eq!(p_verify.indicator_right, Some(true));
+        assert!(p_verify.horn_stop, "releasing horn must stop immediately");
+        assert_eq!(p_verify.horn_play_ms, None);
+
+        // Clearing high beams, right indicator, and burnout emits clean falling edges.
+        let p_clear = vis.step(vflag::ENGINE_ON | vflag::LIGHTS_ON | vflag::INDICATOR_LEFT, true, 7_200.0);
+        assert_eq!(p_clear.headlight_mode, None);
+        assert_eq!(p_clear.fullbeam, Some(false));
+        assert_eq!(p_clear.indicator_left, None);
+        assert_eq!(p_clear.indicator_right, Some(false));
+        assert_eq!(p_clear.burnout, Some(false));
+        assert!(!vis.burnout_asserted());
+
+        // Non-wheeled vehicle (boat/aircraft/unknown) MUST NEVER emit burnout even if wire sets BURNOUT!
+        let mut boat_vis = VehicleVisualSync::default();
+        let p_boat = boat_vis.step(vflag::ENGINE_ON | vflag::LIGHTS_ON | vflag::BURNOUT | vflag::HORN, false, 1_000.0);
+        assert_eq!(p_boat.headlight_mode, Some(2));
+        assert_eq!(p_boat.burnout, None, "non-wheeled vehicle must fail closed for SetVehicleBurnout");
+        assert_eq!(p_boat.horn_play_ms, Some(HORN_PLAY_MS));
+        assert!(!boat_vis.burnout_asserted());
     }
 }

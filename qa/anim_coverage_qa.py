@@ -43,11 +43,11 @@ import time
 QA_DIR = Path(__file__).resolve().parent
 REPO_ROOT = QA_DIR.parent
 
-EXPECTED_IPC_MAGIC = "LARPC27"
-EXPECTED_IPC_VERSION = 27
+EXPECTED_IPC_MAGIC = "LARPC28"
+EXPECTED_IPC_VERSION = 28
 EXPECTED_IPC_SIZE = 309952
 
-# Wire v28 / IPC v27 PlayerState flags (`crates/coop-proto/src/lib.rs`).
+# Wire v29 / IPC v28 PlayerState flags (`crates/coop-proto/src/lib.rs`).
 PFLAG_CROUCH = 1 << 0
 PFLAG_AIM = 1 << 1
 PFLAG_SPRINT = 1 << 2
@@ -223,9 +223,9 @@ def analyze_timeline(samples, *, remote_name=None, require_option_b=True):
     max_g2c_dropped = 0
     max_c2g_dropped = 0
 
-    # IPC v27 header verification across timeline.
-    ipc_v27_seen = False
-    ipc_v27_mismatch = False
+    # IPC v28 header verification across timeline.
+    ipc_v28_seen = False
+    ipc_v28_mismatch = False
 
     # Option B (`remotes[].anim`) wire telemetry trackers.
     opt_b_valid_samples = 0
@@ -283,9 +283,9 @@ def analyze_timeline(samples, *, remote_name=None, require_option_b=True):
                 and snap.get("version") == EXPECTED_IPC_VERSION
                 and snap.get("struct_size") == EXPECTED_IPC_SIZE
             ):
-                ipc_v27_seen = True
+                ipc_v28_seen = True
             else:
-                ipc_v27_mismatch = True
+                ipc_v28_mismatch = True
 
         queues = snap.get("queues") or {}
         max_g2c_dropped = max(max_g2c_dropped, int(queues.get("g2c_dropped", 0)))
@@ -438,7 +438,7 @@ def analyze_timeline(samples, *, remote_name=None, require_option_b=True):
     task_coverage_ratio = round(len(matched_expected_tasks) / len(EXPECTED_ANIM_MATRIX_TASKS), 4)
 
     checks = {
-        "ipc_v27_header_valid": (ipc_v27_seen and not ipc_v27_mismatch),
+        "ipc_v28_header_valid": (ipc_v28_seen and not ipc_v28_mismatch),
         "all_four_layers_observed": all(c > 0 for c in layer_counts.values()),
         "max_concurrent_layers_ge_3": max_concurrent_layers >= 3,
         "brief_jump_reentry_ge_2": jump_episodes >= 2,

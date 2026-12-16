@@ -75,6 +75,10 @@ impl AuthoritativeClock {
         self.scale <= 0.0
     }
 
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
     /// Advances the server clock by `dt_ms` real milliseconds.
     pub fn advance(&mut self, dt_ms: f64) {
         if dt_ms <= 0.0 || self.scale <= 0.0 {
@@ -123,7 +127,8 @@ pub fn weather_preset(name: &str) -> (u32, f32, f32, f32) {
     if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))
         && let Ok(h) = u32::from_str_radix(hex, 16)
     {
-        return (h, 3.5, 0.0, 0.0);
+        let (wind_speed, rain, snow) = sky_for_weather_hash(h);
+        return (h, wind_speed, rain, snow);
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "extrasunny" | "sunny" => (joaat("EXTRASUNNY"), 2.0, 0.0, 0.0),
@@ -200,5 +205,9 @@ mod tests {
         assert!(rain > 0.5);
         let (h_hex, _, _, _) = weather_preset("0x1234abcd");
         assert_eq!(h_hex, 0x1234_abcd);
+        let rain_hex = format!("0x{:08x}", joaat("RAIN"));
+        let (h_rain_hex, wind, rain_from_hex, _) = weather_preset(&rain_hex);
+        assert_eq!(h_rain_hex, joaat("RAIN"));
+        assert!(wind > 5.0 && rain_from_hex > 0.5, "known hex weather hash must restore sky params");
     }
 }

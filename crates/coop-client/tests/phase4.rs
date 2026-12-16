@@ -14,7 +14,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use coop_ipc::{EventKind, Ipc, IpcEvent, LocalPopSnapshot, LocalSnapshot, PopPedSlot, PopVehSlot};
-use coop_proto::{DRIVER_SEAT, PopPedKind, PopProfile, PopVehKind, VehicleKind, activity, pop_pflag, vflag};
+use coop_proto::{
+    DRIVER_SEAT, PRIMARY_MODEL_KEY, PopPedKind, PopProfile, PopVehKind, SECONDARY_MODEL_KEY, VehicleKind, activity,
+    pop_pflag, vflag,
+};
 
 struct Guard(Child);
 
@@ -119,8 +122,8 @@ fn phase4_zones_population_wingman_impact_and_activities_end_to_end() {
         hb1 += 1;
         hb2 += 1;
         t_ms += 33;
-        let loc1 = LocalSnapshot { valid: 1, time_ms: t_ms, pos: [20.0, 20.0, 5.0], health: 200, max_health: 200, ..LocalSnapshot::default() };
-        let loc2 = LocalSnapshot { valid: 1, time_ms: t_ms, pos: [30.0, 20.0, 5.0], health: 200, max_health: 200, ..LocalSnapshot::default() };
+        let loc1 = LocalSnapshot { valid: 1, time_ms: t_ms, model_key: PRIMARY_MODEL_KEY, pos: [20.0, 20.0, 5.0], health: 200, max_health: 200, ..LocalSnapshot::default() };
+        let loc2 = LocalSnapshot { valid: 1, time_ms: t_ms, model_key: SECONDARY_MODEL_KEY, pos: [30.0, 20.0, 5.0], health: 200, max_health: 200, ..LocalSnapshot::default() };
         ipc1.write_local(&loc1);
         ipc2.write_local(&loc2);
         if let Some(p) = pop1 {
@@ -343,8 +346,8 @@ fn phase4_50hz_ipc_interpolation_eliminates_10hz_batch_staircase_and_snaps_telep
     let publish = |ipc1: &Ipc, ipc2: &Ipc, hb: &mut u64, sim_ms: &mut u32, pop: Option<&LocalPopSnapshot>| {
         *hb += 1;
         *sim_ms = sim_ms.wrapping_add(18);
-        let loc1 = LocalSnapshot { valid: 1, time_ms: *sim_ms, pos: [40.0, 20.0, 5.0], health: 200, max_health: 200, ..LocalSnapshot::default() };
-        let loc2 = LocalSnapshot { valid: 1, time_ms: *sim_ms, pos: [45.0, 20.0, 5.0], health: 200, max_health: 200, ..LocalSnapshot::default() };
+        let loc1 = LocalSnapshot { valid: 1, time_ms: *sim_ms, model_key: PRIMARY_MODEL_KEY, pos: [40.0, 20.0, 5.0], health: 200, max_health: 200, ..LocalSnapshot::default() };
+        let loc2 = LocalSnapshot { valid: 1, time_ms: *sim_ms, model_key: SECONDARY_MODEL_KEY, pos: [45.0, 20.0, 5.0], health: 200, max_health: 200, ..LocalSnapshot::default() };
         ipc1.write_local(&loc1);
         ipc2.write_local(&loc2);
         if let Some(p) = pop {

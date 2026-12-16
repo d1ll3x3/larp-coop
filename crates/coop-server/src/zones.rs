@@ -76,7 +76,9 @@ pub const TIER1_INTERVAL_MS: u64 = 100;
 /// Tier 2 update interval: 3 Hz (ms).
 pub const TIER2_INTERVAL_MS: u64 = 333;
 /// Periodic keepalive update when an entity is stationary (ms).
-pub const DELTA_KEEPALIVE_MS: u64 = 2_000;
+/// Kept at `1_500 ms` (3 full chances inside the `4_500 ms` legacy client staleness window)
+/// so losing 1–2 unreliable keepalive datagrams never expires a stationary entity on `Light`/`Medium`/`Heavy`.
+pub const DELTA_KEEPALIVE_MS: u64 = 1_500;
 /// Distance within which any entity promotes to Tier 1 for a recipient (m).
 pub const TIER1_PROXIMITY_M: f32 = 45.0;
 /// Speed above which a vehicle promotes to Tier 1 (m/s).
@@ -318,6 +320,8 @@ pub enum MigrationReason {
     CloserCandidate,
     /// A real game client is in scope: a headless test client never keeps its cells.
     RealPlayerPriority,
+    /// A healthy capable player raised active wanted stars and takes over local police simulation.
+    WantedPriority,
 }
 
 /// Authoritative ownership assignment for one active cell.
@@ -599,6 +603,8 @@ pub struct ZoneAuthority {
     recipients: BTreeMap<u8, RecipientSyncState>,
     /// Players with priority ownership lock (active story mission host or Test Bot sim-owner).
     priority_owners: BTreeSet<u8>,
+    wanted_owner: Option<u8>,
+    detached_occupants: Vec<WorldEntityId>,
     /// Players currently latched in pool-pressure cooldown until `max_known_pool_pct <= OWNER_POOL_RECOVER_PCT`.
     pool_pressured: BTreeSet<u8>,
     /// Recorded retirement reason per recently removed canonical entity ID (for `PopDespawn.reason`).
@@ -618,6 +624,8 @@ impl ZoneAuthority {
             entities: BTreeMap::new(),
             recipients: BTreeMap::new(),
             priority_owners: BTreeSet::new(),
+            wanted_owner: None,
+            detached_occupants: Vec::new(),
             pool_pressured: BTreeSet::new(),
             despawn_reasons: BTreeMap::new(),
         }
@@ -715,16 +723,18 @@ impl ZoneAuthority {
             }
         }
         for &id in &expired {
-            self.entities.remove(&id);
+            let removed = self.entities.remove(&id);
             self.despawn_reasons.insert(id, pop_despawn_reason::MANIFEST_EXPIRED);
+            if removed.is_some_and(|e| e.kind.is_vehicle()) {
+                let detached = self.detach_vehicle_occupants(id, false);
+                self.detached_occupants.extend(detached);
+            }
         }
         expired
     }
 
-    /// Attempts to adopt an existing entity in spatial-handover grace (`2,500 ms`) for `new_owner`
-    /// by exact canonical ID first, then by `(is_veh, model, dist_3d <= 8.0 m)`.
-    pub fn adopt_handover_entity(
-        &mut self,
+    fn find_handover_candidate(
+        &self,
         new_owner: u8,
         is_veh: bool,
         preferred_canon_id: Option<WorldEntityId>,
@@ -732,7 +742,7 @@ impl ZoneAuthority {
         pos: [f32; 3],
         now_ms: u64,
     ) -> Option<WorldEntityId> {
-        let candidate_id = if let Some(pid) = preferred_canon_id
+        if let Some(pid) = preferred_canon_id
             && let Some(e) = self.entities.get(&pid)
             && e.owner_id == new_owner
             && e.handover_until_ms.is_some_and(|u| now_ms < u)
@@ -754,7 +764,34 @@ impl ZoneAuthority {
                 .map(|e| e.id)
         } else {
             None
-        }?;
+        }
+    }
+
+    /// Read-only check returning whether a spatial-handover entity in grace can be adopted for `new_owner`.
+    pub fn can_adopt_handover_entity(
+        &self,
+        new_owner: u8,
+        is_veh: bool,
+        preferred_canon_id: Option<WorldEntityId>,
+        model: u64,
+        pos: [f32; 3],
+        now_ms: u64,
+    ) -> bool {
+        self.find_handover_candidate(new_owner, is_veh, preferred_canon_id, model, pos, now_ms).is_some()
+    }
+
+    /// Attempts to adopt an existing entity in spatial-handover grace (`2,500 ms`) for `new_owner`
+    /// by exact canonical ID first, then by `(is_veh, model, dist_3d <= 8.0 m)`.
+    pub fn adopt_handover_entity(
+        &mut self,
+        new_owner: u8,
+        is_veh: bool,
+        preferred_canon_id: Option<WorldEntityId>,
+        model: u64,
+        pos: [f32; 3],
+        now_ms: u64,
+    ) -> Option<WorldEntityId> {
+        let candidate_id = self.find_handover_candidate(new_owner, is_veh, preferred_canon_id, model, pos, now_ms)?;
         if let Some(ent) = self.entities.get_mut(&candidate_id) {
             ent.handover_until_ms = None;
             ent.last_updated_ms = now_ms;
@@ -776,8 +813,12 @@ impl ZoneAuthority {
             .map(|(&id, _)| id)
             .collect();
         for &id in &ids {
-            self.entities.remove(&id);
+            let removed = self.entities.remove(&id);
             self.despawn_reasons.insert(id, pop_despawn_reason::MIGRATION_RETIRED);
+            if removed.is_some_and(|e| e.kind.is_vehicle()) {
+                let detached = self.detach_vehicle_occupants(id, false);
+                self.detached_occupants.extend(detached);
+            }
         }
         ids
     }
@@ -796,12 +837,48 @@ impl ZoneAuthority {
         }
     }
 
+    /// Sets the active wanted-chase priority owner (`None` when no wanted chase is active).
+    /// Outranks default distance selection (below explicit `priority_owners` such as story host
+    /// or `sim_owner`) so the chased player drives native police simulation in their cells.
+    pub fn set_wanted_owner(&mut self, player_id: Option<u8>) {
+        self.wanted_owner = player_id;
+    }
+
+    /// Reciprocally clears seated vehicle bindings on any population peds referencing
+    /// `veh_id` (`is_shared_veh = true` for `SharedVehicle`, `false` for `PopVeh`),
+    /// returning the affected canonical ped IDs so callers can sync wire metadata.
+    pub fn detach_vehicle_occupants(&mut self, veh_id: WorldEntityId, is_shared_veh: bool) -> Vec<WorldEntityId> {
+        let mut detached = Vec::new();
+        for ent in self.entities.values_mut() {
+            if ent.kind.is_ped()
+                && ent.parent_is_shared_veh == is_shared_veh
+                && ent.vehicle_net_id == Some(veh_id)
+            {
+                ent.vehicle_net_id = None;
+                ent.parent_is_shared_veh = false;
+                ent.seat_index = 0;
+                ent.flags &= !(pop_pflag::IN_VEH | pop_pflag::PARENT_SHARED_VEH | pop_pflag::SEATED_COMPACT);
+                detached.push(ent.id);
+            }
+        }
+        detached
+    }
+
+    /// Drains canonical ped IDs whose parent population vehicle was retired since the last call.
+    pub fn take_detached_occupants(&mut self) -> Vec<WorldEntityId> {
+        std::mem::take(&mut self.detached_occupants)
+    }
+
     /// Removes all entities owned by `owner_id`, returning their IDs.
     pub fn remove_owner_entities(&mut self, owner_id: u8) -> Vec<WorldEntityId> {
         let ids: Vec<WorldEntityId> = self.entities.iter().filter(|(_, e)| e.owner_id == owner_id).map(|(&id, _)| id).collect();
         for &id in &ids {
-            self.entities.remove(&id);
+            let removed = self.entities.remove(&id);
             self.despawn_reasons.insert(id, pop_despawn_reason::EXPLICIT_OWNER);
+            if removed.is_some_and(|e| e.kind.is_vehicle()) {
+                let detached = self.detach_vehicle_occupants(id, false);
+                self.detached_occupants.extend(detached);
+            }
         }
         ids
     }
@@ -819,8 +896,12 @@ impl ZoneAuthority {
             .map(|(&id, _)| id)
             .collect();
         for &id in &ids {
-            self.entities.remove(&id);
+            let removed = self.entities.remove(&id);
             self.despawn_reasons.insert(id, pop_despawn_reason::MANIFEST_EXPIRED);
+            if removed.is_some_and(|e| e.kind.is_vehicle()) {
+                let detached = self.detach_vehicle_occupants(id, false);
+                self.detached_occupants.extend(detached);
+            }
         }
         ids
     }
@@ -850,14 +931,17 @@ impl ZoneAuthority {
     }
 
     /// Advance the model timer only when this recipient actually receives an
-    /// update for this entity. Carries `model_hash` on both the initial Spawn and the fast
-    /// `BIRTH_RECONFIRM_MS` follow-up so a dropped initial UDP Spawn recovers in ~250 ms.
+    /// update for this entity. Carries `model_hash` on the initial Spawn, one spaced
+    /// `BIRTH_RECONFIRM_MS` follow-up across all profiles so a dropped initial UDP Spawn
+    /// recovers in ~250 ms, and periodic keyframes every `interval_ms`.
     pub fn model_due(&mut self, recipient: u8, id: WorldEntityId, now_ms: u64, interval_ms: u64) -> bool {
         let is_full = self.profile.is_full();
         let Some(last) = self.recipients.get_mut(&recipient).and_then(|r| r.known.get_mut(&id)) else {
             return true;
         };
-        if (is_full && last.model_sends < 2) || now_ms.saturating_sub(last.last_model_ms) >= interval_ms {
+        let elapsed = now_ms.saturating_sub(last.last_model_ms);
+        let birth_reconfirm = last.model_sends < 2 && (is_full || elapsed >= coop_proto::pop::BIRTH_RECONFIRM_MS);
+        if birth_reconfirm || elapsed >= interval_ms {
             last.model_sends = last.model_sends.saturating_add(1).min(2);
             last.last_model_ms = now_ms;
             return true;
@@ -912,6 +996,9 @@ impl ZoneAuthority {
         self.presence.retain(|id, _| active_ids.contains(id));
         self.recipients.retain(|id, _| active_ids.contains(id));
         self.priority_owners.retain(|id| active_ids.contains(id));
+        if self.wanted_owner.is_some_and(|id| !active_ids.contains(&id)) {
+            self.wanted_owner = None;
+        }
         self.pool_pressured.retain(|id| active_ids.contains(id));
 
         // Update Schmitt-trigger pool-pressure latch (> 75% enters, <= 65% exits).
@@ -1089,6 +1176,20 @@ impl ZoneAuthority {
             .find(|id| self.priority_owners.contains(id) && self.is_healthy_candidate(*id))
         {
             return (prio, MigrationReason::Initial);
+        }
+
+        // Active wanted-chase priority: route cell authority to the healthy capable player
+        // who raised active wanted stars so native police chase them directly.
+        if let Some(wid) = self.wanted_owner
+            && members.contains(&wid)
+            && self.is_healthy_candidate(wid)
+        {
+            let reason = if old_owner == Some(wid) {
+                MigrationReason::Initial
+            } else {
+                MigrationReason::WantedPriority
+            };
+            return (wid, reason);
         }
 
         let cell_center = cell.center();
@@ -1376,11 +1477,15 @@ impl ZoneAuthority {
     /// Removes a world entity from the registry with an explicit [`pop_despawn_reason`] code.
     pub fn remove_entity_with_reason(&mut self, owner_id: u8, id: WorldEntityId, reason: u8) -> bool {
         if owner_id == 0 || self.entities.get(&id).is_some_and(|e| e.owner_id == owner_id) {
-            let removed = self.entities.remove(&id).is_some();
-            if removed {
+            let removed = self.entities.remove(&id);
+            if let Some(ent) = removed {
                 self.despawn_reasons.insert(id, reason);
+                if ent.kind.is_vehicle() {
+                    let detached = self.detach_vehicle_occupants(id, false);
+                    self.detached_occupants.extend(detached);
+                }
+                return true;
             }
-            return removed;
         }
         false
     }
@@ -1734,11 +1839,9 @@ impl ZoneAuthority {
             let discrete_edge = known.is_some_and(|last| {
                 ((ent.flags ^ last.flags) & (vflag::SIRENS | vflag::POLICE_UNIT | vflag::MISSION_LOCKED)) != 0
             });
-            let mut tier = classify_veh_tier(d, speed, pop_kind, ent.flags, discrete_edge);
-            // Occupied vehicles near or in mid-range promote at least to Tier 1 so drivers don't wait.
-            if occupied_vehicles.contains(&ent.id) && tier > PopTier::Tier1 {
-                tier = PopTier::Tier1;
-            }
+            let base_tier = classify_veh_tier(d, speed, pop_kind, ent.flags, discrete_edge);
+            let occupied = occupied_vehicles.contains(&ent.id);
+            let tier = prioritize_veh_tier(base_tier, d, speed, pop_kind, ent.flags, occupied, discrete_edge);
             let est_bytes = if known.is_none_or(|k| k.model_sends < 2 || now_ms.saturating_sub(k.last_model_ms) >= 2_000) {
                 45
             } else {
@@ -1935,6 +2038,42 @@ fn snapshot_from_entity(e: &WorldEntity, now_ms: u64) -> LastSentEntity {
     }
 }
 
+/// Refines a vehicle's scheduling tier so police, mission, sirens, discrete edges,
+/// active moving traffic (`speed >= MOVING_TRAFFIC_SPEED_MPS`), and occupied vehicles
+/// strictly outrank empty stationary parked ambient cars without changing wire protocol.
+pub fn prioritize_veh_tier(
+    base: PopTier,
+    dist_m: f32,
+    speed_mps: f32,
+    kind: PopVehKind,
+    flags: u16,
+    occupied: bool,
+    discrete_edge: bool,
+) -> PopTier {
+    if discrete_edge
+        || kind == PopVehKind::Police
+        || kind == PopVehKind::MissionLocked
+        || (flags & (vflag::POLICE_UNIT | vflag::SIRENS | vflag::MISSION_LOCKED)) != 0
+    {
+        return PopTier::Tier0;
+    }
+    let dist = if dist_m.is_finite() { dist_m.max(0.0) } else { f32::MAX };
+    let moving = speed_mps.is_finite() && speed_mps >= MOVING_TRAFFIC_SPEED_MPS;
+    let active_engine = (flags & vflag::ENGINE_ON) != 0 && (flags & vflag::HANDBRAKE) == 0;
+    if moving {
+        return if dist <= 55.0 { PopTier::Tier0 } else { base.min(PopTier::Tier1) };
+    }
+    if occupied {
+        return base.min(PopTier::Tier1);
+    }
+    if active_engine {
+        return base.min(PopTier::Tier2);
+    }
+    // Empty stationary parked ambient car: keep off 10 Hz Tier0 so moving traffic and police
+    // hydrate and update first while parked cars remain retained via manifests and WDRR debt.
+    if dist <= 35.0 { PopTier::Tier2 } else { PopTier::Tier3 }
+}
+
 fn dist_xy(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
@@ -2026,6 +2165,7 @@ pub struct ZoneHealthStats {
     pub low_fps: u32,
     pub disconnected: u32,
     pub real_priority: u32,
+    pub wanted_priority: u32,
     pub veh_owner_changes: u32,
 }
 
@@ -2053,6 +2193,7 @@ impl ZoneHealthStats {
             MigrationReason::OwnerLowFps => self.low_fps = self.low_fps.saturating_add(1),
             MigrationReason::OwnerDisconnected => self.disconnected = self.disconnected.saturating_add(1),
             MigrationReason::RealPlayerPriority => self.real_priority = self.real_priority.saturating_add(1),
+            MigrationReason::WantedPriority => self.wanted_priority = self.wanted_priority.saturating_add(1),
         }
     }
 
@@ -2071,6 +2212,7 @@ impl ZoneHealthStats {
             .saturating_add(self.low_fps)
             .saturating_add(self.disconnected)
             .saturating_add(self.real_priority)
+            .saturating_add(self.wanted_priority)
     }
 
     pub fn format_report(&self, kind: &str, now_ms: u64, players: usize, shared_vehs: usize) -> String {
@@ -2079,7 +2221,7 @@ impl ZoneHealthStats {
         let rate_min = f64::from(self.total_migrations()) / (elapsed_ms.max(1_000) as f64 / 60_000.0);
         format!(
             "health [{kind} {elapsed_min:.1}m]: players={players} shared_vehs={shared_vehs} | \
-             zone_migrations={} ({rate_min:.2}/min; left={} closer={} cutscene={} pool={} paused={} fps={} disc={} prio={}) \
+             zone_migrations={} ({rate_min:.2}/min; left={} closer={} cutscene={} pool={} paused={} fps={} disc={} prio={} wanted={}) \
              init={} | veh_handoffs={}",
             self.total_migrations(),
             self.left_cell,
@@ -2090,6 +2232,7 @@ impl ZoneHealthStats {
             self.low_fps,
             self.disconnected,
             self.real_priority,
+            self.wanted_priority,
             self.initial,
             self.veh_owner_changes,
         )
@@ -2785,13 +2928,71 @@ mod tests {
         let ups = z.plan_recipient_ops(2, 1_500);
         assert!(matches!(ups.as_slice(), [WorldWireOp::Update { id: uid, .. }] if *uid == id));
 
-        assert!(!z.model_due(2, id, 1_500, 1_000));
-        // Stationary until keepalive (2000 ms) -> suppressed at +1000 ms, emitted at +2000 ms.
+        // First update >= BIRTH_RECONFIRM_MS after Spawn carries the spaced birth re-confirmation,
+        // then suppresses model_hash until `interval_ms` elapses.
+        assert!(z.model_due(2, id, 1_500, 1_000));
+        assert!(!z.model_due(2, id, 1_600, 1_000));
+        // Stationary until keepalive (1_500 ms) -> suppressed at +1_000 ms, emitted at +1_500 ms.
         assert!(z.plan_recipient_ops(2, 2_500).is_empty());
-        let ka = z.plan_recipient_ops(2, 3_500);
-        assert!(z.model_due(2, id, 3_500, 1_000));
-        assert!(!z.model_due(2, id, 3_600, 1_000));
+        let ka = z.plan_recipient_ops(2, 3_000);
+        assert!(z.model_due(2, id, 3_000, 1_000));
+        assert!(!z.model_due(2, id, 3_100, 1_000));
         assert!(matches!(ka.as_slice(), [WorldWireOp::Update { id: uid, .. }] if *uid == id));
+    }
+
+    #[test]
+    fn medium_model_due_reconfirms_birth_and_provides_loss_margin_below_client_staleness() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Medium);
+        let p1 = PlayerZoneInput::healthy(1, [20.0, 20.0, 0.0]);
+        let p2 = PlayerZoneInput::healthy(2, [30.0, 20.0, 0.0]);
+        z.update_players(&[p1, p2], 0);
+
+        let moving = z.register_entity(1, veh_spec(WorldEntityKind::TrafficVehicle, [25.0, 20.0, 0.0], [5.0, 0.0, 0.0]), 0).unwrap();
+        let parked = z.register_entity(1, ped_spec(WorldEntityKind::Npc, [26.0, 20.0, 0.0], false), 0).unwrap();
+
+        // Spawn both entities (respecting legacy 350/450 ms spawn ramp).
+        assert_eq!(z.plan_recipient_ops(2, 1_000).len(), 2);
+
+        // Moving entity: no redundant model_hash inside the initial 250 ms burst window,
+        // then one spaced birth re-confirm at +250 ms, then periodic keyframes every 750 ms
+        // (giving >= 5 independent recovery keyframes inside the 4_500 ms legacy client window).
+        assert!(!z.model_due(2, moving, 1_100, 750));
+        assert!(z.model_due(2, moving, 1_000 + coop_proto::pop::BIRTH_RECONFIRM_MS, 750));
+        assert!(!z.model_due(2, moving, 1_350, 750));
+
+        let mut keyframes_in_window = 0usize;
+        let mut t = 1_400u64;
+        while t <= 1_000 + 4_500 {
+            if z.model_due(2, moving, t, 750) {
+                keyframes_in_window += 1;
+            }
+            t += 100;
+        }
+        assert!(
+            keyframes_in_window >= 5,
+            "expected >= 5 steady-state model keyframes inside 4.5s Medium window, got {keyframes_in_window}"
+        );
+        assert!(
+            keyframes_in_window <= 7,
+            "model_due must stay bounded without flooding every 10 Hz update, got {keyframes_in_window}"
+        );
+
+        // Stationary entity: remains delta-suppressed below DELTA_KEEPALIVE_MS (1_500 ms),
+        // yet receives >= 3 keepalives carrying model_hash inside the 4_500 ms window.
+        assert!(z.plan_recipient_ops(2, 2_400).is_empty());
+        let mut stationary_keepalives = 0usize;
+        for step in 1..=45u64 {
+            let now = 1_000 + step * 100;
+            let ops = z.plan_recipient_ops(2, now);
+            if ops.iter().any(|op| matches!(op, WorldWireOp::Update { id, .. } if *id == parked)) {
+                assert!(z.model_due(2, parked, now, 750), "every stationary keepalive must carry model_hash");
+                stationary_keepalives += 1;
+            }
+        }
+        assert!(
+            stationary_keepalives >= 3,
+            "stationary Medium entity needs >= 3 keepalive+model chances inside 4.5s, got {stationary_keepalives}"
+        );
     }
 
     #[test]
@@ -3338,5 +3539,168 @@ mod tests {
                 "border cell {nb:?} must belong to the same owner (#1) as shared occupied cell {center_cell:?}"
             );
         }
+    }
+
+    #[test]
+    fn wanted_priority_routes_authority_to_chased_player_and_avoids_ping_pong_on_clear() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Full);
+        let p1 = PlayerZoneInput::healthy(1, [40.0, 40.0, 0.0]);
+        let p2 = PlayerZoneInput::healthy(2, [50.0, 40.0, 0.0]);
+        z.update_players(&[p1, p2], 1_000);
+        let cell = CellId::from_pos(p1.pos);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 1);
+
+        // Player 2 raises wanted stars -> takes cell ownership with WantedPriority.
+        z.set_wanted_owner(Some(2));
+        let ev = z.update_players(&[p1, p2], 2_000);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 2);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            ZoneEvent::OwnerChanged { cell: c, old_owner: Some(1), new_owner: 2, reason: MigrationReason::WantedPriority }
+            if *c == cell
+        )));
+
+        // Wanted clears -> player 2 stays incumbent with ZERO unnecessary double handover!
+        z.set_wanted_owner(None);
+        let ev_clear = z.update_players(&[p1, p2], 3_000);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 2);
+        assert!(ev_clear.is_empty(), "clearing wanted must not force a double handover");
+
+        // Explicit priority owner (e.g. story mission host) still outranks wanted priority.
+        z.set_priority_owner(1, true);
+        z.set_wanted_owner(Some(2));
+        let _ = z.update_players(&[p1, p2], 4_000);
+        assert_eq!(z.assignment(cell).unwrap().owner_id, 1);
+    }
+
+    #[test]
+    fn vehicle_retirement_reciprocally_detaches_pop_and_shared_occupants() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Full);
+        let p1 = PlayerZoneInput::healthy(1, [40.0, 40.0, 0.0]);
+        let p2 = PlayerZoneInput::healthy(2, [50.0, 40.0, 0.0]);
+        z.update_players(&[p1, p2], 1_000);
+
+        let pop_veh = z
+            .register_entity(1, veh_spec(WorldEntityKind::TrafficVehicle, [42.0, 42.0, 0.0], [3.0, 0.0, 0.0]), 1_000)
+            .unwrap();
+        let pop_driver = z
+            .register_entity(
+                1,
+                WorldEntitySpec {
+                    kind: WorldEntityKind::Npc,
+                    model: 0xAA,
+                    pos: [42.0, 42.0, 0.0],
+                    vel: [3.0, 0.0, 0.0],
+                    heading: 0.0,
+                    vehicle_net_id: Some(pop_veh),
+                    parent_is_shared_veh: false,
+                    seat_index: DRIVER_SEAT,
+                    in_combat: false,
+                    entity_gen: 1,
+                    flags: pop_pflag::IN_VEH | pop_pflag::SEATED_COMPACT,
+                },
+                1_000,
+            )
+            .unwrap();
+        let shared_occupant = z
+            .register_entity(
+                1,
+                WorldEntitySpec {
+                    kind: WorldEntityKind::Npc,
+                    model: 0xBB,
+                    pos: [44.0, 44.0, 0.0],
+                    vel: [0.0; 3],
+                    heading: 0.0,
+                    vehicle_net_id: Some(9001),
+                    parent_is_shared_veh: true,
+                    seat_index: 0,
+                    in_combat: false,
+                    entity_gen: 1,
+                    flags: pop_pflag::IN_VEH | pop_pflag::PARENT_SHARED_VEH | pop_pflag::SEATED_COMPACT,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // Removing the PopVeh automatically detaches its seated driver without touching shared-veh occupant.
+        assert!(z.remove_entity(1, pop_veh));
+        let detached = z.take_detached_occupants();
+        assert_eq!(detached, vec![pop_driver]);
+        let drv = z.entity(pop_driver).unwrap();
+        assert_eq!(drv.vehicle_net_id, None);
+        assert_eq!(drv.flags & (pop_pflag::IN_VEH | pop_pflag::SEATED_COMPACT), 0);
+        assert_eq!(z.entity(shared_occupant).unwrap().vehicle_net_id, Some(9001));
+
+        // Explicitly detaching SharedVehicle #9001 clears PARENT_SHARED_VEH and seat link cleanly.
+        let shared_detached = z.detach_vehicle_occupants(9001, true);
+        assert_eq!(shared_detached, vec![shared_occupant]);
+        let occ = z.entity(shared_occupant).unwrap();
+        assert_eq!(occ.vehicle_net_id, None);
+        assert!(!occ.parent_is_shared_veh);
+        assert_eq!(occ.flags & (pop_pflag::IN_VEH | pop_pflag::PARENT_SHARED_VEH | pop_pflag::SEATED_COMPACT), 0);
+    }
+
+    #[test]
+    fn prioritize_veh_tier_ranks_moving_police_and_occupied_ahead_of_parked_ambient() {
+        // Close parked empty ambient car (10 m away) must stay Tier2 so it never steals 10 Hz Tier0 slots!
+        let parked_near = prioritize_veh_tier(PopTier::Tier0, 10.0, 0.0, PopVehKind::Ambient, vflag::HANDBRAKE, false, false);
+        assert_eq!(parked_near, PopTier::Tier2);
+        let parked_far = prioritize_veh_tier(PopTier::Tier3, 60.0, 0.0, PopVehKind::Ambient, vflag::HANDBRAKE, false, false);
+        assert_eq!(parked_far, PopTier::Tier3);
+
+        // Moving traffic within 55 m, police, mission, and discrete edges strictly get Tier0.
+        assert_eq!(
+            prioritize_veh_tier(PopTier::Tier1, 45.0, 8.0, PopVehKind::Ambient, vflag::ENGINE_ON, false, false),
+            PopTier::Tier0
+        );
+        assert_eq!(
+            prioritize_veh_tier(PopTier::Tier0, 90.0, 0.0, PopVehKind::Police, vflag::POLICE_UNIT, false, false),
+            PopTier::Tier0
+        );
+        assert_eq!(
+            prioritize_veh_tier(PopTier::Tier2, 40.0, 0.0, PopVehKind::Ambient, vflag::ENGINE_ON, true, false),
+            PopTier::Tier1
+        );
+
+        // End-to-end Full planner check: under tight per-tick budget, moving & police cars register BEFORE parked cars.
+        let mut z = ZoneAuthority::new(PopulationProfile::Full);
+        let p1 = PlayerZoneInput::healthy(1, [40.0, 40.0, 0.0]);
+        let p2 = PlayerZoneInput::healthy(2, [45.0, 40.0, 0.0]);
+        z.update_players(&[p1, p2], 1_000);
+
+        let mut parked_ids = Vec::new();
+        for i in 0..80 {
+            let mut spec = veh_spec(WorldEntityKind::TrafficVehicle, [46.0 + (i % 10) as f32, 42.0, 0.0], [0.0; 3]);
+            spec.flags = vflag::HANDBRAKE;
+            parked_ids.push(z.register_entity(1, spec, 1_000).unwrap());
+        }
+        let mut moving_spec = veh_spec(WorldEntityKind::TrafficVehicle, [75.0, 40.0, 0.0], [9.0, 0.0, 0.0]);
+        moving_spec.flags = vflag::ENGINE_ON;
+        let moving_id = z.register_entity(1, moving_spec, 1_000).unwrap();
+        let mut cop_spec = veh_spec(WorldEntityKind::PoliceVehicle, [95.0, 40.0, 0.0], [0.0; 3]);
+        cop_spec.flags = vflag::POLICE_UNIT | vflag::SIRENS;
+        let cop_id = z.register_entity(1, cop_spec, 1_000).unwrap();
+
+        let first_tick = z.plan_recipient_ops(2, 1_100);
+        let spawned: Vec<WorldEntityId> = first_tick
+            .iter()
+            .filter_map(|op| match op {
+                WorldWireOp::Spawn(e) if e.kind.is_vehicle() => Some(e.id),
+                _ => None,
+            })
+            .collect();
+        assert!(spawned.len() >= 2, "expected initial vehicle batch");
+        assert!(spawned[..2].contains(&moving_id), "moving traffic must register ahead of 80 nearby parked cars: {spawned:?}");
+        assert!(spawned[..2].contains(&cop_id), "police cruiser must register ahead of 80 nearby parked cars: {spawned:?}");
+        // Verify parked cars still register on subsequent ticks (zero starvation).
+        let mut all_seen: BTreeSet<WorldEntityId> = spawned.into_iter().collect();
+        for step in 1..=6u64 {
+            for op in z.plan_recipient_ops(2, 1_100 + step * 66) {
+                if let WorldWireOp::Spawn(e) = op {
+                    all_seen.insert(e.id);
+                }
+            }
+        }
+        assert!(parked_ids.iter().all(|id| all_seen.contains(id)), "all parked cars must still register without starvation");
     }
 }

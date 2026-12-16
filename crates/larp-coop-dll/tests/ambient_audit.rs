@@ -502,6 +502,7 @@ fn protection_regression_preserves_players_protagonists_shared_and_mission_entit
         id: dormant_veh,
         model_hash: 0x9999,
         kind_code: 0,
+        is_vehicle: true,
         parked_at_ms: 1_000.0,
     });
 
@@ -905,6 +906,7 @@ fn live_vs_peak_pool_health_and_owner_ped_pressure_throttle() {
             id: [900 + i, 2],
             model_hash: 0x7000 + i,
             kind_code: 0,
+            is_vehicle: true,
             parked_at_ms: 203_692.0,
         });
     }

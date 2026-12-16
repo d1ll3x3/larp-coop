@@ -83,6 +83,9 @@ enum Cmd {
         once: bool,
         #[arg(long)]
         json: bool,
+        /// Include per-ID local and remote world-population entity arrays for diagnosis.
+        #[arg(long)]
+        entities: bool,
     },
     /// Send live automation/QA commands to a running game over `coop-ipc`.
     Bridge {
@@ -168,13 +171,14 @@ fn install_signal_handler() {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Some(Cmd::Inspect { ipc, once, json }) => {
+        Some(Cmd::Inspect { ipc, once, json, entities }) => {
             let path = ipc.unwrap_or_else(coop_ipc::default_path);
-            return inspect::inspect(&path, once, json);
+            return inspect::inspect_with_options(&path, once, json, entities);
         }
         Some(Cmd::Bridge { ipc, action }) => {
+            install_signal_handler();
             let path = ipc.unwrap_or_else(coop_ipc::default_path);
-            return bridge::run(&path, action);
+            return bridge::run(&path, action, &STOP);
         }
         None => {}
     }

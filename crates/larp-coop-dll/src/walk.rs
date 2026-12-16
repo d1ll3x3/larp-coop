@@ -105,6 +105,8 @@ pub const BOARD_RETRY_MS: f64 = 1_200.0;
 pub const BOARD_START_MAX_SPEED_MS: f32 = 4.5;
 /// Elapsed boarding duration (ms) after which `SetPedIntoVehicle` seats the stand-in directly.
 pub const BOARD_FALLBACK_MS: f64 = 4_800.0;
+/// Elapsed interior seat-shuffle duration (ms) after which `SetPedIntoVehicle` completes the seat swap directly.
+pub const SHUFFLE_FALLBACK_MS: f64 = 2_000.0;
 /// Maximum duration (ms) to wait for animated `TASK_LEAVE_VEHICLE` before warping beside `slot.pos`.
 pub const EXIT_TIMEOUT_MS: f64 = 3_200.0;
 /// Maximum gap (m) from `slot.pos` allowed while waiting for normal low-speed `TASK_LEAVE_VEHICLE` to finish.
@@ -1706,6 +1708,17 @@ pub enum BoardingStep {
         seat: i8,
         newly_seated: bool,
     },
+    /// Seated stand-in switches to an adjacent interior seat in the same vehicle:
+    /// issue 5-cell `TASK_SHUFFLE_TO_NEXT_VEHICLE_SEAT(ped, veh, seat)` once.
+    StartShuffle {
+        net_id: u32,
+        seat: i8,
+    },
+    /// Interior seat-shuffle animation is playing; hold enter/exit tasks until seated or timeout.
+    Shuffling {
+        net_id: u32,
+        seat: i8,
+    },
     /// Remote player exited: issue 9-cell `TASK_LEAVE_VEHICLE` once (`0` normal, `4160` bailout at speed).
     StartExit {
         leave_flags: i32,
@@ -1735,6 +1748,11 @@ enum BoardingPhase {
         net_id: u32,
         seat: i8,
     },
+    Shuffling {
+        net_id: u32,
+        seat: i8,
+        started_ms: f64,
+    },
     Exiting {
         started_ms: f64,
         bailout: bool,
@@ -1745,6 +1763,15 @@ enum BoardingPhase {
         net_id: u32,
         seat: i8,
     },
+}
+
+/// Whether two seats in the same cabin share a native horizontal seat-shuffle link
+/// (`-1 <-> 0`, `1 <-> 2`, `3 <-> 4`, `5 <-> 6` on enclosed vehicles, never boats).
+pub const fn seats_can_shuffle(from_seat: i8, to_seat: i8, is_boat: bool) -> bool {
+    if is_boat || from_seat == to_seat {
+        return false;
+    }
+    matches!((from_seat, to_seat), (-1, 0) | (0, -1) | (1, 2) | (2, 1) | (3, 4) | (4, 3) | (5, 6) | (6, 5))
 }
 
 /// Pure state machine driving animated vehicle enter & exit for cars, bikes, boats, and aircraft.
@@ -1791,6 +1818,17 @@ impl VehicleBoarding {
         }
     }
 
+    /// Returns the shared vehicle `net_id` whose doors are actively involved in an enter
+    /// or exit animation (including post-detach exit settle) so door/repair sync holds off.
+    pub fn door_busy_net_id(&self, riding_net_id: Option<u32>, now: f64) -> Option<u32> {
+        match self.phase {
+            BoardingPhase::Entering { net_id, .. } => Some(net_id),
+            BoardingPhase::Exiting { .. } => riding_net_id,
+            _ if self.exit_settle_holding(now) => riding_net_id,
+            _ => None,
+        }
+    }
+
     pub fn step(&mut self, obs: BoardingObs, now: f64) -> BoardingStep {
         if !obs.want_in_vehicle || obs.vehicle_net_id == 0 {
             self.seen_on_foot = true;
@@ -1812,6 +1850,42 @@ impl VehicleBoarding {
                     seat: obs.seat,
                     newly_seated,
                 };
+            }
+
+            // Interior seat change inside the SAME vehicle: slide natively via
+            // `TASK_SHUFFLE_TO_NEXT_VEHICLE_SEAT` for adjacent cabin seats instead of
+            // climbing out onto the street with `TASK_ENTER_VEHICLE`.
+            if obs.in_any_vehicle {
+                match self.phase {
+                    BoardingPhase::Shuffling { net_id, seat, started_ms }
+                        if net_id == obs.vehicle_net_id && seat == obs.seat =>
+                    {
+                        if now - started_ms >= SHUFFLE_FALLBACK_MS {
+                            return BoardingStep::SeatImmediate { net_id, seat };
+                        }
+                        return BoardingStep::Shuffling { net_id, seat };
+                    }
+                    BoardingPhase::Seated { net_id, seat: prev_seat }
+                        if net_id == obs.vehicle_net_id && prev_seat != obs.seat =>
+                    {
+                        if seats_can_shuffle(prev_seat, obs.seat, obs.is_boat) {
+                            self.phase = BoardingPhase::Shuffling {
+                                net_id: obs.vehicle_net_id,
+                                seat: obs.seat,
+                                started_ms: now,
+                            };
+                            return BoardingStep::StartShuffle {
+                                net_id: obs.vehicle_net_id,
+                                seat: obs.seat,
+                            };
+                        }
+                        return BoardingStep::SeatImmediate {
+                            net_id: obs.vehicle_net_id,
+                            seat: obs.seat,
+                        };
+                    }
+                    _ => {}
+                }
             }
 
             // Already inside before the vehicle got here (or when first seen): seated at once,
@@ -1895,7 +1969,7 @@ impl VehicleBoarding {
                         BoardingStep::Exiting
                     }
                 }
-                BoardingPhase::Seated { .. } => {
+                BoardingPhase::Seated { .. } | BoardingPhase::Shuffling { .. } => {
                     if !obs.in_any_vehicle {
                         self.phase = BoardingPhase::OnFoot;
                         if now.is_finite() {
@@ -3457,5 +3531,72 @@ mod tests {
         assert!(!allow_curb_assist(true, false));
         assert!(!allow_curb_assist(false, true));
         assert!(!allow_curb_assist(true, true));
+    }
+
+    #[test]
+    fn boarding_shuffles_adjacent_cabin_seats_natively_and_falls_back_on_timeout() {
+        assert!(seats_can_shuffle(0, -1, false));
+        assert!(seats_can_shuffle(-1, 0, false));
+        assert!(seats_can_shuffle(1, 2, false));
+        assert!(!seats_can_shuffle(0, 2, false), "front-to-rear has no cabin shuffle link");
+        assert!(!seats_can_shuffle(0, -1, true), "boats do not use cabin shuffle");
+
+        let mut vb = VehicleBoarding::default();
+        let on_foot = BoardingObs {
+            want_in_vehicle: false,
+            vehicle_net_id: 0,
+            seat: 0,
+            vehicle_present: true,
+            in_target_seat: false,
+            getting_in: false,
+            in_any_vehicle: false,
+            dist_to_vehicle: Some(1.5),
+            vehicle_speed: 0.0,
+            gap_to_slot: 0.1,
+            is_boat: false,
+            swimming: false,
+        };
+        assert_eq!(vb.step(on_foot, 500.0), BoardingStep::OnFoot);
+
+        // Seated in front passenger seat (0) of vehicle #7.
+        let seated_pass = BoardingObs {
+            want_in_vehicle: true,
+            vehicle_net_id: 7,
+            seat: 0,
+            in_target_seat: true,
+            in_any_vehicle: true,
+            dist_to_vehicle: Some(0.0),
+            ..on_foot
+        };
+        assert_eq!(vb.step(seated_pass, 1_000.0), BoardingStep::Seated { net_id: 7, seat: 0, newly_seated: true });
+
+        // Remote player slides from front passenger (0) to driver (-1) inside the SAME car:
+        // must issue StartShuffle (NOT StartEnter!), hold while Shuffling, then confirm Seated.
+        let to_driver = BoardingObs { seat: -1, in_target_seat: false, ..seated_pass };
+        assert_eq!(vb.step(to_driver, 1_100.0), BoardingStep::StartShuffle { net_id: 7, seat: -1 });
+        assert!(vb.is_active());
+        assert_eq!(vb.door_busy_net_id(Some(7), 1_200.0), None, "interior shuffle opens no exterior door");
+        assert_eq!(vb.step(to_driver, 1_500.0), BoardingStep::Shuffling { net_id: 7, seat: -1 });
+        assert_eq!(
+            vb.step(BoardingObs { in_target_seat: true, ..to_driver }, 1_900.0),
+            BoardingStep::Seated { net_id: 7, seat: -1, newly_seated: true }
+        );
+
+        // If shuffle stalls past SHUFFLE_FALLBACK_MS, fall back cleanly to SeatImmediate.
+        let to_pass = BoardingObs { seat: 0, in_target_seat: false, ..seated_pass };
+        assert_eq!(vb.step(to_pass, 2_000.0), BoardingStep::StartShuffle { net_id: 7, seat: 0 });
+        assert_eq!(
+            vb.step(to_pass, 2_000.0 + SHUFFLE_FALLBACK_MS),
+            BoardingStep::SeatImmediate { net_id: 7, seat: 0 }
+        );
+
+        // Non-adjacent seat swap (front passenger 0 -> rear right 2) seats immediately without walking outside.
+        let mut vb2 = VehicleBoarding::default();
+        let _ = vb2.step(on_foot, 100.0);
+        let _ = vb2.step(seated_pass, 200.0);
+        assert_eq!(
+            vb2.step(BoardingObs { seat: 2, in_target_seat: false, ..seated_pass }, 300.0),
+            BoardingStep::SeatImmediate { net_id: 7, seat: 2 }
+        );
     }
 }

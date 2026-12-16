@@ -689,6 +689,44 @@ natives! {
     GetInteriorFromEntity = 0xa89b_909e_4be8_9767 @ 0x3e8_5e00;
     // (ent: Entity [2], interior_handle: i32 [1]): three cells (decomp-verified `FUN_143eb37f0`); forces entity room portal.
     ForceRoomForEntity = 0xb368_96ba_43d6_5676 @ 0x3e8_4810;
+    // Vehicle lights, high beams, turn indicators, horn, wheeled burnout, and interior seat shuffle
+    // (build 1.0.2.1; handler RVAs, cell layouts, null-checks, and .rdata light hashes decomp-verified).
+    // (veh: Entity [2], light_hash: u32 [1]) -> bool: three cells; null-checked (`FUN_144ab14c0`).
+    GetVehicleLightOn = 0x67ab_7a08_3869_3a63 @ 0x4a8_3f70;
+    // (veh: Entity [2], mode: i32 [1] [0=Auto,1=Off,2=On], delay_mode: i32 [1], delay_ms: i32 [1]): five cells; null-checked (`FUN_145e8b870`).
+    SetVehicleHeadlightState = 0x4f5d_183c_846c_fe99 @ 0x4a8_fb40;
+    // (veh: Entity [2], on: bool [1]): three cells; null-checked (`FUN_144a9d660`, hash `0xe3a0bac9`).
+    SetVehicleFullbeam = 0x9408_ec23_8c9c_66b2 @ 0x4a9_3480;
+    // (veh: Entity [2], left: bool [1]) -> bool: three cells; null-checked (`FUN_144aa7640`, `true` = left `0xe91d4563`, `false` = right `0xf9c8d7fc`).
+    IsVehicleIndicatorLightOn = 0x7210_8d97_7846_c5d0 @ 0x4a8_a280;
+    // (veh: Entity [2], left: bool [1], on: bool [1]): four cells; null-checked.
+    SetVehicleIndicatorLights = 0x1561_a233_a564_614a @ 0x4a9_38a0;
+    // (driver_ped: Entity [2]) -> bool: two cells; null-checked (`FUN_144be7370`, true within 250 ms of horn event `0xc5`).
+    IsPedPressingHorn = 0x379e_c409_c764_e2e7 @ 0x4bd_1390;
+    // (veh: Entity [2], duration_ms: i32 [1]): three cells; null-checked (`FUN_144aa58d0`).
+    PlayVehicleHornForDuration = 0x7301_8455_ac00_2583 @ 0x4a8_c540;
+    // (veh: Entity [2]): two cells; null-checked (`FUN_14158b360`).
+    StopVehicleHorn = 0xf11e_7ccd_193a_47cc @ 0x4a9_5a40;
+    // (veh: Entity [2], on: bool [1]): three cells; WARNING: `FUN_144a9ed00` dereferences `FUN_1400f7490` without null-check — MUST gate on `is_verified_wheeled()` only!
+    SetVehicleBurnout = 0x59d3_075d_3cda_5945 @ 0x4a9_2150;
+    // (ped: Entity [2], veh: Entity [2], target_seat: i32 [1]): five cells; null-checked (`FUN_1444de150`, starts `CTaskInVehicleSeatShuffle` `0xb0`).
+    TaskShuffleToNextVehicleSeat = 0x4259_bc14_8557_fdf6 @ 0x44c_8410;
+    // Vehicle open-door & whole-vehicle lock commands (build 1.0.2.1; handler RVAs, cell layouts, and null-checks decomp-verified).
+    // (veh: Entity [2], door_id: i32 [1]) -> bool: three cells; null-checked (`FUN_144ab67d0`), verifies door component + door_id entry exist.
+    DoesVehicleHaveDoor = 0x668e_1bdb_c2da_5019 @ 0x4a8_0ef0;
+    // (veh: Entity [2]) -> i32: two cells; null-checked (`FUN_144aaeb60`), returns door count (0 if no door component).
+    GetNumberOfVehicleDoors = 0x187c_6817_1888_220c @ 0x4a8_4e20;
+    // (veh: Entity [2], door_id: i32 [1]) -> f32 [0.0..=1.0]: three cells; null-checked (`FUN_144aac040`).
+    GetVehicleDoorAngleRatio = 0x098a_5d55_219f_ebd4 @ 0x4a8_6410;
+    // (veh: Entity [2], door_id: i32 [1], loose: bool [1], open_instantly: bool [1]): five cells;
+    // MUST gate on `DoesVehicleHaveDoor(veh, door_id)` so `FUN_144a9db30` never falls through to unchecked `FUN_14047d150`.
+    SetVehicleDoorOpen = 0x5b98_dbed_aaf3_1c6d @ 0x4a9_2e20;
+    // (veh: Entity [2], door_id: i32 [1], close_instantly: bool [1]): four cells; null-checked (`FUN_144a9da10`).
+    SetVehicleDoorShut = 0xe02f_15f6_95c3_db46 @ 0x4a9_2e90;
+    // (veh: Entity [2]) -> i32: two cells; null-checked (`FUN_144aabff0`), reads lock status at `comp + 0xf4c`.
+    GetVehicleDoorLockStatus = 0xb0db_962c_3798_02eb @ 0x4a8_6480;
+    // (veh: Entity [2], lock_status: i32 [1]): three cells; null-checked (`FUN_140fc5030` rejects `> 20`; never pass `11` or `4`).
+    SetVehicleDoorsLocked = 0xf8a2_aa26_6908_7595 @ 0x4a9_2fe0;
 }
 
 /// The commands ridden for a seat on the script thread, and their first
@@ -833,7 +871,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 299);
+        assert_eq!(NATIVES.len(), 316);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

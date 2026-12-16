@@ -141,11 +141,105 @@ fn pop_veh_segment(a: &PopVehState, b: &PopVehState, span: f64, t: f32) -> ([f32
 }
 
 /// Zero-allocation interpolation + bounded dead-reckoning buffer for one mirrored Phase 4 vehicle.
+/// Refines an Owner uplink vehicle's scheduling tier so police, mission, sirens,
+/// discrete edges, active moving traffic (`speed >= 0.4 m/s`), and occupied vehicles
+/// strictly outrank empty stationary parked ambient cars without changing wire protocol.
+pub fn prioritize_veh_tier(
+    base: PopTier,
+    dist_m: f32,
+    speed_mps: f32,
+    kind: PopVehKind,
+    flags: u16,
+    occupied: bool,
+    discrete_edge: bool,
+) -> PopTier {
+    if discrete_edge
+        || kind == PopVehKind::Police
+        || kind == PopVehKind::MissionLocked
+        || (flags & (vflag::POLICE_UNIT | vflag::SIRENS | vflag::MISSION_LOCKED)) != 0
+    {
+        return PopTier::Tier0;
+    }
+    let dist = if dist_m.is_finite() { dist_m.max(0.0) } else { f32::MAX };
+    let moving = speed_mps.is_finite() && speed_mps >= 0.4;
+    let active_engine = (flags & vflag::ENGINE_ON) != 0 && (flags & vflag::HANDBRAKE) == 0;
+    if moving {
+        return if dist <= 55.0 { PopTier::Tier0 } else { base.min(PopTier::Tier1) };
+    }
+    if occupied {
+        return base.min(PopTier::Tier1);
+    }
+    if active_engine {
+        return base.min(PopTier::Tier2);
+    }
+    if dist <= 35.0 { PopTier::Tier2 } else { PopTier::Tier3 }
+}
+
+/// Client-side per-ID population sync diagnostics (arrival latency, reorder & identity hygiene).
+#[derive(Debug, Default, Clone)]
+pub struct ClientPopDiag {
+    pub epoch_started_ms: Option<u64>,
+    pub reorder_drops: u64,
+    pub identity_resets: u64,
+    pub invalid_shared_parent_dropped: u64,
+    pub reciprocal_occupant_detaches: u64,
+    veh_arrival_ms: Vec<u64>,
+    ped_arrival_ms: Vec<u64>,
+}
+
+impl ClientPopDiag {
+    const MAX_ARRIVAL_SAMPLES: usize = 1024;
+
+    pub fn on_epoch_started(&mut self, now_ms: u64) {
+        self.epoch_started_ms = Some(now_ms);
+        self.veh_arrival_ms.clear();
+        self.ped_arrival_ms.clear();
+    }
+
+    pub fn record_arrival(&mut self, is_veh: bool, now_ms: u64) {
+        let Some(since) = self.epoch_started_ms else { return };
+        let latency = now_ms.saturating_sub(since);
+        let target = if is_veh { &mut self.veh_arrival_ms } else { &mut self.ped_arrival_ms };
+        if target.len() < Self::MAX_ARRIVAL_SAMPLES {
+            target.push(latency);
+        }
+    }
+
+    pub fn percentile_ms(samples: &[u64], pct: u32) -> Option<u64> {
+        if samples.is_empty() {
+            return None;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let rank = ((sorted.len() - 1) * usize::try_from(pct.min(100)).unwrap_or(100) + 50) / 100;
+        sorted.get(rank).copied()
+    }
+
+    pub fn format_summary(&self, live_vehs: usize, live_peds: usize) -> String {
+        let vp50 = Self::percentile_ms(&self.veh_arrival_ms, 50).map_or_else(|| "-".into(), |v| format!("{v}ms"));
+        let vp95 = Self::percentile_ms(&self.veh_arrival_ms, 95).map_or_else(|| "-".into(), |v| format!("{v}ms"));
+        let pp50 = Self::percentile_ms(&self.ped_arrival_ms, 50).map_or_else(|| "-".into(), |v| format!("{v}ms"));
+        let pp95 = Self::percentile_ms(&self.ped_arrival_ms, 95).map_or_else(|| "-".into(), |v| format!("{v}ms"));
+        format!(
+            "pop_diag: live_vehs={live_vehs} live_peds={live_peds} veh_arrive(n={} p50={vp50} p95={vp95}) \
+             ped_arrive(n={} p50={pp50} p95={pp95}) reorder_drops={} id_resets={} bad_shared_parent={} detach_occ={}",
+            self.veh_arrival_ms.len(),
+            self.ped_arrival_ms.len(),
+            self.reorder_drops,
+            self.identity_resets,
+            self.invalid_shared_parent_dropped,
+            self.reciprocal_occupant_detaches,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PopVehInterp {
     samples: [(PopVehState, f64); 4],
     len: usize,
+    first_seen_ms: u64,
     heard_ms: u64,
+    updates: u32,
     last_pkt: Option<u32>,
 }
 
@@ -153,7 +247,7 @@ impl PopVehInterp {
     pub(crate) fn new(first: PopVehState, now_ms: u64) -> PopVehInterp {
         let mut samples = [(PopVehState::default(), 0.0); 4];
         samples[0] = (first, now_ms as f64);
-        PopVehInterp { samples, len: 1, heard_ms: now_ms, last_pkt: None }
+        PopVehInterp { samples, len: 1, first_seen_ms: now_ms, heard_ms: now_ms, updates: 1, last_pkt: None }
     }
 
     pub(crate) fn accept_pkt(&mut self, pkt_num: u32) -> bool {
@@ -168,6 +262,16 @@ impl PopVehInterp {
         self.heard_ms
     }
 
+    #[cfg(test)]
+    pub(crate) fn first_seen_ms(&self) -> u64 {
+        self.first_seen_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn updates(&self) -> u32 {
+        self.updates
+    }
+
     pub(crate) fn model_hash(&self) -> u64 {
         self.samples[self.len.saturating_sub(1)].0.model_hash
     }
@@ -178,12 +282,14 @@ impl PopVehInterp {
 
     pub(crate) fn push(&mut self, mut next: PopVehState, now_ms: u64) {
         self.heard_ms = now_ms;
+        self.updates = self.updates.saturating_add(1);
         let now_f = now_ms as f64;
         let (newest, newest_t) = self.samples[self.len - 1];
         if distance(newest.pos, next.pos) > POP_SNAP_DIST_M
             || (next.model_hash != 0 && newest.model_hash != 0 && next.model_hash != newest.model_hash)
             || (next.entity_gen != 0 && newest.entity_gen != 0 && next.entity_gen != newest.entity_gen)
         {
+            self.first_seen_ms = now_ms;
             self.samples[0] = (next, now_f);
             self.len = 1;
             return;
@@ -275,7 +381,9 @@ impl PopVehInterp {
 pub(crate) struct PopPedInterp {
     samples: [(PopPedState, f64); 4],
     len: usize,
+    first_seen_ms: u64,
     heard_ms: u64,
+    updates: u32,
     last_pkt: Option<u32>,
 }
 
@@ -283,7 +391,7 @@ impl PopPedInterp {
     pub(crate) fn new(first: PopPedState, now_ms: u64) -> PopPedInterp {
         let mut samples = [(PopPedState::default(), 0.0); 4];
         samples[0] = (first, now_ms as f64);
-        PopPedInterp { samples, len: 1, heard_ms: now_ms, last_pkt: None }
+        PopPedInterp { samples, len: 1, first_seen_ms: now_ms, heard_ms: now_ms, updates: 1, last_pkt: None }
     }
 
     pub(crate) fn accept_pkt(&mut self, pkt_num: u32) -> bool {
@@ -298,18 +406,51 @@ impl PopPedInterp {
         self.heard_ms
     }
 
+    #[cfg(test)]
+    pub(crate) fn first_seen_ms(&self) -> u64 {
+        self.first_seen_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn updates(&self) -> u32 {
+        self.updates
+    }
+
     pub(crate) fn model_hash(&self) -> u64 {
         self.samples[self.len.saturating_sub(1)].0.model_hash
     }
 
+    pub(crate) fn entity_gen(&self) -> u16 {
+        self.samples[self.len.saturating_sub(1)].0.entity_gen
+    }
+
+    /// Reciprocally clears seated vehicle links across buffered samples if this ped
+    /// was bound to a just-despawned parent vehicle (`is_shared_veh` distinguishes
+    /// `SharedVehicle` from `PopVeh` ID namespaces).
+    pub(crate) fn detach_parent_vehicle(&mut self, veh_net_id: u32, is_shared_veh: bool) -> bool {
+        let mut changed = false;
+        for (st, _) in self.samples.iter_mut().take(self.len) {
+            let matches_kind = (st.flags & pop_pflag::PARENT_SHARED_VEH != 0) == is_shared_veh;
+            if matches_kind && st.veh_net_id == veh_net_id {
+                st.veh_net_id = 0;
+                st.seat = 0;
+                st.flags &= !(pop_pflag::IN_VEH | pop_pflag::PARENT_SHARED_VEH | pop_pflag::SEATED_COMPACT);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(crate) fn push(&mut self, mut next: PopPedState, now_ms: u64) {
         self.heard_ms = now_ms;
+        self.updates = self.updates.saturating_add(1);
         let now_f = now_ms as f64;
         let (newest, newest_t) = self.samples[self.len - 1];
         if distance(newest.pos, next.pos) > POP_SNAP_DIST_M
             || (next.model_hash != 0 && newest.model_hash != 0 && next.model_hash != newest.model_hash)
             || (next.entity_gen != 0 && newest.entity_gen != 0 && next.entity_gen != newest.entity_gen)
         {
+            self.first_seen_ms = now_ms;
             self.samples[0] = (next, now_f);
             self.len = 1;
             return;
@@ -914,6 +1055,7 @@ pub struct Client<D = UdpSocket> {
     last_sandbox_cmd_seq: u32,
     last_world_cmd_seq: u32,
     health: ClientHealthStats,
+    pop_diag: ClientPopDiag,
 }
 
 impl Client {
@@ -1091,6 +1233,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             last_sandbox_cmd_seq,
             last_world_cmd_seq,
             health: ClientHealthStats::default(),
+            pop_diag: ClientPopDiag::default(),
         })
     }
 
@@ -1554,6 +1697,21 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                         }
                         self.pop_ped_despawned.remove(&p.net_id);
                     }
+                    // Validate `PARENT_SHARED_VEH` against live shared vehicles so a stale or
+                    // despawned shared vehicle link can never strand mirror peds in `waiting_parent_veh`.
+                    if p.flags & pop_pflag::PARENT_SHARED_VEH != 0
+                        && p.veh_net_id != 0
+                        && !self.vehicles.contains_key(&p.veh_net_id)
+                    {
+                        self.pop_diag.invalid_shared_parent_dropped =
+                            self.pop_diag.invalid_shared_parent_dropped.saturating_add(1);
+                        if p.flags & pop_pflag::SEATED_COMPACT != 0 {
+                            continue;
+                        }
+                        p.flags &= !(pop_pflag::PARENT_SHARED_VEH | pop_pflag::IN_VEH | pop_pflag::SEATED_COMPACT);
+                        p.veh_net_id = 0;
+                        p.seat = 0;
+                    }
                     // Resolve `SEATED_COMPACT` wire ped coordinates from parent shared or world vehicle.
                     if p.flags & pop_pflag::SEATED_COMPACT != 0 && p.veh_net_id != 0 {
                         if p.flags & pop_pflag::PARENT_SHARED_VEH != 0 {
@@ -1576,7 +1734,17 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     }
                     if let Some(prev) = self.pop_peds.get_mut(&p.net_id) {
                         if !prev.accept_pkt(pkt_num) {
+                            self.pop_diag.reorder_drops = self.pop_diag.reorder_drops.saturating_add(1);
                             continue;
+                        }
+                        let identity_changed = (p.entity_gen != 0
+                            && prev.entity_gen() != 0
+                            && p.entity_gen != prev.entity_gen())
+                            || (p.model_hash != 0
+                                && prev.model_hash() != 0
+                                && p.model_hash != prev.model_hash());
+                        if identity_changed {
+                            self.pop_diag.identity_resets = self.pop_diag.identity_resets.saturating_add(1);
                         }
                         if p.model_hash == 0 {
                             p.model_hash = prev.model_hash();
@@ -1588,6 +1756,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                         let mut tr = PopPedInterp::new(p, now_ms);
                         tr.last_pkt = Some(pkt_num);
                         self.pop_peds.insert(p.net_id, tr);
+                        self.pop_diag.record_arrival(false, now_ms);
                         self.pop_remote_dirty = true;
                     }
                 }
@@ -1614,6 +1783,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     }
                     if let Some(prev) = self.pop_vehs.get_mut(&v.net_id) {
                         if !prev.accept_pkt(pkt_num) {
+                            self.pop_diag.reorder_drops = self.pop_diag.reorder_drops.saturating_add(1);
                             continue;
                         }
                         let identity_changed = (v.entity_gen != 0
@@ -1623,6 +1793,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                                 && prev.model_hash() != 0
                                 && v.model_hash != prev.model_hash());
                         if identity_changed {
+                            self.pop_diag.identity_resets = self.pop_diag.identity_resets.saturating_add(1);
                             self.veh_look_asm.remove(&(true, u32::from(v.net_id)));
                         }
                         if v.model_hash == 0 {
@@ -1635,6 +1806,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                         let mut tr = PopVehInterp::new(v, now_ms);
                         tr.last_pkt = Some(pkt_num);
                         self.pop_vehs.insert(v.net_id, tr);
+                        self.pop_diag.record_arrival(true, now_ms);
                         self.pop_remote_dirty = true;
                     }
                 }
@@ -1852,6 +2024,13 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 if self.vehicles.remove(&net_id).is_some() {
                     self.logger.log(&format!("vehicle #{net_id} despawned"));
                 }
+                for ped in self.pop_peds.values_mut() {
+                    if ped.detach_parent_vehicle(net_id, true) {
+                        self.pop_diag.reciprocal_occupant_detaches =
+                            self.pop_diag.reciprocal_occupant_detaches.saturating_add(1);
+                        self.pop_remote_dirty = true;
+                    }
+                }
                 self.veh_look_asm.remove(&(false, net_id));
                 self.push_event_to_game(IpcEvent::vehicle_despawn(net_id));
             }
@@ -1930,6 +2109,8 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     damage.door_broken_mask,
                     damage.dirt_tenths,
                     damage.fixed_epoch,
+                    damage.door_open_mask,
+                    damage.door_lock_status,
                 ));
             }
             ReliableMsg::Impact(i) => {
@@ -1975,8 +2156,13 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 self.zone.profile = profile as u8;
                 self.zone.solo = u8::from(solo);
                 self.zone.is_owner = u8::from(is_owner);
-                if pop_epoch != 0 {
+                if pop_epoch != 0 && pop_epoch != self.zone.pop_epoch {
                     self.zone.pop_epoch = pop_epoch;
+                    if !solo && !is_owner && profile != PopProfile::Off {
+                        self.pop_diag.on_epoch_started(now_ms);
+                    }
+                } else if !solo && !is_owner && profile != PopProfile::Off && self.pop_diag.epoch_started_ms.is_none() {
+                    self.pop_diag.on_epoch_started(now_ms);
                 }
                 self.pop_remote_dirty = true;
                 if owner_role_changed {
@@ -2053,6 +2239,12 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     self.pop_vehs.remove(&id);
                     self.pop_veh_despawned.insert(id, (pkt_num, now_ms));
                     self.veh_look_asm.remove(&(true, u32::from(id)));
+                    for ped in self.pop_peds.values_mut() {
+                        if ped.detach_parent_vehicle(u32::from(id), false) {
+                            self.pop_diag.reciprocal_occupant_detaches =
+                                self.pop_diag.reciprocal_occupant_detaches.saturating_add(1);
+                        }
+                    }
                     self.push_pop_despawn_event_to_game(true, id, reason);
                 }
                 self.pop_remote_dirty = true;
@@ -2240,6 +2432,8 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                         door_broken_mask,
                         dirt_tenths,
                         fixed_epoch,
+                        door_open_mask,
+                        door_lock_status,
                     ) = ev.decode_vehicle_damage();
                     if net_id != 0 {
                         self.queue_reliable(&ReliableMsg::VehicleDamage {
@@ -2255,6 +2449,8 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                                 door_broken_mask,
                                 dirt_tenths,
                                 fixed_epoch,
+                                door_open_mask,
+                                door_lock_status: door_lock_status.min(coop_proto::MAX_DOOR_LOCK_STATUS),
                             },
                         });
                     }
@@ -2595,6 +2791,20 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
         let veh_count = usize::from(self.pop_local_buf.veh_count).min(MAX_POP_VEHS);
         let ped_count = usize::from(self.pop_local_buf.ped_count).min(MAX_POP_PEDS);
 
+        // Identify occupied population vehicles before vehicle tiering so drivers never wait
+        // behind empty parked ambient cars on Owner uplink.
+        let mut occupied_pop_vehs: std::collections::HashSet<u16> = std::collections::HashSet::new();
+        for p in self.pop_local_buf.peds.iter().take(ped_count) {
+            if p.active != 0
+                && p.net_id != 0
+                && p.veh_net_id != 0
+                && (p.flags & pop_pflag::PARENT_SHARED_VEH) == 0
+                && let Ok(vid16) = u16::try_from(p.veh_net_id)
+            {
+                occupied_pop_vehs.insert(vid16);
+            }
+        }
+
         let mut cur_vehs: BTreeMap<u16, (u16, u16)> = BTreeMap::new();
         let mut veh_map: HashMap<u16, PopVehState> = HashMap::with_capacity(veh_count);
         let mut veh_cands: Vec<RotationCandidate> = Vec::with_capacity(veh_count);
@@ -2617,7 +2827,16 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             });
             let d = min_anchor_dist(v.pos);
             let speed = v.vel[0].hypot(v.vel[1]);
-            let tier = classify_veh_tier(d, speed, kind, flags, discrete_edge);
+            let base_tier = classify_veh_tier(d, speed, kind, flags, discrete_edge);
+            let tier = prioritize_veh_tier(
+                base_tier,
+                d,
+                speed,
+                kind,
+                flags,
+                occupied_pop_vehs.contains(&v.net_id),
+                discrete_edge,
+            );
             let model_due = prev.is_none()
                 || prev.is_some_and(|(pg, _)| pg != egen)
                 || self.owner_veh_sched.needs_birth_reconfirm(v.net_id)
@@ -3271,6 +3490,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
         if let Some(line) = self.health.finish(now_ms) {
             self.logger.log(&line);
         }
+        self.logger.log(&self.pop_diag.format_summary(self.pop_vehs.len(), self.pop_peds.len()));
         if self.connected {
             let bye = ReliableMsg::Goodbye { player_id: self.local_id };
             let payload = encode_reliable_payload(&bye);
@@ -4438,6 +4658,137 @@ mod tests {
         assert_eq!(rel_seqs[0], rel_seqs[1]);
         assert_eq!(rel_seqs[1], rel_seqs[2]);
         assert!(rel_seqs[0] >= 1 && rel_seqs[0] < 100, "monotonic rel_seq expected, got {}", rel_seqs[0]);
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_validates_shared_parent_detaches_on_despawn_and_tracks_pop_diag() {
+        let (mut client, dir, key) = make_test_client("beta4-parent-diag");
+        let srv_run = 900u32;
+        let welcome = seal_srv_rel(
+            &key, srv_run, 1, 1, 0, 0,
+            &ReliableMsg::Welcome {
+                player_id: 2,
+                assigned_role: Protagonist::Secondary,
+                max_players: 4,
+                tick_hz: 30,
+                server_time_ms: 100,
+            },
+        );
+        client.handle_datagram(&welcome);
+        let zone = seal_srv_rel(
+            &key, srv_run, 2, 2, 0, 0,
+            &ReliableMsg::ZoneAssignment {
+                cell_x: 0, cell_y: 0, owner_id: 1, profile: PopProfile::Full, solo: false, pop_epoch: 5,
+            },
+        );
+        client.handle_datagram(&zone);
+
+        // 1. Compact ped pointing to nonexistent SharedVehicle #777 must be dropped.
+        let bad_compact = PopPedState {
+            net_id: 30,
+            entity_gen: 1,
+            kind: PopPedKind::Ambient,
+            model_hash: 0xAA01,
+            pos: [0.0; 3],
+            vel: [0.0; 3],
+            heading: 0.0,
+            health: 200,
+            weapon: 0,
+            variation_hash: 0,
+            flags: pop_pflag::IN_VEH | pop_pflag::PARENT_SHARED_VEH | pop_pflag::SEATED_COMPACT,
+            veh_net_id: 777,
+            seat: 0,
+            priority_tier: 0,
+        };
+        // Full-pose ped pointing to nonexistent SharedVehicle #777 gets parent stripped.
+        let bad_full = PopPedState {
+            net_id: 31,
+            flags: pop_pflag::IN_VEH | pop_pflag::PARENT_SHARED_VEH,
+            pos: [10.0, 20.0, 3.0],
+            ..bad_compact
+        };
+        let batch1 = seal_unreliable(
+            &key, 0, srv_run, 10,
+            &UnreliableMsg::PopPedBatch { pop_epoch: 5, cell_x: 0, cell_y: 0, seq: 1, entities: vec![bad_compact, bad_full] },
+        );
+        client.handle_datagram(&batch1);
+        assert_eq!(client.pop_diag.invalid_shared_parent_dropped, 2);
+        assert!(!client.pop_peds.contains_key(&30));
+        let p31 = client.pop_peds[&31].sample(client.now_ms());
+        assert_eq!(p31.veh_net_id, 0);
+        assert_eq!(p31.flags & (pop_pflag::PARENT_SHARED_VEH | pop_pflag::IN_VEH), 0);
+
+        // 2. Spawn real SharedVehicle #55, bind ped #32 to it, then despawn #55 -> ped #32 detaches cleanly.
+        let sv_spawn = seal_srv_rel(
+            &key, srv_run, 11, 3, 0, 0,
+            &ReliableMsg::VehicleSpawned {
+                net_id: 55, owner_id: 1, tag: 1, model: 0xCAFE, kind: VehicleKind::Ground,
+                pos: [12.0, 22.0, 3.0], heading: 0.0,
+            },
+        );
+        client.handle_datagram(&sv_spawn);
+        let good_occ = PopPedState {
+            net_id: 32,
+            flags: pop_pflag::IN_VEH | pop_pflag::PARENT_SHARED_VEH | pop_pflag::SEATED_COMPACT,
+            veh_net_id: 55,
+            seat: 0,
+            ..bad_compact
+        };
+        let batch2 = seal_unreliable(
+            &key, 0, srv_run, 12,
+            &UnreliableMsg::PopPedBatch { pop_epoch: 5, cell_x: 0, cell_y: 0, seq: 2, entities: vec![good_occ] },
+        );
+        client.handle_datagram(&batch2);
+        assert_eq!(client.pop_peds[&32].sample(client.now_ms()).veh_net_id, 55);
+
+        // Stale packet for ped #32 increments reorder_drops; entity_gen bump increments identity_resets.
+        let stale = seal_unreliable(
+            &key, 0, srv_run, 9,
+            &UnreliableMsg::PopPedBatch { pop_epoch: 5, cell_x: 0, cell_y: 0, seq: 1, entities: vec![good_occ] },
+        );
+        client.handle_datagram(&stale);
+        assert_eq!(client.pop_diag.reorder_drops, 1);
+        let new_gen = PopPedState { entity_gen: 2, ..good_occ };
+        let gen_pkt = seal_unreliable(
+            &key, 0, srv_run, 13,
+            &UnreliableMsg::PopPedBatch { pop_epoch: 5, cell_x: 0, cell_y: 0, seq: 3, entities: vec![new_gen] },
+        );
+        client.handle_datagram(&gen_pkt);
+        assert_eq!(client.pop_diag.identity_resets, 1);
+        assert_eq!(client.pop_peds[&32].updates(), 2);
+
+        let sv_despawn = seal_srv_rel(
+            &key, srv_run, 14, 4, 0, 0,
+            &ReliableMsg::VehicleDespawn { net_id: 55 },
+        );
+        client.handle_datagram(&sv_despawn);
+        let p32_after = client.pop_peds[&32].sample(client.now_ms());
+        assert_eq!(p32_after.veh_net_id, 0);
+        assert_eq!(p32_after.flags & (pop_pflag::PARENT_SHARED_VEH | pop_pflag::IN_VEH), 0);
+        assert_eq!(client.pop_diag.reciprocal_occupant_detaches, 1);
+
+        // Verify percentile summary and uplink traffic priority helper.
+        assert_eq!(ClientPopDiag::percentile_ms(&[10, 50, 200, 900], 50), Some(200));
+        assert_eq!(ClientPopDiag::percentile_ms(&[10, 50, 200, 900], 95), Some(900));
+        assert_eq!(
+            prioritize_veh_tier(PopTier::Tier0, 12.0, 0.0, PopVehKind::Ambient, vflag::HANDBRAKE, false, false),
+            PopTier::Tier2
+        );
+        assert_eq!(
+            prioritize_veh_tier(PopTier::Tier1, 40.0, 7.5, PopVehKind::Ambient, vflag::ENGINE_ON, false, false),
+            PopTier::Tier0
+        );
+        let mut vtr = PopVehInterp::new(
+            PopVehState { net_id: 1, entity_gen: 1, model_hash: 0xAA, ..PopVehState::default() },
+            100,
+        );
+        assert_eq!(vtr.first_seen_ms(), 100);
+        vtr.push(PopVehState { net_id: 1, entity_gen: 1, model_hash: 0xAA, pos: [1.0, 0.0, 0.0], ..PopVehState::default() }, 200);
+        assert_eq!(vtr.updates(), 2);
+        let _ = client.pop_peds[&32].first_seen_ms();
 
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);

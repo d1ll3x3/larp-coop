@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 coop-proto.workspace = true
+blake3.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 

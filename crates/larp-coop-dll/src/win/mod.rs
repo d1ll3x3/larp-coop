@@ -351,7 +351,9 @@ fn worker_main() {
         .and_then(|hdr| title::PeInfo::parse(&hdr))
         .map_or(0, |info| info.size_of_image as usize);
     let crash_log_path = log_path.with_file_name("larp-coop-crash.log");
+    let hang_log_path = log_path.with_file_name("larp-coop-hang.log");
     let veh_armed = crash::init_veh(&crash_log_path, dll_base, dll_size);
+    crash::start_hang_watchdog(hang_log_path, *STARTED.get_or_init(Instant::now));
     crash::push(clock_ms() as u32, crash::phase::INIT, u64::from(veh_armed), dll_base as u64);
 
     log!(
@@ -571,6 +573,7 @@ fn worker_main() {
             last_ticks = ticks;
         }
         if ride::stopped() {
+            crash::stop_hang_watchdog();
             game::clear_mute_state_on_stop();
             set_state(AttachState::Stopped, "the work on the script thread stopped after an error; the game goes on");
             log!("the work on the script thread stopped after an error; the game goes on without it");

@@ -2,7 +2,7 @@
 //! Exercises the real compiled `coop-client` binary without launching a game.
 
 use std::io::Write;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::UdpSocket;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -103,18 +103,21 @@ fn secret_stdin_and_legacy_secret_flag_both_proceed_past_secret_parsing() {
 
 #[test]
 fn secret_stdin_authenticates_against_local_server_when_udp_is_permitted() {
-    let probe = match UdpSocket::bind("127.0.0.1:0") {
+    // Bind once on an ephemeral loopback port and pass the live socket straight into
+    // `Server::with_transport` (matching `Server::bind` internally without drop+rebind),
+    // avoiding transient `EADDRINUSE` races when sibling `Command::new` forks run in parallel.
+    let socket = match UdpSocket::bind("127.0.0.1:0") {
         Ok(s) => s,
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
         Err(err) => panic!("unexpected UDP bind failure: {err}"),
     };
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
+    socket.set_nonblocking(true).expect("set non-blocking UDP socket");
+    let local = socket.local_addr().expect("read bound UDP address");
+    let port = local.port();
 
     let secret = "StdinAuthHandshakeSecret42";
-    let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let cfg = ServerConfig {
-        bind,
+        bind: local,
         secret: secret.to_owned(),
         max_players: 2,
         clock_hour: 12,
@@ -124,7 +127,7 @@ fn secret_stdin_authenticates_against_local_server_when_udp_is_permitted() {
         pop_profile: PopProfile::Off,
         log_path: None,
     };
-    let mut server = Server::bind(&cfg).expect("bind local test server");
+    let mut server = Server::with_transport(&cfg, socket, local).expect("start local test server");
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop);

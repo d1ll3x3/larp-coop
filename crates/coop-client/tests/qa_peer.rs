@@ -61,7 +61,7 @@ fn scenario(name: &str, seconds: u32, connected: bool) {
                         assert!(unsafe { ipc.client_to_game().push(ack) });
                     }
                     EventKind::VehicleDamage => {
-                        let (pop, id, _, _, _, _, _, _, _, _, epoch) = ev.decode_vehicle_damage();
+                        let (pop, id, _, _, _, _, _, _, _, _, epoch, _, _) = ev.decode_vehicle_damage();
                         epochs.push((pop, id, epoch));
                     }
                     _ => {}

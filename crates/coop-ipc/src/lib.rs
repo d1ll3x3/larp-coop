@@ -30,10 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
-/// Shared-memory magic bytes (`v2.7` — full-pool population census + stack-safe seqlock API).
-pub const MAGIC: [u8; 8] = *b"LARPC27\0";
-/// Shared-memory layout version (`v27`: 640p/768v full-pool census, u16 counts, funnel telemetry, Beta.2 anim preserved).
-pub const VERSION: u32 = 27;
+/// Shared-memory magic bytes (`v2.8` — Beta.4 door open/lock payload in `VehicleDamage` + Wire `v29` contract).
+pub const MAGIC: [u8; 8] = *b"LARPC28\0";
+/// Shared-memory layout version (`v28`: preserves `309_952` B full-pool census layout while versioning the door open/lock event contract).
+pub const VERSION: u32 = 28;
 /// Maximum remote players stored in `ClientState`.
 pub const MAX_REMOTES: usize = 4;
 /// Maximum shared vehicles mirrored to the DLL in `ClientState`.
@@ -731,6 +731,8 @@ impl IpcEvent {
         door_broken_mask: u8,
         dirt_tenths: u8,
         fixed_epoch: u8,
+        door_open_mask: u8,
+        door_lock_status: u8,
     ) -> IpcEvent {
         let u32_b = u32::from(engine_hp as u16) | (u32::from(body_hp as u16) << 16);
         let pad0 = u32::from(petrol_hp as u16) | (u32::from(entity_hp) << 16);
@@ -738,7 +740,9 @@ impl IpcEvent {
             | (u64::from(window_broken_mask) << 8)
             | (u64::from(door_broken_mask) << 16)
             | (u64::from(dirt_tenths.min(150)) << 24)
-            | (u64::from(fixed_epoch) << 32);
+            | (u64::from(fixed_epoch) << 32)
+            | (u64::from(door_open_mask) << 40)
+            | (u64::from(door_lock_status.min(20)) << 48);
         IpcEvent {
             kind: EventKind::VehicleDamage as u8,
             flags: u8::from(is_pop),
@@ -751,9 +755,10 @@ impl IpcEvent {
     }
 
     /// Unpacks an [`EventKind::VehicleDamage`] event into `(is_pop, net_id, engine_hp, body_hp,
-    /// petrol_hp, entity_hp, tyre_burst_mask, window_broken_mask, door_broken_mask, dirt_tenths, fixed_epoch)`.
+    /// petrol_hp, entity_hp, tyre_burst_mask, window_broken_mask, door_broken_mask, dirt_tenths,
+    /// fixed_epoch, door_open_mask, door_lock_status)`.
     #[allow(clippy::type_complexity)]
-    pub fn decode_vehicle_damage(&self) -> (bool, u32, i16, i16, i16, u16, u8, u8, u8, u8, u8) {
+    pub fn decode_vehicle_damage(&self) -> (bool, u32, i16, i16, i16, u16, u8, u8, u8, u8, u8, u8, u8) {
         let is_pop = self.flags != 0;
         let net_id = self.u32_a;
         let engine_hp = (self.u32_b & 0xffff) as u16 as i16;
@@ -765,6 +770,8 @@ impl IpcEvent {
         let door_broken_mask = ((self.u64_a >> 16) & 0xff) as u8;
         let dirt_tenths = (((self.u64_a >> 24) & 0xff) as u8).min(150);
         let fixed_epoch = ((self.u64_a >> 32) & 0xff) as u8;
+        let door_open_mask = ((self.u64_a >> 40) & 0xff) as u8;
+        let door_lock_status = (((self.u64_a >> 48) & 0xff) as u8).min(20);
         (
             is_pop,
             net_id,
@@ -777,6 +784,8 @@ impl IpcEvent {
             door_broken_mask,
             dirt_tenths,
             fixed_epoch,
+            door_open_mask,
+            door_lock_status,
         )
     }
 
@@ -3139,10 +3148,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v27_layout_and_feature_flags_are_exact() {
-        assert_eq!(MAGIC, *b"LARPC27\0");
-        assert_eq!(VERSION, 27);
+    fn v28_layout_and_feature_flags_are_exact() {
+        assert_eq!(MAGIC, *b"LARPC28\0");
+        assert_eq!(VERSION, 28);
         assert_eq!(FILE_SIZE, 309_952);
+        let ev = IpcEvent::vehicle_damage(true, 42, -120, 640, 720, 810, 0x05, 0x0a, 0x01, 145, 3, 0x32, 7);
+        let (pop, nid, eng, body, pet, ent, tyr, win, brk, dirt, ep, open, lock) = ev.decode_vehicle_damage();
+        assert_eq!((pop, nid, eng, body, pet, ent), (true, 42, -120, 640, 720, 810));
+        assert_eq!((tyr, win, brk, dirt, ep, open, lock), (0x05, 0x0a, 0x01, 145, 3, 0x32, 7));
+        let clamped = IpcEvent::vehicle_damage(false, 9, 1000, 1000, 1000, 1000, 0, 0, 0, 250, 0, 0xff, 99);
+        let (pop2, nid2, _, _, _, _, _, _, _, dirt2, ep2, open2, lock2) = clamped.decode_vehicle_damage();
+        assert_eq!((pop2, nid2, dirt2, ep2, open2, lock2), (false, 9, 150, 0, 0xff, 20));
         assert_eq!(MAX_POP_PEDS, 640);
         assert_eq!(MAX_POP_VEHS, 768);
         assert_eq!(VEH_LOOK_QUEUE_CAP, 64);
@@ -3370,18 +3386,18 @@ mod tests {
         let path = std::env::temp_dir().join(format!("coop-ipc-v27-full-pop-{}.ipc", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
-        // 1. Legacy v26 file (`LARPC26\0`, 75_584 B) must be rejected by open_existing and cleanly reset by open.
-        let mut legacy = vec![0u8; 75_584];
-        legacy[0..8].copy_from_slice(b"LARPC26\0");
-        legacy[8..12].copy_from_slice(&26u32.to_le_bytes());
-        legacy[12..16].copy_from_slice(&75_584u32.to_le_bytes());
+        // 1. Legacy v27 file (`LARPC27\0`, 309_952 B) must be rejected by open_existing and cleanly reset by open.
+        let mut legacy = vec![0u8; 309_952];
+        legacy[0..8].copy_from_slice(b"LARPC27\0");
+        legacy[8..12].copy_from_slice(&27u32.to_le_bytes());
+        legacy[12..16].copy_from_slice(&309_952u32.to_le_bytes());
         std::fs::write(&path, &legacy).unwrap();
-        let err = Ipc::open_existing(&path).err().expect("open_existing must reject v26");
+        let err = Ipc::open_existing(&path).err().expect("open_existing must reject v27");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         let ipc = Ipc::open(&path).unwrap();
-        assert_eq!(ipc.header().magic, *b"LARPC27\0");
-        assert_eq!(ipc.header().version, 27);
+        assert_eq!(ipc.header().magic, *b"LARPC28\0");
+        assert_eq!(ipc.header().version, 28);
         assert_eq!(ipc.header().struct_size, 309_952);
 
         // 2. Full-pool (> 255!) census roundtrip on a tight 64 KiB thread stack proving zero stack overflow

@@ -1648,6 +1648,68 @@ pub fn apply_damage_args(ped: Entity, amount: u16, bone: i32, source: Option<Ent
     Args::new().entity(ped).int(i32::from(amount)).int(bone).entity(source.unwrap_or([0, 0])).flag(false).int(weapon)
 }
 
+/// Target displacement (m) that triggers an immediate drive-by aim retask.
+pub const DRIVEBY_RETARGET_M: f32 = 2.5;
+/// Gentle liveness refresh interval (ms) while continuously aiming from a vehicle seat.
+pub const DRIVEBY_REFRESH_MS: f64 = 650.0;
+
+/// Action emitted by [`DriveByController::step`] for a seated stand-in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DriveByAction {
+    None,
+    /// Issue `TASK_VEHICLE_AIM_AT_COORD(ped, target)`.
+    Aim(Vec3),
+    /// Aiming ended: clear upper-body secondary aim task so the ped returns cleanly to seat posture.
+    Stop,
+}
+
+/// Deterministic drive-by aim controller preventing 220 ms re-task stutter on stationary
+/// targets and cleanly clearing lingering lean-out postures when aiming stops.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DriveByController {
+    active: bool,
+    last_target: Option<Vec3>,
+    last_issue_ms: f64,
+}
+
+impl DriveByController {
+    pub fn reset(&mut self) {
+        *self = DriveByController::default();
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Notes that a native `TASK_VEHICLE_SHOOT_AT_COORD` ran at `target`, advancing the aim
+    /// timestamp so `TaskVehicleAimAtCoord` does not fight the firing task on the same tick.
+    pub fn note_shot(&mut self, target: Vec3, now_ms: f64) {
+        self.active = true;
+        self.last_target = Some(target);
+        self.last_issue_ms = now_ms;
+    }
+
+    pub fn step(&mut self, aiming: bool, target: Vec3, now_ms: f64) -> DriveByAction {
+        if !aiming {
+            if self.active {
+                self.reset();
+                return DriveByAction::Stop;
+            }
+            return DriveByAction::None;
+        }
+        let target_moved = self.last_target.is_none_or(|prev| far(prev, target) >= DRIVEBY_RETARGET_M);
+        let refresh_due = !self.active || now_ms - self.last_issue_ms >= DRIVEBY_REFRESH_MS;
+        if target_moved || refresh_due {
+            self.active = true;
+            self.last_target = Some(target);
+            self.last_issue_ms = now_ms;
+            DriveByAction::Aim(target)
+        } else {
+            DriveByAction::None
+        }
+    }
+}
+
 #[cfg(test)]
 mod impact_tests {
     use super::*;
@@ -2489,5 +2551,30 @@ mod tests {
         let guarded = plan_melee_dispatch([0, 0], false, f32::INFINITY, false, 0x22f2_c915, 0x1368_4847, true, true, true, false, true);
         assert!(!guarded.try_chain_native);
         assert!(!guarded.clear_before_task);
+    }
+
+    #[test]
+    fn driveby_controller_avoids_stationary_stutter_retargets_on_move_and_stops_cleanly() {
+        let mut db = DriveByController::default();
+        let t0 = [10.0, 20.0, 5.0];
+        let t_near = [11.0, 20.5, 5.0];
+        let t_far = [15.0, 20.0, 5.0];
+
+        // Idle -> no action.
+        assert_eq!(db.step(false, t0, 1_000.0), DriveByAction::None);
+        // Aim rising edge -> immediate Aim.
+        assert_eq!(db.step(true, t0, 1_000.0), DriveByAction::Aim(t0));
+        // Small target jitter within 2.5 m inside 650 ms -> no re-task stutter.
+        assert_eq!(db.step(true, t_near, 1_250.0), DriveByAction::None);
+        // Target moves >= 2.5 m -> immediate retarget.
+        assert_eq!(db.step(true, t_far, 1_300.0), DriveByAction::Aim(t_far));
+        // Shot updates timestamp so aim does not re-issue immediately after.
+        db.note_shot(t_far, 1_400.0);
+        assert_eq!(db.step(true, t_far, 1_900.0), DriveByAction::None);
+        // Liveness refresh at >= 650 ms.
+        assert_eq!(db.step(true, t_far, 2_050.0), DriveByAction::Aim(t_far));
+        // Aim ends -> single Stop action (ClearPedSecondaryTask), then idle.
+        assert_eq!(db.step(false, t_far, 2_100.0), DriveByAction::Stop);
+        assert_eq!(db.step(false, t_far, 2_150.0), DriveByAction::None);
     }
 }

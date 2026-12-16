@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Windows build verification under Wine (no game binary involved):
 #  1. Windows unit tests + load_dll integration test of coop-proto, coop-ipc,
-#     and larp-coop-dll (IPC v27 CreateFileW/MapViewOfFile, VEH crash guard
+#     and larp-coop-dll (IPC v28 CreateFileW/MapViewOfFile, VEH crash guard
 #     armed on LoadLibraryW, script-thread ride hook with others suspended, PE
 #     parsing, memory safety checks).
-#  2. Shared-memory IPC v27 across the Linux <-> Wine boundary (protocol v28):
+#  2. Shared-memory IPC v28 across the Linux <-> Wine boundary (protocol v29):
 #     Linux coop-server + Linux coop-client <-> Wine coop-client.exe over UDP,
-#     verifying Wine reads Linux's IPC v27 file via Z:\ and Linux reads Wine's
-#     IPC v27 file, including deterministic roles, positions, waypoints,
+#     verifying Wine reads Linux's IPC v28 file via Z:\ and Linux reads Wine's
+#     IPC v28 file, including deterministic roles, positions, waypoints,
 #     full-pool population census headers, concurrent layered animation regions,
 #     and authoritative server clock/weather.
 #  3. Extracted Windows package .bat smoke test under Wine.
@@ -35,7 +35,7 @@ cargo test --offline --locked --target x86_64-pc-windows-msvc -p coop-proto -p c
   | grep -E "^test |test result|panicked|error" | tee "$RUN/unit.txt"
 if grep -qE "FAILED|panicked|^error" "$RUN/unit.txt"; then echo "WINE: FAIL (unit tests)"; exit 1; fi
 
-echo "== IPC v27 + Client-Server across Linux <-> Wine (protocol v28)"
+echo "== IPC v28 + Client-Server across Linux <-> Wine (protocol v29)"
 cargo build --offline --locked --release --target x86_64-unknown-linux-gnu -p coop-server -p coop-client >/dev/null 2>&1
 cargo build --offline --locked --release --target x86_64-pc-windows-msvc -p coop-server -p coop-client >/dev/null 2>&1
 LSRV=target/x86_64-unknown-linux-gnu/release/coop-server
@@ -73,16 +73,16 @@ def check(cond, what):
 
 a = json.loads((run / "wine-reads-linux.json").read_text() or "null")
 b = json.loads((run / "linux-reads-wine.json").read_text() or "null")
-check(a and a["magic"] == "LARPC27" and a["version"] == 27 and a["struct_size"] == 309952,
-      "Wine (MapViewOfFile) reads Linux-written IPC v27 header (309952 bytes)")
-check(b and b["magic"] == "LARPC27" and b["version"] == 27 and b["struct_size"] == 309952,
-      "Linux (mmap) reads Wine-written IPC v27 header (309952 bytes)")
+check(a and a["magic"] == "LARPC28" and a["version"] == 28 and a["struct_size"] == 309952,
+      "Wine (MapViewOfFile) reads Linux-written IPC v28 header (309952 bytes)")
+check(b and b["magic"] == "LARPC28" and b["version"] == 28 and b["struct_size"] == 309952,
+      "Linux (mmap) reads Wine-written IPC v28 header (309952 bytes)")
 check(isinstance((a or {}).get("story"), dict) and isinstance((b or {}).get("story"), dict),
-      "IPC v27 story snapshot region readable across Linux <-> Wine")
+      "IPC v28 story snapshot region readable across Linux <-> Wine")
 check(a and "local_anim" in a and b and "local_anim" in b,
-      "IPC v27 layered animation snapshot region exposed across Linux <-> Wine")
+      "IPC v28 layered animation snapshot region exposed across Linux <-> Wine")
 check(isinstance((a or {}).get("pop_funnel"), dict) and isinstance((b or {}).get("pop_funnel"), dict),
-      "IPC v27 full-pool pop_funnel telemetry exposed across Linux <-> Wine")
+      "IPC v28 full-pool pop_funnel telemetry exposed across Linux <-> Wine")
 check(a and a["server_connected"] is True and a["assigned_role"] == "primary",
       f"Linux client connected as primary (got {a and a.get('assigned_role')})")
 check(b and b["server_connected"] is True and b["assigned_role"] == "secondary",
@@ -93,12 +93,12 @@ rem_b = (b or {}).get("remotes", [])
 wp_peer = [r for r in rem_a if r["name"] == "WinePlayer"]
 lp_peer = [r for r in rem_b if r["name"] == "LinuxPlayer"]
 check(bool(wp_peer) and wp_peer[0]["pos"] == [4, 5, 6] and wp_peer[0].get("waypoint") == [-40.5, 50, 6],
-      f"Wine player pos & waypoint reached Linux IPC v27: {wp_peer}")
+      f"Wine player pos & waypoint reached Linux IPC v28: {wp_peer}")
 check(bool(lp_peer) and lp_peer[0]["pos"] == [1, 2, 3] and lp_peer[0].get("waypoint") == [100, -200, 30],
-      f"Linux player pos & waypoint reached Wine IPC v27: {lp_peer}")
+      f"Linux player pos & waypoint reached Wine IPC v28: {lp_peer}")
 wb = (b or {}).get("world") or {}
 check(wb.get("valid") is True and wb.get("clock", "").startswith("15:") and wb.get("rain", 0) > 0.5,
-      f"Authoritative WorldTick (15:30 rain) reached Wine IPC v27: {wb}")
+      f"Authoritative WorldTick (15:30 rain) reached Wine IPC v28: {wb}")
 sys.exit(0 if ok else 1)
 PY
 
@@ -119,7 +119,7 @@ done
 python3 -I - "$RUN/bat-join-inspect.json" <<'PY'
 import json, sys, pathlib
 j = json.loads(pathlib.Path(sys.argv[1]).read_text() or "null")
-assert j and j["server_connected"] is True and j["magic"] == "LARPC27" and j["version"] == 27 and j["struct_size"] == 309952 and isinstance(j.get("pop_funnel"), dict) and isinstance(j.get("story"), dict) and "local_anim" in j, f"join-secondary.bat did not connect: {j}"
-print("  ok   join-secondary.bat connected to Linux coop-server and wrote v27 IPC (309952 bytes)")
+assert j and j["server_connected"] is True and j["magic"] == "LARPC28" and j["version"] == 28 and j["struct_size"] == 309952 and isinstance(j.get("pop_funnel"), dict) and isinstance(j.get("story"), dict) and "local_anim" in j, f"join-secondary.bat did not connect: {j}"
+print("  ok   join-secondary.bat connected to Linux coop-server and wrote v28 IPC (309952 bytes)")
 PY
 echo "WINE: PASS"

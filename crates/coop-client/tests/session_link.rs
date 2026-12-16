@@ -320,10 +320,10 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
                     // SAFETY: this is the sole game consumer of each client queue.
                     while let Some(ev) = unsafe { ipc.client_to_game().pop() } {
                         if ev.event_kind() == EventKind::VehicleDamage {
-                            let (pop, id, _, _, _, _, tyres, _, _, _, epoch) =
+                            let (pop, id, _, _, _, _, tyres, _, _, _, epoch, open, lock) =
                                 ev.decode_vehicle_damage();
                             if !pop && id == car.get() {
-                                damage[i].set(Some((tyres, epoch)));
+                                damage[i].set(Some((tyres, epoch, open, lock)));
                             }
                         }
                     }
@@ -413,7 +413,7 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
         };
         pump(pflag::IN_MISSION, 4, "shared car", &|| shared().is_some());
         car.set(shared().unwrap().net_id);
-        let hit = |mask, epoch| {
+        let hit = |mask, epoch, open, lock| {
             IpcEvent::vehicle_damage(
                 false,
                 car.get(),
@@ -426,15 +426,17 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
                 0,
                 0,
                 epoch,
+                open,
+                lock,
             )
         };
-        push(&a, hit(1, 0));
-        pump(pflag::IN_MISSION, 4, "owner damage", &|| {
-            damage[1].get() == Some((1, 0))
+        push(&a, hit(1, 0, 0x30, coop_proto::door_lock::LOCKED));
+        pump(pflag::IN_MISSION, 4, "owner damage + open doors + lock", &|| {
+            damage[1].get() == Some((1, 0, 0x30, coop_proto::door_lock::LOCKED))
         });
-        push(&b, hit(2, 0));
-        pump(pflag::IN_MISSION, 4, "guest damage", &|| {
-            damage[0].get() == Some((3, 0))
+        push(&b, hit(2, 0, 0, coop_proto::door_lock::LOCKED_PLAYER_INSIDE));
+        pump(pflag::IN_MISSION, 4, "guest damage preserves owner doors & lock", &|| {
+            damage[0].get() == Some((3, 0, 0x30, coop_proto::door_lock::LOCKED))
         });
         damage[1].set(None);
         link.lock().unwrap().isolated = Some(endpoint(10002).0);
@@ -453,7 +455,7 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
                             && r.waypoint.get() == Some([80., 95., 3.])
                     })
                 })
-                && damage[1].get() == Some((3, 0))
+                && damage[1].get() == Some((3, 0, 0x30, coop_proto::door_lock::LOCKED))
                 && shared().is_some_and(|v| {
                     v.net_id == car.get() && v.owner_id == a.header().local_player_id
                 })
@@ -469,9 +471,9 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
             "mission population after reconnect",
             &mirrored,
         );
-        push(&a, hit(0, 1));
+        push(&a, hit(0, 1, 0, coop_proto::door_lock::UNLOCKED));
         pump(pflag::IN_MISSION, 4, "repair after reconnect", &|| {
-            damage[1].get() == Some((0, 1))
+            damage[1].get() == Some((0, 1, 0, coop_proto::door_lock::UNLOCKED))
         });
         assert_eq!(b.header().vehicle_count, 1);
         pump(0, 3, "mission end", &|| together(0));
@@ -480,6 +482,17 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
             let last_good = Cell::new(since);
             let samples = Cell::new(0_u64);
             let misses = Cell::new(0_u64);
+            // Per-streak diagnostic counters (reset whenever a complete healthy sample passes;
+            // strictly observational — threshold, load, and scenario remain unchanged).
+            let streak_samples = Cell::new(0_u64);
+            let streak_pop_seqlock_none = Cell::new(0_u64);
+            let streak_pop_ped_miss = Cell::new(0_u64);
+            let streak_pop_veh_miss = Cell::new(0_u64);
+            let streak_pop_owner_miss = Cell::new(0_u64);
+            let streak_shared_missing = Cell::new(0_u64);
+            let streak_shared_stale = Cell::new(0_u64);
+            let streak_together_miss = Cell::new(0_u64);
+            let streak_max_shared_age_ms = Cell::new(0_u32);
             pump(0, soak_secs + 5, "sustained session", &|| {
                 let t = since.elapsed().as_secs_f32();
                 host_x.set(145. + 60. * (t * 0.08).sin());
@@ -490,24 +503,113 @@ fn mission_and_cutscene_recover_after_guest_link_outage() {
                     assert_eq!(ipc.game_to_client().dropped(), 0);
                     assert_eq!(ipc.client_to_game().dropped(), 0);
                 }
-                let visible = b.read_pop_remote_boxed().is_some_and(|p| {
+                let host_id = a.header().local_player_id;
+                let pop_snap = b.read_pop_remote_boxed();
+                let visible = pop_snap.as_ref().is_some_and(|p| {
                     assert!(p.zone.ped_count <= 1 && p.zone.veh_count <= 1);
                     p.zone.ped_count == 1
                         && p.zone.veh_count == 1
-                        && p.zone.owner_id == a.header().local_player_id
+                        && p.zone.owner_id == host_id
                 });
-                if visible
-                    && shared().is_some_and(|v| v.net_id == car.get() && v.age_ms < 1000)
-                    && together(0)
-                {
+                let shared_snap = shared();
+                let shared_ok = shared_snap.is_some_and(|v| v.net_id == car.get() && v.age_ms < 1000);
+                let together_ok = together(0);
+                if visible && shared_ok && together_ok {
                     last_good.set(Instant::now());
+                    streak_samples.set(0);
+                    streak_pop_seqlock_none.set(0);
+                    streak_pop_ped_miss.set(0);
+                    streak_pop_veh_miss.set(0);
+                    streak_pop_owner_miss.set(0);
+                    streak_shared_missing.set(0);
+                    streak_shared_stale.set(0);
+                    streak_together_miss.set(0);
+                    streak_max_shared_age_ms.set(0);
                 } else {
                     misses.set(misses.get() + 1);
+                    streak_samples.set(streak_samples.get() + 1);
+                    match pop_snap.as_ref() {
+                        None => streak_pop_seqlock_none.set(streak_pop_seqlock_none.get() + 1),
+                        Some(p) => {
+                            if p.zone.ped_count != 1 {
+                                streak_pop_ped_miss.set(streak_pop_ped_miss.get() + 1);
+                            }
+                            if p.zone.veh_count != 1 {
+                                streak_pop_veh_miss.set(streak_pop_veh_miss.get() + 1);
+                            }
+                            if p.zone.owner_id != host_id {
+                                streak_pop_owner_miss.set(streak_pop_owner_miss.get() + 1);
+                            }
+                        }
+                    }
+                    match shared_snap {
+                        None => streak_shared_missing.set(streak_shared_missing.get() + 1),
+                        Some(v) => {
+                            if v.net_id != car.get() {
+                                streak_shared_missing.set(streak_shared_missing.get() + 1);
+                            } else if v.age_ms >= 1000 {
+                                streak_shared_stale.set(streak_shared_stale.get() + 1);
+                                streak_max_shared_age_ms.set(streak_max_shared_age_ms.get().max(v.age_ms));
+                            }
+                        }
+                    }
+                    if !together_ok {
+                        streak_together_miss.set(streak_together_miss.get() + 1);
+                    }
                 }
-                assert!(
-                    last_good.get().elapsed() < Duration::from_secs(5),
-                    "world stalled at {t}s"
-                );
+                if last_good.get().elapsed() >= Duration::from_secs(5) {
+                    let host_hdr = a.header();
+                    let guest_hdr = b.header();
+                    let host_pop = a.read_pop_remote_boxed();
+                    let guest_client = b.read_client();
+                    let link_diag = {
+                        let lk = link.lock().unwrap();
+                        (lk.count, lk.dropped, lk.pending.len())
+                    };
+                    panic!(
+                        "world stalled at {t:.5}s | stall_ms={} samples={} total_misses={} streak_samples={} \
+                         breakdown[pop_seqlock_none={} pop_ped_miss={} pop_veh_miss={} pop_owner_miss={} \
+                         shared_missing={} shared_stale={} max_shared_age_ms={} together_miss={}] \
+                         host_x={:.2} host_hdr(id={} conn={} rem={} rtt={}ms) guest_hdr(id={} conn={} rem={} rtt={}ms) \
+                         host_zone={:?} guest_zone={:?} guest_funnel_despawns={:?} guest_shared={:?} \
+                         guest_remote={:?} link(count={} dropped={} pending={})",
+                        last_good.get().elapsed().as_millis(),
+                        samples.get(),
+                        misses.get(),
+                        streak_samples.get(),
+                        streak_pop_seqlock_none.get(),
+                        streak_pop_ped_miss.get(),
+                        streak_pop_veh_miss.get(),
+                        streak_pop_owner_miss.get(),
+                        streak_shared_missing.get(),
+                        streak_shared_stale.get(),
+                        streak_max_shared_age_ms.get(),
+                        streak_together_miss.get(),
+                        host_x.get(),
+                        host_hdr.local_player_id,
+                        host_hdr.server_connected,
+                        host_hdr.remote_count,
+                        host_hdr.rtt_ms,
+                        guest_hdr.local_player_id,
+                        guest_hdr.server_connected,
+                        guest_hdr.remote_count,
+                        guest_hdr.rtt_ms,
+                        host_pop.as_ref().map(|p| p.zone),
+                        pop_snap.as_ref().map(|p| p.zone),
+                        pop_snap.as_ref().map(|p| (
+                            p.telemetry.despawn_explicit_total,
+                            p.telemetry.despawn_scope_total,
+                            p.telemetry.despawn_manifest_expired_total,
+                            p.telemetry.peds_registered,
+                            p.telemetry.vehs_registered,
+                        )),
+                        shared_snap.map(|v| (v.net_id, v.owner_id, v.age_ms, v.pos)),
+                        guest_client.and_then(|c| c.remotes.into_iter().find(|r| r.active != 0).map(|r| (r.player_id, r.role, r.flags, r.age_ms))),
+                        link_diag.0,
+                        link_diag.1,
+                        link_diag.2,
+                    );
+                }
                 since.elapsed().as_secs() >= soak_secs
             });
             eprintln!(
@@ -669,7 +771,7 @@ fn same_endpoint_resume_and_ownership_transfer_clean_stale_population() {
                     // SAFETY: this is the sole game consumer of each client queue.
                     while let Some(ev) = unsafe { ipc.client_to_game().pop() } {
                         if ev.event_kind() == EventKind::VehicleDamage {
-                            let (pop, id, _, _, _, _, tyres, _, _, _, epoch) =
+                            let (pop, id, _, _, _, _, tyres, _, _, _, epoch, _, _) =
                                 ev.decode_vehicle_damage();
                             if !pop && id == car.get() {
                                 damage[i].set(Some((tyres, epoch)));
@@ -726,7 +828,7 @@ fn same_endpoint_resume_and_ownership_transfer_clean_stale_population() {
         car.set(shared().unwrap().net_id);
         push(
             &a,
-            IpcEvent::vehicle_damage(false, car.get(), 800, 900, 1000, 900, 0x3, 0, 0, 0, 2),
+            IpcEvent::vehicle_damage(false, car.get(), 800, 900, 1000, 900, 0x3, 0, 0, 0, 2, 0x10, 1),
         );
         pump(4, "shared car damage synced", &|| damage[1].get() == Some((0x3, 2)));
 
@@ -912,7 +1014,7 @@ fn repeated_outages_and_stale_previous_run_packets_recover_cleanly() {
                     // SAFETY: this is the sole game consumer of each client queue.
                     while let Some(ev) = unsafe { ipc.client_to_game().pop() } {
                         if ev.event_kind() == EventKind::VehicleDamage {
-                            let (pop, id, _, _, _, _, tyres, _, _, _, epoch) =
+                            let (pop, id, _, _, _, _, tyres, _, _, _, epoch, _, _) =
                                 ev.decode_vehicle_damage();
                             if !pop && id == car.get() {
                                 damage[i].set(Some((tyres, epoch)));
@@ -988,7 +1090,7 @@ fn repeated_outages_and_stale_previous_run_packets_recover_cleanly() {
         car.set(shared().unwrap().net_id);
         push(
             &a,
-            IpcEvent::vehicle_damage(false, car.get(), 800, 900, 1000, 900, 0x1, 0, 0, 0, 1),
+            IpcEvent::vehicle_damage(false, car.get(), 800, 900, 1000, 900, 0x1, 0, 0, 0, 1, 0, 0),
         );
         pump(4, "initial damage synced", &|| guest_synced((0x1, 1)));
 
@@ -1109,7 +1211,7 @@ fn repeated_outages_and_stale_previous_run_packets_recover_cleanly() {
         // Verify live run 3 ignores every stale previous-run packet and syncs new damage cleanly.
         push(
             &a,
-            IpcEvent::vehicle_damage(false, car.get(), 700, 800, 1000, 850, 0x5, 0, 0, 0, 2),
+            IpcEvent::vehicle_damage(false, car.get(), 700, 800, 1000, 850, 0x5, 0, 0, 0, 2, 0, 0),
         );
         pump(5, "live session unaffected by stale previous-run packets", &|| guest_synced((0x5, 2)));
 
@@ -1197,7 +1299,7 @@ fn repeated_outages_and_stale_previous_run_packets_recover_cleanly() {
         // Confirm reliable channel stays healthy after 3 outages with a fresh repair epoch.
         push(
             &a,
-            IpcEvent::vehicle_damage(false, car.get(), 1000, 1000, 1000, 1000, 0, 0, 0, 0, 3),
+            IpcEvent::vehicle_damage(false, car.get(), 1000, 1000, 1000, 1000, 0, 0, 0, 0, 3, 0, 0),
         );
         pump(4, "post-outage repair synced cleanly", &|| guest_synced((0, 3)));
         assert_eq!(b.header().vehicle_count, 1);
@@ -2153,8 +2255,8 @@ fn two_synthetic_coop_missions_end_to_end_with_retry_abandon_reconnect_and_inspe
 
         // Real CLI `coop-client inspect --once --json` check on Guest IPC during active Mission 1.
         let guest_json = inspect_cli_json(&guest_ipc_path);
-        assert!(guest_json.contains("\"version\":27"), "{guest_json}");
-        assert!(guest_json.contains("\"magic\":\"LARPC27\""), "{guest_json}");
+        assert!(guest_json.contains("\"version\":28"), "{guest_json}");
+        assert!(guest_json.contains("\"magic\":\"LARPC28\""), "{guest_json}");
         assert!(guest_json.contains("\"struct_size\":309952"), "{guest_json}");
         assert!(guest_json.contains("\"pop_funnel\":"), "{guest_json}");
         assert!(guest_json.contains("\"local_anim\":"), "{guest_json}");

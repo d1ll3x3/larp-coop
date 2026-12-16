@@ -42,10 +42,10 @@ pub use reliable::{ACK_FLUSH_MS, MAX_RETRIES, OutboundReliable, RELIABLE_HEADER_
 pub use seal::{HEADER as SEAL_HEADER, Key, OpenError, ReplayGuard, TAG as SEAL_TAG, new_run};
 pub use story::{StoryAction, StoryCmd, StoryOutcome, StoryPhase, StoryState, story_flag};
 
-/// Wire protocol version (`v2.8` — Beta.3 Full Shared-Zone World Population Sync).
-pub const VERSION: u8 = 28;
+/// Wire protocol version (`v2.9` — Beta.4 Vehicle Visual Sync & Combat Action Mode).
+pub const VERSION: u8 = 29;
 /// Internal wire-only flag bit in `PlayerState`'s trailing `move_sub` lead byte signaling
-/// an inline [`anim::AnimWireSnapshot`] after `tasks` (`mflag::KNOWN` remains `0x3f`).
+/// an inline [`anim::AnimWireSnapshot`] after `tasks` (`mflag::KNOWN` occupies bits `0..=6`).
 const WIRE_HAS_ANIM: u8 = 1 << 7;
 /// Maximum sealed UDP datagram size (bytes) to avoid IP fragmentation.
 pub const MAX_DATAGRAM: usize = 1100;
@@ -97,6 +97,8 @@ pub const DECK_SEAT: i8 = 15;
 pub const MAX_SEAT: i8 = 15;
 /// Highest wanted level the title reports (`GET_PLAYER_WANTED_LEVEL`).
 pub const MAX_WANTED: u8 = 6;
+/// Highest valid build `1.0.2.1` vehicle door lock status (`0x14` in `FUN_140fc5030`).
+pub const MAX_DOOR_LOCK_STATUS: u8 = 20;
 /// Largest damage one [`Impact`] may carry.
 pub const MAX_IMPACT_DAMAGE: u16 = 1000;
 /// Verified build `1.0.2.1` 64-bit model keys for the primary and secondary protagonists
@@ -242,7 +244,9 @@ pub mod mflag {
     /// Active movement clipset hash carried in [`super::PlayerState::scenario_hash`]
     /// when neither `pflag::SCENARIO` nor `pflag::MELEE` owns that field.
     pub const CLIPSET: u8 = 1 << 5;
-    pub const KNOWN: u8 = 0x3f;
+    /// Combat action stance active (`IS_PED_USING_ACTION_MODE` -> `SET_PED_USING_ACTION_MODE`).
+    pub const ACTION_MODE: u8 = 1 << 6;
+    pub const KNOWN: u8 = 0x7f;
 }
 
 /// Most native task type ids carried in one [`TaskSig`].
@@ -310,7 +314,19 @@ pub mod vflag {
     pub const THROTTLE_HI: u16 = 1 << 8;
     /// Throttle is applied in reverse gear (negative throttle).
     pub const REVERSE: u16 = 1 << 9;
-    pub const KNOWN: u16 = 0x03ff;
+    /// Active wheel burnout (`IS_VEHICLE_IN_BURNOUT` -> wheeled-guarded `SET_VEHICLE_BURNOUT`).
+    pub const BURNOUT: u16 = 1 << 10;
+    /// Low-beam headlights on (`GET_VEHICLE_LIGHT_ON(veh, 0xc6a2c4f2)` -> `SET_VEHICLE_HEADLIGHT_STATE`).
+    pub const LIGHTS_ON: u16 = 1 << 11;
+    /// High-beam fullbeams on (`GET_VEHICLE_LIGHT_ON(veh, 0xe3a0bac9)` -> `SET_VEHICLE_FULLBEAM`).
+    pub const HIGH_BEAMS: u16 = 1 << 12;
+    /// Left turn indicator blinking (`IS_VEHICLE_INDICATOR_LIGHT_ON(veh, true)` -> `SET_VEHICLE_INDICATOR_LIGHTS`).
+    pub const INDICATOR_LEFT: u16 = 1 << 13;
+    /// Right turn indicator blinking (`IS_VEHICLE_INDICATOR_LIGHT_ON(veh, false)` -> `SET_VEHICLE_INDICATOR_LIGHTS`).
+    pub const INDICATOR_RIGHT: u16 = 1 << 14;
+    /// Driver holding vehicle horn (`IS_PED_PRESSING_HORN` -> `PLAY_VEHICLE_HORN_FOR_DURATION` / `STOP_VEHICLE_HORN`).
+    pub const HORN: u16 = 1 << 15;
+    pub const KNOWN: u16 = 0xffff;
 
     /// Encodes a signed throttle value (`-1.0..=1.0`) into [`THROTTLE_LO`], [`THROTTLE_HI`],
     /// and [`REVERSE`] flag bits with zero wire size growth.
@@ -337,6 +353,43 @@ pub mod vflag {
         let level = u16::from(flags & THROTTLE_LO != 0) | (u16::from(flags & THROTTLE_HI != 0) << 1);
         let mag = f32::from(level) / 3.0;
         if flags & REVERSE != 0 { -mag } else { mag }
+    }
+}
+
+/// Build `1.0.2.1` verified vehicle door lock status values (`FUN_140fc5030` / `FUN_140d66510`).
+pub mod door_lock {
+    pub const NONE: u8 = 0;
+    pub const UNLOCKED: u8 = 1;
+    pub const LOCKED: u8 = 2;
+    pub const LOCKOUT_PLAYER_ONLY: u8 = 3;
+    pub const LOCKED_PLAYER_INSIDE: u8 = 4;
+    pub const LOCKED_CAN_BE_DAMAGED: u8 = 7;
+    pub const LOCKED_NO_PASSENGERS: u8 = 8;
+    pub const CANNOT_ENTER: u8 = 10;
+    pub const INDIVIDUAL_DOORS: u8 = 11;
+
+    /// Normalizes a raw `GET_VEHICLE_DOOR_LOCK_STATUS` value into a safe replicated lock state.
+    /// Explicitly filters out `4` (`LOCKED_PLAYER_INSIDE`, which traps seated players), `5`/`20`
+    /// (alarm-triggering mission locks), `11` (`INDIVIDUAL_DOORS`, used locally for driver anti-jack
+    /// and unchecked when door component is absent), and any out-of-range value, returning `NONE` (`0`).
+    pub const fn sanitize_engine_status(raw: i32) -> u8 {
+        match raw {
+            1 => UNLOCKED,
+            2 => LOCKED,
+            3 => LOCKOUT_PLAYER_ONLY,
+            7 => LOCKED_CAN_BE_DAMAGED,
+            8 => LOCKED_NO_PASSENGERS,
+            10 => CANNOT_ENTER,
+            _ => NONE,
+        }
+    }
+
+    /// True when `status` is a safe whole-vehicle lock value permitted to be applied on a remote peer.
+    pub const fn is_safe_replicated(status: u8) -> bool {
+        matches!(
+            status,
+            UNLOCKED | LOCKED | LOCKOUT_PLAYER_ONLY | LOCKED_CAN_BE_DAMAGED | LOCKED_NO_PASSENGERS | CANNOT_ENTER
+        )
     }
 }
 
@@ -1205,6 +1258,10 @@ pub struct VehicleDamageState {
     pub dirt_tenths: u8,
     /// Incremented whenever the owner fully repairs the vehicle (`SET_VEHICLE_FIXED`).
     pub fixed_epoch: u8,
+    /// Bitmask of open doors (bits `0..=7` -> doors `0..=7`, angle ratio `>= 0.25`; cleared for broken doors).
+    pub door_open_mask: u8,
+    /// Canonical whole-vehicle door lock status (`0..=MAX_DOOR_LOCK_STATUS`; `0` = default/unspecified).
+    pub door_lock_status: u8,
 }
 
 impl Default for VehicleDamageState {
@@ -1219,6 +1276,8 @@ impl Default for VehicleDamageState {
             door_broken_mask: 0,
             dirt_tenths: 0,
             fixed_epoch: 0,
+            door_open_mask: 0,
+            door_lock_status: 0,
         }
     }
 }
@@ -1888,6 +1947,8 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
             w.u8(damage.door_broken_mask);
             w.u8(damage.dirt_tenths.min(150));
             w.u8(damage.fixed_epoch);
+            w.u8(damage.door_open_mask);
+            w.u8(damage.door_lock_status.min(MAX_DOOR_LOCK_STATUS));
         }
         ReliableMsg::Impact(i) => {
             w.u8(i.target_id);
@@ -2223,6 +2284,11 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
             let door_broken_mask = r.u8()?;
             let dirt_tenths = r.u8()?.min(150);
             let fixed_epoch = r.u8()?;
+            let door_open_mask = r.u8()?;
+            let door_lock_status = r.u8()?;
+            if door_lock_status > MAX_DOOR_LOCK_STATUS {
+                return Err(DecodeError::InvalidValue);
+            }
             ReliableMsg::VehicleDamage {
                 is_pop: is_pop_byte == 1,
                 net_id,
@@ -2236,6 +2302,8 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
                     door_broken_mask,
                     dirt_tenths,
                     fixed_epoch,
+                    door_open_mask,
+                    door_lock_status,
                 },
             }
         }
@@ -2639,7 +2707,7 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
             let flags = r.u16()?;
             let steer_i8 = r.i8()?;
             let yaw_rate_mrad = r.i16()?;
-            if net_id == 0 || flags & !vflag::KNOWN != 0 || vel.iter().any(|c| c.abs() > 500.0) || rot.iter().any(|c| c.abs() > 100.0) {
+            if net_id == 0 || vel.iter().any(|c| c.abs() > 500.0) || rot.iter().any(|c| c.abs() > 100.0) {
                 return Err(DecodeError::InvalidValue);
             }
             UnreliableMsg::VehicleState(VehicleState { net_id, owner_id, seq, time_ms, pos, vel, rot, flags, steer_i8, yaw_rate_mrad })
@@ -2735,7 +2803,7 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 let steer_i8 = r.i8()?;
                 let flags = r.u16()?;
                 let pop_type = r.u8()?;
-                if net_id == 0 || flags & !vflag::KNOWN != 0 {
+                if net_id == 0 {
                     return Err(DecodeError::InvalidValue);
                 }
                 entities.push(PopVehState {
@@ -3258,12 +3326,24 @@ mod tests {
         let mut bad = encode_reliable_payload(&ReliableMsg::WantedReport { level: 1, epoch: 1 });
         bad[0] = MAX_WANTED + 1;
         assert_eq!(decode_reliable_payload(kind::WANTED_REPORT, &bad), Err(DecodeError::InvalidValue));
-        // Unknown vehicle flags, a zero net id and absurd velocities never pass.
+        // All 16 vehicle flag bits (including vflag::HORN = 0x8000 in Wire v29) decode cleanly;
+        // zero net id, absurd velocities, and absurd rotations never pass.
         let mut raw = encode_unreliable(&UnreliableMsg::VehicleState(VehicleState { net_id: 1, ..VehicleState::default() }));
         let n = raw.len();
-        raw[n - 5..n - 3].copy_from_slice(&0x8000u16.to_le_bytes());
-        assert_eq!(decode_packet(kind::VEHICLE_STATE, &raw), Err(DecodeError::InvalidValue));
-        for v in [VehicleState { net_id: 0, ..VehicleState::default() }, VehicleState { net_id: 1, vel: [900.0, 0.0, 0.0], ..VehicleState::default() }] {
+        raw[n - 5..n - 3].copy_from_slice(&vflag::HORN.to_le_bytes());
+        assert_eq!(
+            decode_packet(kind::VEHICLE_STATE, &raw),
+            Ok(Packet::Unreliable(UnreliableMsg::VehicleState(VehicleState {
+                net_id: 1,
+                flags: vflag::HORN,
+                ..VehicleState::default()
+            })))
+        );
+        for v in [
+            VehicleState { net_id: 0, ..VehicleState::default() },
+            VehicleState { net_id: 1, vel: [900.0, 0.0, 0.0], ..VehicleState::default() },
+            VehicleState { net_id: 1, rot: [0.0, 0.0, 200.0], ..VehicleState::default() },
+        ] {
             let pkt = seal_unreliable(&key, 1, 1, 2, &UnreliableMsg::VehicleState(v));
             assert_eq!(open_packet(&key, &pkt), Err(PacketError::Decode(DecodeError::InvalidValue)), "{v:?}");
         }
@@ -3304,7 +3384,7 @@ mod tests {
     #[test]
     fn phase4_messages_roundtrip_and_worst_case_batches_stay_under_1050_bytes() {
         let key = Key::from_secret("phase4-mtu");
-        assert_eq!(VERSION, 28);
+        assert_eq!(VERSION, 29);
 
         // VehicleDamage reliable message roundtrips losslessly well under MTU.
         let dmg_msg = ReliableMsg::VehicleDamage {
@@ -3320,6 +3400,8 @@ mod tests {
                 door_broken_mask: 0b0000_0011,
                 dirt_tenths: 125,
                 fixed_epoch: 3,
+                door_open_mask: 0b0011_0000,
+                door_lock_status: door_lock::LOCKED,
             },
         };
         let dmg_frame = OutboundReliable {
@@ -3335,6 +3417,16 @@ mod tests {
             open_packet(&key, &dmg_sealed).unwrap().1,
             Packet::Reliable { rel_seq: 99, ack: 0, ack_bits: 0, msg: dmg_msg }
         );
+        // Reject out-of-range door_lock_status (> MAX_DOOR_LOCK_STATUS = 20) and sanitize unsafe engine lock codes.
+        let mut bad_lock = dmg_frame.payload.clone();
+        *bad_lock.last_mut().unwrap() = MAX_DOOR_LOCK_STATUS + 1;
+        assert_eq!(decode_reliable_payload(kind::VEHICLE_DAMAGE, &bad_lock), Err(DecodeError::InvalidValue));
+        assert_eq!(door_lock::sanitize_engine_status(1), door_lock::UNLOCKED);
+        assert_eq!(door_lock::sanitize_engine_status(2), door_lock::LOCKED);
+        assert_eq!(door_lock::sanitize_engine_status(7), door_lock::LOCKED_CAN_BE_DAMAGED);
+        assert_eq!(door_lock::sanitize_engine_status(4), door_lock::NONE, "LOCKED_PLAYER_INSIDE never replicated");
+        assert_eq!(door_lock::sanitize_engine_status(11), door_lock::NONE, "INDIVIDUAL_DOORS anti-jack never replicated");
+        assert_eq!(door_lock::sanitize_engine_status(99), door_lock::NONE);
 
         // VehicleAppearance worst-case 192-recipe split stays well under MAX_DATAGRAM.
         let recipes: Vec<u32> = (1..=MAX_VEH_RECIPES as u32).map(|i| i.wrapping_mul(0x9e37_79b1)).collect();
@@ -3769,6 +3861,7 @@ mod tests {
             mflag::UNDERWATER | mflag::DIVING,
             mflag::IN_COVER,
             mflag::VAULTING,
+            mflag::ACTION_MODE,
             mflag::KNOWN & !mflag::CLIPSET,
         ] {
             let st = PlayerState { flags: pflag::CLIMBING | pflag::SWIMMING, move_sub: bits, ..base };
@@ -3790,13 +3883,10 @@ mod tests {
         assert_eq!(open_packet(&key, &pkt_clip).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(crouch_clip)));
         assert!(carries_hash(pflag::CROUCH, mflag::CLIPSET));
         assert!(!carries_hash(pflag::CROUCH, 0));
-        // Reject explicit 0 trailing byte or unknown sub-flag bits.
+        // Reject explicit 0 trailing byte; bit 7 (`WIRE_HAS_ANIM`) without task/anim payload is Truncated.
         let mut bad_zero = plain.clone();
         bad_zero.push(0);
         assert_eq!(decode_packet(kind::PLAYER_STATE, &bad_zero), Err(DecodeError::InvalidValue));
-        let mut bad_bits = plain.clone();
-        bad_bits.push(0x40);
-        assert_eq!(decode_packet(kind::PLAYER_STATE, &bad_bits), Err(DecodeError::InvalidValue));
         let mut trunc_anim = plain.clone();
         trunc_anim.push(WIRE_HAS_ANIM);
         assert_eq!(decode_packet(kind::PLAYER_STATE, &trunc_anim), Err(DecodeError::Truncated));
@@ -4049,9 +4139,9 @@ mod tests {
     }
 
     #[test]
-    fn wire_v28_preserves_beta2_anim_and_rejects_v27() {
-        let key = Key::from_secret("anim-v28");
-        assert_eq!(VERSION, 28);
+    fn wire_v29_preserves_beta2_anim_beta4_visuals_and_rejects_v28() {
+        let key = Key::from_secret("anim-v29");
+        assert_eq!(VERSION, 29);
 
         // 1. Empty anim adds zero wire overhead (Fallback A).
         let base_ps = PlayerState { player_id: 1, seq: 10, time_ms: 500, ..PlayerState::default() };
@@ -4059,10 +4149,63 @@ mod tests {
         let sealed_empty = seal_unreliable(&key, 1, 10, 1, &UnreliableMsg::PlayerState(base_ps));
         assert_eq!(open_packet(&key, &sealed_empty).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(base_ps)));
 
-        // Legacy version 27 packet header must be rejected cleanly with OpenError::Version(27).
-        let mut v27_pkt = sealed_empty.clone();
-        v27_pkt[1] = 27;
-        assert_eq!(open_packet(&key, &v27_pkt), Err(PacketError::Open(OpenError::Version(27))));
+        // Legacy version 28 packet header must be rejected cleanly with OpenError::Version(28).
+        let mut v28_pkt = sealed_empty.clone();
+        v28_pkt[1] = 28;
+        assert_eq!(open_packet(&key, &v28_pkt), Err(PacketError::Open(OpenError::Version(28))));
+
+        // 1b. All Wire v29 vehicle visual flags roundtrip losslessly on both shared & population vehicles
+        //     and survive VehicleTrack interpolation without masking out high bits.
+        let visual_flags = vflag::ENGINE_ON
+            | vflag::ON_WHEELS
+            | vflag::BURNOUT
+            | vflag::LIGHTS_ON
+            | vflag::HIGH_BEAMS
+            | vflag::INDICATOR_LEFT
+            | vflag::INDICATOR_RIGHT
+            | vflag::HORN;
+        let vs = VehicleState {
+            net_id: 4,
+            owner_id: 1,
+            seq: 12,
+            time_ms: 1_500,
+            pos: [10.0, 20.0, 3.0],
+            vel: [12.0, 0.0, 0.0],
+            rot: [0.0, 0.0, 1.2],
+            steer_i8: -45,
+            yaw_rate_mrad: 250,
+            flags: visual_flags,
+        };
+        let sealed_vs = seal_unreliable(&key, 1, 10, 4, &UnreliableMsg::VehicleState(vs));
+        let Packet::Unreliable(UnreliableMsg::VehicleState(decoded_vs)) = open_packet(&key, &sealed_vs).unwrap().1 else {
+            panic!("expected VehicleState");
+        };
+        assert_eq!(decoded_vs.flags, visual_flags);
+
+        let mut track = interp::VehicleTrack::default();
+        track.push(decoded_vs, 1_500.0);
+        let (sampled, _) = track.sample(1_550.0).expect("sampled vehicle");
+        assert_eq!(sampled.flags, visual_flags);
+
+        let pop_veh = PopVehState {
+            net_id: 9,
+            entity_gen: 2,
+            kind: PopVehKind::Police,
+            veh_kind: VehicleKind::Ground,
+            model_hash: 0x1122_3344_5566_7788,
+            pos: [15.0, 25.0, 3.0],
+            vel: [8.0, 0.0, 0.0],
+            rot: [0.0, 0.0, 0.5],
+            steer_i8: 25,
+            flags: visual_flags | vflag::SIRENS | vflag::POLICE_UNIT,
+            ..PopVehState::default()
+        };
+        let pop_msg = UnreliableMsg::PopVehBatch { pop_epoch: 1, cell_x: 0, cell_y: 0, seq: 1, entities: vec![pop_veh] };
+        let sealed_pop = seal_unreliable(&key, 1, 10, 5, &pop_msg);
+        let Packet::Unreliable(UnreliableMsg::PopVehBatch { entities, .. }) = open_packet(&key, &sealed_pop).unwrap().1 else {
+            panic!("expected PopVehBatch");
+        };
+        assert_eq!(entities[0].flags, visual_flags | vflag::SIRENS | vflag::POLICE_UNIT);
 
         // 2. Worst-case 4 active layers + 4 recent edges + 12 tasks + all optional fields stays <= 245 B (<< 1100 B MTU).
         let rec = |layer, kind, id, phase, elapsed, hash| anim::ActionRecord {

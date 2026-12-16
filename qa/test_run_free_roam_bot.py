@@ -517,19 +517,19 @@ class SafetyAndSecretTests(unittest.TestCase):
                         sleep_fn=lambda _s: None,
                     )
 
-            # Valid IPC v27 snapshots in Idle story phase pass cleanly (even with existing remotes when opted in).
+            # Valid IPC v28 snapshots in Idle story phase pass cleanly (even with existing remotes when opted in).
             snaps = iter([
                 dict(
                     primary_snapshot(game_heartbeat=10, client_heartbeat=20, remote_count=1, remotes=[{"id": 2}]),
-                    magic="LARPC27",
-                    version=27,
+                    magic="LARPC28",
+                    version=28,
                     struct_size=309952,
                     story={"valid": True, "phase": "Idle"},
                 ),
                 dict(
                     primary_snapshot(game_heartbeat=11, client_heartbeat=21, remote_count=1, remotes=[{"id": 2}]),
-                    magic="LARPC27",
-                    version=27,
+                    magic="LARPC28",
+                    version=28,
                     struct_size=309952,
                     story={"valid": True, "phase": "Idle"},
                 ),

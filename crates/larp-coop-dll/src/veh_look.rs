@@ -29,12 +29,25 @@ pub const FALLBACK_CATEGORIES: [u32; 5] = [
 pub const CAPTURE_RECHECK_MS: f64 = 1_500.0;
 /// One verification pass after initial apply (catches late engine default-appearance settle).
 pub const VERIFY_DELAY_MS: f64 = 600.0;
-/// Maximum vehicles captured per script tick (keeps frame time flat in dense traffic).
-pub const MAX_CAPTURES_PER_TICK: usize = 2;
-/// Maximum vehicles modified per script tick (keeps native appearance updates smooth).
-pub const MAX_APPLIES_PER_TICK: usize = 2;
-/// Hard ceiling on cached remote desired looks (20 pop + 8 shared with generous headroom).
-const MAX_DESIRED_CACHE: usize = 96;
+/// Maximum vehicles captured per script tick (keeps frame time flat in dense Full traffic).
+pub const MAX_CAPTURES_PER_TICK: usize = 4;
+/// Maximum vehicles modified per script tick (keeps native appearance updates smooth in Full traffic).
+pub const MAX_APPLIES_PER_TICK: usize = 4;
+/// Hard ceiling on cached remote desired looks (covers full 768-vehicle census + shared vehicles).
+const MAX_DESIRED_CACHE: usize = 1024;
+
+/// Validates a raw return value from `GET_VEHICLE_RECIPE_IN_CATEGORY(veh, category_hash)`.
+/// Build `1.0.2.1` returns `0`, `-1` (`u32::MAX`), or echoes back `category_hash` itself when
+/// a vehicle has no fitted item in that category; all three must be filtered out so invalid
+/// category hashes are never sent to `ADD_VEHICLE_RECIPE`.
+pub const fn is_valid_category_recipe(category_hash: u32, raw_result: i32) -> Option<u32> {
+    let h = raw_result as u32;
+    if h == 0 || h == u32::MAX || h == category_hash {
+        None
+    } else {
+        Some(h)
+    }
+}
 
 /// Canonical identifier of a vehicle across both shared and OneSync world streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -348,5 +361,21 @@ mod tests {
         let ent_b = [2, 2];
         let (_, is_verify3) = ledger.pending_apply(key, ent_b, 5_000.0).expect("reapply on recycled entity");
         assert!(!is_verify3);
+    }
+
+    #[test]
+    fn category_recipe_guard_filters_zero_minus_one_and_echoed_category_hash_and_cache_holds_full_pop() {
+        assert_eq!(is_valid_category_recipe(CAT_PAINT1_COLOUR, 0), None);
+        assert_eq!(is_valid_category_recipe(CAT_PAINT1_COLOUR, -1), None);
+        assert_eq!(is_valid_category_recipe(CAT_PAINT1_COLOUR, CAT_PAINT1_COLOUR as i32), None);
+        assert_eq!(is_valid_category_recipe(CAT_PAINT1_COLOUR, 0x1234_5678), Some(0x1234_5678));
+
+        // Full-density cache must hold >= 150 mirrored vehicles without clearing desired entries.
+        let mut ledger = VehLookLedger::default();
+        for nid in 1..=150u16 {
+            let slot = VehLookSlot::new(true, u32::from(nid), VEH_LOOK_FULL, u32::from(nid), &[0x1000 + u32::from(nid)]);
+            ledger.ingest_desired(&slot);
+        }
+        assert_eq!(ledger.desired_count(), 150);
     }
 }

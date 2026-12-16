@@ -705,8 +705,8 @@ mod tests {
         let ipc_path = dir.join(coop_ipc::FILE_NAME);
         let ipc = Ipc::open(&ipc_path).expect("open fresh v27 IPC");
         let hdr = ipc.header();
-        assert_eq!(hdr.magic, *b"LARPC27\0");
-        assert_eq!(hdr.version, 27);
+        assert_eq!(hdr.magic, *b"LARPC28\0");
+        assert_eq!(hdr.version, 28);
         assert_eq!(hdr.struct_size, 309_952);
         let raw = ipc.header_raw();
         raw.client_heartbeat.store(1, std::sync::atomic::Ordering::Release);

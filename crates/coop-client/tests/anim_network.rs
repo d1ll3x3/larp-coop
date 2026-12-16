@@ -472,8 +472,8 @@ fn run_real_two_client_option_b_profile(tag: &str, one_way_ms: u64, jitter_ms: u
                     if active.len() >= 3 {
                         saw_three_concurrent_layers_on_wire = true;
                         let js = snapshot_json(&guest_ipc);
-                        if js.contains("\"magic\":\"LARPC27\"")
-                            && js.contains("\"version\":27")
+                        if js.contains("\"magic\":\"LARPC28\"")
+                            && js.contains("\"version\":28")
                             && js.contains("\"struct_size\":309952")
                             && js.contains("\"anim\":{\"valid\":true,\"epoch\":77")
                         {
@@ -537,7 +537,7 @@ fn run_real_two_client_option_b_profile(tag: &str, one_way_ms: u64, jitter_ms: u
         );
         assert!(
             saw_v26_inspect_json,
-            "{tag}: inspect JSON must expose LARPC27 / v27 / 309952 B and live remotes[].anim"
+            "{tag}: inspect JSON must expose LARPC28 / v28 / 309952 B and live remotes[].anim"
         );
         assert!(
             saw_paused_anim_and_task_refresh,

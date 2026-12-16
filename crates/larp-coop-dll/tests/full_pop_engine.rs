@@ -145,6 +145,7 @@ fn dynamic_dormant_vehicle_recycle_shrinks_under_script_veh_pressure() {
                 id: [i as u64, 0],
                 model_hash: 0x1000 + i as u64,
                 kind_code: 0,
+                is_vehicle: true,
                 parked_at_ms: 1000.0,
             },
             MAX_DORMANT_VEHS,
@@ -254,8 +255,8 @@ fn ipc_v27_full_pool_snapshot_exceeds_255_and_roundtrips_heap_safely() {
     use coop_ipc::{FILE_SIZE, Ipc, IpcEvent, LocalPopSnapshot, MAGIC, MAX_POP_PEDS, MAX_POP_VEHS, RemotePopSnapshot, VERSION};
     use coop_proto::pop_despawn_reason;
 
-    assert_eq!(MAGIC, *b"LARPC27\0");
-    assert_eq!(VERSION, 27);
+    assert_eq!(MAGIC, *b"LARPC28\0");
+    assert_eq!(VERSION, 28);
     assert_eq!(FILE_SIZE, 309_952);
     assert_eq!(MAX_POP_PEDS, 640);
     assert_eq!(MAX_POP_VEHS, 768);

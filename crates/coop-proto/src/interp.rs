@@ -34,6 +34,9 @@ pub const FAST_PERCENTILE: f64 = 0.1;
 pub const SLEW_UP_MS_PER_S: f64 = 45.0;
 pub const SLEW_DOWN_MS_PER_S: f64 = 30.0;
 pub const ADAPT_AFTER: usize = 10;
+/// Receiver frame/stall gap (ms) above which an arrival-time spike is treated as
+/// a local hitch (shader/disk/alt-tab stall) rather than remote network jitter.
+pub const LOCAL_STALL_MS: f64 = 150.0;
 /// Maximum horizontal velocity lead applied on adaptive on-foot streams (ms).
 pub const MAX_LEAD_MS: f64 = 90.0;
 /// Speed below which velocity lead is disabled so stops stay crisp (m/s).
@@ -107,11 +110,105 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)]
 }
 
+/// Returns `true` when the arrival-time spike on an incoming packet was caused by a
+/// local receiver frame hitch (`>= LOCAL_STALL_MS`) rather than genuine network jitter:
+/// either the caller reported an explicit local tick gap `>= LOCAL_STALL_MS`, or local
+/// wall time jumped `>= LOCAL_STALL_MS` while the sender's packet timestamp only advanced
+/// by a small fraction (packets queued in the local OS socket during a local freeze).
+pub fn is_local_receiver_stall(local_gap_ms: f64, remote_dt_ms: f64, explicit_frame_dt_ms: Option<f64>) -> bool {
+    if explicit_frame_dt_ms.is_some_and(|dt| dt.is_finite() && dt >= LOCAL_STALL_MS) {
+        return true;
+    }
+    local_gap_ms.is_finite()
+        && remote_dt_ms.is_finite()
+        && local_gap_ms >= LOCAL_STALL_MS
+        && remote_dt_ms >= 0.0
+        && remote_dt_ms + 80.0 < local_gap_ms
+        && remote_dt_ms < local_gap_ms * 0.65
+}
+
+/// Shortest signed angular delta `b - a` wrapped into `(-pi, pi]`.
+pub fn shortest_turn(a: f32, b: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (b - a + 3.0 * PI).rem_euclid(TAU) - PI
+}
+
 /// Shortest-arc angular interpolation in radians, normalized to `0..2pi`.
 pub fn mix_angle(a: f32, b: f32, t: f32) -> f32 {
-    use std::f32::consts::{PI, TAU};
-    let turn = (b - a + 3.0 * PI).rem_euclid(TAU) - PI;
-    (a + turn * t).rem_euclid(TAU)
+    use std::f32::consts::TAU;
+    (a + shortest_turn(a, b) * t).rem_euclid(TAU)
+}
+
+/// Tangent-clamped cubic Hermite interpolation for heading (`0..2pi`) and angular
+/// yaw rate (`rad/s`), falling back to linear [`mix_angle`] on incoherent rates,
+/// reversals, or out-of-range spans so headings never overshoot or snap backward.
+pub fn hermite_angle_yaw(
+    a_rad: f32,
+    rate_a_rad_s: f32,
+    b_rad: f32,
+    rate_b_rad_s: f32,
+    span_ms: u32,
+    t: f32,
+) -> (f32, f32) {
+    use std::f32::consts::TAU;
+    let delta = shortest_turn(a_rad, b_rad);
+    let lin_h = (a_rad + delta * t).rem_euclid(TAU);
+    let lin_r = mix(rate_a_rad_s, rate_b_rad_s, t);
+    if !(8..=400).contains(&span_ms)
+        || !a_rad.is_finite()
+        || !b_rad.is_finite()
+        || !rate_a_rad_s.is_finite()
+        || !rate_b_rad_s.is_finite()
+        || !t.is_finite()
+    {
+        return (lin_h, lin_r);
+    }
+    let span_s = span_ms as f32 / 1000.0;
+    let r0 = rate_a_rad_s.clamp(-MAX_EXTRAPOLATE_YAW_RAD_S, MAX_EXTRAPOLATE_YAW_RAD_S);
+    let r1 = rate_b_rad_s.clamp(-MAX_EXTRAPOLATE_YAW_RAD_S, MAX_EXTRAPOLATE_YAW_RAD_S);
+    let m0_raw = r0 * span_s;
+    let m1_raw = r1 * span_s;
+    let d_abs = delta.abs();
+
+    // Reject sign conflicts or negligible turns where linear blend is already exact.
+    if d_abs < 1e-4 && m0_raw.abs() < 1e-3 && m1_raw.abs() < 1e-3 {
+        return (lin_h, lin_r);
+    }
+    if d_abs >= 1e-4 && (m0_raw * delta < -0.04 * d_abs || m1_raw * delta < -0.04 * d_abs) {
+        return (lin_h, lin_r);
+    }
+    // Check average rate coherence against actual shortest-arc displacement.
+    let avg_m = 0.5 * (m0_raw + m1_raw);
+    if d_abs >= 0.02 && (avg_m.abs() < d_abs * 0.35 || avg_m.abs() > d_abs * 2.2 + 0.15) {
+        return (lin_h, lin_r);
+    }
+
+    // Monotonic Fritsch-Carlson tangent clamp (<= 2.2 * |delta|) prevents overshoot.
+    let max_m = (2.2 * d_abs).max(0.05);
+    let m0 = m0_raw.clamp(-max_m, max_m);
+    let m1 = m1_raw.clamp(-max_m, max_m);
+
+    let t = t.clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+
+    let dh10 = 3.0 * t2 - 4.0 * t + 1.0;
+    let dh01 = -6.0 * t2 + 6.0 * t;
+    let dh11 = 3.0 * t2 - 2.0 * t;
+
+    let offset = h10 * m0 + h01 * delta + h11 * m1;
+    // Hard monotonicity guard: interpolated angle stays inside `[min(0, delta), max(0, delta)]`.
+    let clamped_off = if delta >= 0.0 {
+        offset.clamp(0.0, delta)
+    } else {
+        offset.clamp(delta, 0.0)
+    };
+    let rate = ((dh10 * m0 + dh01 * delta + dh11 * m1) / span_s)
+        .clamp(-MAX_EXTRAPOLATE_YAW_RAD_S, MAX_EXTRAPOLATE_YAW_RAD_S);
+    ((a_rad + clamped_off).rem_euclid(TAU), rate)
 }
 
 /// Shortest-arc angular interpolation in radians, normalized to `-pi..pi`
@@ -167,6 +264,7 @@ pub struct Track {
     recent: VecDeque<(f64, f64)>,
     lateness: VecDeque<f64>,
     adapted_ms: f64,
+    stall_ignored_count: u32,
 }
 
 impl Default for Track {
@@ -198,7 +296,12 @@ impl Track {
             recent: VecDeque::with_capacity(64),
             lateness: VecDeque::with_capacity(LATENESS_SAMPLES),
             adapted_ms: f64::MIN,
+            stall_ignored_count: 0,
         }
+    }
+
+    pub fn stall_ignored_count(&self) -> u32 {
+        self.stall_ignored_count
     }
 
     pub fn delay_ms(&self) -> f64 {
@@ -250,7 +353,16 @@ impl Track {
     }
 
     pub fn push(&mut self, state: PlayerState, now_ms: f64) {
+        self.push_with_frame_dt(state, now_ms, None);
+    }
+
+    /// Pushes one sample while optionally passing the receiver's own main-loop frame
+    /// duration `local_frame_dt_ms` so local disk/shader stalls (`>= LOCAL_STALL_MS`)
+    /// do not pollute remote jitter delay estimation.
+    pub fn push_with_frame_dt(&mut self, state: PlayerState, now_ms: f64, local_frame_dt_ms: Option<f64>) {
         let skew = now_ms - f64::from(state.time_ms);
+        let prev_heard = self.heard_ms;
+        let mut local_stall = false;
         match self.samples.back() {
             Some(last) if state.time_ms <= last.time_ms => {
                 if last.time_ms - state.time_ms < 10_000 {
@@ -279,16 +391,26 @@ impl Track {
                 self.skew = skew;
             }
             Some(last) => {
+                let remote_dt = f64::from(state.time_ms.saturating_sub(last.time_ms));
+                let local_gap = if prev_heard == f64::MIN { 0.0 } else { (now_ms - prev_heard).max(0.0) };
+                local_stall = is_local_receiver_stall(local_gap, remote_dt, local_frame_dt_ms);
                 if last.has(pflag::PAUSED) && !state.has(pflag::PAUSED) && (skew - self.skew).abs() > SKEW_STEP_RESET_MS {
                     self.recent.clear();
                     self.lateness.clear();
                     self.adapted_ms = f64::MIN;
                 }
-                self.skew = smooth_skew(self.skew, skew);
+                if !local_stall {
+                    self.skew = smooth_skew(self.skew, skew);
+                }
             }
             None => self.skew = skew,
         }
-        self.measure(skew, now_ms);
+        if local_stall {
+            self.stall_ignored_count = self.stall_ignored_count.saturating_add(1);
+            self.adapted_ms = now_ms;
+        } else {
+            self.measure(skew, now_ms);
+        }
         if self.samples.len() == SAMPLES {
             self.samples.pop_front();
         }
@@ -547,6 +669,7 @@ pub struct VehicleTrack {
     recent: VecDeque<(f64, f64)>,
     lateness: VecDeque<f64>,
     adapted_ms: f64,
+    stall_ignored_count: u32,
 }
 
 impl Default for VehicleTrack {
@@ -578,7 +701,12 @@ impl VehicleTrack {
             recent: VecDeque::with_capacity(64),
             lateness: VecDeque::with_capacity(LATENESS_SAMPLES),
             adapted_ms: f64::MIN,
+            stall_ignored_count: 0,
         }
+    }
+
+    pub fn stall_ignored_count(&self) -> u32 {
+        self.stall_ignored_count
     }
 
     pub fn delay_ms(&self) -> f64 {
@@ -626,7 +754,15 @@ impl VehicleTrack {
     }
 
     pub fn push(&mut self, state: VehicleState, now_ms: f64) {
+        self.push_with_frame_dt(state, now_ms, None);
+    }
+
+    /// Pushes one vehicle sample while optionally passing the receiver's own main-loop
+    /// frame duration `local_frame_dt_ms` so local hitches never inflate remote delay.
+    pub fn push_with_frame_dt(&mut self, state: VehicleState, now_ms: f64, local_frame_dt_ms: Option<f64>) {
         let skew = now_ms - f64::from(state.time_ms);
+        let prev_heard = self.heard_ms;
+        let mut local_stall = false;
         match self.samples.back() {
             Some(last) if last.owner_id != state.owner_id => {
                 self.samples.clear();
@@ -654,10 +790,22 @@ impl VehicleTrack {
                 self.adapted_ms = f64::MIN;
                 self.skew = skew;
             }
-            Some(_) => self.skew = smooth_skew(self.skew, skew),
+            Some(last) => {
+                let remote_dt = f64::from(state.time_ms.saturating_sub(last.time_ms));
+                let local_gap = if prev_heard == f64::MIN { 0.0 } else { (now_ms - prev_heard).max(0.0) };
+                local_stall = is_local_receiver_stall(local_gap, remote_dt, local_frame_dt_ms);
+                if !local_stall {
+                    self.skew = smooth_skew(self.skew, skew);
+                }
+            }
             None => self.skew = skew,
         }
-        self.measure(skew, now_ms);
+        if local_stall {
+            self.stall_ignored_count = self.stall_ignored_count.saturating_add(1);
+            self.adapted_ms = now_ms;
+        } else {
+            self.measure(skew, now_ms);
+        }
         if self.samples.len() == VEHICLE_SAMPLES {
             self.samples.pop_front();
         }
@@ -711,7 +859,15 @@ impl VehicleTrack {
         let (pos, vel) = hermite_vehicle_kinematics(&a, &b, span_ms, t);
         s.pos = pos;
         s.vel = vel;
-        s.rot = [mix_signed_angle(a.rot[0], b.rot[0], t), mix_signed_angle(a.rot[1], b.rot[1], t), mix_angle(a.rot[2], b.rot[2], t)];
+        let (yaw_h, _yaw_rate) = hermite_angle_yaw(
+            a.rot[2],
+            f32::from(a.yaw_rate_mrad) / 1000.0,
+            b.rot[2],
+            f32::from(b.yaw_rate_mrad) / 1000.0,
+            span_ms,
+            t,
+        );
+        s.rot = [mix_signed_angle(a.rot[0], b.rot[0], t), mix_signed_angle(a.rot[1], b.rot[1], t), yaw_h];
         s.steer_i8 = mix(f32::from(a.steer_i8), f32::from(b.steer_i8), t).round().clamp(-127.0, 127.0) as i8;
         s.yaw_rate_mrad = mix(f32::from(a.yaw_rate_mrad), f32::from(b.yaw_rate_mrad), t).round().clamp(-32_000.0, 32_000.0) as i16;
         if self.mode == DelayMode::Adaptive {
@@ -1064,5 +1220,83 @@ mod tests {
         let (s, _) = tr.sample(last_recv + 5_000.0).unwrap();
         assert!(s.has(pflag::PAUSED));
         assert_eq!(s.pos, newest.pos);
+    }
+
+    #[test]
+    fn hermite_angular_yaw_cuts_turning_error_by_over_15_pct_without_overshoot() {
+        // Accelerating turn entry across a 200 ms WAN gap: theta(t) = 0.5 * alpha * t^2,
+        // omega(t) = alpha * t with alpha = 10.0 rad/s^2 (0.0 -> 2.0 rad/s, total turn 0.20 rad).
+        let span_s = 0.20f32;
+        let alpha = 10.0f32;
+        let a_rad = 6.20f32; // crosses 2*pi wrap cleanly!
+        let b_rad = (a_rad + 0.5 * alpha * span_s * span_s).rem_euclid(std::f32::consts::TAU);
+        let rate_a = 0.0f32;
+        let rate_b = alpha * span_s;
+
+        let mut linear_err_sum = 0.0f32;
+        let mut hermite_err_sum = 0.0f32;
+        for &t in &[0.25f32, 0.50, 0.75] {
+            let tau = t * span_s;
+            let truth = (a_rad + 0.5 * alpha * tau * tau).rem_euclid(std::f32::consts::TAU);
+            let lin = mix_angle(a_rad, b_rad, t);
+            let (her, rate) = hermite_angle_yaw(a_rad, rate_a, b_rad, rate_b, 200, t);
+            linear_err_sum += shortest_turn(truth, lin).abs();
+            hermite_err_sum += shortest_turn(truth, her).abs();
+            // Monotonic progress along the turn and coherent angular derivative.
+            let prog = shortest_turn(a_rad, her);
+            assert!((-1e-4..=0.20 + 1e-4).contains(&prog), "no overshoot at t={t}: {prog}");
+            assert!((rate - alpha * tau).abs() < 0.05, "rate tracks alpha*tau at t={t}: {rate}");
+        }
+        assert!(
+            hermite_err_sum < linear_err_sum * 0.20,
+            "Hermite angular error ({hermite_err_sum:.5}) should beat linear ({linear_err_sum:.5}) by >80%"
+        );
+
+        // Opposite-sign rate safely falls back to linear without kicking backward.
+        let (fb_h, _) = hermite_angle_yaw(0.0, -2.0, 0.20, -2.0, 200, 0.5);
+        assert!((fb_h - 0.10).abs() < 1e-4);
+    }
+
+    #[test]
+    fn local_receiver_stall_does_not_inflate_adaptive_delay_above_threshold() {
+        let mut tr = Track::adaptive();
+        let mut vtr = VehicleTrack::adaptive();
+        // Settle both tracks over 50 clean 20 ms packets (50 Hz).
+        for i in 0..50u32 {
+            let t = 1_000 + i * 20;
+            let recv = f64::from(t) + 25.0;
+            tr.push(state(t, i as f32 * 0.1, 5.0), recv);
+            vtr.push(vstate(1, t, i as f32 * 0.4, 20.0, 0.0), recv);
+        }
+        let base_ped_delay = tr.delay_ms();
+        let base_veh_delay = vtr.delay_ms();
+
+        // Inject a 250 ms local receiver freeze: remote packet advanced only 20 ms while
+        // local wall clock jumped +250 ms (socket queued packets during the local hitch).
+        let t_stall = 1_000 + 50 * 20;
+        let stall_recv = f64::from(t_stall) + 25.0 + 250.0;
+        tr.push(state(t_stall, 5.0, 5.0), stall_recv);
+        vtr.push(vstate(1, t_stall, 20.0, 20.0, 0.0), stall_recv);
+
+        // Also test explicit local frame dt reporting on a burst of 3 packets drained right after a 250 ms hitch.
+        for k in 1..=3u32 {
+            let tk = t_stall + k * 20;
+            let rk = stall_recv + f64::from(k);
+            tr.push_with_frame_dt(state(tk, 5.0 + k as f32 * 0.1, 5.0), rk, Some(250.0));
+            vtr.push_with_frame_dt(vstate(1, tk, 20.0 + k as f32 * 0.4, 20.0, 0.0), rk, Some(250.0));
+        }
+
+        assert!(tr.stall_ignored_count() >= 4);
+        assert!(vtr.stall_ignored_count() >= 4);
+        assert!(
+            (tr.delay_ms() - base_ped_delay).abs() < 5.0,
+            "ped delay stayed flat across 250 ms local stall: {base_ped_delay} -> {}",
+            tr.delay_ms()
+        );
+        assert!(
+            (vtr.delay_ms() - base_veh_delay).abs() < 5.0,
+            "veh delay stayed flat across 250 ms local stall: {base_veh_delay} -> {}",
+            vtr.delay_ms()
+        );
     }
 }

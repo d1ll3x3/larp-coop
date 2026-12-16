@@ -8,11 +8,12 @@
 mod qa;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
+use coop_client::replay::{ReplayArgs, run_full_pop_replay};
 use coop_ipc::{
     AttachState, EventKind, Ipc, IpcEvent, LocalPopSnapshot, LocalSnapshot, OwnedVehicle, PopPedSlot, PopVehSlot,
     TaskSigSlot, sandbox,
@@ -92,6 +93,25 @@ pub enum BridgeAction {
         #[arg(long)]
         follow_ipc: Option<PathBuf>,
     },
+    /// Capture genuine Full-Pop Owner population from `--host-ipc` (read-only), validate fail-closed,
+    /// and replay it back as `sim_owner` Mirror over `--ipc` with `95%`/`100%`, per-ID, and drain metrics.
+    FullPopReplay {
+        /// Read-only path to the live Secondary game's `coop.ipc` file.
+        #[arg(long)]
+        host_ipc: PathBuf,
+        /// Duration (seconds) for Stage 1 authentic Owner capture before claiming `sim_owner`.
+        #[arg(long, default_value_t = 18)]
+        capture_secs: u64,
+        /// Duration (seconds) for Stage 2 Mirror playback after fail-closed validation passes.
+        #[arg(long, default_value_t = 120)]
+        playback_secs: u64,
+        /// Post-release observation window (seconds) measuring ownership recovery and `script_veh_used` drain.
+        #[arg(long, default_value_t = 25)]
+        drain_secs: u64,
+        /// Optional synthetic capture age (ms) used ONLY by offline negative tests to prove fail-closed rejection.
+        #[arg(long, default_value_t = 0)]
+        force_stale_ms: u64,
+    },
 }
 
 fn parse_u64_hex_or_dec(raw: &str) -> Result<u64> {
@@ -152,9 +172,22 @@ fn parse_vec3(raw: &str) -> Result<[f32; 3]> {
     ])
 }
 
-pub fn run(ipc_path: &Path, action: BridgeAction) -> Result<()> {
+pub fn run(ipc_path: &Path, action: BridgeAction, stop: &AtomicBool) -> Result<()> {
     if let BridgeAction::QaPeer { scenario, origin, duration, follow_ipc } = action {
         return run_qa_peer(ipc_path, &scenario, parse_vec3(&origin)?, duration, follow_ipc.as_deref());
+    }
+    if let BridgeAction::FullPopReplay { host_ipc, capture_secs, playback_secs, drain_secs, force_stale_ms } = action {
+        return run_full_pop_replay(
+            ipc_path,
+            &ReplayArgs {
+                host_ipc,
+                capture_secs,
+                playback_secs,
+                drain_secs,
+                force_stale_ms,
+            },
+            stop,
+        );
     }
     let ipc = Ipc::open_existing(ipc_path).with_context(|| format!("opening IPC {}", ipc_path.display()))?;
     match action {
@@ -236,7 +269,7 @@ pub fn run(ipc_path: &Path, action: BridgeAction) -> Result<()> {
             ipc.submit_world_cmd(hour, min, freeze, weather_hash, friendly_fire);
             println!("{{\"ok\":true,\"cmd\":\"world\"}}");
         }
-        BridgeAction::QaPeer { .. } => unreachable!(),
+        BridgeAction::QaPeer { .. } | BridgeAction::FullPopReplay { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -354,9 +387,10 @@ fn run_qa_peer(
                 }
                 EventKind::VehicleDamage => {
                     guest_dmg_received += 1;
-                    let (is_pop, nid, eng, body, _, ent, tyres, win, door, _, ep) = ev.decode_vehicle_damage();
+                    let (is_pop, nid, eng, body, _, ent, tyres, win, door, _, ep, open, lock) =
+                        ev.decode_vehicle_damage();
                     eprintln!(
-                        "[qa-peer t={t:.1}s] received VehicleDamage is_pop={is_pop} nid={nid} eng={eng} body={body} ent={ent} tyres={tyres:#x} win={win:#x} door={door:#x} ep={ep}"
+                        "[qa-peer t={t:.1}s] received VehicleDamage is_pop={is_pop} nid={nid} eng={eng} body={body} ent={ent} tyres={tyres:#x} win={win:#x} door={door:#x} open={open:#x} lock={lock} ep={ep}"
                     );
                 }
                 _ => {}
@@ -483,7 +517,7 @@ fn run_qa_peer(
                             veh_dmg_sent = true;
                             let _ = unsafe {
                                 ipc.game_to_client().push(IpcEvent::vehicle_damage(
-                                    false, veh_net_id, 320, 350, 400, 400, 0x03, 0x41, 0x01, 120, 0,
+                                    false, veh_net_id, 320, 350, 400, 400, 0x03, 0x41, 0x01, 120, 0, 0, 0,
                                 ))
                             };
                             eprintln!("[qa-peer t={t:.1}s] sent VehicleDamage (tyres+win+door+35%hp) for veh #{veh_net_id}");
@@ -492,7 +526,7 @@ fn run_qa_peer(
                             veh_repair_sent = true;
                             let _ = unsafe {
                                 ipc.game_to_client().push(IpcEvent::vehicle_damage(
-                                    false, veh_net_id, 1000, 1000, 1000, 1000, 0, 0, 0, 0, 1,
+                                    false, veh_net_id, 1000, 1000, 1000, 1000, 0, 0, 0, 0, 1, 0, 1,
                                 ))
                             };
                             eprintln!("[qa-peer t={t:.1}s] sent VehicleDamage full repair (ep=1) for veh #{veh_net_id}");
@@ -575,7 +609,7 @@ fn run_qa_peer(
                     let _ = unsafe {
                         // Damaged (smoke, burst tyres, smashed windows, broken door) without igniting fuel tank.
                         ipc.game_to_client().push(IpcEvent::vehicle_damage(
-                            true, 2, 520, 450, 800, 550, 0x03, 0x41, 0x01, 110, 0,
+                            true, 2, 520, 450, 800, 550, 0x03, 0x41, 0x01, 110, 0, 0, 0,
                         ))
                     };
                     eprintln!("[qa-peer t={t:.1}s] sent OneSync Pop VehicleDamage for pop veh #2");
@@ -617,7 +651,8 @@ fn run_qa_peer(
                 }
                 if t >= 23.0 && !wanted_cleared {
                     wanted_cleared = true;
-                    eprintln!("[qa-peer t={t:.1}s] clearing party wanted -> 0 (cop calm)");
+                    ipc.submit_sandbox_cmd(sandbox::CMD_HEAL_CLEAR_WANTED, 0);
+                    eprintln!("[qa-peer t={t:.1}s] clearing party wanted -> 0 (cop calm, explicit party clear)");
                 }
                 let party_epoch = ipc.read_client().map_or(1, |c| c.party.wanted_epoch.max(1));
                 local.wanted_level = if cop_hostile { 2 } else { 0 };
@@ -981,6 +1016,11 @@ fn run_qa_peer(
 
         ipc.write_local(&local);
         std::thread::sleep(Duration::from_millis(33));
+    }
+
+    if scenario == "mirror-host" && wanted_raised && !wanted_cleared {
+        ipc.submit_sandbox_cmd(sandbox::CMD_HEAL_CLEAR_WANTED, 0);
+        std::thread::sleep(Duration::from_millis(60));
     }
 
     let end = ipc.header();

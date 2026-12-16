@@ -248,14 +248,14 @@ class AnimCoverageAnalyzerTests(unittest.TestCase):
         fallback = cov.analyze_timeline(tl, remote_name="AnimBotQA", require_option_b=False)
         self.assertTrue(fallback["passed"], f"Fallback A should pass cleanly: {fallback['failures']}")
 
-    def test_legacy_ipc_v26_header_is_rejected_by_v27_analyzer(self):
+    def test_legacy_ipc_v27_header_is_rejected_by_v28_analyzer(self):
         tl = _build_full_synthetic_timeline(include_option_b=True)
-        tl[0][1]["magic"] = "LARPC26"
-        tl[0][1]["version"] = 26
-        tl[0][1]["struct_size"] = 75584
+        tl[0][1]["magic"] = "LARPC27"
+        tl[0][1]["version"] = 27
+        tl[0][1]["struct_size"] = 309952
         report = cov.analyze_timeline(tl, remote_name="AnimBotQA")
         self.assertFalse(report["passed"])
-        self.assertIn("ipc_v27_header_valid", report["failures"])
+        self.assertIn("ipc_v28_header_valid", report["failures"])
 
     def test_missing_brief_jump_reentry_is_flagged(self):
         timeline = [

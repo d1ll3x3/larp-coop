@@ -37,6 +37,7 @@ pub struct DormantEntity {
     pub id: Entity,
     pub model_hash: u64,
     pub kind_code: u8,
+    pub is_vehicle: bool,
     pub parked_at_ms: f64,
 }
 
@@ -263,14 +264,32 @@ pub enum SweepTrackKind {
     NotDestroyable,
 }
 
+/// Near-field distance cutoff (m) used by sweeper diagnostics to separate
+/// camera-visible sweeps from outer-ring sweeps (`<= 60 m` vs `60..280 m`).
+pub const SWEEP_NEAR_BAND_M: f32 = 60.0;
+
 /// Single-pass sweeper outcome counters distinguishing genuine queued removals from
-/// pending, unremovable, and deduplicated redundant skips.
+/// pending, unremovable, and deduplicated redundant skips, plus entity/distance/pop_type splits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SweepPassCounts {
     /// Destroy-eligible candidates for which a fresh `SetEntityAsMissionEntity` + destroy ran.
     pub attempted: u32,
     /// Freshly enqueued into the engine's deferred-destroy queue (`DestroyOutcome::Queued`).
     pub queued: u32,
+    /// Subset of `queued` that were vehicles.
+    pub vehs_queued: u32,
+    /// Subset of `queued` that were peds (occupants + on-foot).
+    pub peds_queued: u32,
+    /// Subset of `queued` identified as law-enforcement / siren police units.
+    pub police_queued: u32,
+    /// Subset of `queued` inside [`SWEEP_NEAR_BAND_M`] (`<= 60 m`).
+    pub near_queued: u32,
+    /// Subset of `queued` outside [`SWEEP_NEAR_BAND_M`] (`> 60 m`).
+    pub far_queued: u32,
+    /// Non-mirrored law-enforcement entities observed outside ambient `pop_type 1..=6` (diagnostic only, never swept).
+    pub unqualified_police_seen: u32,
+    /// Population-type (`0..=9`) histogram of freshly queued removals.
+    pub pop_type_hist: [u32; 10],
     /// Skipped before marking because the engine's pending-destroy bit was already set.
     pub already_pending: u32,
     /// Skipped before marking because the entity is not destroyable through `rt::destroy`.
@@ -280,11 +299,41 @@ pub struct SweepPassCounts {
     pub redundant_skipped: u32,
 }
 
-/// Session-wide cumulative sweeper counters separating real queued removals from skips.
+impl SweepPassCounts {
+    /// Records one freshly queued removal with its entity class, distance band, and `pop_type`.
+    pub fn record_queued(&mut self, is_vehicle: bool, is_police: bool, dist_m: f32, pop_type: u32) {
+        self.queued = self.queued.saturating_add(1);
+        if is_vehicle {
+            self.vehs_queued = self.vehs_queued.saturating_add(1);
+        } else {
+            self.peds_queued = self.peds_queued.saturating_add(1);
+        }
+        if is_police {
+            self.police_queued = self.police_queued.saturating_add(1);
+        }
+        if dist_m <= SWEEP_NEAR_BAND_M {
+            self.near_queued = self.near_queued.saturating_add(1);
+        } else {
+            self.far_queued = self.far_queued.saturating_add(1);
+        }
+        let bucket = (pop_type as usize).min(self.pop_type_hist.len() - 1);
+        self.pop_type_hist[bucket] = self.pop_type_hist[bucket].saturating_add(1);
+    }
+}
+
+/// Cumulative sweeper counters (used both per Mirror window and session-wide) separating
+/// real queued removals by class, distance band, and population type from skipped entries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SweepTotals {
     pub attempted: u32,
     pub queued: u32,
+    pub vehs_queued: u32,
+    pub peds_queued: u32,
+    pub police_queued: u32,
+    pub near_queued: u32,
+    pub far_queued: u32,
+    pub unqualified_police_seen: u32,
+    pub pop_type_hist: [u32; 10],
     pub already_pending: u32,
     pub not_destroyable: u32,
     pub redundant_skipped: u32,
@@ -297,10 +346,115 @@ impl SweepTotals {
         let before_queued = self.queued;
         self.attempted = self.attempted.saturating_add(pass.attempted);
         self.queued = self.queued.saturating_add(pass.queued);
+        self.vehs_queued = self.vehs_queued.saturating_add(pass.vehs_queued);
+        self.peds_queued = self.peds_queued.saturating_add(pass.peds_queued);
+        self.police_queued = self.police_queued.saturating_add(pass.police_queued);
+        self.near_queued = self.near_queued.saturating_add(pass.near_queued);
+        self.far_queued = self.far_queued.saturating_add(pass.far_queued);
+        self.unqualified_police_seen = self.unqualified_police_seen.saturating_add(pass.unqualified_police_seen);
+        for (dst, src) in self.pop_type_hist.iter_mut().zip(pass.pop_type_hist) {
+            *dst = dst.saturating_add(src);
+        }
         self.already_pending = self.already_pending.saturating_add(pass.already_pending);
         self.not_destroyable = self.not_destroyable.saturating_add(pass.not_destroyable);
         self.redundant_skipped = self.redundant_skipped.saturating_add(pass.redundant_skipped);
         pass.queued > 0 && (before_queued == 0 || before_queued / 100 != self.queued / 100)
+    }
+
+    /// Formats a compact population-type breakdown listing only non-zero buckets (`p1=.. p6=..`).
+    pub fn format_pop_types(&self) -> String {
+        let mut parts = Vec::new();
+        for (pt, &n) in self.pop_type_hist.iter().enumerate() {
+            if n > 0 {
+                parts.push(format!("p{pt}={n}"));
+            }
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(",")
+        }
+    }
+}
+
+/// Cooldown window (ms) during which a previously destroyed live entity key or script handle
+/// cannot be submitted to the engine's deferred-destroy queue a second time.
+pub const DELETE_COOLDOWN_MS: f64 = 10_000.0;
+/// Maximum entries retained in [`DeleteLedger`] (bounded memory).
+pub const DELETE_LEDGER_CAP: usize = 1024;
+
+/// Pure handle-lifecycle guard preventing double-destroy calls on the same live
+/// `(record_ptr, entity_num)` or script `Entity` handle within [`DELETE_COOLDOWN_MS`].
+#[derive(Debug, Default)]
+pub struct DeleteLedger {
+    by_key: HashMap<SweepEntityKey, f64>,
+    by_handle: HashMap<Entity, f64>,
+    suppressed_duplicates: u32,
+    stale_record_skips: u32,
+}
+
+impl DeleteLedger {
+    pub fn clear(&mut self) {
+        self.by_key.clear();
+        self.by_handle.clear();
+    }
+
+    pub fn suppressed_duplicates(&self) -> u32 {
+        self.suppressed_duplicates
+    }
+
+    pub fn stale_record_skips(&self) -> u32 {
+        self.stale_record_skips
+    }
+
+    pub fn active_entries(&self) -> usize {
+        self.by_key.len().max(self.by_handle.len())
+    }
+
+    /// Records a teardown skip because a cached record pointer no longer matched its live entity.
+    pub fn record_stale_skip(&mut self) {
+        self.stale_record_skips = self.stale_record_skips.saturating_add(1);
+    }
+
+    fn prune(&mut self, now_ms: f64) {
+        self.by_key.retain(|_, &mut at| now_ms >= at && now_ms - at < DELETE_COOLDOWN_MS);
+        self.by_handle.retain(|_, &mut at| now_ms >= at && now_ms - at < DELETE_COOLDOWN_MS);
+    }
+
+    /// Claims one destroy attempt for `(key, handle)` at `now_ms`.
+    /// Returns `false` (and increments `suppressed_duplicates`) if either key or handle
+    /// was already claimed within [`DELETE_COOLDOWN_MS`].
+    pub fn try_claim(&mut self, key: Option<SweepEntityKey>, handle: Option<Entity>, now_ms: f64) -> bool {
+        if self.by_key.len() >= DELETE_LEDGER_CAP || self.by_handle.len() >= DELETE_LEDGER_CAP {
+            self.prune(now_ms);
+        }
+        let key_dup = key.is_some_and(|k| {
+            self.by_key
+                .get(&k)
+                .is_some_and(|&at| now_ms >= at && now_ms - at < DELETE_COOLDOWN_MS)
+        });
+        let handle_dup = handle.filter(|&h| h != [0, 0]).is_some_and(|h| {
+            self.by_handle
+                .get(&h)
+                .is_some_and(|&at| now_ms >= at && now_ms - at < DELETE_COOLDOWN_MS)
+        });
+        if key_dup || handle_dup {
+            self.suppressed_duplicates = self.suppressed_duplicates.saturating_add(1);
+            return false;
+        }
+        if let Some(k) = key {
+            if self.by_key.len() >= DELETE_LEDGER_CAP {
+                self.by_key.clear();
+            }
+            self.by_key.insert(k, now_ms);
+        }
+        if let Some(h) = handle.filter(|&h| h != [0, 0]) {
+            if self.by_handle.len() >= DELETE_LEDGER_CAP {
+                self.by_handle.clear();
+            }
+            self.by_handle.insert(h, now_ms);
+        }
+        true
     }
 }
 
@@ -562,6 +716,30 @@ pub fn should_suppress_local_cops(
     open_world_on && police_ai_on && !solo && !is_owner
 }
 
+/// Periodic re-assertion interval (ms) for Mirror-side local cop suppression so
+/// `RaisePlayerWantedLevel` or ridden-script thread rotations cannot silently re-enable
+/// local law dispatch while mirroring the cell owner's police.
+pub const COP_SUPPRESS_REASSERT_MS: f64 = 1_000.0;
+
+/// Returns `true` when Mirror-side local cop suppression (`SetCreateRandomCops(false)` +
+/// `EnableDispatchLaw2(me, false)`) should be re-asserted while already active.
+pub fn should_reassert_cop_suppression(
+    suppressed: bool,
+    cur_script: Option<u32>,
+    last_script: Option<u32>,
+    wanted_level: u8,
+    last_wanted_level: u8,
+    last_assert_ms: f64,
+    now_ms: f64,
+) -> bool {
+    if !suppressed {
+        return false;
+    }
+    wanted_level != last_wanted_level
+        || (cur_script.is_some() && cur_script != last_script)
+        || (now_ms >= last_assert_ms && now_ms - last_assert_ms >= COP_SUPPRESS_REASSERT_MS)
+}
+
 /// Cadence (ms) for publishing nearby unbound street vehicles to `LocalPopSnapshot.vehs` (`4 Hz`)
 /// when solo, non-owner, or Phase 4 open-world mirroring is off.
 pub const NEARBY_UNBOUND_VEH_SCAN_MS: f64 = 250.0;
@@ -572,6 +750,20 @@ pub const NEARBY_UNBOUND_VEH_RANGE_M: f32 = 80.0;
 /// Minimum distance (m) from `pos` to any anchor point (`local_pos` or stand-in peds).
 pub fn min_anchor_distance(pos: Vec3, anchors: &[Vec3]) -> Option<f32> {
     anchors.iter().map(|&a| walk::far(pos, a)).min_by(f32::total_cmp)
+}
+
+/// Distance threshold (m) inside which empty parked ambient cars still poll indicator lights
+/// during 15 Hz Owner scans (beyond this range, distant stationary ambient cars skip indicator queries).
+pub const AMBIENT_PARKED_INDICATOR_RANGE_M: f32 = 45.0;
+
+/// Returns `true` when 15 Hz Owner scanning should query `IsVehicleIndicatorLightOn` for an
+/// ambient vehicle: always for occupied, moving, police, or nearby (`<= 45 m`) parked vehicles,
+/// skipping distant empty parked cars to cut script-thread FFI load in dense Full sessions.
+pub fn should_poll_ambient_indicators(has_driver: bool, speed_xy: f32, is_police: bool, dist_m: f32) -> bool {
+    has_driver
+        || is_police
+        || (speed_xy.is_finite() && speed_xy >= 0.4)
+        || (dist_m.is_finite() && dist_m <= AMBIENT_PARKED_INDICATOR_RANGE_M)
 }
 
 /// Computes `PopVehSlot.flags` distinguishing occupied/active street traffic (`ENGINE_ON`)
@@ -654,7 +846,11 @@ impl EntityRecyclePool {
 
     /// Parks a released ped into the dormant recycle bin, queueing the oldest
     /// entry for paced destruction if the bin exceeds [`MAX_DORMANT_PEDS`].
+    /// Ignores duplicate submissions for an entity already parked or queued for eviction.
     pub fn park_ped(&mut self, entry: DormantEntity) {
+        if self.is_dormant(entry.id) {
+            return;
+        }
         self.dormant_peds.push_back(entry);
         while self.dormant_peds.len() > MAX_DORMANT_PEDS {
             if let Some(old) = self.dormant_peds.pop_front() {
@@ -672,7 +868,11 @@ impl EntityRecyclePool {
     /// Parks a released vehicle while respecting a dynamic `max_dormant_vehs` ceiling
     /// (e.g. shrinking `8 -> 4 -> 0` as `VEHICLE_SCRIPT_COUNT` approaches build `1.0.2.1`'s
     /// hard `100`-script-vehicle limit so invisible dormant cars never starve live traffic).
+    /// Ignores duplicate submissions for an entity already parked or queued for eviction.
     pub fn park_veh_with_cap(&mut self, entry: DormantEntity, max_dormant_vehs: usize) {
+        if self.is_dormant(entry.id) {
+            return;
+        }
         let cap = max_dormant_vehs.min(MAX_DORMANT_VEHS);
         if cap == 0 {
             self.evict_queue.push_back(entry);
@@ -693,7 +893,11 @@ impl EntityRecyclePool {
     }
 
     /// Directly schedules an entity for paced destruction (e.g. a corrupted/dead ped).
+    /// Ignores duplicate submissions for an entity already parked or queued for eviction.
     pub fn schedule_destroy(&mut self, entry: DormantEntity) {
+        if self.is_dormant(entry.id) {
+            return;
+        }
         self.evict_queue.push_back(entry);
     }
 
@@ -734,7 +938,18 @@ impl EntityRecyclePool {
         self.evict_queue.pop_front()
     }
 
+    /// Moves every dormant ped and vehicle into the paced destroy queue (`<= 1 / 250 ms`)
+    /// so disconnect / Open-World toggle-off never bursts dozens of `Destroy` calls in one tick.
+    /// Returns the number of newly queued dormant entities.
+    pub fn schedule_drain_all(&mut self) -> usize {
+        let added = self.dormant_peds.len() + self.dormant_vehs.len();
+        self.evict_queue.extend(self.dormant_peds.drain(..));
+        self.evict_queue.extend(self.dormant_vehs.drain(..));
+        added
+    }
+
     /// Drains every dormant and queued entity (for session disconnect / shutdown cleanup).
+    #[allow(dead_code)]
     pub fn drain_all(&mut self) -> Vec<DormantEntity> {
         let mut out = Vec::with_capacity(self.dormant_peds.len() + self.dormant_vehs.len() + self.evict_queue.len());
         out.extend(self.evict_queue.drain(..));
@@ -1368,6 +1583,7 @@ mod tests {
             id: [tag, 1],
             model_hash,
             kind_code: 0,
+            is_vehicle: false,
             parked_at_ms,
         }
     }
@@ -1995,5 +2211,91 @@ mod tests {
         assert_eq!(totals.already_pending, 12);
         assert_eq!(totals.not_destroyable, 4);
         assert_eq!(totals.redundant_skipped, 70);
+    }
+
+    #[test]
+    fn delete_ledger_blocks_double_destroy_within_cooldown_and_pool_deduplicates_handles() {
+        let mut ledger = DeleteLedger::default();
+        let key = (0x1234_0000usize, 0x00ab_cdefu32);
+        let handle: Entity = [0x1111, 0x2222];
+
+        assert!(ledger.try_claim(Some(key), Some(handle), 1_000.0));
+        // Duplicate key OR duplicate script handle within 10 s is suppressed.
+        assert!(!ledger.try_claim(Some(key), None, 2_500.0));
+        assert!(!ledger.try_claim(None, Some(handle), 9_999.0));
+        assert_eq!(ledger.suppressed_duplicates(), 2);
+
+        // Once cooldown (>= 10 s) expires, the slot may be claimed again cleanly.
+        assert!(ledger.try_claim(Some(key), Some(handle), 11_000.0));
+        assert_eq!(ledger.suppressed_duplicates(), 2);
+
+        // EntityRecyclePool ignores duplicate parking / eviction of the same handle.
+        let mut pool = EntityRecyclePool::default();
+        let e = ent(77, 0x5555, 1_000.0);
+        pool.park_ped(e);
+        pool.park_ped(e);
+        pool.schedule_destroy(e);
+        assert_eq!(pool.dormant_ped_count(), 1);
+        assert_eq!(pool.pending_evictions(), 0);
+    }
+
+    #[test]
+    fn sweep_breakdown_and_cop_reassertion_track_wanted_and_script_rotations() {
+        let mut pass = SweepPassCounts::default();
+        pass.record_queued(true, true, 35.0, 5);
+        pass.record_queued(false, true, 42.0, 6);
+        pass.record_queued(false, false, 140.0, 4);
+        let mut win = SweepTotals::default();
+        assert!(win.record_pass(pass));
+        assert_eq!(win.queued, 3);
+        assert_eq!(win.vehs_queued, 1);
+        assert_eq!(win.peds_queued, 2);
+        assert_eq!(win.police_queued, 2);
+        assert_eq!(win.near_queued, 2);
+        assert_eq!(win.far_queued, 1);
+        assert_eq!(win.format_pop_types(), "p4=1,p5=1,p6=1");
+
+        // Cop suppression re-asserts on wanted level transitions, script rotation, or 1 s tick.
+        assert!(!should_reassert_cop_suppression(false, Some(1), Some(2), 2, 0, 0.0, 5_000.0));
+        assert!(!should_reassert_cop_suppression(true, Some(1), Some(1), 0, 0, 1_000.0, 1_500.0));
+        assert!(should_reassert_cop_suppression(true, Some(1), Some(1), 2, 0, 1_000.0, 1_100.0));
+        assert!(should_reassert_cop_suppression(true, Some(1), Some(1), 0, 2, 1_100.0, 1_200.0));
+        assert!(should_reassert_cop_suppression(true, Some(2), Some(1), 0, 0, 1_000.0, 1_100.0));
+        assert!(should_reassert_cop_suppression(true, Some(1), Some(1), 0, 0, 1_000.0, 2_000.0));
+    }
+
+    #[test]
+    fn schedule_drain_all_paces_dormant_teardown_and_ambient_indicator_gate_skips_distant_parked() {
+        // 1. `schedule_drain_all` moves dormant entities to the paced destroy queue (<= 1 / 250 ms)
+        //    while keeping `is_dormant(id) == true` until each entity is actually dequeued.
+        let mut pool = EntityRecyclePool::default();
+        let p1 = ent(10, 0x1001, 1_000.0);
+        let p2 = ent(11, 0x1002, 1_000.0);
+        let v1 = DormantEntity { is_vehicle: true, ..ent(20, 0x2001, 1_000.0) };
+        pool.park_ped(p1);
+        pool.park_ped(p2);
+        pool.park_veh(v1);
+        assert_eq!(pool.schedule_drain_all(), 3);
+        assert_eq!(pool.dormant_ped_count(), 0);
+        assert_eq!(pool.dormant_veh_count(), 0);
+        assert_eq!(pool.pending_evictions(), 3);
+        assert!(pool.is_dormant(p1.id) && pool.is_dormant(v1.id));
+
+        let health = HealthGate::default();
+        assert_eq!(pool.poll_next_destroy(health, 2_000.0), Some(p1));
+        assert_eq!(pool.poll_next_destroy(health, 2_016.0), None, "must pace at POP_DESTROY_MIN_MS");
+        assert_eq!(pool.poll_next_destroy(health, 2_249.0), None);
+        assert_eq!(pool.poll_next_destroy(health, 2_250.0), Some(p2));
+        assert_eq!(pool.poll_next_destroy(health, 2_500.0), Some(v1));
+        assert_eq!(pool.pending_evictions(), 0);
+
+        // 2. Ambient indicator polling keeps full fidelity for drivers, moving traffic, police, and <= 45 m parked cars,
+        //    while skipping distant empty parked ambient cars during 15 Hz Owner scans.
+        assert!(should_poll_ambient_indicators(true, 0.0, false, 120.0));
+        assert!(should_poll_ambient_indicators(false, 1.2, false, 120.0));
+        assert!(should_poll_ambient_indicators(false, 0.0, true, 120.0));
+        assert!(should_poll_ambient_indicators(false, 0.0, false, 45.0));
+        assert!(!should_poll_ambient_indicators(false, 0.0, false, 45.5));
+        assert!(!should_poll_ambient_indicators(false, 0.1, false, 110.0));
     }
 }

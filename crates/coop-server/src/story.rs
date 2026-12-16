@@ -9,10 +9,33 @@
 //!   mutations.
 //! - Zero timestamps / wall-clock bets, zero cash/balance/reward state, and zero per-mission hardcoding.
 
+use std::collections::BTreeSet;
+
 use coop_proto::reliable::seq_gt;
 use coop_proto::{
     PLACEHOLDER_MODEL_KEY, Protagonist, StoryAction, StoryCmd, StoryOutcome, StoryPhase, StoryState, pflag, story_flag,
 };
+
+/// Horizontal deduplication threshold (m) for repeated `SetObjective` coordinates.
+pub const STORY_OBJECTIVE_DEDUP_XY_M: f32 = 1.0;
+/// Maximum vertical difference (m) for objective deduplication and 3D proximity checks.
+pub const STORY_OBJECTIVE_MAX_DZ_M: f32 = 5.0;
+
+/// Returns `true` when two 3D story objective positions represent the same floor & spot
+/// (`dist_xy < 1.0 m` and `|dz| <= 5.0 m`); targets separated vertically by `> 5 m` are distinct.
+pub fn same_objective_3d(a: [f32; 3], b: [f32; 3]) -> bool {
+    a.iter().chain(&b).all(|c| c.is_finite())
+        && (a[0] - b[0]).hypot(a[1] - b[1]) < STORY_OBJECTIVE_DEDUP_XY_M
+        && (a[2] - b[2]).abs() <= STORY_OBJECTIVE_MAX_DZ_M
+}
+
+/// Returns `true` when `player_pos` is within horizontal `radius_xy_m` and `|dz| <= 5.0 m`
+/// of `obj_pos`, preventing false arrival triggers across stacked building floors.
+pub fn is_within_story_objective(player_pos: [f32; 3], obj_pos: [f32; 3], radius_xy_m: f32) -> bool {
+    player_pos.iter().chain(&obj_pos).all(|c| c.is_finite())
+        && (player_pos[0] - obj_pos[0]).hypot(player_pos[1] - obj_pos[1]) <= radius_xy_m
+        && (player_pos[2] - obj_pos[2]).abs() <= STORY_OBJECTIVE_MAX_DZ_M
+}
 
 #[inline]
 fn next_nonzero(v: u32) -> u32 {
@@ -25,6 +48,7 @@ pub struct StoryCoordinator {
     has_had_host: bool,
     next_mission_seq: u32,
     last_cmd_seq: Option<u32>,
+    cutscene_viewers: BTreeSet<u8>,
 }
 
 impl StoryCoordinator {
@@ -34,7 +58,33 @@ impl StoryCoordinator {
             has_had_host: false,
             next_mission_seq: 1,
             last_cmd_seq: None,
+            cutscene_viewers: BTreeSet::new(),
         }
+    }
+
+    /// Updates cutscene viewer count for any connected co-op participant (Primary or Guest).
+    /// Leaving peers must call [`on_participant_left`] so counters never leak.
+    pub fn on_participant_cutscene(&mut self, peer_id: u8, in_cutscene: bool) {
+        if peer_id == 0 {
+            return;
+        }
+        if in_cutscene {
+            self.cutscene_viewers.insert(peer_id);
+        } else {
+            self.cutscene_viewers.remove(&peer_id);
+        }
+    }
+
+    pub fn on_participant_left(&mut self, peer_id: u8) {
+        self.cutscene_viewers.remove(&peer_id);
+    }
+
+    pub fn cutscene_viewer_count(&self) -> usize {
+        self.cutscene_viewers.len()
+    }
+
+    pub fn any_participant_in_cutscene(&self) -> bool {
+        !self.cutscene_viewers.is_empty()
     }
 
     pub fn snapshot(&self) -> StoryState {
@@ -293,7 +343,7 @@ impl StoryCoordinator {
                 }
                 let pos = cmd.objective_pos?;
                 self.last_cmd_seq = Some(cmd.cmd_seq);
-                if self.state.objective_pos == Some(pos) {
+                if self.state.objective_pos.is_some_and(|prev| same_objective_3d(prev, pos)) {
                     return None;
                 }
                 self.state.objective_pos = Some(pos);
@@ -512,5 +562,36 @@ mod tests {
                 }
             )
             .is_none());
+    }
+
+    #[test]
+    fn story_objective_dedup_respects_vertical_floor_band_and_tracks_cutscene_viewers() {
+        let mut sc = StoryCoordinator::new(9);
+        sc.on_host_joined(1).unwrap();
+        let (st, _) = sc.on_player_flags(1, Protagonist::Primary, pflag::IN_MISSION, PRIMARY_MODEL_KEY).unwrap();
+
+        let st = sc
+            .on_command(1, Protagonist::Primary, cmd_for(&st, StoryAction::SetObjective, 1, Some([100.0, 50.0, 10.0])))
+            .unwrap();
+        // Same floor within < 1 m XY and <= 5 m Z deduplicates (no redundant revision bump).
+        assert!(
+            sc.on_command(1, Protagonist::Primary, cmd_for(&st, StoryAction::SetObjective, 2, Some([100.4, 50.2, 12.0])))
+                .is_none()
+        );
+        // Same XY on a DIFFERENT floor (|dz| = 8 m > 5 m) must NOT deduplicate!
+        let st_upper = sc
+            .on_command(1, Protagonist::Primary, cmd_for(&st, StoryAction::SetObjective, 3, Some([100.0, 50.0, 18.0])))
+            .expect("objective on another floor must update");
+        assert_eq!(st_upper.objective_pos, Some([100.0, 50.0, 18.0]));
+        assert!(is_within_story_objective([102.0, 50.0, 15.0], [100.0, 50.0, 18.0], 5.0));
+        assert!(!is_within_story_objective([102.0, 50.0, 10.0], [100.0, 50.0, 18.0], 5.0));
+
+        // Cutscene viewer count tracks guests too and cleans up on leave without changing Primary authority.
+        sc.on_participant_cutscene(2, true);
+        assert_eq!(sc.cutscene_viewer_count(), 1);
+        assert!(sc.any_participant_in_cutscene());
+        sc.on_participant_left(2);
+        assert_eq!(sc.cutscene_viewer_count(), 0);
+        assert!(!sc.any_participant_in_cutscene());
     }
 }

@@ -19,10 +19,10 @@ The helper never launches a game, never swaps a live game's role, never modifies
 
 Before running `qa/run_free_roam_bot.py`:
 
-1. Use the packaged Linux `2.0.0-beta.1` binary at `dist/linux/coop-client` (protocol `v26`, IPC `v25` `LARPC25` `74_816` B; built by `MSVC_SYSROOT=<msvc-sysroot> ./package-all.sh`, or pass `--client <extracted-dir>/coop-client` when running from an unpacked `dist/larp-coop-linux-x86_64.tar.gz`). Confirm the package checksums and CLI capabilities before running:
+1. Use the packaged Linux `2.0.0-beta.4` binary at `dist/linux/coop-client` (IPC `v28` `LARPC28` `309_952` B, protocol `v29`; built by `MSVC_SYSROOT=<msvc-sysroot> ./package-all.sh`, or pass `--client <extracted-dir>/coop-client` when running from an unpacked `dist/larp-coop-linux-x86_64.tar.gz`). Confirm package checksums, versions, and CLI capabilities before running:
    ```sh
    sha256sum -c dist/PACKAGES-SHA256SUMS.txt
-   dist/linux/coop-client --version
+   python3 qa/full_pop_replay.py --mode verify-package --package-dir dist/linux
    dist/linux/coop-client bridge qa-peer --help
    ```
 2. Start a **private local session** (`Host Server + Play` in `coop-launcher`, or local `coop-server` + local `coop-client` bound to a loopback/local port) using a dedicated throwaway test secret and the **exact role** required by the scenario you plan to run:
@@ -30,7 +30,7 @@ Before running `qa/run_free_roam_bot.py`:
    - For `mirror-host`: select the Secondary role in `coop-launcher` (`role=secondary` in `larp-coop-launcher.ini`) or start `coop-client --role secondary` before launching the game. The real `coop-server` honors an explicit `secondary` request even when that client enters first, assigning `assigned_role: "secondary"` without requiring a second game instance.
 3. Launch the game yourself on an isolated test save copy and wait until:
    - The local player is standing in **free roam** (not paused in a menu if testing motion, not in a mission, and not in a cutscene).
-   - `coop-client inspect --ipc <GAME_IPC> --once --json` shows `magic: "LARPC25"`, `version: 25`, `struct_size: 74816`, `attach_state: "Attached"`, `server_connected: true`, the expected `assigned_role` (`"primary"` for `standin-combat`/`follow-owner`/`movement-matrix`, `"secondary"` for `mirror-host`), `local.valid: true`, `local.in_mission: false`, `local.in_cutscene: false`, `story.phase: "Idle"`, and no other connected remote peers (`remote_count: 0`).
+   - `coop-client inspect --ipc <GAME_IPC> --once --json` shows `magic: "LARPC28"`, `version: 28`, `struct_size: 309952`, `attach_state: "Attached"`, `server_connected: true`, the expected `assigned_role` (`"primary"` for `standin-combat`/`follow-owner`/`movement-matrix`, `"secondary"` for `mirror-host` and Full-Pop replay), `local.valid: true`, `local.in_mission: false`, `local.in_cutscene: false`, `story.phase: "Idle"`, and no other connected remote peers (`remote_count: 0`).
 4. Keep `larp-coop-launcher.ini` (or any custom secret file) owner-readable only (`chmod 600`).
 
 ---
@@ -231,8 +231,39 @@ Using an ephemeral loopback UDP port (`127.0.0.1:<free_port>`), an isolated `070
 
 ## 6. Known Limitations
 
-1. **Requires a `2.0.0-beta.1` (IPC `v25`, `--secret-stdin`-capable) `coop-client` binary matching the live session:** the launcher passes secrets over `stdin` (`coop-client --secret-stdin`) and never falls back to `--secret` on argv. The packaged `2.0.0-beta.1` `dist/linux/coop-client` matches IPC `v25` (`LARPC25`, `74_816` B), protocol `v26`, `--secret-stdin`, `movement-matrix`, and extended `inspect --json` fields (including `"story"`); older `alpha.56`/`alpha.57` (IPC `v24`) binaries will fail closed if mixed with a `beta.1` session. Note also that user-launched `coop-launcher` sessions still pass `--secret` to their own `coop-client` / `coop-server` unless changed separately; keep `larp-coop-launcher.ini` at `chmod 600` and use a dedicated throwaway test secret.
+1. **Requires a matching `2.0.0-beta.4` (`IPC v28`, `Wire v29`, `--secret-stdin`-capable) `coop-client` binary:** the launcher passes secrets over `stdin` (`coop-client --secret-stdin`) and never falls back to `--secret` on argv. Older IPC/wire versions fail closed when mixed with a Beta.4 session. Keep `larp-coop-launcher.ini` at `chmod 600` and use a dedicated throwaway test secret.
 2. **IPC telemetry only — not visual verification:** `qa/one_game.py` validates IPC snapshots, heartbeats, queue drop counters, presence coverage, mirrored live ped/vehicle counts, wanted transitions, vehicle registration/exit, and seat/owner invariants. Visual animation quality (footwork, crouch stance, aim posture, visible vehicle damage/repair, smooth mirrored traffic/pedestrians, absence of clipping or flicker) still requires direct visual inspection in the running game window.
 3. **One fixed role topology per run (no live role swapping):** `qa/run_free_roam_bot.py` never swaps the live game's role. Validating both the Owner perspective (`standin-combat`/`follow-owner`) and the Mirror perspective (`mirror-host`) with a single game instance requires two separate runs, starting the local client with `role=primary` for the first pass and `role=secondary` for the second pass.
 4. **No mission, save-sync, or WAN chaos coverage:** free-roam loopback runs verify local single-machine behavior; story mission progression, save backup/restore, and WAN packet-loss/jitter behavior require separate dedicated tests.
 5. **Test boundaries without a live game:** `qa/test_run_free_roam_bot.py` covers full `run_free_roam_trial` orchestration for both topologies, signal/timeout fallbacks, and config parsing using mocked `inspect` and `Popen` processes; `qa/test_free_roam_integration.py` validates real Linux `coop-server` + `coop-client` localhost role assignment (`primary` and `secondary` first), preflight rejection, opposite/negative role guards, `--secret-stdin` connection, secret hygiene, and cleanup, stopping honestly at the no-game interface boundary (`attach_state == "None"`). Full `standin-combat`, `follow-owner`, and `mirror-host` scenario completion and rendered visual confirmation still require executing against a live local game session.
+
+---
+
+## 7. Single-Game Package Verification & Full-Pop Real Capture -> Mirror Replay (`qa/full_pop_replay.py`)
+
+To validate a packaged single-game build (`dist/linux` or extracted tarball) and test **100% genuine engine-generated Full-pool traffic, pedestrians, and police** with a single live `Secondary` game instance (`18 s` authentic Owner capture -> fail-closed validation -> `120 s` Mirror replay -> `25 s` post-exit `script_veh_used` drain):
+
+1. **Offline single-game package verification (zero game launch, zero active port touch):**
+   ```sh
+   python3 qa/full_pop_replay.py --mode verify-package --package-dir dist/linux
+   ```
+   Optionally verify launcher INI permissions (`0600`) and DLL log header without touching live IPC:
+   ```sh
+   python3 qa/full_pop_replay.py --mode verify-package \
+     --package-dir dist/linux --config <path/to/larp-coop-launcher.ini> --game-dir <path/to/game-dir>
+   ```
+2. **Offline ephemeral-loopback E2E (`port != 27060`, proves `95%`/`100%`, per-IDs, drain, and fail-closed abort before `sim_owner` claim on empty/stale captures):**
+   ```sh
+   python3 qa/full_pop_replay.py --mode isolated-test --package-dir dist/linux
+   ```
+3. **Live single-game trial (only after explicit confirmation, live game running in `role=secondary`, `PopProfile::Full`, `remote_count=0`, `party_wanted=0`):**
+   ```sh
+   python3 qa/full_pop_replay.py --mode live --confirm-live \
+     --package-dir dist/linux --config <path/to/larp-coop-launcher.ini> \
+     --capture-secs 18 --playback-secs 120 --drain-secs 25 \
+     --out-json /tmp/beta4_fullpop_report.json --out-trace /tmp/beta4_fullpop_trace.jsonl
+   ```
+4. **Anonymous post-run log summary (Zero-Leak):**
+   ```sh
+   python3 qa/log_digest.py <path/to/session-logs-dir> --json
+   ```

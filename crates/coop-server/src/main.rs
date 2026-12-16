@@ -54,6 +54,10 @@ struct Cli {
     #[arg(long)]
     save_dir: Option<PathBuf>,
 
+    /// Optional atomic BLAKE3-verified session metadata file (restored on startup, saved on shutdown).
+    #[arg(long)]
+    state_file: Option<PathBuf>,
+
     /// Optional auto-stop duration in seconds (for automated QA).
     #[arg(long)]
     duration: Option<u64>,
@@ -112,6 +116,9 @@ fn main() -> Result<()> {
         log_path: cli.log,
     };
     let mut srv = Server::bind(&cfg)?;
+    if let Some(state_path) = cli.state_file {
+        let _ = srv.attach_state_file(state_path)?;
+    }
     srv.run(&STOP, cli.duration);
     STOP.store(true, Ordering::Relaxed);
     if let Some(h) = save_handle {

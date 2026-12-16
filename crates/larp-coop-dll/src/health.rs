@@ -555,6 +555,84 @@ pub fn parse_report_interval_ms(raw: Option<&str>) -> f64 {
         .unwrap_or(HEALTH_REPORT_EVERY_MS)
 }
 
+/// Structured client-side synchronization diagnostics comparing received remote actions
+/// against native engine applications, fallbacks, boarding holds, and safety guards.
+/// Pure zero-heap counters formatted alongside periodic [`SessionHealth`] reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncDiagnostics {
+    pub shots_rx: u32,
+    pub shots_native: u32,
+    pub shots_tracer: u32,
+    pub shots_skipped_unarmed: u32,
+    pub reloads_started: u32,
+    pub reloads_confirmed: u32,
+    pub driveby_aims: u32,
+    pub driveby_stops: u32,
+    pub driveby_shots: u32,
+    pub veh_look_captures: u32,
+    pub veh_look_applies: u32,
+    pub veh_look_verify_fixes: u32,
+    pub veh_visual_applies: u32,
+    pub veh_door_ops: u32,
+    pub veh_door_holds_deferred: u32,
+    pub seat_shuffles: u32,
+    pub delete_ledger_dups: u32,
+    pub delete_ledger_stale_skips: u32,
+    pub hang_events: u32,
+    pub max_hang_ms: u64,
+}
+
+impl SyncDiagnostics {
+    pub fn reset(&mut self) {
+        *self = SyncDiagnostics::default();
+    }
+
+    pub fn has_activity(&self) -> bool {
+        self.shots_rx > 0
+            || self.reloads_started > 0
+            || self.driveby_aims > 0
+            || self.driveby_shots > 0
+            || self.veh_look_captures > 0
+            || self.veh_look_applies > 0
+            || self.veh_visual_applies > 0
+            || self.veh_door_ops > 0
+            || self.veh_door_holds_deferred > 0
+            || self.seat_shuffles > 0
+            || self.delete_ledger_dups > 0
+            || self.delete_ledger_stale_skips > 0
+            || self.hang_events > 0
+    }
+
+    /// Formats a concise single-line `sync_diag` report for `larp-coop.log`.
+    pub fn format_summary(&self, kind: &str) -> String {
+        format!(
+            "sync_diag [{kind}]: shots(rx={} nat={} trc={} skip={}) reload(start={} ok={}) \
+             driveby(aim={} stop={} shot={}) veh_look(cap={} app={} vfix={}) veh_vis={} \
+             doors(op={} hold_def={}) seat_shuf={} del_guard(dup={} stale={}) hang(n={} max={}ms)",
+            self.shots_rx,
+            self.shots_native,
+            self.shots_tracer,
+            self.shots_skipped_unarmed,
+            self.reloads_started,
+            self.reloads_confirmed,
+            self.driveby_aims,
+            self.driveby_stops,
+            self.driveby_shots,
+            self.veh_look_captures,
+            self.veh_look_applies,
+            self.veh_look_verify_fixes,
+            self.veh_visual_applies,
+            self.veh_door_ops,
+            self.veh_door_holds_deferred,
+            self.seat_shuffles,
+            self.delete_ledger_dups,
+            self.delete_ledger_stale_skips,
+            self.hang_events,
+            self.max_hang_ms,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,5 +779,32 @@ mod tests {
         assert!(recovered.contains("veh=371/700(cur 180)"));
         assert!(recovered.contains("ref_pool=57%(cur 32%)"));
         assert!(recovered.ends_with(" [POOL_WARN_PEAK]"));
+    }
+
+    #[test]
+    fn sync_diagnostics_formats_structured_summary_and_detects_activity() {
+        let mut d = SyncDiagnostics::default();
+        assert!(!d.has_activity());
+        d.shots_rx = 12;
+        d.shots_native = 10;
+        d.shots_tracer = 2;
+        d.reloads_started = 2;
+        d.reloads_confirmed = 2;
+        d.driveby_aims = 4;
+        d.driveby_stops = 1;
+        d.veh_look_applies = 18;
+        d.veh_visual_applies = 9;
+        d.veh_door_ops = 4;
+        d.veh_door_holds_deferred = 3;
+        d.seat_shuffles = 2;
+        d.delete_ledger_dups = 1;
+        assert!(d.has_activity());
+        let line = d.format_summary("periodic");
+        assert!(line.contains("shots(rx=12 nat=10 trc=2 skip=0)"));
+        assert!(line.contains("reload(start=2 ok=2)"));
+        assert!(line.contains("veh_vis=9"));
+        assert!(line.contains("doors(op=4 hold_def=3)"));
+        assert!(line.contains("seat_shuf=2"));
+        assert!(line.contains("del_guard(dup=1 stale=0)"));
     }
 }

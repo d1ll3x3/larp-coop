@@ -1332,8 +1332,8 @@ class TargetDebugMovementMatrixIntegrationTests(unittest.TestCase):
             fake_pos="10,20,30",
         ) as session:
             pri_info = bot_launcher.inspect_ipc(self.client_bin, session.game_ipc)
-            self.assertEqual(pri_info["magic"], "LARPC27")
-            self.assertEqual(pri_info["version"], 27)
+            self.assertEqual(pri_info["magic"], "LARPC28")
+            self.assertEqual(pri_info["version"], 28)
             self.assertEqual(pri_info["struct_size"], 309952)
             self.assertIn("local_anim", pri_info)
             self.assertIn("pop_funnel", pri_info)
