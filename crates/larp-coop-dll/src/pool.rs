@@ -594,9 +594,9 @@ pub fn can_sweep_ambient_ped(
     !protected_ped && !is_player && !in_vehicle && is_ambient_population(pop_type) && !(in_mission && is_mission_entity)
 }
 
-/// Species-aware ambient ped sweep policy: preserves non-human wildlife (`!is_human`) on Mirror
-/// because the Cell Owner intentionally filters `!IsPedHuman` for build `1.0.2.1` ped-task safety,
-/// so sweeping local animals leaves Mirror with zero wildlife.
+/// Species-aware ambient ped sweep policy (legacy default when remote animal sync is inactive):
+/// preserves non-human wildlife (`!is_human`) on Mirror so local animals are never deleted when
+/// the Owner is not replicating wildlife.
 pub fn can_sweep_ambient_ped_with_species(
     protected_ped: bool,
     is_player: bool,
@@ -606,7 +606,40 @@ pub fn can_sweep_ambient_ped_with_species(
     is_mission_entity: bool,
     in_vehicle: bool,
 ) -> bool {
-    is_human && can_sweep_ambient_ped(protected_ped, is_player, pop_type, in_mission, is_mission_entity, in_vehicle)
+    can_sweep_ambient_ped_for_mode(
+        protected_ped,
+        is_player,
+        is_human,
+        pop_type,
+        in_mission,
+        is_mission_entity,
+        in_vehicle,
+        false,
+    )
+}
+
+/// Species- and animal-sync-aware ambient ped sweep policy:
+/// - Human ambient peds follow [`can_sweep_ambient_ped`].
+/// - Non-human wildlife (`!is_human`) is **spared** whenever `synced_animals_active == false`
+///   (preserving local wildlife when Owner sends 0 animals or `LARP_COOP_SYNC_ANIMALS=0`).
+/// - When `synced_animals_active == true` (Owner is actively syncing verified animals to Mirror),
+///   unowned local ambient wildlife may be swept cleanly to prevent duplicates while strictly
+///   protecting bound mirrored animals (`protected_ped`), mission animals, and permanent creatures.
+#[allow(clippy::too_many_arguments)]
+pub fn can_sweep_ambient_ped_for_mode(
+    protected_ped: bool,
+    is_player: bool,
+    is_human: bool,
+    pop_type: u32,
+    in_mission: bool,
+    is_mission_entity: bool,
+    in_vehicle: bool,
+    synced_animals_active: bool,
+) -> bool {
+    if !is_human && !synced_animals_active {
+        return false;
+    }
+    can_sweep_ambient_ped(protected_ped, is_player, pop_type, in_mission, is_mission_entity, in_vehicle)
 }
 
 /// Population types the title gives its own random ambient peds and vehicles.
@@ -2359,10 +2392,16 @@ mod tests {
         assert!(!first_ped.is_vehicle);
         assert_eq!(first_ped.id, [1, 1]);
 
-        // Non-human ambient animals are preserved on Mirror while human ambient peds remain sweepable.
+        // Non-human ambient animals are preserved on Mirror while remote animal sync is inactive,
+        // and only unowned ambient animals become sweepable once Owner actively replicates animals
+        // (while bound mirrored animals, permanent creatures, and mission animals stay protected).
         assert!(!can_sweep_ambient_ped_with_species(false, false, false, 5, false, false, false));
         assert!(!can_sweep_ambient_ped_with_species(false, false, false, 6, false, false, false));
         assert!(can_sweep_ambient_ped_with_species(false, false, true, 5, false, false, false));
         assert!(!can_sweep_ambient_ped_with_species(true, false, true, 5, false, false, false));
+        assert!(can_sweep_ambient_ped_for_mode(false, false, false, 5, false, false, false, true));
+        assert!(!can_sweep_ambient_ped_for_mode(true, false, false, 5, false, false, false, true));
+        assert!(!can_sweep_ambient_ped_for_mode(false, false, false, 7, false, false, false, true));
+        assert!(!can_sweep_ambient_ped_for_mode(false, false, false, 5, true, true, false, true));
     }
 }

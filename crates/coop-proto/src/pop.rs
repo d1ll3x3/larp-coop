@@ -167,10 +167,13 @@ impl PopRotationScheduler {
 
         // Priority bucket ordering (lower bucket index = dispatched earlier):
         //   0: Discrete-edge urgent on an already-tracked entity.
-        //   1: Severely overdue tracked entity (`debt >= 4.0`), keeping close Tier-0 alive during massive 700-entity bursts.
-        //   2: Never-sent entity (initial census registration, sorted by tier ASC, dist ASC, net_id ASC).
-        //   3: Normally due entity (`elapsed >= period`), competing purely by WDRR `debt = elapsed / period`
-        //      so even under sustained >100% full-pool load every tier scales proportionally with zero starvation.
+        // Priority buckets (strictly starvation-free across all budgets & packet loss):
+        //   0: Urgent discrete state edge (sirens, combat, death, generation/model change).
+        //   1: Never-sent entity (initial census registration, sorted by tier ASC, dist ASC, net_id ASC).
+        //   2: Unconfirmed birth (`sends < 2 && elapsed >= eff_period`), ensuring 100% of entities
+        //      complete their 2x loss-recovery confirmation before steady refreshes consume budget.
+        //   3: Steady-state due entity (`sends >= 2 && elapsed >= period`), competing purely by
+        //      WDRR `debt = elapsed / period` so every tier scales proportionally with zero starvation.
         struct DueItem<'a> {
             cand: &'a RotationCandidate,
             bucket: u8,
@@ -185,7 +188,7 @@ impl PopRotationScheduler {
             let period = cand.tier.period_ms().max(1);
             match self.last_sent_ms.get(&cand.net_id).copied() {
                 None => {
-                    due.push(DueItem { cand, bucket: 2, debt: f64::INFINITY });
+                    due.push(DueItem { cand, bucket: 1, debt: f64::INFINITY });
                 }
                 Some((prev, sends)) => {
                     let eff_period = if sends < 2 {
@@ -197,9 +200,9 @@ impl PopRotationScheduler {
                     let debt = elapsed as f64 / eff_period as f64;
                     if cand.urgent {
                         due.push(DueItem { cand, bucket: 0, debt });
-                    } else if sends >= 2 && elapsed >= period.saturating_mul(4) {
-                        due.push(DueItem { cand, bucket: 1, debt });
-                    } else if elapsed >= eff_period {
+                    } else if sends < 2 && elapsed >= eff_period {
+                        due.push(DueItem { cand, bucket: 2, debt });
+                    } else if sends >= 2 && elapsed >= period {
                         due.push(DueItem { cand, bucket: 3, debt });
                     }
                 }
@@ -215,7 +218,7 @@ impl PopRotationScheduler {
                 .cmp(&b.bucket)
                 .then_with(|| match a.bucket {
                     // For never-sent census registration, strictly register nearest & highest-priority first!
-                    2 => a
+                    1 => a
                         .cand
                         .tier
                         .cmp(&b.cand.tier)
@@ -229,7 +232,7 @@ impl PopRotationScheduler {
                         .then_with(|| b.debt.total_cmp(&a.debt))
                         .then_with(|| a.cand.dist_m.total_cmp(&b.cand.dist_m))
                         .then_with(|| a.cand.net_id.cmp(&b.cand.net_id)),
-                    // For due & starved updates, highest relative debt first (Weighted Deficit Round-Robin).
+                    // For birth reconfirms & steady updates, highest relative debt first (WDRR).
                     _ => b
                         .debt
                         .total_cmp(&a.debt)
@@ -484,6 +487,29 @@ mod tests {
         let max_tier3 = (401..=690u16).map(|id| seen[&id]).max().unwrap();
         assert!(min_tier0 > max_tier3 * 4, "Tier-0 ({min_tier0}) must update much more frequently than Tier-3 ({max_tier3})");
         assert!(seen.values().all(|&c| c >= 2), "no entity may starve over 5 s");
+    }
+
+    #[test]
+    fn rotation_scheduler_never_starves_birth_reconfirm_under_constrained_solo_budget() {
+        let mut sched = PopRotationScheduler::new();
+        // 110 Tier-0 vehicles + 100 Tier-2 vehicles under a tight 1-datagram / 250 ms Solo budget.
+        let mut cands = Vec::with_capacity(210);
+        for i in 1..=210u16 {
+            let tier = if i <= 110 { PopTier::Tier0 } else { PopTier::Tier2 };
+            cands.push(RotationCandidate { net_id: i, tier, dist_m: f32::from(i) * 0.3, urgent: false, est_bytes: 52 });
+        }
+        let mut counts: HashMap<u16, u32> = HashMap::new();
+        for tick in 0..48u64 {
+            let now = tick * 250;
+            for id in sched.select_batch(now, &cands, 1, 32, MAX_POP_BATCH_BODY_BYTES) {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(counts.len(), 210);
+        assert!(
+            (111..=210u16).all(|id| counts[&id] >= 2),
+            "every Tier-2 birth must reach >= 2 sends (reconfirm) without starving behind Tier-0"
+        );
     }
 
     #[test]

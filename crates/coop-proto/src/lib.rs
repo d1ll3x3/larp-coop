@@ -20,6 +20,7 @@
 //! Pure Rust, zero `unsafe`.
 
 pub mod anim;
+pub mod global_pop;
 pub mod interp;
 pub mod pop;
 pub mod pose;
@@ -31,6 +32,12 @@ pub mod transport;
 
 use std::fmt;
 
+pub use global_pop::{
+    GLOBAL_IPC_PREWARM_RANGE_M, GLOBAL_LOD_TIER0_M, GLOBAL_LOD_TIER1_M, GLOBAL_LOD_TIER2_M, GlobalLodTier,
+    GlobalPopDelta, GlobalPopEntry, MAX_GLOBAL_DELTA_ENTRIES, MAX_GLOBAL_DESPAWN_PAIRS, MAX_GLOBAL_PAGE_ENTRIES,
+    MAX_GLOBAL_SYNC_REQ_PAGES, classify_global_lod, pack_speed_q, pop_global_delta_batches,
+    pop_global_despawn_chunks, pop_global_pages, unpack_speed_q,
+};
 pub use pop::{
     MAX_POP_BATCH_BODY_BYTES, MAX_POP_PED_DATAGRAMS_PER_TICK, MAX_POP_VEH_DATAGRAMS_PER_TICK,
     ManifestAssembler, ManifestIngest, PopRotationScheduler, PopTier, RotationCandidate,
@@ -42,8 +49,8 @@ pub use reliable::{ACK_FLUSH_MS, MAX_RETRIES, OutboundReliable, RELIABLE_HEADER_
 pub use seal::{HEADER as SEAL_HEADER, Key, OpenError, ReplayGuard, TAG as SEAL_TAG, new_run};
 pub use story::{StoryAction, StoryCmd, StoryOutcome, StoryPhase, StoryState, story_flag};
 
-/// Wire protocol version (`v2.9` — Beta.4 Vehicle Visual Sync & Combat Action Mode).
-pub const VERSION: u8 = 29;
+/// Wire protocol version (`v3.0` — Global Active World Population Cache + Animal Flag).
+pub const VERSION: u8 = 30;
 /// Internal wire-only flag bit in `PlayerState`'s trailing `move_sub` lead byte signaling
 /// an inline [`anim::AnimWireSnapshot`] after `tasks` (`mflag::KNOWN` occupies bits `0..=6`).
 const WIRE_HAS_ANIM: u8 = 1 << 7;
@@ -406,7 +413,9 @@ pub mod pop_pflag {
     pub const PARENT_SHARED_VEH: u16 = 1 << 6;
     /// Wire-only hint: ped is seated inside `veh_net_id`; position/velocity/heading are inherited from the parent vehicle.
     pub const SEATED_COMPACT: u16 = 1 << 7;
-    pub const KNOWN: u16 = 0x00ff;
+    /// Non-human animal/wildlife ped (`!IsPedHuman`), allowing server and Mirror to enforce animal caps/rules pre-load.
+    pub const NON_HUMAN: u16 = 1 << 8;
+    pub const KNOWN: u16 = 0x01ff;
 }
 
 /// Reason codes carried by [`ReliableMsg::PopDespawn`].
@@ -1036,6 +1045,25 @@ pub enum UnreliableMsg {
         total_entities: u16,
         entries: Vec<(u16, u16)>,
     },
+    /// Wire `v30` Global Active paged snapshot / incremental birth batch (`<= 26` entries, `<= 1,032 B` sealed).
+    PopGlobalPage {
+        sync_epoch: u32,
+        snapshot_seq: u16,
+        is_veh: bool,
+        page_idx: u16,
+        page_count: u16,
+        server_total_peds: u16,
+        server_total_vehs: u16,
+        entries: Vec<GlobalPopEntry>,
+    },
+    /// Wire `v30` Global Active compact Tier 2/3 pose & speed delta batch (`<= 39` deltas, `<= 1,013 B` sealed).
+    PopGlobalDelta {
+        sync_epoch: u32,
+        is_veh: bool,
+        server_total_peds: u16,
+        server_total_vehs: u16,
+        deltas: Vec<GlobalPopDelta>,
+    },
 }
 
 /// Reliable ACK-tracked messages (guaranteed, deduplicated).
@@ -1241,6 +1269,23 @@ pub enum ReliableMsg {
     },
     /// Beta.3 client -> server (0.5 Hz): compact 6-stage population funnel & overflow telemetry.
     PopTelemetryReport(PopTelemetrySummary),
+    /// Wire `v30` client -> server: request missing global pages or full resync after loss/reconnect.
+    PopGlobalSyncReq {
+        sync_epoch: u32,
+        snapshot_seq: u16,
+        full_resync: bool,
+        missing_ped_pages: Vec<u16>,
+        missing_veh_pages: Vec<u16>,
+    },
+    /// Wire `v30` server -> all clients: generation-fenced explicit removal from Global Active cache.
+    PopGlobalDespawn {
+        sync_epoch: u32,
+        reason: u8,
+        server_total_peds: u16,
+        server_total_vehs: u16,
+        peds: Vec<(u16, u16)>,
+        vehicles: Vec<(u16, u16)>,
+    },
 }
 
 /// Wire packet decoded after BLAKE3 opening.
@@ -1305,6 +1350,8 @@ pub mod kind {
     pub const POP_VEH_BATCH: u8 = 6;
     pub const PED_POSE: u8 = 7;
     pub const POP_PRESENCE_MANIFEST: u8 = 8;
+    pub const POP_GLOBAL_PAGE: u8 = 9;
+    pub const POP_GLOBAL_DELTA: u8 = 10;
 
     pub const HELLO: u8 = 16;
     pub const WELCOME: u8 = 17;
@@ -1342,6 +1389,8 @@ pub mod kind {
     pub const STORY_STATE: u8 = 56;
     pub const ANIM_SNAPSHOT: u8 = 57;
     pub const POP_TELEMETRY_REPORT: u8 = 58;
+    pub const POP_GLOBAL_SYNC_REQ: u8 = 59;
+    pub const POP_GLOBAL_DESPAWN: u8 = 60;
 
     pub fn is_reliable(k: u8) -> bool {
         k >= 16
@@ -1359,6 +1408,8 @@ impl UnreliableMsg {
             UnreliableMsg::PopVehBatch { .. } => kind::POP_VEH_BATCH,
             UnreliableMsg::PedPose(_) => kind::PED_POSE,
             UnreliableMsg::PopPresenceManifest { .. } => kind::POP_PRESENCE_MANIFEST,
+            UnreliableMsg::PopGlobalPage { .. } => kind::POP_GLOBAL_PAGE,
+            UnreliableMsg::PopGlobalDelta { .. } => kind::POP_GLOBAL_DELTA,
         }
     }
 }
@@ -1399,6 +1450,8 @@ impl ReliableMsg {
             ReliableMsg::StoryState(_) => kind::STORY_STATE,
             ReliableMsg::AnimSnapshot { .. } => kind::ANIM_SNAPSHOT,
             ReliableMsg::PopTelemetryReport(_) => kind::POP_TELEMETRY_REPORT,
+            ReliableMsg::PopGlobalSyncReq { .. } => kind::POP_GLOBAL_SYNC_REQ,
+            ReliableMsg::PopGlobalDespawn { .. } => kind::POP_GLOBAL_DESPAWN,
         }
     }
 }
@@ -1843,6 +1896,59 @@ pub fn encode_unreliable(msg: &UnreliableMsg) -> Vec<u8> {
                 w.u16(entity_gen);
             }
         }
+        UnreliableMsg::PopGlobalPage {
+            sync_epoch,
+            snapshot_seq,
+            is_veh,
+            page_idx,
+            page_count,
+            server_total_peds,
+            server_total_vehs,
+            entries,
+        } => {
+            w.u32(*sync_epoch);
+            w.u16(*snapshot_seq);
+            w.u8(u8::from(*is_veh));
+            w.u16(*page_idx);
+            w.u16(*page_count);
+            w.u16(*server_total_peds);
+            w.u16(*server_total_vehs);
+            let count = entries.len().min(MAX_GLOBAL_PAGE_ENTRIES);
+            w.u8(count as u8);
+            for e in entries.iter().take(count) {
+                w.u16(e.net_id);
+                w.u16(e.entity_gen);
+                w.u8(e.owner_id);
+                w.u8(e.kind);
+                w.u8(e.sub_kind);
+                w.u8(e.pop_type);
+                let mask = if *is_veh { vflag::KNOWN } else { pop_pflag::KNOWN };
+                w.u16(e.flags & mask);
+                w.u64(e.model_hash);
+                w.u32(e.veh_net_id);
+                w.vec3(e.pos);
+                w.f32(e.heading);
+            }
+        }
+        UnreliableMsg::PopGlobalDelta { sync_epoch, is_veh, server_total_peds, server_total_vehs, deltas } => {
+            w.u32(*sync_epoch);
+            w.u8(u8::from(*is_veh));
+            w.u16(*server_total_peds);
+            w.u16(*server_total_vehs);
+            let count = deltas.len().min(MAX_GLOBAL_DELTA_ENTRIES);
+            w.u8(count as u8);
+            for d in deltas.iter().take(count) {
+                w.u16(d.net_id);
+                w.u16(d.entity_gen);
+                w.u8(d.owner_id);
+                w.u8(d.tier.min(3));
+                let mask = if *is_veh { vflag::KNOWN } else { pop_pflag::KNOWN };
+                w.u16(d.flags & mask);
+                w.vec3(d.pos);
+                w.f32(d.heading);
+                w.u8(d.speed_q);
+            }
+        }
     }
     w.finish()
 }
@@ -2141,6 +2247,39 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
             w.u16(t.defer_model_budget_busy);
             w.u16(t.defer_waiting_parent_veh);
             w.u16(t.defer_other);
+        }
+        ReliableMsg::PopGlobalSyncReq { sync_epoch, snapshot_seq, full_resync, missing_ped_pages, missing_veh_pages } => {
+            w.u32(*sync_epoch);
+            w.u16(*snapshot_seq);
+            w.u8(u8::from(*full_resync));
+            let pc = missing_ped_pages.len().min(MAX_GLOBAL_SYNC_REQ_PAGES);
+            let vc = missing_veh_pages.len().min(MAX_GLOBAL_SYNC_REQ_PAGES);
+            w.u8(pc as u8);
+            w.u8(vc as u8);
+            for &p in missing_ped_pages.iter().take(pc) {
+                w.u16(p);
+            }
+            for &v in missing_veh_pages.iter().take(vc) {
+                w.u16(v);
+            }
+        }
+        ReliableMsg::PopGlobalDespawn { sync_epoch, reason, server_total_peds, server_total_vehs, peds, vehicles } => {
+            w.u32(*sync_epoch);
+            w.u8((*reason).min(pop_despawn_reason::MAX_KNOWN));
+            w.u16(*server_total_peds);
+            w.u16(*server_total_vehs);
+            let pc = peds.len().min(MAX_GLOBAL_DESPAWN_PAIRS);
+            let vc = vehicles.len().min(MAX_GLOBAL_DESPAWN_PAIRS);
+            w.u8(pc as u8);
+            w.u8(vc as u8);
+            for &(id, egen) in peds.iter().take(pc) {
+                w.u16(id);
+                w.u16(egen);
+            }
+            for &(id, egen) in vehicles.iter().take(vc) {
+                w.u16(id);
+                w.u16(egen);
+            }
         }
     }
     w.finish()
@@ -2565,6 +2704,74 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
             };
             ReliableMsg::PopTelemetryReport(summary)
         }
+        kind::POP_GLOBAL_SYNC_REQ => {
+            let sync_epoch = r.u32()?;
+            let snapshot_seq = r.u16()?;
+            let flags = r.u8()?;
+            if flags > 1 {
+                return Err(DecodeError::InvalidValue);
+            }
+            let pc = usize::from(r.u8()?);
+            let vc = usize::from(r.u8()?);
+            if pc > MAX_GLOBAL_SYNC_REQ_PAGES || vc > MAX_GLOBAL_SYNC_REQ_PAGES {
+                return Err(DecodeError::InvalidValue);
+            }
+            let mut missing_ped_pages = Vec::with_capacity(pc);
+            for _ in 0..pc {
+                missing_ped_pages.push(r.u16()?);
+            }
+            let mut missing_veh_pages = Vec::with_capacity(vc);
+            for _ in 0..vc {
+                missing_veh_pages.push(r.u16()?);
+            }
+            ReliableMsg::PopGlobalSyncReq {
+                sync_epoch,
+                snapshot_seq,
+                full_resync: flags == 1,
+                missing_ped_pages,
+                missing_veh_pages,
+            }
+        }
+        kind::POP_GLOBAL_DESPAWN => {
+            let sync_epoch = r.u32()?;
+            let reason = r.u8()?;
+            if reason > pop_despawn_reason::MAX_KNOWN {
+                return Err(DecodeError::InvalidValue);
+            }
+            let server_total_peds = r.u16()?;
+            let server_total_vehs = r.u16()?;
+            let pc = usize::from(r.u8()?);
+            let vc = usize::from(r.u8()?);
+            if pc > MAX_GLOBAL_DESPAWN_PAIRS || vc > MAX_GLOBAL_DESPAWN_PAIRS {
+                return Err(DecodeError::InvalidValue);
+            }
+            let mut peds = Vec::with_capacity(pc);
+            for _ in 0..pc {
+                let id = r.u16()?;
+                let egen = r.u16()?;
+                if id == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                peds.push((id, egen));
+            }
+            let mut vehicles = Vec::with_capacity(vc);
+            for _ in 0..vc {
+                let id = r.u16()?;
+                let egen = r.u16()?;
+                if id == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                vehicles.push((id, egen));
+            }
+            ReliableMsg::PopGlobalDespawn {
+                sync_epoch,
+                reason,
+                server_total_peds,
+                server_total_vehs,
+                peds,
+                vehicles,
+            }
+        }
         other => return Err(DecodeError::UnknownKind(other)),
     };
     r.end()?;
@@ -2901,6 +3108,94 @@ pub fn decode_packet(k: u8, body: &[u8]) -> Result<Packet, DecodeError> {
                 chunk_count,
                 total_entities,
                 entries,
+            }
+        }
+        kind::POP_GLOBAL_PAGE => {
+            let sync_epoch = r.u32()?;
+            let snapshot_seq = r.u16()?;
+            let is_veh_b = r.u8()?;
+            if is_veh_b > 1 {
+                return Err(DecodeError::InvalidValue);
+            }
+            let is_veh = is_veh_b == 1;
+            let page_idx = r.u16()?;
+            let page_count = r.u16()?;
+            let server_total_peds = r.u16()?;
+            let server_total_vehs = r.u16()?;
+            let count = usize::from(r.u8()?);
+            if count > MAX_GLOBAL_PAGE_ENTRIES {
+                return Err(DecodeError::InvalidValue);
+            }
+            if snapshot_seq != 0 && (page_count == 0 || page_idx >= page_count) {
+                return Err(DecodeError::InvalidValue);
+            }
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let e = GlobalPopEntry {
+                    net_id: r.u16()?,
+                    entity_gen: r.u16()?,
+                    owner_id: r.u8()?,
+                    kind: r.u8()?,
+                    sub_kind: r.u8()?,
+                    pop_type: r.u8()?,
+                    flags: r.u16()?,
+                    model_hash: r.u64()?,
+                    veh_net_id: r.u32()?,
+                    pos: r.coord3()?,
+                    heading: r.f32()?,
+                };
+                if !e.is_valid(is_veh) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                entries.push(e);
+            }
+            UnreliableMsg::PopGlobalPage {
+                sync_epoch,
+                snapshot_seq,
+                is_veh,
+                page_idx,
+                page_count,
+                server_total_peds,
+                server_total_vehs,
+                entries,
+            }
+        }
+        kind::POP_GLOBAL_DELTA => {
+            let sync_epoch = r.u32()?;
+            let is_veh_b = r.u8()?;
+            if is_veh_b > 1 {
+                return Err(DecodeError::InvalidValue);
+            }
+            let is_veh = is_veh_b == 1;
+            let server_total_peds = r.u16()?;
+            let server_total_vehs = r.u16()?;
+            let count = usize::from(r.u8()?);
+            if count > MAX_GLOBAL_DELTA_ENTRIES {
+                return Err(DecodeError::InvalidValue);
+            }
+            let mut deltas = Vec::with_capacity(count);
+            for _ in 0..count {
+                let d = GlobalPopDelta {
+                    net_id: r.u16()?,
+                    entity_gen: r.u16()?,
+                    owner_id: r.u8()?,
+                    tier: r.u8()?,
+                    flags: r.u16()?,
+                    pos: r.coord3()?,
+                    heading: r.f32()?,
+                    speed_q: r.u8()?,
+                };
+                if !d.is_valid(is_veh) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                deltas.push(d);
+            }
+            UnreliableMsg::PopGlobalDelta {
+                sync_epoch,
+                is_veh,
+                server_total_peds,
+                server_total_vehs,
+                deltas,
             }
         }
         other => return Err(DecodeError::UnknownKind(other)),
@@ -3444,7 +3739,7 @@ mod tests {
     #[test]
     fn phase4_messages_roundtrip_and_worst_case_batches_stay_under_1050_bytes() {
         let key = Key::from_secret("phase4-mtu");
-        assert_eq!(VERSION, 29);
+        assert_eq!(VERSION, 30);
 
         // VehicleDamage reliable message roundtrips losslessly well under MTU.
         let dmg_msg = ReliableMsg::VehicleDamage {
@@ -4199,9 +4494,9 @@ mod tests {
     }
 
     #[test]
-    fn wire_v29_preserves_beta2_anim_beta4_visuals_and_rejects_v28() {
-        let key = Key::from_secret("anim-v29");
-        assert_eq!(VERSION, 29);
+    fn wire_v30_preserves_beta2_anim_beta4_visuals_animal_flag_and_rejects_v29() {
+        let key = Key::from_secret("anim-v30");
+        assert_eq!(VERSION, 30);
 
         // 1. Empty anim adds zero wire overhead (Fallback A).
         let base_ps = PlayerState { player_id: 1, seq: 10, time_ms: 500, ..PlayerState::default() };
@@ -4209,10 +4504,31 @@ mod tests {
         let sealed_empty = seal_unreliable(&key, 1, 10, 1, &UnreliableMsg::PlayerState(base_ps));
         assert_eq!(open_packet(&key, &sealed_empty).unwrap().1, Packet::Unreliable(UnreliableMsg::PlayerState(base_ps)));
 
-        // Legacy version 28 packet header must be rejected cleanly with OpenError::Version(28).
-        let mut v28_pkt = sealed_empty.clone();
-        v28_pkt[1] = 28;
-        assert_eq!(open_packet(&key, &v28_pkt), Err(PacketError::Open(OpenError::Version(28))));
+        // Legacy version 28 and 29 packet headers must be rejected cleanly with OpenError::Version.
+        for legacy in [28u8, 29u8] {
+            let mut old_pkt = sealed_empty.clone();
+            old_pkt[1] = legacy;
+            assert_eq!(open_packet(&key, &old_pkt), Err(PacketError::Open(OpenError::Version(legacy))));
+        }
+
+        // Animal `pop_pflag::NON_HUMAN` bit (1 << 8) roundtrips cleanly inside PopPedBatch.
+        let animal_batch = UnreliableMsg::PopPedBatch {
+            pop_epoch: 1,
+            cell_x: 0,
+            cell_y: 0,
+            seq: 1,
+            entities: vec![PopPedState {
+                net_id: 42,
+                entity_gen: 1,
+                kind: PopPedKind::Ambient,
+                model_hash: 0x0a11_a111,
+                pos: [10.0, 20.0, 3.0],
+                flags: pop_pflag::NON_HUMAN,
+                ..PopPedState::default()
+            }],
+        };
+        let sealed_animal = seal_unreliable(&key, 0, 1, 2, &animal_batch);
+        assert_eq!(open_packet(&key, &sealed_animal).unwrap().1, Packet::Unreliable(animal_batch));
 
         // 1b. All Wire v29 vehicle visual flags roundtrip losslessly on both shared & population vehicles
         //     and survive VehicleTrack interpolation without masking out high bits.

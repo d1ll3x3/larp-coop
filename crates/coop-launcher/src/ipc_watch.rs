@@ -496,29 +496,22 @@ pub fn party_line(st: &LiveStatus) -> String {
     format!("Vehicles: {} shared · Revive: {revive} · Wanted {stars}", st.vehicles)
 }
 
-/// Phase 4 / Beta.3 open-world coverage & physical engine pool telemetry line:
-/// shows `live/registered` census coverage, pending counts, verified `ScriptVeh` headroom,
-/// pool fill percentages, allocator fragmentation, and any measurable census overflow.
+/// Phase 4 / Option A open-world coverage & physical engine pool telemetry line:
+/// explicitly separates **Solo (Local native, 0 synced)**, **Owner (Local Pub)**, and
+/// **Mirror (Synced remote)** so local engine entities are never conflated with remotely
+/// replicated entities, while still reporting Layer 2 global IPC readiness, pending counts,
+/// verified `ScriptVeh` headroom, pool fill percentages, allocator fragmentation, and overflow.
 pub fn pop_telemetry_line(st: &LiveStatus) -> String {
     let fmt_pct = |p: Option<u8>| p.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
-    let role = match st.zone_role {
-        1 => "Owner",
-        2 => "Mirror",
-        _ => "Solo",
-    };
-    let mut line = if st.world_pop_peds_registered > 0 || st.world_pop_vehs_registered > 0 {
-        let pend_total = st.world_pop_peds_pending.saturating_add(st.world_pop_vehs_pending);
-        let mut s = format!(
-            "Pop: {}/{} peds · {}/{} cars ({role}",
-            st.world_pop_peds_live,
-            st.world_pop_peds_registered,
-            st.world_pop_vehs_live,
-            st.world_pop_vehs_registered,
-        );
-        if pend_total > 0 {
-            s.push_str(&format!(", {pend_total} pending"));
-        }
-        s.push_str(") | ");
+    let mut line = if st.zone_role == 0 {
+        let mut s = if st.world_pop_peds_registered > 0 || st.world_pop_vehs_registered > 0 {
+            format!(
+                "Pop: Local native (0 synced · Global IPC {}p/{}v ready) | ",
+                st.world_pop_peds_registered, st.world_pop_vehs_registered,
+            )
+        } else {
+            "Pop: Local native (0 synced) | ".to_owned()
+        };
         if st.script_veh_cap > 0 {
             s.push_str(&format!("ScriptVeh {}/{} · ", st.script_veh_used, st.script_veh_cap));
         }
@@ -528,19 +521,48 @@ pub fn pop_telemetry_line(st: &LiveStatus) -> String {
             fmt_pct(st.veh_pool_pct),
             fmt_pct(st.alloc_frag_pct),
         ));
-        if st.world_pop_overflow_peds > 0 || st.world_pop_overflow_vehs > 0 {
-            s.push_str(&format!(" · Overflow {}p/{}v", st.world_pop_overflow_peds, st.world_pop_overflow_vehs));
-        }
         s
     } else {
-        format!(
-            "Pop: {} peds · {} cars ({role}) | Pools {}/{} · Alloc {}",
-            st.world_pop_peds_live,
-            st.world_pop_vehs_live,
-            fmt_pct(st.ped_pool_pct),
-            fmt_pct(st.veh_pool_pct),
-            fmt_pct(st.alloc_frag_pct),
-        )
+        let role = if st.zone_role == 1 { "Owner · Local Pub" } else { "Mirror" };
+        if st.world_pop_peds_registered > 0 || st.world_pop_vehs_registered > 0 {
+            let pend_total = st.world_pop_peds_pending.saturating_add(st.world_pop_vehs_pending);
+            let mut s = format!(
+                "Pop: {}/{} peds · {}/{} cars ({role}",
+                st.world_pop_peds_live,
+                st.world_pop_peds_registered,
+                st.world_pop_vehs_live,
+                st.world_pop_vehs_registered,
+            );
+            if pend_total > 0 {
+                s.push_str(&format!(", {pend_total} pending"));
+            }
+            s.push_str(") | ");
+            if st.script_veh_cap > 0 {
+                s.push_str(&format!("ScriptVeh {}/{} · ", st.script_veh_used, st.script_veh_cap));
+            }
+            s.push_str(&format!(
+                "Pools {}/{} · Alloc {}",
+                fmt_pct(st.ped_pool_pct),
+                fmt_pct(st.veh_pool_pct),
+                fmt_pct(st.alloc_frag_pct),
+            ));
+            if st.world_pop_overflow_peds > 0 || st.world_pop_overflow_vehs > 0 {
+                s.push_str(&format!(
+                    " · Overflow {}p/{}v",
+                    st.world_pop_overflow_peds, st.world_pop_overflow_vehs
+                ));
+            }
+            s
+        } else {
+            format!(
+                "Pop: {} peds · {} cars ({role}) | Pools {}/{} · Alloc {}",
+                st.world_pop_peds_live,
+                st.world_pop_vehs_live,
+                fmt_pct(st.ped_pool_pct),
+                fmt_pct(st.veh_pool_pct),
+                fmt_pct(st.alloc_frag_pct),
+            )
+        }
     };
     if st.pop_police_detected > 0 {
         line.push_str(&format!(" · Police {}/{}", st.pop_police_synced, st.pop_police_detected));
@@ -786,5 +808,38 @@ mod tests {
         assert_eq!(role_label_for_session(Protagonist::Any as u8, true), "Extra (NPC)");
         assert_eq!(role_label_for_session(Protagonist::Primary as u8, true), "Primary");
         assert_eq!(role_label_for_session(Protagonist::Secondary as u8, true), "Secondary");
+    }
+
+    #[test]
+    fn pop_telemetry_separates_solo_local_owner_pub_and_mirror_synced_presence() {
+        let mut st = LiveStatus {
+            ped_pool_pct: Some(30),
+            veh_pool_pct: Some(22),
+            alloc_frag_pct: Some(9),
+            zone_role: 0,
+            ..LiveStatus::default()
+        };
+
+        // 1. Solo with zero foreign IPC: explicitly reports local native (0 synced).
+        let solo_empty = pop_telemetry_line(&st);
+        assert!(solo_empty.contains("Local native (0 synced)"), "{solo_empty}");
+        assert!(!solo_empty.contains("Mirror"), "{solo_empty}");
+
+        // 2. Solo with Option A Layer 2 global IPC projection: reports Global IPC ready, still 0 synced!
+        st.world_pop_peds_registered = 14;
+        st.world_pop_vehs_registered = 22;
+        let solo_global = pop_telemetry_line(&st);
+        assert!(solo_global.contains("Local native (0 synced · Global IPC 14p/22v ready)"), "{solo_global}");
+        assert!(!solo_global.contains("pending"), "Solo must never report foreign pre-warm slots as failed pending mirrors: {solo_global}");
+
+        // 3. Owner explicitly labels local publication (`Owner · Local Pub`), distinct from Mirror.
+        st.zone_role = 1;
+        st.world_pop_peds_live = 60;
+        st.world_pop_vehs_live = 45;
+        st.world_pop_peds_registered = 60;
+        st.world_pop_vehs_registered = 45;
+        let owner = pop_telemetry_line(&st);
+        assert!(owner.contains("(Owner · Local Pub)"), "{owner}");
+        assert!(!owner.contains("Mirror"), "{owner}");
     }
 }

@@ -26,6 +26,7 @@ use coop_ipc::{
     RemoteAnimTable, RemotePlayerSlot, RemotePopSnapshot, RemotePoseTable, StorySnapshot, VehLookSlot, VehicleSlot, WaypointSnapshot,
     ZoneControlState, put_str,
 };
+use crate::global_cache::{GlobalPopCache, global_sidecar_path};
 use coop_proto::anim::{ActionKind, ActionPhase, ActionRecord, AnimLayer, AnimWireSnapshot, EDGE_REDUNDANCY_MS};
 use coop_proto::interp::{DelayMode, Track, VEHICLE_DELAY_MS, VehicleTrack, distance, mix_angle, mix_signed_angle};
 use coop_proto::{
@@ -1024,6 +1025,10 @@ pub struct Client<D = UdpSocket> {
     story_cmd_seq: u32,
     pop_peds: BTreeMap<u16, PopPedInterp>,
     pop_vehs: BTreeMap<u16, PopVehInterp>,
+    /// Wire v30 unbounded Global Active Population Cache (`Option A`: active for Owners, Mirrors & Solo).
+    global_cache: GlobalPopCache,
+    last_global_sidecar_ms: u64,
+    last_global_sidecar_ver: u64,
     /// Reusable heap buffers for 90 KiB IPC v27 full-pool snapshots (0 B stack footprint, 0 per-tick allocs).
     pop_local_scratch: Box<LocalPopSnapshot>,
     pop_local_buf: Box<LocalPopSnapshot>,
@@ -1211,6 +1216,9 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             story_cmd_seq: 0,
             pop_peds: BTreeMap::new(),
             pop_vehs: BTreeMap::new(),
+            global_cache: GlobalPopCache::default(),
+            last_global_sidecar_ms: 0,
+            last_global_sidecar_ver: 0,
             pop_local_scratch: LocalPopSnapshot::boxed_default(),
             pop_local_buf: LocalPopSnapshot::boxed_default(),
             pop_remote_buf: RemotePopSnapshot::boxed_default(),
@@ -1404,6 +1412,11 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                         let summary = self.build_pop_telemetry_summary();
                         self.queue_reliable(&ReliableMsg::PopTelemetryReport(summary));
                     }
+                    if (self.zone.profile == PopProfile::Full as u8 || self.global_cache.sync_epoch() != 0)
+                        && let Some(req) = self.global_cache.poll_sync_req(now_ms)
+                    {
+                        self.queue_reliable(&req);
+                    }
                     if let Some((seq, action, kind, param)) = self.ipc.poll_activity_cmd(self.last_activity_cmd_seq) {
                         self.last_activity_cmd_seq = seq;
                         self.queue_reliable(&ReliableMsg::ActivityCmd { action, kind, param });
@@ -1493,6 +1506,9 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
         }
         self.pop_peds.clear();
         self.pop_vehs.clear();
+        self.global_cache.reset();
+        self.last_global_sidecar_ms = 0;
+        self.last_global_sidecar_ver = 0;
         self.pop_remote_dirty = true;
         self.clear_owner_uplink_state();
         self.pop_ped_despawned.clear();
@@ -1845,6 +1861,52 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     peer.pose.push(now_ms, pose);
                 }
             }
+            UnreliableMsg::PopGlobalPage {
+                sync_epoch,
+                snapshot_seq,
+                is_veh,
+                page_idx,
+                page_count,
+                server_total_peds,
+                server_total_vehs,
+                entries,
+            } => {
+                if !self.connected {
+                    return;
+                }
+                self.global_cache.apply_page(
+                    sync_epoch,
+                    snapshot_seq,
+                    is_veh,
+                    page_idx,
+                    page_count,
+                    server_total_peds,
+                    server_total_vehs,
+                    &entries,
+                    now_ms,
+                );
+                self.pop_remote_dirty = true;
+            }
+            UnreliableMsg::PopGlobalDelta {
+                sync_epoch,
+                is_veh,
+                server_total_peds,
+                server_total_vehs,
+                deltas,
+            } => {
+                if !self.connected {
+                    return;
+                }
+                self.global_cache.apply_delta(
+                    sync_epoch,
+                    is_veh,
+                    server_total_peds,
+                    server_total_vehs,
+                    &deltas,
+                    now_ms,
+                );
+                self.pop_remote_dirty = true;
+            }
         }
     }
 
@@ -1857,6 +1919,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     self.assigned_role = assigned_role;
                     self.last_ping_ms = now_ms;
                     self.pop_remote_dirty = true;
+                    self.global_cache.on_connected(now_ms);
                     self.logger.log(&format!(
                         "connected as player #{player_id} (role={}, max_players={max_players}, server_tick={tick_hz}Hz)",
                         assigned_role.name(),
@@ -2261,15 +2324,22 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     }
                     _ => {}
                 }
+                let remove_from_global = reason != pop_despawn_reason::SCOPE_EXIT;
                 for id in peds {
                     self.pop_peds.remove(&id);
                     self.pop_ped_despawned.insert(id, (pkt_num, now_ms));
+                    if remove_from_global {
+                        self.global_cache.remove_on_explicit_despawn(false, id);
+                    }
                     self.push_pop_despawn_event_to_game(false, id, reason);
                 }
                 for id in vehicles {
                     self.pop_vehs.remove(&id);
                     self.pop_veh_despawned.insert(id, (pkt_num, now_ms));
                     self.veh_look_asm.remove(&(true, u32::from(id)));
+                    if remove_from_global {
+                        self.global_cache.remove_on_explicit_despawn(true, id);
+                    }
                     for ped in self.pop_peds.values_mut() {
                         if ped.detach_parent_vehicle(u32::from(id), false) {
                             self.pop_diag.reciprocal_occupant_detaches =
@@ -2278,6 +2348,27 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     }
                     self.push_pop_despawn_event_to_game(true, id, reason);
                 }
+                self.pop_remote_dirty = true;
+            }
+            ReliableMsg::PopGlobalDespawn {
+                sync_epoch,
+                server_total_peds,
+                server_total_vehs,
+                peds,
+                vehicles,
+                ..
+            } => {
+                if !self.connected {
+                    return;
+                }
+                self.global_cache.apply_despawn(
+                    sync_epoch,
+                    server_total_peds,
+                    server_total_vehs,
+                    &peds,
+                    &vehicles,
+                    now_ms,
+                );
                 self.pop_remote_dirty = true;
             }
             ReliableMsg::PopEntityImpact { is_vehicle, net_id, damage, weapon, bone, at } => {
@@ -2708,18 +2799,29 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 && self.zone.is_owner != 0
                 && self.zone.profile != 0
                 && now_ms.saturating_sub(self.last_pop_sent_ms) >= POP_SEND_MS;
+            let solo_has_unsent_births = self.owner_prev_vehs.len() > self.owner_last_model_veh.len()
+                || self.owner_prev_peds.len() > self.owner_last_model_ped.len()
+                || self
+                    .owner_prev_vehs
+                    .keys()
+                    .any(|id| self.owner_veh_sched.needs_birth_reconfirm(*id))
+                || self
+                    .owner_prev_peds
+                    .keys()
+                    .any(|id| self.owner_ped_sched.needs_birth_reconfirm(*id));
+            let solo_interval = if solo_has_unsent_births { POP_SEND_MS } else { POP_SOLO_UPLINK_MS };
             let solo_full_warm_due = self.zone.solo != 0
                 && self.zone.is_owner != 0
                 && self.zone.profile == PopProfile::Full as u8
                 && !self.peers.is_empty()
-                && now_ms.saturating_sub(self.last_pop_sent_ms) >= POP_SOLO_UPLINK_MS;
+                && now_ms.saturating_sub(self.last_pop_sent_ms) >= solo_interval;
             if (coupled_owner_due || solo_full_warm_due)
                 && self.ipc.read_pop_local_into(&mut self.pop_local_scratch)
             {
                 std::mem::swap(&mut self.pop_local_buf, &mut self.pop_local_scratch);
                 self.last_pop_sent_ms = now_ms;
                 self.pop_remote_dirty = true;
-                let (max_v, max_p) = if coupled_owner_due {
+                let (max_v, max_p) = if coupled_owner_due || solo_has_unsent_births {
                     (MAX_POP_VEH_DATAGRAMS_PER_TICK, MAX_POP_PED_DATAGRAMS_PER_TICK)
                 } else {
                     (1, 1)
@@ -3387,63 +3489,116 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 .retain(|_, asm| now_ms.saturating_sub(asm.updated_ms) <= POP_STALE_MS * 2);
 
             // Reuse heap-backed `self.pop_remote_buf` (`Box<RemotePopSnapshot>`) with 0 B stack usage.
-            let me_pos = self
-                .ipc
-                .read_local()
-                .filter(|l| l.valid != 0)
-                .map(|l| l.pos)
-                .or(self.cfg.fake_pos);
+            let me_loc = self.ipc.read_local().filter(|l| l.valid != 0);
+            let me_pos = me_loc.map(|l| l.pos).or(self.cfg.fake_pos);
+            let me_vel = me_loc.map_or([0.0; 3], |l| l.vel);
             let dist_to_me = |pos: [f32; 3]| -> f32 { me_pos.map_or(0.0, |m| distance(m, pos)) };
 
-            // Sample & sort vehicles nearest + highest-priority first so Guest DLL materializes closest first!
-            let mut sampled_vehs: Vec<(u8, f32, u16, PopVehState, u32)> = Vec::with_capacity(self.pop_vehs.len());
-            for (&id, tr) in &self.pop_vehs {
-                let v = tr.sample(now_ms);
-                let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
-                sampled_vehs.push((v.priority_tier, dist_to_me(v.pos), id, v, age_ms));
-            }
-            sampled_vehs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-            let veh_live_pos: HashMap<u16, ([f32; 3], [f32; 3], f32)> = sampled_vehs
-                .iter()
-                .map(|(_, _, id, v, _)| (*id, (v.pos, v.vel, v.rot[2])))
-                .collect();
-
-            let mut sampled_peds: Vec<(u8, f32, u16, PopPedState, u32)> = Vec::with_capacity(self.pop_peds.len());
-            for (&id, tr) in &self.pop_peds {
-                let mut p = tr.sample(now_ms);
-                if p.flags & pop_pflag::SEATED_COMPACT != 0 && p.veh_net_id != 0 {
-                    if p.flags & pop_pflag::PARENT_SHARED_VEH != 0 {
-                        if let Some(sv) = self.vehicles.get(&p.veh_net_id) {
-                            if let Some((st, _)) = sv.track.sample(now_ms as f64) {
-                                p.pos = st.pos;
-                                p.vel = st.vel;
-                                p.heading = st.rot[2];
-                            } else {
-                                p.pos = sv.pos;
-                                p.heading = sv.heading;
-                            }
+            let (projected_vehs, projected_peds, overflow_peds, overflow_vehs): (
+                Vec<(u16, PopVehState, u32)>,
+                Vec<(u16, PopPedState, u32)>,
+                u16,
+                u16,
+            ) = if self.zone.profile == PopProfile::Full as u8 {
+                let live_vehs: HashMap<u16, (PopVehState, u32)> = self
+                    .pop_vehs
+                    .iter()
+                    .map(|(&id, tr)| {
+                        let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
+                        (id, (tr.sample(now_ms), age_ms))
+                    })
+                    .collect();
+                let live_peds: HashMap<u16, (PopPedState, u32)> = self
+                    .pop_peds
+                    .iter()
+                    .map(|(&id, tr)| {
+                        let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
+                        (id, (tr.sample(now_ms), age_ms))
+                    })
+                    .collect();
+                let shared_veh_poses: HashMap<u32, ([f32; 3], [f32; 3], f32)> = self
+                    .vehicles
+                    .iter()
+                    .map(|(&vid, sv)| {
+                        if let Some((st, _)) = sv.track.sample(now_ms as f64) {
+                            (vid, (st.pos, st.vel, st.rot[2]))
+                        } else {
+                            (vid, (sv.pos, [0.0; 3], sv.heading))
                         }
-                    } else if let Some(&(vp, vv, vh)) = veh_live_pos.get(&(p.veh_net_id as u16)) {
-                        p.pos = vp;
-                        p.vel = vv;
-                        p.heading = vh;
-                    }
+                    })
+                    .collect();
+                let is_mirror = self.zone.solo == 0 && self.zone.is_owner == 0;
+                let proj = self.global_cache.project_to_ipc(
+                    self.local_id,
+                    me_pos,
+                    me_vel,
+                    is_mirror,
+                    &live_vehs,
+                    &live_peds,
+                    &shared_veh_poses,
+                    now_ms,
+                );
+                (
+                    proj.vehs,
+                    proj.peds,
+                    proj.deferred_ipc_cap_peds,
+                    proj.deferred_ipc_cap_vehs,
+                )
+            } else {
+                // Legacy profiles (`Off`/`Light`/`Medium`/`Heavy`): unchanged proximity-sampled projection.
+                let mut sampled_vehs: Vec<(u8, f32, u16, PopVehState, u32)> = Vec::with_capacity(self.pop_vehs.len());
+                for (&id, tr) in &self.pop_vehs {
+                    let v = tr.sample(now_ms);
+                    let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
+                    sampled_vehs.push((v.priority_tier, dist_to_me(v.pos), id, v, age_ms));
                 }
-                let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
-                sampled_peds.push((p.priority_tier, dist_to_me(p.pos), id, p, age_ms));
-            }
-            sampled_peds.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+                sampled_vehs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+                let veh_live_pos: HashMap<u16, ([f32; 3], [f32; 3], f32)> = sampled_vehs
+                    .iter()
+                    .map(|(_, _, id, v, _)| (*id, (v.pos, v.vel, v.rot[2])))
+                    .collect();
 
-            let total_peds = sampled_peds.len();
-            let total_vehs = sampled_vehs.len();
+                let mut sampled_peds: Vec<(u8, f32, u16, PopPedState, u32)> = Vec::with_capacity(self.pop_peds.len());
+                for (&id, tr) in &self.pop_peds {
+                    let mut p = tr.sample(now_ms);
+                    if p.flags & pop_pflag::SEATED_COMPACT != 0 && p.veh_net_id != 0 {
+                        if p.flags & pop_pflag::PARENT_SHARED_VEH != 0 {
+                            if let Some(sv) = self.vehicles.get(&p.veh_net_id) {
+                                if let Some((st, _)) = sv.track.sample(now_ms as f64) {
+                                    p.pos = st.pos;
+                                    p.vel = st.vel;
+                                    p.heading = st.rot[2];
+                                } else {
+                                    p.pos = sv.pos;
+                                    p.heading = sv.heading;
+                                }
+                            }
+                        } else if let Some(&(vp, vv, vh)) = veh_live_pos.get(&(p.veh_net_id as u16)) {
+                            p.pos = vp;
+                            p.vel = vv;
+                            p.heading = vh;
+                        }
+                    }
+                    let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
+                    sampled_peds.push((p.priority_tier, dist_to_me(p.pos), id, p, age_ms));
+                }
+                sampled_peds.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+                let ov_p = sampled_peds.len().saturating_sub(MAX_POP_PEDS).min(u16::MAX as usize) as u16;
+                let ov_v = sampled_vehs.len().saturating_sub(MAX_POP_VEHS).min(u16::MAX as usize) as u16;
+                let v_out = sampled_vehs.into_iter().take(MAX_POP_VEHS).map(|(_, _, id, v, age)| (id, v, age)).collect();
+                let p_out = sampled_peds.into_iter().take(MAX_POP_PEDS).map(|(_, _, id, p, age)| (id, p, age)).collect();
+                (v_out, p_out, ov_p, ov_v)
+            };
+
             let prev_ped_cnt = usize::from(self.pop_remote_buf.zone.ped_count).min(MAX_POP_PEDS);
             let prev_veh_cnt = usize::from(self.pop_remote_buf.zone.veh_count).min(MAX_POP_VEHS);
 
             self.pop_remote_buf.zone = self.zone;
             self.pop_remote_buf.activity = self.activity;
 
-            let ped_cnt = total_peds.min(MAX_POP_PEDS);
-            for (dst, (_, _, _, p, age_ms)) in self.pop_remote_buf.peds.iter_mut().zip(sampled_peds.into_iter().take(ped_cnt)) {
+            let ped_cnt = projected_peds.len().min(MAX_POP_PEDS);
+            for (dst, (_, p, age_ms)) in self.pop_remote_buf.peds.iter_mut().zip(projected_peds.into_iter().take(ped_cnt)) {
                 *dst = PopPedSlot {
                     active: 1,
                     kind: p.kind as u8,
@@ -3467,8 +3622,8 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 *slot = PopPedSlot::default();
             }
 
-            let veh_cnt = total_vehs.min(MAX_POP_VEHS);
-            for (dst, (_, _, _, v, age_ms)) in self.pop_remote_buf.vehs.iter_mut().zip(sampled_vehs.into_iter().take(veh_cnt)) {
+            let veh_cnt = projected_vehs.len().min(MAX_POP_VEHS);
+            for (dst, (_, v, age_ms)) in self.pop_remote_buf.vehs.iter_mut().zip(projected_vehs.into_iter().take(veh_cnt)) {
                 *dst = PopVehSlot {
                     active: 1,
                     kind: v.kind as u8,
@@ -3491,8 +3646,6 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 *slot = PopVehSlot::default();
             }
 
-            let overflow_peds = total_peds.saturating_sub(MAX_POP_PEDS).min(u16::MAX as usize) as u16;
-            let overflow_vehs = total_vehs.saturating_sub(MAX_POP_VEHS).min(u16::MAX as usize) as u16;
             self.pop_remote_buf.zone.ped_count = ped_cnt as u16;
             self.pop_remote_buf.zone.veh_count = veh_cnt as u16;
 
@@ -3546,6 +3699,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 ..local_t
             };
             self.ipc.write_pop_remote(&self.pop_remote_buf);
+            self.maybe_write_global_sidecar(me_pos, now_ms);
         }
 
         let reg_peds_u16 = self.pop_remote_buf.telemetry.peds_registered;
@@ -3639,6 +3793,43 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
         self.story = StorySnapshot::default();
         self.ipc.write_remote_anim(&RemoteAnimTable::default());
         self.ipc.write_story(&self.story);
+        let _ = std::fs::remove_file(global_sidecar_path(&self.cfg.ipc_path));
+    }
+
+    fn maybe_write_global_sidecar(&mut self, me_pos: Option<[f32; 3]>, now_ms: u64) {
+        if !self.connected || (self.zone.profile != PopProfile::Full as u8 && self.global_cache.sync_epoch() == 0) {
+            return;
+        }
+        let ver = self.global_cache.dirty_version();
+        let elapsed = now_ms.saturating_sub(self.last_global_sidecar_ms);
+        let due = elapsed >= 250 || (ver != self.last_global_sidecar_ver && elapsed >= 60);
+        if !due {
+            return;
+        }
+        self.last_global_sidecar_ms = now_ms;
+        self.last_global_sidecar_ver = ver;
+        let role_mode = if self.zone.solo != 0 {
+            "solo"
+        } else if self.zone.is_owner != 0 {
+            "owner"
+        } else {
+            "mirror"
+        };
+        let payload = self.global_cache.to_sidecar_json(self.local_id, role_mode, me_pos, now_ms);
+        let dst = global_sidecar_path(&self.cfg.ipc_path);
+        let tmp = dst.with_extension("json.tmp");
+        #[cfg(unix)]
+        let open_res = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp)
+        };
+        #[cfg(not(unix))]
+        let open_res = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp);
+        if let Ok(mut f) = open_res
+            && f.write_all(payload.as_bytes()).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
     }
 }
 

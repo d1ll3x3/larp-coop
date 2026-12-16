@@ -86,6 +86,9 @@ enum Cmd {
         /// Include per-ID local and remote world-population entity arrays for diagnosis.
         #[arg(long)]
         entities: bool,
+        /// Include Wire v30 Global Active population cache summary & ID parity sidecar.
+        #[arg(long)]
+        global_pop: bool,
     },
     /// Send live automation/QA commands to a running game over `coop-ipc`.
     Bridge {
@@ -171,9 +174,9 @@ fn install_signal_handler() {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Some(Cmd::Inspect { ipc, once, json, entities }) => {
+        Some(Cmd::Inspect { ipc, once, json, entities, global_pop }) => {
             let path = ipc.unwrap_or_else(coop_ipc::default_path);
-            return inspect::inspect_with_options(&path, once, json, entities);
+            return inspect::inspect_with_global_options(&path, once, json, entities, global_pop);
         }
         Some(Cmd::Bridge { ipc, action }) => {
             install_signal_handler();

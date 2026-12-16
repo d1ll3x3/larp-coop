@@ -650,8 +650,10 @@ fn rc3_three_peers_full_beyond_400m_far_solo_owner_only_mech_hp_and_revive_hospi
     pop3.vehs[1] = mk_veh(2, 0x6002, 1_400.0);
     pop3.veh_count = 2;
 
-    // Wait for P2 to receive ONLY in-window 0x5001, while P3 stays at 0 remote vehicles (0 invisible traffic!).
-    wait_until(&mut [&mut g1, &mut g2, &mut g3], 8_000, "P2 receives only in-window car while far P3 gets 0", |gs| {
+    // Wait for P2 (Mirror at x=40) to receive ONLY in-window 0x5001 (<= 260 m), while Solo P3
+    // (x=950) excludes far >450 m cars (0x5001 at 920 m, 0x5002 at 500 m) and self cars (0x6001/0x6002),
+    // pre-promoting ONLY P1's approaching foreign 0x5003 (290 m <= 450 m) for model pre-warming!
+    wait_until(&mut [&mut g1, &mut g2, &mut g3], 8_000, "P2 receives only in-window car while Solo P3 pre-warms only <=450m foreign", |gs| {
         gs[0].ipc.write_pop_local(&pop1);
         gs[2].ipc.write_pop_local(&pop3);
         let p2_ok = gs[1].ipc.read_pop_remote_boxed().is_some_and(|r| {
@@ -659,8 +661,17 @@ fn rc3_three_peers_full_beyond_400m_far_solo_owner_only_mech_hp_and_revive_hospi
             let models: Vec<u64> = r.vehs[..vc].iter().filter(|v| v.active != 0).map(|v| v.model_hash).collect();
             models == vec![0x5001]
         });
-        let p3_zero = gs[2].ipc.read_pop_remote_boxed().is_some_and(|r| r.zone.veh_count == 0);
-        p2_ok && p3_zero
+        let p3_ok = gs[2].ipc.read_pop_remote_boxed().is_some_and(|r| {
+            let vc = usize::from(r.zone.veh_count).min(r.vehs.len());
+            let models: Vec<u64> = r.vehs[..vc].iter().filter(|v| v.active != 0).map(|v| v.model_hash).collect();
+            r.zone.solo != 0
+                && models == vec![0x5003]
+                && !models.contains(&0x5001)
+                && !models.contains(&0x5002)
+                && !models.contains(&0x6001)
+                && !models.contains(&0x6002)
+        });
+        p2_ok && p3_ok
     });
 
     // Advance P1 to x=220 and P2 to x=420: previously >400 m vehicles 0x5002 (450 m) & 0x5003 (660 m)

@@ -887,6 +887,9 @@ pub enum RoleTransitionAction {
     AdoptMirrorsInPlace,
     /// `Owner -> Mirror`: open `2,500 ms` adoption grace window (hold ambient sweeper, bind matching local handles).
     BeginOwnerToMirrorGrace,
+    /// `Solo -> Mirror`: clear stale Solo owner-ID tables (preventing cross-cluster `net_id` aliasing)
+    /// while opening a `2,500 ms` spatial adoption grace window so overlapping local vehicles/peds adopt cleanly.
+    BeginSoloToMirrorGrace,
     /// `Mirror -> Solo`: release live ambient mirrors naturally to engine control (never teleport under map).
     ReleaseMirrorsNaturallyToWorld,
 }
@@ -894,6 +897,7 @@ pub enum RoleTransitionAction {
 /// Deterministic authority-migration state tracker.
 #[derive(Debug, Default)]
 pub struct MigrationController {
+    observed: bool,
     role: ZoneRoleMode,
     cell: (i16, i16),
     owner_to_mirror_grace_until_ms: f64,
@@ -910,6 +914,13 @@ impl MigrationController {
 
     /// Advances role state and returns the exact seamless transition action.
     pub fn observe_role(&mut self, next_role: ZoneRoleMode, cell: (i16, i16), now_ms: f64) -> RoleTransitionAction {
+        if !self.observed {
+            self.observed = true;
+            self.role = next_role;
+            self.cell = cell;
+            self.owner_to_mirror_grace_until_ms = 0.0;
+            return RoleTransitionAction::None;
+        }
         let prev = self.role;
         let same_cell = (self.cell.0 - cell.0).abs() <= 1 && (self.cell.1 - cell.1).abs() <= 1;
         self.role = next_role;
@@ -922,6 +933,10 @@ impl MigrationController {
             (ZoneRoleMode::Owner, ZoneRoleMode::Mirror) if same_cell => {
                 self.owner_to_mirror_grace_until_ms = now_ms + MIGRATION_ADOPTION_GRACE_MS;
                 RoleTransitionAction::BeginOwnerToMirrorGrace
+            }
+            (ZoneRoleMode::Solo, ZoneRoleMode::Mirror) => {
+                self.owner_to_mirror_grace_until_ms = now_ms + MIGRATION_ADOPTION_GRACE_MS;
+                RoleTransitionAction::BeginSoloToMirrorGrace
             }
             (ZoneRoleMode::Mirror, ZoneRoleMode::Solo) => {
                 self.owner_to_mirror_grace_until_ms = 0.0;
@@ -1614,6 +1629,8 @@ pub struct DensePopMetrics {
     pub demotes_receding: u32,
     pub animals_preserved_last_pass: u16,
     pub animals_preserved_total: u32,
+    pub animals_synced_live: u16,
+    pub prewarm_foreign_held: u16,
 }
 
 impl DensePopMetrics {
@@ -1694,6 +1711,14 @@ impl DensePopMetrics {
         self.animals_preserved_total = self.animals_preserved_total.saturating_add(u32::from(count));
     }
 
+    pub fn set_animals_synced_live(&mut self, count: u16) {
+        self.animals_synced_live = count;
+    }
+
+    pub fn set_prewarm_foreign_held(&mut self, count: u16) {
+        self.prewarm_foreign_held = count;
+    }
+
     pub fn avg_mat_age_ms(&self) -> f64 {
         if self.mat_age_samples == 0 {
             0.0
@@ -1704,7 +1729,7 @@ impl DensePopMetrics {
 
     pub fn format_summary(&self, preload_reqs: u32, preload_held: usize, pending_veh_evict: usize) -> String {
         format!(
-            "full_pop (mirror-qual): mat_dist(<20m={} 20-50m={} 50-100m={} 100m+={}) mat_age(avg={:.0}ms max={:.0}ms n={}) preload(req={} held={} warm={} cold={}) rot(behind={} far={} reced={} wait={} evict_q_veh={}) guard(face_pop_now={} face_pop_tot={} animal_keep={})",
+            "full_pop (mirror-qual): mat_dist(<20m={} 20-50m={} 50-100m={} 100m+={}) mat_age(avg={:.0}ms max={:.0}ms n={}) preload(req={} held={} foreign={} warm={} cold={}) rot(behind={} far={} reced={} wait={} evict_q_veh={}) guard(face_pop_now={} face_pop_tot={} animal_sync={} animal_keep={})",
             self.mat_dist_lt20,
             self.mat_dist_20_50,
             self.mat_dist_50_100,
@@ -1714,6 +1739,7 @@ impl DensePopMetrics {
             self.mat_age_samples,
             preload_reqs,
             preload_held,
+            self.prewarm_foreign_held,
             self.spawn_warm_hits,
             self.spawn_cold_misses,
             self.demotes_behind,
@@ -1723,8 +1749,244 @@ impl DensePopMetrics {
             pending_veh_evict,
             self.defer_face_pop_tick,
             self.defer_face_pop_total,
+            self.animals_synced_live,
             self.animals_preserved_last_pass,
         )
+    }
+}
+
+// ---- Verified Non-Human Animal Sync & Option A Global Pre-Warm / Presence Policies ----
+
+/// Maximum simultaneous mirrored non-human animals (`!IsPedHuman`) so flocks or ambient wildlife
+/// never crowd out police, mission NPCs, drivers, or sidewalk human pedestrians.
+pub const MAX_MIRROR_ANIMALS: usize = 16;
+/// Maximum `PED_POOL` occupancy (%) under which new mirrored animals may materialize.
+pub const ANIMAL_PED_POOL_MAX_PCT: u8 = 65;
+/// Submergence threshold (`GetEntitySubmergedLevel`) above which an animal uses 3D aquatic tracking.
+pub const ANIMAL_SUBMERGED_KINEMATIC_MIN: f32 = 0.35;
+/// Minimum vertical separation (m) with vertical velocity to route flying/climbing wildlife to 3D tracking.
+pub const ANIMAL_AIR_DZ_MIN_M: f32 = 0.40;
+/// Distance (m) above which a 3D airborne/aquatic animal snaps smoothly to target coordinates.
+pub const ANIMAL_KINEMATIC_WARP_M: f32 = 22.0;
+/// Maximum distance (m) from the local player for pre-warming approaching foreign vehicle models
+/// arriving via Layer 2 `RemotePopSnapshot` while local role is `Solo` or `Owner` (Option A global cache).
+pub const GLOBAL_PREWARM_MAX_DIST_M: f32 = 450.0;
+/// Maximum distance (m) at which a Mirror player physically admits/materializes a new foreign
+/// vehicle or on-foot ped under `PopProfile::Full` (`40 m` strictly inside `FULL_MIRROR_DESPAWN_RANGE_M = 360 m`).
+/// Entities projected in the `320..450 m` anticipatory ring pre-warm models ONLY without entering
+/// a 60 Hz spawn/despawn thrash loop.
+pub const FULL_MIRROR_MATERIALIZE_RANGE_M: f32 = 320.0;
+/// Maximum distance (m) at which a Mirror player physically admits/materializes a new foreign
+/// entity under legacy profiles (`10 m` strictly inside `MIRROR_DESPAWN_RANGE_M = 195 m`).
+pub const LEGACY_MIRROR_MATERIALIZE_RANGE_M: f32 = 185.0;
+/// Proposed Wire v30 `pop_pflag::NON_HUMAN` bit (bit 8); emitted automatically once `coop_proto::pop_pflag::KNOWN`
+/// widens from `0x00ff` to `0x01ff`, while staying 100% wire-safe with `0x00ff` today.
+pub const POP_PFLAG_NON_HUMAN_BIT: u16 = 1 << 8;
+
+/// Returns `true` iff a Mirror entity at `dist_m` is inside the physical materialization ceiling
+/// (strictly inside the despawn ceiling so Option A's `320..450 m` pre-warm band never thrashes).
+#[inline]
+pub fn should_admit_mirror_distance(dist_m: Option<f32>, is_full: bool) -> bool {
+    let limit = if is_full {
+        FULL_MIRROR_MATERIALIZE_RANGE_M
+    } else {
+        LEGACY_MIRROR_MATERIALIZE_RANGE_M
+    };
+    dist_m.is_none_or(|d| d.is_finite() && d <= limit)
+}
+
+/// Returns `POP_PFLAG_NON_HUMAN_BIT` for a non-human ped iff `known_mask` accepts bit 8 on the wire.
+#[inline]
+pub const fn non_human_flag_if_supported(is_human: bool, known_mask: u16) -> u16 {
+    if !is_human && (known_mask & POP_PFLAG_NON_HUMAN_BIT) != 0 {
+        POP_PFLAG_NON_HUMAN_BIT
+    } else {
+        0
+    }
+}
+
+/// Species-safe movement mode for a mirrored non-human animal (`!IsPedHuman`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimalLocomotionMode {
+    /// Grounded terrestrial wildlife (dogs, deer, coyotes, land alligators): native `TaskGoStraightToCoord` / `TaskStandStill`.
+    GroundedTask,
+    /// Airborne birds or deep aquatic wildlife (fish, sharks, swimming animals): smooth 3D coordinate/velocity tracking.
+    Kinematic3D,
+    /// Invalid/non-finite target coordinates: hold in place safely.
+    Hold,
+}
+
+/// Decides whether a mirrored animal should be admitted into physical materialization.
+/// Strictly respects `MAX_MIRROR_ANIMALS`, `ANIMAL_PED_POOL_MAX_PCT`, and allocator health.
+pub fn should_allow_animal_materialization(
+    live_animals: usize,
+    pools: PhysicalPoolState,
+    sync_enabled: bool,
+) -> bool {
+    if !sync_enabled || live_animals >= MAX_MIRROR_ANIMALS || pools.alloc_blocked() || pools.ped_pool_blocked() {
+        return false;
+    }
+    pools.health.ped_pool_pct == POOL_PCT_UNKNOWN || pools.health.ped_pool_pct < ANIMAL_PED_POOL_MAX_PCT
+}
+
+/// Routes a mirrored non-human animal to grounded native ped tasks vs. 3D airborne/aquatic tracking.
+pub fn classify_animal_locomotion(
+    in_air: bool,
+    submerged_level: f32,
+    here: Vec3,
+    target: Vec3,
+    target_vel: Vec3,
+) -> AnimalLocomotionMode {
+    if !here.iter().all(|c| c.is_finite())
+        || !target.iter().all(|c| c.is_finite())
+        || !target_vel.iter().all(|c| c.is_finite())
+    {
+        return AnimalLocomotionMode::Hold;
+    }
+    let dz = (target[2] - here[2]).abs();
+    let vz = target_vel[2].abs();
+    if in_air || submerged_level >= ANIMAL_SUBMERGED_KINEMATIC_MIN || (dz >= ANIMAL_AIR_DZ_MIN_M && vz >= 0.4) {
+        AnimalLocomotionMode::Kinematic3D
+    } else {
+        AnimalLocomotionMode::GroundedTask
+    }
+}
+
+/// Computes a smooth, bounded 3D pose & velocity step for airborne birds or aquatic wildlife.
+pub fn animal_kinematic_step(here: Vec3, target: Vec3, target_vel: Vec3) -> (Vec3, Vec3) {
+    let dist = far(here, target);
+    let next_pos = if dist > ANIMAL_KINEMATIC_WARP_M || dist < 0.08 {
+        target
+    } else {
+        let alpha = (dist * 0.14).clamp(0.18, 0.55);
+        [
+            here[0] + (target[0] - here[0]) * alpha,
+            here[1] + (target[1] - here[1]) * alpha,
+            here[2] + (target[2] - here[2]) * alpha,
+        ]
+    };
+    let speed = (target_vel[0] * target_vel[0] + target_vel[1] * target_vel[1] + target_vel[2] * target_vel[2]).sqrt();
+    let clamped_vel = if speed > 25.0 && speed.is_finite() {
+        let s = 25.0 / speed;
+        [target_vel[0] * s, target_vel[1] * s, target_vel[2] * s]
+    } else if speed.is_finite() {
+        target_vel
+    } else {
+        [0.0; 3]
+    };
+    (next_pos, clamped_vel)
+}
+
+/// Selects approaching foreign vehicle models projected into Layer 2 `RemotePopSnapshot` while
+/// local role is `Solo` or `Owner` (Option A global cache) for safe early model pre-warming
+/// without ever spawning physical entities during `Solo`/`Owner`.
+pub fn select_foreign_prewarm_models(
+    viewer: ViewerMotion,
+    slots: &[coop_ipc::PopVehSlot],
+    max_models: usize,
+) -> Vec<u64> {
+    if max_models == 0 || slots.is_empty() || !viewer.pos.iter().all(|c| c.is_finite()) {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(VehPriorityBand, f32, u16, u64)> = Vec::new();
+    for slot in slots {
+        if slot.active == 0 || slot.net_id == 0 || slot.model_hash == 0 {
+            continue;
+        }
+        if !slot.pos.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let d = far(slot.pos, viewer.pos);
+        if d > GLOBAL_PREWARM_MAX_DIST_M {
+            continue;
+        }
+        let speed_xy = slot.vel[0].hypot(slot.vel[1]);
+        let band = classify_veh_band(slot.kind, slot.flags, speed_xy);
+        let spatial = eval_vehicle_spatial(viewer, slot.pos, slot.vel, band);
+        ranked.push((band, spatial.urgency_dist_m, slot.net_id, slot.model_hash));
+    }
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut out = Vec::with_capacity(max_models.min(ranked.len()));
+    for (_, _, _, model) in ranked {
+        if !out.contains(&model) {
+            out.push(model);
+            if out.len() >= max_models {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Explicit presence breakdown separating local native engine entities from remotely synced
+/// foreign entities so `Solo`, `Owner`, and `Mirror` telemetry can never conflate them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PopPresenceBreakdown {
+    pub role: ZoneRoleMode,
+    /// Native entities scanned locally on `Solo` or `Owner` (`0` on `Mirror`).
+    pub local_peds_scanned: u16,
+    pub local_vehs_scanned: u16,
+    /// Foreign entities physically materialized from remote stream (`0` on `Solo` and `Owner`).
+    pub synced_peds_live: u16,
+    pub synced_vehs_live: u16,
+    /// Verified non-human animals synced from Owner (`0` on `Solo`/`Owner`).
+    pub synced_animals_live: u16,
+    /// Local native animals spared on Mirror when Owner is not replicating animals.
+    pub local_animals_kept: u16,
+    /// Foreign global entities currently visible in Layer 2 IPC projection (for pre-warm / convergence).
+    pub foreign_ipc_peds: u16,
+    pub foreign_ipc_vehs: u16,
+    /// Foreign vehicle models currently held warm in `ModelPreloadPlanner`.
+    pub foreign_prewarm_held: u16,
+}
+
+impl PopPresenceBreakdown {
+    /// Builds a role-consistent presence breakdown that enforces by construction:
+    /// - `Solo` & `Owner` ALWAYS report `synced_*_live == 0` (local native entities are never counted as synced).
+    /// - `Mirror` ALWAYS reports `local_*_scanned == 0` (only physically materialized remote entities count as synced).
+    #[allow(clippy::too_many_arguments)]
+    pub const fn for_role(
+        role: ZoneRoleMode,
+        local_peds: u16,
+        local_vehs: u16,
+        synced_peds: u16,
+        synced_vehs: u16,
+        synced_animals: u16,
+        local_animals_kept: u16,
+        foreign_ipc_peds: u16,
+        foreign_ipc_vehs: u16,
+        foreign_prewarm_held: u16,
+    ) -> Self {
+        match role {
+            ZoneRoleMode::Solo | ZoneRoleMode::Owner => Self {
+                role,
+                local_peds_scanned: local_peds,
+                local_vehs_scanned: local_vehs,
+                synced_peds_live: 0,
+                synced_vehs_live: 0,
+                synced_animals_live: 0,
+                local_animals_kept: 0,
+                foreign_ipc_peds,
+                foreign_ipc_vehs,
+                foreign_prewarm_held,
+            },
+            ZoneRoleMode::Mirror => Self {
+                role,
+                local_peds_scanned: 0,
+                local_vehs_scanned: 0,
+                synced_peds_live: synced_peds,
+                synced_vehs_live: synced_vehs,
+                synced_animals_live: synced_animals,
+                local_animals_kept,
+                foreign_ipc_peds,
+                foreign_ipc_vehs,
+                foreign_prewarm_held,
+            },
+        }
     }
 }
 
@@ -3244,5 +3506,92 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn verified_animal_sync_cap_locomotion_and_global_foreign_prewarm_and_presence_separation() {
+        // 1. Animal materialization stays strictly bounded (`MAX_MIRROR_ANIMALS = 16`, `PED_POOL < 65%`, kill-switch).
+        let mut pools = healthy_pools();
+        pools.health.ped_pool_pct = 50;
+        assert!(should_allow_animal_materialization(0, pools, true));
+        assert!(should_allow_animal_materialization(MAX_MIRROR_ANIMALS - 1, pools, true));
+        assert!(!should_allow_animal_materialization(MAX_MIRROR_ANIMALS, pools, true));
+        assert!(!should_allow_animal_materialization(0, pools, false), "kill-switch disables animal mirror");
+        pools.health.ped_pool_pct = ANIMAL_PED_POOL_MAX_PCT;
+        assert!(!should_allow_animal_materialization(0, pools, true), "high ped pool reserves slots for humans");
+
+        // 2. Terrestrial animals use native grounded tasks; airborne birds and deep aquatic animals use smooth 3D glide.
+        assert_eq!(
+            classify_animal_locomotion(false, 0.0, [0.0, 0.0, 10.0], [3.0, 0.0, 10.1], [2.0, 0.0, 0.0]),
+            AnimalLocomotionMode::GroundedTask
+        );
+        assert_eq!(
+            classify_animal_locomotion(true, 0.0, [0.0, 0.0, 30.0], [5.0, 2.0, 32.0], [6.0, 1.0, 0.5]),
+            AnimalLocomotionMode::Kinematic3D
+        );
+        assert_eq!(
+            classify_animal_locomotion(false, 0.85, [0.0, 0.0, -4.0], [2.0, 1.0, -4.2], [1.5, 0.5, -0.1]),
+            AnimalLocomotionMode::Kinematic3D
+        );
+        assert_eq!(
+            classify_animal_locomotion(false, 0.0, [0.0; 3], [f32::NAN, 0.0, 0.0], [0.0; 3]),
+            AnimalLocomotionMode::Hold
+        );
+        let (p_glide, v_glide) = animal_kinematic_step([0.0, 0.0, 30.0], [4.0, 0.0, 34.0], [40.0, 0.0, 0.0]);
+        assert!(p_glide[0] > 0.0 && p_glide[0] < 4.0 && p_glide[2] > 30.0 && p_glide[2] < 34.0);
+        assert!((v_glide[0] - 25.0).abs() < 0.01, "3D velocity clamped safely <= 25 m/s");
+
+        // 3. Option A global foreign pre-warming ranks approaching foreign vehicles within 450 m, deduplicates
+        //    models, excludes > 450 m vehicles, and strictly honors `MAX_INFLIGHT_MODELS = 2`.
+        let viewer = ViewerMotion { pos: [0.0, 0.0, 10.0], vel: [20.0, 0.0, 0.0], heading_rad: 0.0 };
+        let mk_slot = |net_id: u16, model_hash: u64, x: f32, vx: f32, kind: PopVehKind| coop_ipc::PopVehSlot {
+            active: 1,
+            kind: kind as u8,
+            net_id,
+            model_hash,
+            pos: [x, 0.0, 10.0],
+            vel: [vx, 0.0, 0.0],
+            ..coop_ipc::PopVehSlot::default()
+        };
+        let slots = [
+            mk_slot(1, 0xaaa1, 600.0, -10.0, PopVehKind::Ambient),  // > 450 m -> skipped
+            mk_slot(2, 0xbbb2, 320.0, 0.0, PopVehKind::Ambient),    // parked ambient
+            mk_slot(3, 0xccc3, 380.0, -15.0, PopVehKind::Police),   // police -> highest priority!
+            mk_slot(4, 0xccc3, 350.0, -15.0, PopVehKind::Police),   // duplicate model -> deduped
+            mk_slot(5, 0xddd4, 340.0, -18.0, PopVehKind::Ambient),  // approaching moving traffic
+        ];
+        let pre = select_foreign_prewarm_models(viewer, &slots, 6);
+        assert_eq!(pre, vec![0xccc3, 0xddd4, 0xbbb2]);
+
+        // 4. `Solo -> Mirror` transition triggers `BeginSoloToMirrorGrace` so stale Solo owner maps clear
+        //    while spatial in-place adoption prevents duplicate vehicles/peds on convergence.
+        let mut mig = MigrationController::default();
+        assert_eq!(mig.observe_role(ZoneRoleMode::Solo, (0, 0), 1_000.0), RoleTransitionAction::None);
+        assert_eq!(
+            mig.observe_role(ZoneRoleMode::Mirror, (2, 1), 2_000.0),
+            RoleTransitionAction::BeginSoloToMirrorGrace
+        );
+        assert!(mig.in_adoption_grace(2_500.0));
+        assert!(!mig.in_adoption_grace(2_000.0 + MIGRATION_ADOPTION_GRACE_MS + 1.0));
+
+        // 5. `PopPresenceBreakdown` structurally prevents confusing Local Solo/Owner presence with Synced Mirror presence.
+        let solo = PopPresenceBreakdown::for_role(ZoneRoleMode::Solo, 80, 50, 80, 50, 4, 2, 12, 18, 3);
+        assert_eq!((solo.local_peds_scanned, solo.local_vehs_scanned), (80, 50));
+        assert_eq!((solo.synced_peds_live, solo.synced_vehs_live, solo.synced_animals_live), (0, 0, 0));
+        assert_eq!((solo.foreign_ipc_vehs, solo.foreign_prewarm_held), (18, 3));
+
+        let owner = PopPresenceBreakdown::for_role(ZoneRoleMode::Owner, 120, 75, 120, 75, 5, 0, 10, 14, 2);
+        assert_eq!((owner.local_peds_scanned, owner.local_vehs_scanned), (120, 75));
+        assert_eq!((owner.synced_peds_live, owner.synced_vehs_live, owner.synced_animals_live), (0, 0, 0));
+
+        let mirror = PopPresenceBreakdown::for_role(ZoneRoleMode::Mirror, 40, 20, 55, 38, 6, 1, 90, 62, 4);
+        assert_eq!((mirror.local_peds_scanned, mirror.local_vehs_scanned), (0, 0));
+        assert_eq!((mirror.synced_peds_live, mirror.synced_vehs_live, mirror.synced_animals_live), (55, 38, 6));
+
+        // 6. Wire-safe `NON_HUMAN` flag emission activates automatically when `KNOWN` includes bit 8.
+        assert_eq!(non_human_flag_if_supported(true, 0x00ff), 0);
+        assert_eq!(non_human_flag_if_supported(false, 0x00ff), 0);
+        assert_eq!(non_human_flag_if_supported(true, 0x01ff), 0);
+        assert_eq!(non_human_flag_if_supported(false, 0x01ff), POP_PFLAG_NON_HUMAN_BIT);
     }
 }

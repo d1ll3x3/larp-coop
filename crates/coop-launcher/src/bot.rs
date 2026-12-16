@@ -3187,7 +3187,9 @@ fn run_bot_loop(
                                 UnreliableMsg::WorldTick(_)
                                 | UnreliableMsg::PopPedBatch { .. }
                                 | UnreliableMsg::PopVehBatch { .. }
-                                | UnreliableMsg::PopPresenceManifest { .. } => {}
+                                | UnreliableMsg::PopPresenceManifest { .. }
+                                | UnreliableMsg::PopGlobalPage { .. }
+                                | UnreliableMsg::PopGlobalDelta { .. } => {}
                             },
                             Packet::Reliable { rel_seq, ack, ack_bits, msg } => {
                                 reliable.on_ack(ack, ack_bits);

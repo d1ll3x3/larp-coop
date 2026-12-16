@@ -69,6 +69,22 @@ class LogDigestTests(unittest.TestCase):
             self.assertNotIn("tester", json.dumps(payload))
             self.assertNotIn("10.0.0.9", json.dumps(payload))
 
+    def test_digest_extracts_global_active_animal_prewarm_and_dual_mission_signals(self) -> None:
+        sample = "\n".join(
+            [
+                "[1700000100] [larp-coop] full_pop (mirror-qual): mat_dist(<20m=0 20-50m=4 50-100m=9 100m+=3) mat_age(avg=180ms max=420ms n=16) preload(req=7 held=2 foreign=2 warm=12 cold=4) rot(behind=1 far=0 reced=0 wait=0 evict_q_veh=0) guard(face_pop_now=0 face_pop_tot=1 animal_sync=5 animal_keep=1)",
+                "[1700000112] [larp-coop] story: dual local mission active (local + player #3) — keeping all local cutscene/mission/wardrobe guards active",
+            ]
+        )
+        d = log_digest.digest_text("larp-coop.log", sample)
+        self.assertEqual(d["duration_s"], 12)
+        self.assertEqual(d["animal_sync_last"], 5)
+        self.assertEqual(d["animal_keep_last"], 1)
+        self.assertEqual(d["foreign_prewarm_last"], 2)
+        self.assertEqual(d["dual_mission_events"], 1)
+        self.assertIn("animal_sync=5", d["mirror_qual"])
+        self.assertEqual(d["alert_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

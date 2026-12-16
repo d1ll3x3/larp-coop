@@ -4586,6 +4586,7 @@ struct Game {
     story: StoryWatch,
     story_guide: crate::mission::GuestStoryGuide,
     story_probe: crate::mission::StoryProbe,
+    last_dual_mission_peer: Option<u8>,
     last_regroup_ms: f64,
     sky: SkyFollow,
     local_sky: Option<LocalSky>,
@@ -4731,6 +4732,7 @@ impl Default for Game {
             story: StoryWatch::default(),
             story_guide: crate::mission::GuestStoryGuide::default(),
             story_probe: crate::mission::StoryProbe::default(),
+            last_dual_mission_peer: None,
             last_regroup_ms: f64::MIN,
             sky: SkyFollow::default(),
             local_sky: None,
@@ -6784,6 +6786,21 @@ unsafe fn tick_inner() {
             log!("{line}");
         }
     }
+    let dual_mission_peer = if server_connected && world_settled {
+        mission::detect_dual_mission_conflict(local_id, story.in_mission, &active_slots)
+    } else {
+        None
+    };
+    if dual_mission_peer != g.last_dual_mission_peer {
+        if let Some(peer_id) = dual_mission_peer {
+            log!(
+                "story: dual local mission active (local + player #{peer_id}) — keeping all local cutscene/mission/wardrobe guards active"
+            );
+        } else if g.last_dual_mission_peer.is_some() {
+            log!("story: dual local mission conflict cleared");
+        }
+        g.last_dual_mission_peer = dual_mission_peer;
+    }
     let story_guidance = g.story_guide.step_with_contract(
         server_connected,
         world_settled,
@@ -7212,11 +7229,12 @@ unsafe fn tick_inner() {
                                 nearby_vehs.push(vp);
                             }
                         }
-                        let dest = mission::pick_clear_regroup_spot(
+                        let dest = mission::pick_clear_regroup_spot_for_slot(
                             plan.host_pos,
                             plan.host_heading,
                             plan.bring_local_vehicle,
                             &nearby_vehs,
+                            plan.regroup_slot,
                         );
                         let (ent, is_veh) = if plan.bring_local_vehicle {
                             match g.vehicles.local {

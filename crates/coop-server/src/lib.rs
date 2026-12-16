@@ -2,6 +2,7 @@
 pub mod activities;
 pub mod clock;
 pub mod combat;
+pub mod global_pop;
 pub mod persistence;
 pub mod revive;
 pub mod server;

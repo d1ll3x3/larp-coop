@@ -581,15 +581,43 @@ pub fn snapshot_json_with_entities(ipc: &Ipc, include_entities: bool) -> String 
     )
 }
 
+fn read_global_sidecar_json(ipc_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(crate::global_cache::global_sidecar_path(ipc_path)).ok()?;
+    let trimmed = raw.trim();
+    (trimmed.starts_with('{') && trimmed.ends_with('}')).then(|| trimmed.to_owned())
+}
+
+pub fn snapshot_json_with_global(ipc: &Ipc, ipc_path: &Path, include_entities: bool, include_global: bool) -> String {
+    let base = snapshot_json_with_entities(ipc, include_entities);
+    if !include_global {
+        return base;
+    }
+    let sidecar = read_global_sidecar_json(ipc_path).unwrap_or_else(|| "null".to_owned());
+    let Some(stripped) = base.strip_suffix('}') else {
+        return base;
+    };
+    format!("{stripped},\"global_pop\":{sidecar}}}")
+}
+
 pub fn inspect(path: &Path, once: bool, as_json: bool) -> Result<()> {
-    inspect_with_options(path, once, as_json, false)
+    inspect_with_global_options(path, once, as_json, false, false)
 }
 
 pub fn inspect_with_options(path: &Path, once: bool, as_json: bool, entities: bool) -> Result<()> {
+    inspect_with_global_options(path, once, as_json, entities, false)
+}
+
+pub fn inspect_with_global_options(
+    path: &Path,
+    once: bool,
+    as_json: bool,
+    entities: bool,
+    global_pop: bool,
+) -> Result<()> {
     let ipc = Ipc::open_existing(path).with_context(|| format!("opening {}", path.display()))?;
     loop {
         if as_json {
-            println!("{}", snapshot_json_with_entities(&ipc, entities));
+            println!("{}", snapshot_json_with_global(&ipc, path, entities, global_pop));
         } else {
             let h = ipc.header();
             let cli = ipc.read_client();
@@ -702,6 +730,13 @@ pub fn inspect_with_options(path: &Path, once: bool, as_json: bool, entities: bo
                         p.flags,
                         p.age_ms
                     );
+                }
+            }
+            if global_pop {
+                if let Some(js) = read_global_sidecar_json(path) {
+                    println!("   global_pop: {js}");
+                } else {
+                    println!("   global_pop: <none>");
                 }
             }
         }

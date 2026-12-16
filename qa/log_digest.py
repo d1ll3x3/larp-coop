@@ -91,9 +91,21 @@ def digest_text(name: str, text: str) -> dict[str, Any]:
     last_server_diag = next((l for l in reversed(lines) if "diag [final]:" in l), None)
     last_pop_diag = next((l for l in reversed(lines) if "pop_diag:" in l), None)
     last_pop_telemetry = next((l for l in reversed(lines) if "pop telemetry" in l), None)
+    last_mirror_qual = next((l for l in reversed(lines) if "full_pop (mirror-qual):" in l), None)
 
     zone_changes = sum(1 for l in lines if "zone (" in l and "owner" in l)
     wanted_events = [l for l in lines if "party wanted level ->" in l]
+    dual_mission_events = sum(1 for l in lines if "story: dual local mission active" in l)
+    animal_sync_last = None
+    animal_keep_last = None
+    foreign_prewarm_last = None
+    if last_mirror_qual:
+        if m := re.search(r"\banimal_sync=(\d+)\b", last_mirror_qual):
+            animal_sync_last = int(m.group(1))
+        if m := re.search(r"\banimal_keep=(\d+)\b", last_mirror_qual):
+            animal_keep_last = int(m.group(1))
+        if m := re.search(r"\bforeign=(\d+)\b", last_mirror_qual):
+            foreign_prewarm_last = int(m.group(1))
     alerts: list[str] = []
     for l in lines:
         low = l.lower()
@@ -107,11 +119,16 @@ def digest_text(name: str, text: str) -> dict[str, Any]:
         "version": version_line[:240] if version_line else None,
         "zone_events": zone_changes,
         "wanted_transitions": len(wanted_events),
+        "dual_mission_events": dual_mission_events,
         "last_wanted": wanted_events[-1][:240] if wanted_events else None,
         "health": last_health[:360] if last_health else None,
         "server_diag": last_server_diag[:360] if last_server_diag else None,
         "pop_diag": last_pop_diag[:360] if last_pop_diag else None,
         "pop_telemetry": last_pop_telemetry[:360] if last_pop_telemetry else None,
+        "mirror_qual": last_mirror_qual[:360] if last_mirror_qual else None,
+        "animal_sync_last": animal_sync_last,
+        "animal_keep_last": animal_keep_last,
+        "foreign_prewarm_last": foreign_prewarm_last,
         "alert_count": len(alerts),
         "alerts_sample": alerts[-5:],
         "tail": [l[:240] for l in lines[-4:]],
@@ -129,7 +146,7 @@ def format_text_report(digests: list[dict[str, Any]]) -> str:
         out.append(
             f"  events: zone={d['zone_events']} wanted={d['wanted_transitions']} alerts={d['alert_count']}"
         )
-        for key in ("health", "server_diag", "pop_diag", "pop_telemetry", "last_wanted"):
+        for key in ("health", "server_diag", "pop_diag", "pop_telemetry", "mirror_qual", "last_wanted"):
             if d[key]:
                 out.append(f"  {key}: {d[key]}")
         if d["alerts_sample"]:

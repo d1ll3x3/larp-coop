@@ -190,6 +190,8 @@ natives! {
     SetBlipCoords = 0x1dc2_b631_b009_8b0a @ 0x44c_28c0;
     RemoveBlip = 0xb855_5ab5_0d3c_3625 @ 0x44c_2080;
     DoesBlipExist = 0xbf7f_4c4e_327d_05e8 @ 0x44b_db20;
+    // (blip: i32) -> Vector3: one cell; null-checks blip handle via `FUN_1415446d0` and reads coords via vtable `+0x28`.
+    GetBlipCoords = 0x6842_59fc_dfe3_ce68 @ 0x44b_e560;
     SetEntityHealth = 0x7420_54ea_53d8_9812 @ 0x3c1_3be0;
     HasEntityBeenDamagedByEntity = 0xeebc_5379_8491_8413 @ 0x3c0_d1a0;
     ClearEntityLastDamageEntity = 0xb231_02f0_44e6_5382 @ 0x3c0_63a0;
@@ -871,7 +873,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 316);
+        assert_eq!(NATIVES.len(), 317);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

@@ -451,6 +451,91 @@ pub fn select_current_host(
     None
 }
 
+/// Selects the active co-op mission leader among ANY fresh connected participant
+/// (`Primary`, `Secondary`, OR `3rd/4th Extra`) currently flagged `IN_MISSION`.
+///
+/// Unlike [`select_current_host`] (which strictly mirrors `coop-server`'s canonical
+/// save/story-host priority `Primary > Secondary > Any`), this helper generalizes live
+/// mission guidance, cutscene awareness, and voluntary regroup so ANY teammate who
+/// launches a mission can be assisted by the whole 2–4 player party without stealing
+/// canonical save/story ownership.
+///
+/// Returns `None` if no remote peer is actively in a mission, or if the local player
+/// is also in a mission with equal/higher `(host_priority_rank, player_id)`.
+pub fn select_active_mission_leader(
+    local_id: u8,
+    local_role: u8,
+    local_in_mission: bool,
+    remotes: &[RemotePlayerSlot],
+) -> Option<&RemotePlayerSlot> {
+    if local_id == 0 {
+        return None;
+    }
+    let local_key = host_priority_key(local_role, local_id);
+    let leader = remotes
+        .iter()
+        .filter(|r| {
+            r.active != 0
+                && r.player_id != 0
+                && r.player_id != local_id
+                && r.age_ms <= HOST_FRESH_MS
+                && r.flags & pflag::IN_MISSION != 0
+        })
+        .min_by_key(|r| host_priority_key(r.role, r.player_id))?;
+    if local_in_mission && local_key < host_priority_key(leader.role, leader.player_id) {
+        return None;
+    }
+    Some(leader)
+}
+
+/// Detects when both the local player AND at least one fresh remote participant are
+/// simultaneously running local story missions (`pflag::IN_MISSION != 0`), returning
+/// the highest-priority conflicting remote `player_id` so the runtime can log a clear
+/// diagnostic while keeping every local safety guard active.
+pub fn detect_dual_mission_conflict(
+    local_id: u8,
+    local_in_mission: bool,
+    remotes: &[RemotePlayerSlot],
+) -> Option<u8> {
+    if local_id == 0 || !local_in_mission {
+        return None;
+    }
+    remotes
+        .iter()
+        .filter(|r| {
+            r.active != 0
+                && r.player_id != 0
+                && r.player_id != local_id
+                && r.age_ms <= HOST_FRESH_MS
+                && r.flags & pflag::IN_MISSION != 0
+        })
+        .min_by_key(|r| host_priority_key(r.role, r.player_id))
+        .map(|r| r.player_id)
+}
+
+/// Assigns a deterministic, non-overlapping regroup slot index (`0, 1, 2, ...`) for
+/// `local_id` among all active teammates regrouping to `target_id`.
+///
+/// In a 2-player session (or for the lowest-ID guest in a 3–4 player party), this always
+/// returns `0` (preserving exact behind-host placement), while additional teammates receive
+/// distinct slots (`1`, `2`, ...) so 3–4 players never stack on one spot.
+pub fn participant_regroup_slot(local_id: u8, target_id: u8, remotes: &[RemotePlayerSlot]) -> usize {
+    if local_id == 0 {
+        return 0;
+    }
+    remotes
+        .iter()
+        .filter(|r| {
+            r.active != 0
+                && r.player_id != 0
+                && r.player_id != local_id
+                && r.player_id != target_id
+                && r.age_ms < u32::MAX
+                && r.player_id < local_id
+        })
+        .count()
+}
+
 /// Non-intrusive story HUD guidance state during a remote host's story mission or cutscene.
 ///
 /// Strictly advisory: never freezes the guest, never auto-warps the guest, never
@@ -591,20 +676,44 @@ impl GuestStoryGuide {
             );
         };
 
-        // Primary Host view: never display Guest regroup prompts; only surface a neutral
-        // `PendingOutcome` reminder while F1 is closed so the Host knows confirmation is available.
+        // Primary Host view: surface `PendingOutcome` confirmation reminder while F1 is closed;
+        // when the canonical contract is `Idle` and the canonical Host is NOT busy locally, fall
+        // through to raw active-mission leader guidance so Primary can also assist Secondary or
+        // Extra teammates who launch a mission in free roam.
         if snap.is_host(local_id) {
+            if snap.story_phase() == StoryPhase::PendingOutcome && !local_story.in_cutscene {
+                self.active_host_id = None;
+                self.host_was_in_cutscene = false;
+                self.post_cutscene_since_ms = None;
+                self.pending_retry_attempt = None;
+                self.post_retry_since_ms = None;
+                self.active_outcome = None;
+                return Some(GuestStoryPhase::HostPendingConfirm {
+                    retry_armed: snap.retry_armed(),
+                });
+            }
+            if snap.story_phase() == StoryPhase::Idle
+                && !local_story.busy()
+                && select_active_mission_leader(local_id, local_role, false, remotes).is_some()
+            {
+                return self.step(
+                    connected,
+                    world_settled,
+                    local_id,
+                    local_role,
+                    local_story,
+                    local_pos,
+                    local_vehicle_net_id,
+                    remotes,
+                    now_ms,
+                );
+            }
             self.active_host_id = None;
             self.host_was_in_cutscene = false;
             self.post_cutscene_since_ms = None;
             self.pending_retry_attempt = None;
             self.post_retry_since_ms = None;
             self.active_outcome = None;
-            if snap.story_phase() == StoryPhase::PendingOutcome && !local_story.in_cutscene {
-                return Some(GuestStoryPhase::HostPendingConfirm {
-                    retry_armed: snap.retry_armed(),
-                });
-            }
             return None;
         }
 
@@ -836,7 +945,9 @@ impl GuestStoryGuide {
             self.reset();
             return None;
         }
-        let Some(host) = select_current_host(local_id, local_role, false, remotes) else {
+        let Some(host) = select_active_mission_leader(local_id, local_role, false, remotes)
+            .or_else(|| select_current_host(local_id, local_role, false, remotes))
+        else {
             self.reset();
             return None;
         };
@@ -948,7 +1059,13 @@ pub fn regroup_menu_hint(
     if !connected || local_id == 0 {
         return RegroupMenuHint::Teammate;
     }
-    let Some(host) = select_current_host(local_id, local_role, local_in_mission, remotes) else {
+    let host = if !local_in_mission {
+        select_active_mission_leader(local_id, local_role, false, remotes)
+            .or_else(|| select_current_host(local_id, local_role, false, remotes))
+    } else {
+        select_current_host(local_id, local_role, local_in_mission, remotes)
+    };
+    let Some(host) = host else {
         return RegroupMenuHint::Teammate;
     };
     match check_host_health(host) {
@@ -1046,6 +1163,8 @@ pub struct RegroupTarget {
     pub host_vehicle_net_id: u32,
     pub dest_spot: Vec3,
     pub bring_local_vehicle: bool,
+    /// Deterministic non-overlapping candidate slot (`0..`) for 2–4 player regroup spacing.
+    pub regroup_slot: usize,
 }
 
 /// Validates a voluntary F1 regroup (or explicit teammate warp) request.
@@ -1075,6 +1194,11 @@ pub fn evaluate_voluntary_regroup(
     }
 
     let current_host = select_current_host(local.local_id, local.assigned_role, local.in_mission, remotes);
+    let active_mission_leader = if !local.in_mission {
+        select_active_mission_leader(local.local_id, local.assigned_role, false, remotes)
+    } else {
+        None
+    };
     let (target, is_host) = match requested_player_id {
         Some(pid) if pid != 0 => {
             let Some(slot) = remotes
@@ -1086,17 +1210,33 @@ pub fn evaluate_voluntary_regroup(
             (slot, current_host.is_some_and(|h| h.player_id == slot.player_id))
         }
         _ => match current_host {
-            Some(host) => (host, true),
+            Some(host) => {
+                // If the canonical host is idle in free roam while another teammate (`Secondary`/`Any`)
+                // is actively running a mission, route F1 Regroup directly to the active mission leader.
+                if host.flags & (pflag::IN_MISSION | pflag::IN_CUTSCENE) == 0
+                    && let Some(leader) = active_mission_leader
+                    && leader.player_id != host.player_id
+                {
+                    (leader, false)
+                } else {
+                    (host, true)
+                }
+            }
             None => {
-                // Local is the host: allow voluntary free-roam TP to a healthy remote teammate.
+                // Local is the canonical host: prefer a healthy teammate actively running a mission,
+                // otherwise any healthy remote teammate in free roam.
                 let active_remotes = remotes
                     .iter()
                     .filter(|r| r.active != 0 && r.player_id != 0 && r.player_id != local.local_id && r.age_ms < u32::MAX);
+                let healthy_mission_mate = active_mission_leader.filter(|r| check_host_health(r) == HostHealth::Healthy);
                 let healthy_mate = active_remotes
                     .clone()
                     .filter(|r| check_host_health(r) == HostHealth::Healthy)
                     .min_by_key(|r| r.player_id);
-                let Some(slot) = healthy_mate.or_else(|| active_remotes.min_by_key(|r| r.player_id)) else {
+                let Some(slot) = healthy_mission_mate
+                    .or(healthy_mate)
+                    .or_else(|| active_remotes.min_by_key(|r| r.player_id))
+                else {
                     return Err(RegroupBlockReason::NoHost { is_guest: false });
                 };
                 (slot, false)
@@ -1135,10 +1275,16 @@ pub fn evaluate_voluntary_regroup(
     // Never drop a whole driven vehicle onto a host actively running an on-foot story mission.
     let target_in_mission = target.flags & pflag::IN_MISSION != 0;
     let bring_local_vehicle = host_vehicle_net_id == 0 && local.in_vehicle_driver && !target_in_mission;
+    let regroup_slot = participant_regroup_slot(local.local_id, target.player_id, remotes);
     let dest_spot = if bring_local_vehicle {
-        beside::beside_spot(target.pos, target.heading, 0)
+        beside::beside_spot(
+            target.pos,
+            target.heading,
+            (regroup_slot % usize::from(beside::BESIDE_SPOTS)) as u8,
+        )
     } else {
-        beside::candidate_spots(target.pos, target.heading, BEHIND_M)[0]
+        let spots = beside::candidate_spots(target.pos, target.heading, BEHIND_M);
+        spots[regroup_slot % spots.len()]
     };
 
     Ok(RegroupTarget {
@@ -1149,6 +1295,7 @@ pub fn evaluate_voluntary_regroup(
         host_vehicle_net_id,
         dest_spot,
         bring_local_vehicle,
+        regroup_slot,
     })
 }
 
@@ -1160,6 +1307,18 @@ pub fn pick_clear_regroup_spot(
     host_heading: f32,
     bring_local_vehicle: bool,
     nearby_vehicles: &[Vec3],
+) -> Vec3 {
+    pick_clear_regroup_spot_for_slot(host_pos, host_heading, bring_local_vehicle, nearby_vehicles, 0)
+}
+
+/// Slot-rotated variant of [`pick_clear_regroup_spot`] for 2–4 player parties so multiple
+/// teammates regrouping simultaneously prefer distinct non-overlapping positions.
+pub fn pick_clear_regroup_spot_for_slot(
+    host_pos: Vec3,
+    host_heading: f32,
+    bring_local_vehicle: bool,
+    nearby_vehicles: &[Vec3],
+    regroup_slot: usize,
 ) -> Vec3 {
     let min_clear = if bring_local_vehicle {
         beside::BESIDE_CLEAR_M * 1.75
@@ -1173,9 +1332,10 @@ pub fn pick_clear_regroup_spot(
     } else {
         beside::candidate_spots(host_pos, host_heading, BEHIND_M)
     };
-    let primary = candidates[0];
-    candidates
-        .into_iter()
+    let start = regroup_slot % candidates.len();
+    let primary = candidates[start];
+    (0..candidates.len())
+        .map(|off| candidates[(start + off) % candidates.len()])
         .find(|&spot| !nearby_vehicles.iter().any(|&vp| far(spot, vp) < min_clear))
         .unwrap_or(primary)
 }
@@ -1887,6 +2047,59 @@ pub struct StoryProbePedSample {
     pub classified_friendly: bool,
 }
 
+/// Source category of a strictly read-only, native-verified blipped mission entity coordinate
+/// (`GetBlipFromEntity` + `GetBlipCoords`). Never fabricated or extrapolated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MissionObjectiveKind {
+    /// Blipped mission vehicle (highest priority target / getaway / convoy).
+    MissionVehicle = 0,
+    /// Blipped hostile mission NPC.
+    MissionHostilePed = 1,
+    /// Blipped friendly/contact mission NPC.
+    MissionAllyPed = 2,
+}
+
+/// Verified native blipped mission entity coordinate collected on the mission owner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MissionObjectiveCandidate {
+    pub kind: MissionObjectiveKind,
+    pub pos: Vec3,
+}
+
+/// Validates a native blipped objective coordinate: must be finite, within playable map bounds,
+/// and non-origin (`> 1 m` from `(0, 0, 0)` where uninitialized/empty engine blips report zero).
+#[inline]
+pub fn is_valid_verified_objective_coord(pos: Vec3) -> bool {
+    is_valid_story_coord(pos) && (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]) > 1.0
+}
+
+/// Selects the highest-priority verified mission objective coordinate without EVER fabricating
+/// or extrapolating missing coordinates:
+/// 1. Explicit authoritative `StorySnapshot::objective()` (when valid) ALWAYS wins.
+/// 2. Otherwise selects the highest-priority valid native blipped mission entity
+///    (`MissionVehicle < MissionHostilePed < MissionAllyPed`), tie-broken by proximity to `local_pos`.
+/// 3. Returns `None` if no valid playable coordinate exists.
+pub fn select_verified_mission_objective(
+    explicit_contract_obj: Option<Vec3>,
+    local_pos: Option<Vec3>,
+    candidates: &[MissionObjectiveCandidate],
+) -> Option<Vec3> {
+    if let Some(p) = explicit_contract_obj.filter(|&p| is_valid_story_coord(p)) {
+        return Some(p);
+    }
+    let ref_pos = local_pos.filter(|&p| is_valid_story_coord(p));
+    candidates
+        .iter()
+        .filter(|c| is_valid_verified_objective_coord(c.pos))
+        .min_by(|a, b| {
+            a.kind.cmp(&b.kind).then_with(|| match ref_pos {
+                Some(lp) => far(a.pos, lp).total_cmp(&far(b.pos, lp)),
+                None => std::cmp::Ordering::Equal,
+            })
+        })
+        .map(|c| c.pos)
+}
+
 /// Strictly read-only summary collected inside `WorldPop::scan_owner_world` ONLY when
 /// `LARP_COOP_STORY_PROBE=1` (zero extra pool scans, zero new natives/hashes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1900,6 +2113,7 @@ pub struct StoryProbeWorldSummary {
     pub blipped_friendly_peds: u16,
     pub unknown_rel_peds: u16,
     pub ally_in_combat_other_peds: u16,
+    pub verified_obj_active: bool,
     pub sample_count: u8,
     pub samples: [StoryProbePedSample; MAX_STORY_PROBE_PED_SAMPLES],
 }
@@ -2139,6 +2353,9 @@ impl StoryProbe {
                 w.unknown_rel_peds,
                 w.ally_in_combat_other_peds,
             );
+            if w.verified_obj_active {
+                line.push_str(" vobj=1");
+            }
             let n = usize::from(w.sample_count).min(MAX_STORY_PROBE_PED_SAMPLES);
             if n > 0 {
                 line.push_str(" peds=[");
@@ -3915,6 +4132,187 @@ mod tests {
             select_current_host(3, Protagonist::Any as u8, true, &[primary_id1, secondary_id2]).map(|r| r.player_id),
             Some(1),
             "Extra Any with local IN_MISSION must never hijack mission-host priority from Primary"
+        );
+    }
+
+    #[test]
+    fn all_participant_missions_support_extra_and_secondary_leaders_dual_conflict_and_multi_slot_regroup() {
+        let p1_idle = remote_slot(1, Protagonist::Primary, [10.0, 0.0, 10.0], 0);
+        let p2_idle = remote_slot(2, Protagonist::Secondary, [20.0, 0.0, 10.0], 0);
+        let p3_extra_mission = remote_slot(3, Protagonist::Any, [250.0, 40.0, 10.0], pflag::IN_MISSION);
+        let p3_extra_cutscene =
+            remote_slot(3, Protagonist::Any, [250.0, 40.0, 10.0], pflag::IN_MISSION | pflag::IN_CUTSCENE);
+        let p4_idle = remote_slot(4, Protagonist::Any, [30.0, 0.0, 10.0], 0);
+
+        // 1. Canonical host (`select_current_host`) stays Primary #1 (save/story authority untouched),
+        //    while `select_active_mission_leader` recognizes Extra #3 as the live mission leader for
+        //    Primary #1, Secondary #2, AND Extra #4!
+        assert_eq!(
+            select_active_mission_leader(1, Protagonist::Primary as u8, false, &[p2_idle, p3_extra_mission, p4_idle])
+                .map(|r| r.player_id),
+            Some(3)
+        );
+        assert_eq!(
+            select_active_mission_leader(2, Protagonist::Secondary as u8, false, &[p1_idle, p3_extra_mission, p4_idle])
+                .map(|r| r.player_id),
+            Some(3)
+        );
+        assert_eq!(
+            select_active_mission_leader(4, Protagonist::Any as u8, false, &[p1_idle, p2_idle, p3_extra_mission])
+                .map(|r| r.player_id),
+            Some(3)
+        );
+
+        // 2. Primary #1 (`snap.is_host(1) == true`, `StoryPhase::Idle`) STILL receives live HUD guidance
+        //    when Extra #3 launches a mission and enters/exits a mission cutscene!
+        let idle_snap = story_snap(1, StoryPhase::Idle, 1, 0, 0, 0, None, StoryOutcome::None, 0);
+        let mut p1_guide = GuestStoryGuide::default();
+        assert_eq!(
+            p1_guide.step_with_contract(
+                true,
+                true,
+                1,
+                Protagonist::Primary as u8,
+                Story::default(),
+                Some([10.0, 0.0, 10.0]),
+                0,
+                &[p2_idle, p3_extra_mission, p4_idle],
+                Some(&idle_snap),
+                1_000.0,
+            ),
+            Some(GuestStoryPhase::HostInMission { host_id: 3, dist_m: Some(243), far: true })
+        );
+        assert_eq!(
+            p1_guide.step_with_contract(
+                true,
+                true,
+                1,
+                Protagonist::Primary as u8,
+                Story::default(),
+                Some([10.0, 0.0, 10.0]),
+                0,
+                &[p2_idle, p3_extra_cutscene, p4_idle],
+                Some(&idle_snap),
+                2_000.0,
+            ),
+            Some(GuestStoryPhase::HostInCutscene { host_id: 3, in_mission: true })
+        );
+        assert_eq!(
+            p1_guide.step_with_contract(
+                true,
+                true,
+                1,
+                Protagonist::Primary as u8,
+                Story::default(),
+                Some([10.0, 0.0, 10.0]),
+                0,
+                &[p2_idle, p3_extra_mission, p4_idle],
+                Some(&idle_snap),
+                3_000.0,
+            ),
+            Some(GuestStoryPhase::CutsceneEndedRegroup { host_id: 3, in_mission: true, dist_m: Some(243) })
+        );
+        // Primary #1 F1 regroup targets Extra #3 (the active mission leader), not idle Secondary #2.
+        let p1_local = local_ready(1, Protagonist::Primary, [10.0, 0.0, 10.0]);
+        let p1_regroup = evaluate_voluntary_regroup(
+            &p1_local,
+            None,
+            &[p2_idle, p3_extra_mission, p4_idle],
+            f64::MIN,
+            5_000.0,
+        )
+        .expect("Primary can regroup to Extra running a mission");
+        assert_eq!(p1_regroup.player_id, 3);
+        assert!(!p1_regroup.is_host);
+
+        // Extra #4 F1 regroup also targets Extra #3 (active mission leader) when Primary #1 is idle.
+        let p4_local = local_ready(4, Protagonist::Any, [30.0, 0.0, 10.0]);
+        let p4_regroup = evaluate_voluntary_regroup(
+            &p4_local,
+            None,
+            &[p1_idle, p2_idle, p3_extra_mission],
+            f64::MIN,
+            5_000.0,
+        )
+        .expect("Extra #4 regroups directly to Extra #3 mission leader");
+        assert_eq!(p4_regroup.player_id, 3);
+        assert!(!p4_regroup.is_host);
+
+        // 3. Dual-mission conflict detection flags simultaneous local + remote `IN_MISSION`
+        //    without ever disabling local mission/cutscene safety guards.
+        assert_eq!(detect_dual_mission_conflict(1, false, &[p3_extra_mission]), None);
+        assert_eq!(detect_dual_mission_conflict(1, true, &[p2_idle, p4_idle]), None);
+        assert_eq!(detect_dual_mission_conflict(1, true, &[p2_idle, p3_extra_mission]), Some(3));
+        assert_eq!(
+            role_switch_gate(true, Story { in_mission: true, in_cutscene: false }, false),
+            RoleGate::Run { enabled: false }
+        );
+        assert_eq!(
+            role_switch_gate(true, Story { in_mission: true, in_cutscene: false }, true),
+            RoleGate::Restore
+        );
+        assert!(!dedup_allowed(true, Story { in_mission: true, in_cutscene: false }));
+
+        // 4. Multi-slot regroup spacing assigns distinct non-overlapping landing spots across 3 guests.
+        let host_p1 = remote_slot(1, Protagonist::Primary, [300.0, 100.0, 15.0], pflag::IN_MISSION);
+        let plan_p2 = evaluate_voluntary_regroup(
+            &local_ready(2, Protagonist::Secondary, [0.0, 0.0, 10.0]),
+            None,
+            &[host_p1, remote_slot(3, Protagonist::Any, [0.0, 5.0, 10.0], 0), p4_idle],
+            f64::MIN,
+            5_000.0,
+        )
+        .unwrap();
+        let plan_p3 = evaluate_voluntary_regroup(
+            &local_ready(3, Protagonist::Any, [0.0, 5.0, 10.0]),
+            None,
+            &[host_p1, p2_idle, p4_idle],
+            f64::MIN,
+            5_000.0,
+        )
+        .unwrap();
+        let plan_p4 = evaluate_voluntary_regroup(
+            &local_ready(4, Protagonist::Any, [0.0, 10.0, 10.0]),
+            None,
+            &[host_p1, p2_idle, remote_slot(3, Protagonist::Any, [0.0, 5.0, 10.0], 0)],
+            f64::MIN,
+            5_000.0,
+        )
+        .unwrap();
+        assert_eq!((plan_p2.regroup_slot, plan_p3.regroup_slot, plan_p4.regroup_slot), (0, 1, 2));
+        assert_ne!(plan_p2.dest_spot, plan_p3.dest_spot);
+        assert_ne!(plan_p3.dest_spot, plan_p4.dest_spot);
+        assert_ne!(plan_p2.dest_spot, plan_p4.dest_spot);
+        let s0 = pick_clear_regroup_spot_for_slot(host_p1.pos, host_p1.heading, false, &[], plan_p2.regroup_slot);
+        let s1 = pick_clear_regroup_spot_for_slot(host_p1.pos, host_p1.heading, false, &[], plan_p3.regroup_slot);
+        assert_ne!(s0, s1);
+
+        // 5. Verified blipped mission objective selector: explicit contract > blipped veh > hostile > ally; never invents coords.
+        let cands = [
+            MissionObjectiveCandidate { kind: MissionObjectiveKind::MissionAllyPed, pos: [100.0, 10.0, 10.0] },
+            MissionObjectiveCandidate { kind: MissionObjectiveKind::MissionHostilePed, pos: [120.0, 10.0, 10.0] },
+            MissionObjectiveCandidate { kind: MissionObjectiveKind::MissionVehicle, pos: [180.0, 10.0, 10.0] },
+            MissionObjectiveCandidate { kind: MissionObjectiveKind::MissionVehicle, pos: [130.0, 10.0, 10.0] },
+        ];
+        assert_eq!(
+            select_verified_mission_objective(Some([500.0, 500.0, 20.0]), Some([100.0, 10.0, 10.0]), &cands),
+            Some([500.0, 500.0, 20.0])
+        );
+        assert_eq!(
+            select_verified_mission_objective(None, Some([100.0, 10.0, 10.0]), &cands),
+            Some([130.0, 10.0, 10.0])
+        );
+        assert_eq!(
+            select_verified_mission_objective(
+                None,
+                Some([100.0, 10.0, 10.0]),
+                &[
+                    MissionObjectiveCandidate { kind: MissionObjectiveKind::MissionVehicle, pos: [0.0, 0.0, 0.0] },
+                    MissionObjectiveCandidate { kind: MissionObjectiveKind::MissionHostilePed, pos: [f32::NAN, 1.0, 1.0] },
+                ],
+            ),
+            None,
+            "invalid or zero coordinates must never be accepted or fabricated"
         );
     }
 }
