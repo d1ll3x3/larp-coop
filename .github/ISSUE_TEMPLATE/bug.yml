@@ -1,0 +1,46 @@
+name: Bug report · Informar de un fallo
+description: Help us reproduce a co-op issue. Puedes escribir en español.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove secrets, IP addresses and personal paths from logs.
+        Elimina claves, direcciones IP y rutas personales de los registros.
+  - type: input
+    id: version
+    attributes:
+      label: Mod version · Versión del mod
+      placeholder: 2.0.0-beta.4.2
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Platforms and roles · Plataformas y roles
+      placeholder: "Host Windows (Primary), guest Linux/Proton (Secondary)"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce · Pasos para reproducirlo
+      description: What did each player do just before the issue? ¿Qué hizo cada jugador justo antes del fallo?
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior · Resultado esperado y observado
+      description: What did each player see? ¿Qué vio cada jugador?
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Optional logs or screenshots · Registros o capturas opcionales
+      description: Include the time of the incident if possible. Indica la hora del fallo si la sabes.
