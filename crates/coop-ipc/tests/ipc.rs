@@ -7,7 +7,8 @@ use std::thread;
 
 use coop_ipc::{
     ActivityState, AttachState, ClientState, EventKind, FILE_SIZE, Ipc, IpcEvent, LocalPopSnapshot, LocalSnapshot, Opened, OwnedVehicle, PopPedSlot,
-    PopVehSlot, QUEUE_CAP, RemotePopSnapshot, VERSION, VehicleSlot, ZoneControlState, feature, get_str, put_str,
+    PopVehSlot, QUEUE_CAP, RemotePopSnapshot, StoryAction, StoryCmdEvent, StoryOutcome, StoryPhase, StorySnapshot, VERSION, VehicleSlot,
+    ZoneControlState, feature, get_str, put_str, story_flag,
 };
 
 fn temp_ipc(name: &str) -> PathBuf {
@@ -171,6 +172,64 @@ fn creates_attaches_and_roundtrips_header_seqlocks_and_events() {
     let (m3, hb3) = a.mute_local_input_raw();
     assert!(!m3 && hb3 == 2);
 
+    // Beta.1 StorySnapshot seqlock region + StoryCmd SPSC roundtrip.
+    let story = StorySnapshot {
+        valid: 1,
+        host_id: 1,
+        phase: StoryPhase::Active as u8,
+        last_outcome: StoryOutcome::None as u8,
+        objective_active: 1,
+        flags: story_flag::HOST_CONNECTED,
+        session_id: 9,
+        mission_seq: 2,
+        attempt_seq: 3,
+        revision: 11,
+        last_outcome_mission_seq: 0,
+        last_outcome_attempt_seq: 0,
+        objective_pos: [320.5, -140.25, 19.0],
+        ..StorySnapshot::default()
+    };
+    b.write_story(&story);
+    assert_eq!(a.read_story(), Some(story));
+    assert!(story.is_host(1) && !story.is_host(2));
+    assert_eq!(story.objective(), Some([320.5, -140.25, 19.0]));
+
+    // SAFETY: single producer/consumer in test.
+    unsafe {
+        assert!(a.game_to_client().push(IpcEvent::story_cmd_for(&story, StoryAction::SetObjective, Some([320.5, -140.25, 19.0]))));
+        let ev = b.game_to_client().pop().unwrap();
+        assert_eq!(
+            ev.decode_story_cmd(),
+            Some(StoryCmdEvent {
+                action: StoryAction::SetObjective,
+                session_id: 9,
+                mission_seq: 2,
+                attempt_seq: 3,
+                expected_revision: 11,
+                objective_pos: Some([320.5, -140.25, 19.0]),
+            })
+        );
+    }
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn rejects_incompatible_v24_ipc_file_on_open_existing_and_upgrades_on_open() {
+    let path = temp_ipc("compat-v24");
+    let mut legacy = vec![0u8; 74_688];
+    legacy[0..8].copy_from_slice(b"LARPC24\0");
+    legacy[8..12].copy_from_slice(&24u32.to_le_bytes());
+    legacy[12..16].copy_from_slice(&(74_688u32).to_le_bytes());
+    std::fs::write(&path, &legacy).unwrap();
+
+    let err = Ipc::open_existing(&path).err().expect("v24 file must be rejected by v25 open_existing");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let upgraded = Ipc::open(&path).unwrap();
+    assert_eq!(upgraded.header().version, VERSION);
+    assert_eq!(upgraded.header().struct_size, FILE_SIZE as u32);
+    assert_eq!(upgraded.read_story(), Some(StorySnapshot::default()));
     let _ = std::fs::remove_file(path);
 }
 

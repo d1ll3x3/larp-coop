@@ -205,14 +205,21 @@ fn two_clients_and_one_dedicated_server_full_lifecycle() {
         ipc2.read_client().is_some_and(|c| c.remotes.iter().any(|r| r.active != 0 && r.player_id == 1 && r.flags & pflag::PAUSED != 0))
     });
 
-    // Verify `coop-client inspect --once --json` works cleanly on IPC v24.
+    // Verify `coop-client inspect --once --json` works cleanly on current IPC layout.
     let inspect_out = Command::new(env!("CARGO_BIN_EXE_coop-client"))
         .args(["inspect", "--ipc", ipc2_path.to_str().unwrap(), "--once", "--json"])
         .output()
         .expect("inspect runs");
     assert!(inspect_out.status.success());
     let json_text = String::from_utf8_lossy(&inspect_out.stdout);
-    assert!(json_text.contains("\"version\":24") && json_text.contains("\"name\":\"Alpha\"") && json_text.contains("\"paused\":true"), "{json_text}");
+    let expected_ver = format!("\"version\":{}", coop_ipc::VERSION);
+    assert!(
+        json_text.contains(&expected_ver)
+            && json_text.contains("\"story\":{")
+            && json_text.contains("\"name\":\"Alpha\"")
+            && json_text.contains("\"paused\":true"),
+        "{json_text}"
+    );
 
     // Gracefully disconnect client 1 -> client 2 receives PlayerLeft immediately -> newcomer reuses freed Primary role!
     #[cfg(unix)]
@@ -321,4 +328,231 @@ fn duplicate_ipc_client_is_blocked_and_same_name_reconnect_evicts_old_peer() {
     let _ = std::fs::remove_file(coop_ipc::ipc_lock_path(&ipc_b1));
     let _ = std::fs::remove_file(&ipc_b2);
     let _ = std::fs::remove_file(coop_ipc::ipc_lock_path(&ipc_b2));
+}
+
+fn spawn_client_role(port: u16, secret: &str, name: &str, role: &str, ipc: &Path) -> Proc {
+    Proc(
+        Command::new(env!("CARGO_BIN_EXE_coop-client"))
+            .args([
+                "--server",
+                &format!("127.0.0.1:{port}"),
+                "--secret",
+                secret,
+                "--name",
+                name,
+                "--role",
+                role,
+                "--ipc",
+                ipc.to_str().unwrap(),
+                "--duration",
+                "45",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("coop-client starts"),
+    )
+}
+
+#[test]
+fn automated_bot_story_qa_two_missions_restart_host_handover_and_inspect_json() {
+    use coop_ipc::{StoryAction, StoryOutcome, StoryPhase};
+    use coop_proto::{PRIMARY_MODEL_KEY, SECONDARY_MODEL_KEY};
+
+    let port1 = free_port();
+    let secret = "story-bot-qa-secret";
+    let srv1 = spawn_server(port1, secret);
+    std::thread::sleep(Duration::from_millis(120));
+
+    let ipc_host1 = temp_ipc("story-bot-host1");
+    let ipc_guest = temp_ipc("story-bot-guest");
+    let ipc_host2 = temp_ipc("story-bot-host2");
+
+    let mut c_host1 = Some(spawn_client_role(port1, secret, "HostBot1", "primary", &ipc_host1));
+    let c_guest = spawn_client_role(port1, secret, "GuestBot", "secondary", &ipc_guest);
+    let h1 = open_ipc_wait(&ipc_host1, 5_000);
+    let g = open_ipc_wait(&ipc_guest, 5_000);
+
+    let mut hb_h1 = 1u64;
+    let mut hb_g = 1u64;
+    let mut t_ms = 1_000u32;
+    let mut h1_flags = 0u16;
+    let tick_pair = |h1_on: bool, h1_f: u16, t: &mut u32, h_hb: &mut u64, g_hb: &mut u64| {
+        *t += 33;
+        if h1_on {
+            *h_hb += 1;
+            h1.write_local(&LocalSnapshot {
+                valid: 1,
+                role: Protagonist::Primary as u8,
+                time_ms: *t,
+                flags: h1_f,
+                model_key: PRIMARY_MODEL_KEY,
+                pos: [100.0, 200.0, 12.0],
+                health: 200,
+                max_health: 200,
+                ..LocalSnapshot::default()
+            });
+            h1.header_raw().game_heartbeat.store(*h_hb, Ordering::Release);
+            // SAFETY: sole consumer.
+            while unsafe { h1.client_to_game().pop() }.is_some() {}
+        }
+        *g_hb += 1;
+        g.write_local(&LocalSnapshot {
+            valid: 1,
+            role: Protagonist::Secondary as u8,
+            time_ms: *t,
+            flags: 0,
+            model_key: SECONDARY_MODEL_KEY,
+            pos: [104.0, 200.0, 12.0],
+            health: 200,
+            max_health: 200,
+            ..LocalSnapshot::default()
+        });
+        g.header_raw().game_heartbeat.store(*g_hb, Ordering::Release);
+        // SAFETY: sole consumer.
+        while unsafe { g.client_to_game().pop() }.is_some() {}
+    };
+
+    wait_until(5_000, "real HostBot1 and GuestBot connect in StoryPhase::Idle", || {
+        tick_pair(true, h1_flags, &mut t_ms, &mut hb_h1, &mut hb_g);
+        h1.header().server_connected
+            && g.header().server_connected
+            && h1.read_story().is_some_and(|s| s.is_valid() && s.is_host(h1.header().local_player_id) && s.story_phase() == StoryPhase::Idle)
+            && g.read_story().is_some_and(|s| s.is_valid() && s.host_id == h1.header().local_player_id && s.story_phase() == StoryPhase::Idle)
+    });
+    let sess1 = h1.read_story().unwrap().session_id;
+    assert_ne!(sess1, 0);
+
+    // Mission 1: Active -> explicit waypoint objective -> double-click Retry -> Pending -> stale Attempt 1 Complete rejected -> ConfirmComplete.
+    h1_flags = pflag::IN_MISSION;
+    wait_until(4_000, "Mission 1 Active over real localhost processes", || {
+        tick_pair(true, h1_flags, &mut t_ms, &mut hb_h1, &mut hb_g);
+        h1.read_story().is_some_and(|s| s.story_phase() == StoryPhase::Active && s.mission_seq == 1 && s.attempt_seq == 1)
+            && g.read_story().is_some_and(|s| s.story_phase() == StoryPhase::Active && s.mission_seq == 1 && s.attempt_seq == 1)
+    });
+
+    let snap_m1 = h1.read_story().unwrap();
+    let wp = [512.25, -240.5, 18.0];
+    // SAFETY: sole producer.
+    unsafe {
+        assert!(h1.game_to_client().push(IpcEvent::story_cmd_for(&snap_m1, StoryAction::SetObjective, Some(wp))));
+    }
+    wait_until(4_000, "Mission 1 objective arrives on GuestBot IPC", || {
+        tick_pair(true, h1_flags, &mut t_ms, &mut hb_h1, &mut hb_g);
+        h1.read_story().is_some_and(|s| s.objective() == Some(wp))
+            && g.read_story().is_some_and(|s| s.objective() == Some(wp))
+    });
+
+    // Double-click ConfirmRetry bound to same (attempt=1, rev): must advance attempt ONCE (1 -> 2).
+    let snap_obj = h1.read_story().unwrap();
+    let retry_ev = IpcEvent::story_cmd_for(&snap_obj, StoryAction::ConfirmRetry, None);
+    // SAFETY: sole producer.
+    unsafe {
+        assert!(h1.game_to_client().push(retry_ev));
+        assert!(h1.game_to_client().push(retry_ev));
+    }
+    wait_until(4_000, "double-click Retry advances attempt to 2 and clears objective", || {
+        tick_pair(true, h1_flags, &mut t_ms, &mut hb_h1, &mut hb_g);
+        g.read_story().is_some_and(|s| s.mission_seq == 1 && s.attempt_seq == 2 && s.objective().is_none())
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(g.read_story().unwrap().attempt_seq, 2);
+
+    // Drop IN_MISSION -> PendingOutcome, attempt stale Complete for attempt 1 (rejected), then valid Complete for attempt 2.
+    h1_flags = 0;
+    wait_until(4_000, "Mission 1 drops to PendingOutcome", || {
+        tick_pair(true, h1_flags, &mut t_ms, &mut hb_h1, &mut hb_g);
+        h1.read_story().is_some_and(|s| s.story_phase() == StoryPhase::PendingOutcome && s.attempt_seq == 2)
+            && g.read_story().is_some_and(|s| s.story_phase() == StoryPhase::PendingOutcome && s.attempt_seq == 2)
+    });
+    let snap_p1 = h1.read_story().unwrap();
+    // SAFETY: sole producer.
+    unsafe {
+        assert!(h1.game_to_client().push(IpcEvent::story_confirm_complete(sess1, 1, 1, snap_p1.revision)));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(g.read_story().unwrap().story_phase(), StoryPhase::PendingOutcome);
+    // SAFETY: sole producer.
+    unsafe {
+        assert!(h1.game_to_client().push(IpcEvent::story_cmd_for(&snap_p1, StoryAction::ConfirmComplete, None)));
+    }
+    wait_until(4_000, "Mission 1 Confirmed Completed on GuestBot IPC", || {
+        tick_pair(true, h1_flags, &mut t_ms, &mut hb_h1, &mut hb_g);
+        g.read_story().is_some_and(|s| {
+            s.story_phase() == StoryPhase::Idle
+                && s.story_outcome() == StoryOutcome::Completed
+                && s.last_outcome_mission_seq == 1
+                && s.last_outcome_attempt_seq == 2
+        })
+    });
+
+    // Mission 2: Active -> HostBot1 exits cleanly -> GuestBot sees HostLeft -> HostBot2 takes Primary with NEW session_id!
+    h1_flags = pflag::IN_MISSION;
+    wait_until(4_000, "Mission 2 starts at mission_seq=2", || {
+        tick_pair(true, h1_flags, &mut t_ms, &mut hb_h1, &mut hb_g);
+        g.read_story().is_some_and(|s| s.story_phase() == StoryPhase::Active && s.mission_seq == 2)
+    });
+    #[cfg(unix)]
+    if let Some(ref mut proc) = c_host1 {
+        // SAFETY: sending SIGTERM to our own child process for clean Goodbye.
+        unsafe { libc::kill(proc.0.id() as libc::pid_t, libc::SIGTERM) };
+    }
+    wait_until(5_000, "GuestBot receives HostLeft after HostBot1 exits mid-Mission 2", || {
+        tick_pair(false, 0, &mut t_ms, &mut hb_h1, &mut hb_g);
+        g.read_story().is_some_and(|s| {
+            s.host_id == 0
+                && !s.host_connected()
+                && s.story_phase() == StoryPhase::Idle
+                && s.story_outcome() == StoryOutcome::HostLeft
+                && s.last_outcome_mission_seq == 2
+        })
+    });
+    drop(c_host1.take());
+
+    let _c_host2 = spawn_client_role(port1, secret, "HostBot2", "primary", &ipc_host2);
+    let h2 = open_ipc_wait(&ipc_host2, 5_000);
+    wait_until(5_000, "HostBot2 takes Primary with fresh advanced session_id", || {
+        tick_pair(false, 0, &mut t_ms, &mut hb_h1, &mut hb_g);
+        h2.header().server_connected
+            && g.read_story().is_some_and(|s| {
+                s.host_connected()
+                    && s.host_id == h2.header().local_player_id
+                    && s.session_id != sess1
+                    && s.story_phase() == StoryPhase::Idle
+                    && s.story_outcome() == StoryOutcome::None
+            })
+    });
+    let sess2 = g.read_story().unwrap().session_id;
+    assert_ne!(sess2, sess1);
+
+    // Real `coop-client inspect --once --json` check on GuestBot after handover.
+    let inspect_out = Command::new(env!("CARGO_BIN_EXE_coop-client"))
+        .args(["inspect", "--ipc", ipc_guest.to_str().unwrap(), "--once", "--json"])
+        .output()
+        .expect("inspect runs");
+    assert!(inspect_out.status.success());
+    let json = String::from_utf8_lossy(&inspect_out.stdout);
+    assert!(json.contains(&format!("\"session_id\":{sess2}")), "{json}");
+    assert!(json.contains("\"phase\":\"Idle\",\"phase_code\":0"), "{json}");
+    assert!(!json.contains("cash") && !json.contains("balance") && !json.contains("reward"), "{json}");
+
+    // Restarted server instance must generate a fresh, non-reused session_id (never constant 1).
+    drop((_c_host2, c_guest, srv1));
+    let port2 = free_port();
+    let _srv2 = spawn_server(port2, secret);
+    std::thread::sleep(Duration::from_millis(120));
+    let ipc_restart = temp_ipc("story-bot-restart");
+    let _c_restart = spawn_client_role(port2, secret, "RestartBot", "primary", &ipc_restart);
+    let hr = open_ipc_wait(&ipc_restart, 5_000);
+    wait_until(5_000, "restarted server assigns fresh non-reused story session_id", || {
+        hr.header().server_connected && hr.read_story().is_some_and(|s| s.is_valid() && s.session_id != 0)
+    });
+    let sess_restarted = hr.read_story().unwrap().session_id;
+    assert_ne!(sess_restarted, sess1, "restarted server must not reuse previous session_id");
+    assert_ne!(sess_restarted, sess2, "restarted server must not reuse handover session_id");
+
+    for p in [&ipc_host1, &ipc_guest, &ipc_host2, &ipc_restart] {
+        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(coop_ipc::ipc_lock_path(p));
+    }
 }

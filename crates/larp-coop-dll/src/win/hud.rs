@@ -35,6 +35,8 @@ pub struct HudCtx<'a> {
     pub activity: Option<&'a coop_ipc::ActivityState>,
     pub nameplates_enabled: bool,
     pub menu: Option<&'a crate::menu::MenuView>,
+    pub story_guidance: Option<crate::mission::GuestStoryPhase>,
+    pub story_objective: Option<[f32; 3]>,
     pub now: f64,
 }
 
@@ -99,10 +101,18 @@ impl Hud {
             activity: ctx.activity,
             now_ms: ctx.now,
         };
-        self.engine.build_with_extras(&input, ctx.nameplates_enabled, ctx.menu, &mut self.plan, |world_pos| {
-            // SAFETY: script thread; stack `f32` outputs live across the synchronous handler call.
-            unsafe { project_world_to_screen(world_pos) }
-        });
+        self.engine.build_with_story_objective(
+            &input,
+            ctx.nameplates_enabled,
+            ctx.menu,
+            ctx.story_guidance,
+            ctx.story_objective,
+            &mut self.plan,
+            |world_pos| {
+                // SAFETY: script thread; stack `f32` outputs live across the synchronous handler call.
+                unsafe { project_world_to_screen(world_pos) }
+            },
+        );
 
         // 1. Synchronize pause-map radius & radar objective blip.
         // SAFETY: script thread.

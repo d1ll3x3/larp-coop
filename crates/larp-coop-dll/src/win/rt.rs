@@ -866,34 +866,105 @@ unsafe fn dress(ped: usize, outfit: u32, fallback_outfit: u32) -> DressOutcome {
     }
 }
 
-/// Takes an entity out of the world through its own type-verified deferred-destroy
-/// queue (vehicles -> `Site::Destroy`, peds -> `Site::DestroyPed`), guarding against
-/// null or already-queued destroy components so engine cleanup can never dereference
-/// a torn-down slot.
+/// Read-only lookup of an entity record's unique entity number (`[entity + ENTITY_NUMBER]`,
+/// verified across vehicle and ped records in build `1.0.2.1`).
+pub fn entity_number(entity: usize) -> Option<u32> {
+    if !readable(entity, 0x100) {
+        return None;
+    }
+    read::<u32>(entity + ENTITY_NUMBER)
+}
+
+/// Checks whether `entity` can be cleanly enqueued for deferred destruction **before**
+/// calling `SetEntityAsMissionEntity`, distinguishing ready entities from already-pending
+/// or non-destroyable records using only verified build `1.0.2.1` destroy-component flags.
 ///
 /// # Safety
-/// `entity` is still there; on the script thread.
-pub unsafe fn destroy(entity: usize) {
-    if !readable(entity, 0x100) {
-        return;
-    }
-    let Some(entity_num) = read::<u32>(entity + ENTITY_NUMBER) else {
-        return;
+/// `entity` is a live record; on the script thread.
+pub unsafe fn destroy_readiness(entity: usize) -> crate::pool::DestroyReadiness {
+    use crate::pool::DestroyReadiness;
+
+    let Some(entity_num) = entity_number(entity) else {
+        return DestroyReadiness::NotDestroyable;
     };
     match layout::destroy_route(entity_num) {
         layout::DestroyRoute::Vehicle => {
             if !site(Site::Destroy) {
-                return;
+                return DestroyReadiness::NotDestroyable;
+            }
+            if !site(Site::VehDestroyComp) {
+                return DestroyReadiness::Ready;
+            }
+            // SAFETY: verified vehicle destroy component lookup under script lock.
+            unsafe {
+                locked(|| {
+                    let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::VehDestroyComp)(entity_num);
+                    if comp < 0x1_0000 {
+                        return DestroyReadiness::NotDestroyable;
+                    }
+                    match read::<u32>(comp + layout::VEH_DESTROY_FLAG_OFF) {
+                        Some(f) if f & 0x1 != 0 => DestroyReadiness::AlreadyPending,
+                        Some(_) => DestroyReadiness::Ready,
+                        None => DestroyReadiness::NotDestroyable,
+                    }
+                })
+            }
+        }
+        layout::DestroyRoute::Ped => {
+            if !site(Site::DestroyPed) {
+                return DestroyReadiness::NotDestroyable;
+            }
+            if !site(Site::PedDestroyComp) {
+                return DestroyReadiness::Ready;
+            }
+            // SAFETY: verified ped destroy component lookup under script lock.
+            unsafe {
+                locked(|| {
+                    let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedDestroyComp)(entity_num);
+                    if comp < 0x1_0000 {
+                        return DestroyReadiness::NotDestroyable;
+                    }
+                    match read::<u32>(comp + layout::PED_DESTROY_FLAG_OFF) {
+                        Some(f) if f & 0x3 != 0 => DestroyReadiness::AlreadyPending,
+                        Some(_) => DestroyReadiness::Ready,
+                        None => DestroyReadiness::NotDestroyable,
+                    }
+                })
+            }
+        }
+        layout::DestroyRoute::Unsupported => DestroyReadiness::NotDestroyable,
+    }
+}
+
+/// Takes an entity out of the world through its own type-verified deferred-destroy
+/// queue (vehicles -> `Site::Destroy`, peds -> `Site::DestroyPed`), guarding against
+/// null or already-queued destroy components and returning the exact [`crate::pool::DestroyOutcome`].
+///
+/// # Safety
+/// `entity` is still there; on the script thread.
+pub unsafe fn destroy_checked(entity: usize) -> crate::pool::DestroyOutcome {
+    use crate::pool::DestroyOutcome;
+
+    let Some(entity_num) = entity_number(entity) else {
+        return DestroyOutcome::NotDestroyable;
+    };
+    match layout::destroy_route(entity_num) {
+        layout::DestroyRoute::Vehicle => {
+            if !site(Site::Destroy) {
+                return DestroyOutcome::NotDestroyable;
             }
             // SAFETY: verified vehicle destroy component lookup + vehicle deferred-destroy queue under script lock.
             unsafe {
                 locked(|| {
                     if site(Site::VehDestroyComp) {
                         let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::VehDestroyComp)(entity_num);
-                        if comp < 0x1_0000
-                            || read::<u32>(comp + layout::VEH_DESTROY_FLAG_OFF).is_none_or(|f| f & 0x1 != 0)
-                        {
-                            return;
+                        if comp < 0x1_0000 {
+                            return DestroyOutcome::NotDestroyable;
+                        }
+                        match read::<u32>(comp + layout::VEH_DESTROY_FLAG_OFF) {
+                            Some(f) if f & 0x1 != 0 => return DestroyOutcome::AlreadyPending,
+                            None => return DestroyOutcome::NotDestroyable,
+                            Some(_) => {}
                         }
                     }
                     crash::push(
@@ -903,22 +974,26 @@ pub unsafe fn destroy(entity: usize) {
                         entity as u64,
                     );
                     at::<unsafe extern "system" fn(usize, u8)>(Site::Destroy)(entity, 0);
-                });
+                    DestroyOutcome::Queued
+                })
             }
         }
         layout::DestroyRoute::Ped => {
             if !site(Site::DestroyPed) {
-                return;
+                return DestroyOutcome::NotDestroyable;
             }
             // SAFETY: verified ped destroy component lookup + ped group/vehicle detach + ped deferred-destroy queue under script lock.
             unsafe {
                 locked(|| {
                     if site(Site::PedDestroyComp) {
                         let comp = at::<unsafe extern "system" fn(u32) -> usize>(Site::PedDestroyComp)(entity_num);
-                        if comp < 0x1_0000
-                            || read::<u32>(comp + layout::PED_DESTROY_FLAG_OFF).is_none_or(|f| f & 0x3 != 0)
-                        {
-                            return;
+                        if comp < 0x1_0000 {
+                            return DestroyOutcome::NotDestroyable;
+                        }
+                        match read::<u32>(comp + layout::PED_DESTROY_FLAG_OFF) {
+                            Some(f) if f & 0x3 != 0 => return DestroyOutcome::AlreadyPending,
+                            None => return DestroyOutcome::NotDestroyable,
+                            Some(_) => {}
                         }
                     }
                     crash::push(
@@ -928,11 +1003,21 @@ pub unsafe fn destroy(entity: usize) {
                         entity as u64,
                     );
                     at::<unsafe extern "system" fn(usize, u8)>(Site::DestroyPed)(entity, 1);
-                });
+                    DestroyOutcome::Queued
+                })
             }
         }
-        layout::DestroyRoute::Unsupported => {}
+        layout::DestroyRoute::Unsupported => DestroyOutcome::NotDestroyable,
     }
+}
+
+/// Fire-and-forget wrapper around [`destroy_checked`] for teardown paths.
+///
+/// # Safety
+/// `entity` is still there; on the script thread.
+pub unsafe fn destroy(entity: usize) {
+    // SAFETY: delegated directly to `destroy_checked` on the script thread.
+    let _ = unsafe { destroy_checked(entity) };
 }
 
 /// Whether direct C++ weapon acquisition (`SubmitWeaponAcq`, zero script-VM GC promise)

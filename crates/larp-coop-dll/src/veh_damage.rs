@@ -176,14 +176,39 @@ struct OwnedTrack {
     last_sent: VehicleDamageState,
     last_poll_ms: f64,
     sent_once: bool,
+    /// Non-existent window bits for this vehicle model (e.g. boats/bikes report `0xff` and
+    /// 2-door coupes report `0x3c` when pristine because `IS_VEHICLE_WINDOW_INTACT` returns
+    /// `false` for absent windows). Masked out of every subsequent poll.
+    baseline_missing_windows: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct RemoteTrack {
+    // Reliable damage can precede the interpolated spawn or a streamed model.
+    absent_since: Option<f64>,
     target: VehicleDamageState,
     applied_entity: Option<Entity>,
     applied_state: Option<VehicleDamageState>,
     last_apply_ms: f64,
+    /// Non-existent window bits captured on first pristine proxy observation for `applied_entity`.
+    baseline_missing_windows: Option<u8>,
+}
+
+/// Returns `true` when every mechanical/structural field other than `window_broken_mask`
+/// and `dirt_tenths` is intact (also tolerating `petrol_hp == 0` on bikes/EVs without a fuel tank).
+fn structurally_pristine(st: VehicleDamageState) -> bool {
+    st.engine_hp >= 980
+        && st.body_hp >= 980
+        && (st.petrol_hp >= 980 || st.petrol_hp == 0)
+        && st.entity_hp >= 980
+        && st.tyre_burst_mask == 0
+        && st.door_broken_mask == 0
+}
+
+/// Returns `true` when an ambient OneSync vehicle (`is_pop == true`) has actual damage
+/// worth broadcasting reliably (ambient dirt alone on pristine traffic must not spam packets).
+fn is_ambient_damaged(st: VehicleDamageState) -> bool {
+    !structurally_pristine(st) || st.window_broken_mask != 0
 }
 
 /// Per-session ledger coordinating owner damage captures and proxy damage applies.
@@ -207,7 +232,7 @@ impl VehDamageLedger {
     pub fn should_poll_owner(&self, is_pop: bool, net_id: u32, entity: Entity, now_ms: f64) -> bool {
         match self.owned.get(&(is_pop, net_id)) {
             None => true,
-            Some(t) => t.entity != entity || !t.sent_once || now_ms - t.last_poll_ms >= DAMAGE_POLL_MS,
+            Some(t) => t.entity != entity || now_ms - t.last_poll_ms >= DAMAGE_POLL_MS,
         }
     }
 
@@ -225,12 +250,23 @@ impl VehDamageLedger {
         match self.owned.get_mut(&key) {
             Some(tr) if tr.entity == entity => {
                 tr.last_poll_ms = now_ms;
+                sampled.window_broken_mask &= !tr.baseline_missing_windows;
                 sampled.fixed_epoch = tr.last_sent.fixed_epoch;
                 if tr.sent_once && detected_full_repair(tr.last_sent, sampled) {
                     sampled.fixed_epoch = tr.last_sent.fixed_epoch.wrapping_add(1);
                 }
-                let is_pristine = sampled == VehicleDamageState { fixed_epoch: sampled.fixed_epoch, ..VehicleDamageState::default() };
-                if (!tr.sent_once && !is_pristine) || (tr.sent_once && damage_changed(tr.last_sent, sampled)) {
+                let is_pristine = if is_pop {
+                    !is_ambient_damaged(sampled)
+                } else {
+                    sampled == VehicleDamageState { fixed_epoch: sampled.fixed_epoch, ..VehicleDamageState::default() }
+                };
+                let changed = if is_pop {
+                    let prev_no_dirt = VehicleDamageState { dirt_tenths: sampled.dirt_tenths, ..tr.last_sent };
+                    damage_changed(prev_no_dirt, sampled)
+                } else {
+                    damage_changed(tr.last_sent, sampled)
+                };
+                if (!tr.sent_once && !is_pristine) || (tr.sent_once && changed) {
                     tr.last_sent = sampled;
                     tr.sent_once = true;
                     Some(sampled)
@@ -239,7 +275,15 @@ impl VehDamageLedger {
                 }
             }
             _ => {
-                let is_pristine = sampled == VehicleDamageState::default();
+                // Capture model-absent windows (boats/bikes/2-door coupes) on first pristine observation
+                // so pristine vehicles never spam false `VehicleDamage` packets on spawn.
+                let baseline_missing_windows = if structurally_pristine(sampled) { sampled.window_broken_mask } else { 0 };
+                sampled.window_broken_mask &= !baseline_missing_windows;
+                let is_pristine = if is_pop {
+                    !is_ambient_damaged(sampled)
+                } else {
+                    sampled == VehicleDamageState::default()
+                };
                 self.owned.insert(
                     key,
                     OwnedTrack {
@@ -247,6 +291,7 @@ impl VehDamageLedger {
                         last_sent: sampled,
                         last_poll_ms: now_ms,
                         sent_once: !is_pristine,
+                        baseline_missing_windows,
                     },
                 );
                 (!is_pristine).then_some(sampled)
@@ -258,15 +303,20 @@ impl VehDamageLedger {
     pub fn receive_remote(&mut self, is_pop: bool, net_id: u32, damage: VehicleDamageState) {
         let key = (is_pop, net_id);
         match self.remote.get_mut(&key) {
-            Some(tr) => tr.target = damage,
+            Some(tr) => {
+                tr.target = damage;
+                tr.absent_since = None;
+            }
             None => {
                 self.remote.insert(
                     key,
                     RemoteTrack {
+                        absent_since: None,
                         target: damage,
                         applied_entity: None,
                         applied_state: None,
                         last_apply_ms: f64::MIN,
+                        baseline_missing_windows: None,
                     },
                 );
             }
@@ -288,9 +338,55 @@ impl VehDamageLedger {
     /// Marks `applied` as committed on `entity`.
     pub fn mark_applied(&mut self, is_pop: bool, net_id: u32, entity: Entity, applied: VehicleDamageState, now_ms: f64) {
         if let Some(tr) = self.remote.get_mut(&(is_pop, net_id)) {
+            if tr.applied_entity != Some(entity) {
+                tr.baseline_missing_windows = None;
+            }
             tr.applied_entity = Some(entity);
             tr.applied_state = Some(applied);
             tr.last_apply_ms = now_ms;
+        }
+    }
+
+    /// Keep a reliable snapshot while the vehicle is streaming. Explicit despawns,
+    /// authority changes and disconnects still purge immediately via forget/clear.
+    pub fn retain_streaming(&mut self, pop: bool, owners: &[u32], proxies: &[u32], now: f64) {
+        self.owned.retain(|&(p, id), _| p != pop || owners.contains(&id));
+        self.remote.retain(|&(p, id), track| {
+            if p != pop { return true; }
+            if owners.contains(&id) { return false; }
+            if proxies.contains(&id) {
+                track.absent_since = None;
+                return true;
+            }
+            now - *track.absent_since.get_or_insert(now) < 10_000.0
+        });
+    }
+
+    /// The engine keeps the same entity across a driver change. Preserve the
+    /// repair epoch so an earlier guest report cannot undo a completed repair.
+    pub fn change_owner(&mut self, id: u32, local: bool, now: f64) {
+        let key = (false, id);
+        if local {
+            if let Some(remote) = self.remote.remove(&key)
+                && let (Some(entity), Some(applied)) = (remote.applied_entity, remote.applied_state)
+            {
+                self.owned.entry(key).or_insert(OwnedTrack {
+                    entity,
+                    last_sent: applied,
+                    last_poll_ms: now - DAMAGE_POLL_MS,
+                    sent_once: true,
+                    baseline_missing_windows: remote.baseline_missing_windows.unwrap_or(0),
+                });
+            }
+        } else if let Some(owner) = self.owned.remove(&key) {
+            self.remote.insert(key, RemoteTrack {
+                absent_since: None,
+                target: owner.last_sent,
+                applied_entity: Some(owner.entity),
+                applied_state: Some(owner.last_sent),
+                last_apply_ms: now,
+                baseline_missing_windows: Some(owner.baseline_missing_windows),
+            });
         }
     }
 
@@ -313,19 +409,34 @@ impl VehDamageLedger {
         &mut self,
         net_id: u32,
         entity: Entity,
-        sampled: VehicleDamageState,
+        mut sampled: VehicleDamageState,
         now_ms: f64,
     ) -> Option<VehicleDamageState> {
         let key = (false, net_id);
         let tr = self.remote.entry(key).or_insert_with(|| RemoteTrack {
+            absent_since: None,
             target: VehicleDamageState::default(),
             applied_entity: Some(entity),
             applied_state: Some(VehicleDamageState::default()),
             last_apply_ms: now_ms,
+            baseline_missing_windows: None,
         });
         if tr.applied_entity != Some(entity) || now_ms - tr.last_apply_ms < DAMAGE_POLL_MS {
             return None;
         }
+        let baseline = match tr.baseline_missing_windows {
+            Some(b) => b,
+            None => {
+                let b = if structurally_pristine(sampled) && tr.target.window_broken_mask == 0 {
+                    sampled.window_broken_mask
+                } else {
+                    0
+                };
+                tr.baseline_missing_windows = Some(b);
+                b
+            }
+        };
+        sampled.window_broken_mask &= !baseline;
         let base = tr.target;
         let worse_masks = (sampled.tyre_burst_mask & !base.tyre_burst_mask) != 0
             || (sampled.window_broken_mask & !base.window_broken_mask) != 0
@@ -393,6 +504,64 @@ impl VehDamageLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_damage_survives_loading_but_not_despawn_or_session_change() {
+        let mut ledger = VehDamageLedger::default();
+        for pop in [true, false] {
+            let hit = VehicleDamageState { tyre_burst_mask: 2, ..Default::default() };
+            ledger.receive_remote(pop, 9, hit);
+            ledger.retain_streaming(pop, &[], &[], 50.);
+            ledger.retain_streaming(pop, &[], &[], 800.);
+            ledger.retain_streaming(pop, &[], &[9], 900.);
+            assert_eq!(ledger.next_apply(pop, 9, [8,0], 900.).unwrap().0.burst_tyres, 2);
+            ledger.forget(pop, 9);
+            assert!(ledger.next_apply(pop, 9, [8,0], 950.).is_none());
+            ledger.receive_remote(pop, 9, hit);
+            ledger.retain_streaming(pop, &[], &[], 1000.);
+            ledger.retain_streaming(pop, &[], &[], 11000.);
+            assert!(ledger.next_apply(pop, 9, [8,0], 11001.).is_none());
+            ledger.receive_remote(pop, 9, hit);
+            ledger.clear();
+            assert!(ledger.next_apply(pop, 9, [8,0], 11002.).is_none());
+        }
+    }
+
+    #[test]
+    fn driver_change_keeps_repair_epoch_and_rejects_late_guest_damage() {
+        let mut ledger = VehDamageLedger::default();
+        let car = [1,0];
+        let hit = VehicleDamageState { door_broken_mask: 1, ..Default::default() };
+        ledger.observe_owner(false, 4, car, hit, 0.);
+        let repaired = ledger.observe_owner(false, 4, car, Default::default(), 300.).unwrap();
+        ledger.change_owner(4, false, 350.);
+        ledger.change_owner(4, true, 600.);
+        ledger.change_owner(4, true, 610.);
+        assert!(ledger.apply_guest_damage_on_owner(4, car, hit, 620.).is_none());
+        let next = ledger.observe_owner(false, 4, car, hit, 900.).unwrap();
+        assert_eq!(next.fixed_epoch, repaired.fixed_epoch);
+        assert_eq!(next.fixed_epoch, 1);
+    }
+
+    #[test]
+    fn pristine_vehicles_leave_capture_budget_for_following_traffic() {
+        let mut ledger = VehDamageLedger::default();
+        for frame in 0..4 {
+            let now = f64::from(frame) * 50.0;
+            let mut captures = 0;
+            for id in 1..=12 {
+                let entity = [u64::from(id), 0];
+                if ledger.should_poll_owner(id > 3, id, entity, now) {
+                    assert_eq!(ledger.observe_owner(id > 3, id, entity, VehicleDamageState::default(), now), None);
+                    captures += 1;
+                    if captures == MAX_CAPTURES_PER_TICK { break; }
+                }
+            }
+        }
+        assert_eq!(ledger.owned.len(), 12);
+        assert!(ledger.should_poll_owner(false, 1, [1, 0], DAMAGE_POLL_MS));
+        assert!(ledger.should_poll_owner(false, 1, [99, 0], 10.0));
+    }
 
     #[test]
     fn owner_skips_pristine_emits_damage_and_detects_repair_epoch() {
@@ -510,5 +679,43 @@ mod tests {
         assert_eq!(quantize_signed_hp(0.0), 0);
         assert!((dequantize_signed_hp(1000) - 1.0).abs() < 1e-5);
         assert!((dequantize_signed_hp(350) - 0.35).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pristine_boats_and_coupes_mask_absent_windows_without_spam() {
+        let mut ledger = VehDamageLedger::default();
+        let boat = [0x1111, 0];
+        let coupe = [0x2222, 0];
+
+        // Boat has no windows at all (`IsVehicleWindowIntact` returns false for 0..8 -> 0xff)
+        // and ambient traffic may have dirt or petrol_hp=0 without any actual damage.
+        let boat_pristine = VehicleDamageState {
+            petrol_hp: 0,
+            window_broken_mask: 0xff,
+            dirt_tenths: 35,
+            ..VehicleDamageState::default()
+        };
+        assert_eq!(ledger.observe_owner(true, 10, boat, boat_pristine, 100.0), None);
+        let boat_dustier = VehicleDamageState { dirt_tenths: 55, ..boat_pristine };
+        assert_eq!(ledger.observe_owner(true, 10, boat, boat_dustier, 400.0), None);
+
+        // 2-door coupe lacks rear/extra windows (0x3c).
+        let coupe_pristine = VehicleDamageState { window_broken_mask: 0x3c, ..VehicleDamageState::default() };
+        assert_eq!(ledger.observe_owner(true, 11, coupe, coupe_pristine, 100.0), None);
+        assert_eq!(ledger.observe_owner(true, 11, coupe, coupe_pristine, 400.0), None);
+
+        // Smashing an actually-present front window (bit 0) emits ONLY bit 0 (not 0x3c).
+        let coupe_smashed = VehicleDamageState { window_broken_mask: 0x3d, ..VehicleDamageState::default() };
+        let sent = ledger.observe_owner(true, 11, coupe, coupe_smashed, 700.0).expect("real window smash emitted");
+        assert_eq!(sent.window_broken_mask, 0x01);
+
+        // Proxy observation on a pristine 2-door coupe also ignores absent windows (0x3c),
+        // then forwards a real window smash (bit 0) cleanly.
+        let proxy = [0x3333, 0];
+        ledger.receive_remote(false, 12, VehicleDamageState::default());
+        ledger.mark_applied(false, 12, proxy, VehicleDamageState::default(), 100.0);
+        assert_eq!(ledger.observe_proxy_damage(12, proxy, coupe_pristine, 400.0), None);
+        let fwd = ledger.observe_proxy_damage(12, proxy, coupe_smashed, 700.0).expect("proxy smash forwarded");
+        assert_eq!(fwd.window_broken_mask, 0x01);
     }
 }

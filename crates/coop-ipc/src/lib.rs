@@ -28,10 +28,10 @@ use std::mem::{align_of, offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
-/// Shared-memory magic bytes (`v2.4`).
-pub const MAGIC: [u8; 8] = *b"LARPC24\0";
+/// Shared-memory magic bytes (`v2.5`).
+pub const MAGIC: [u8; 8] = *b"LARPC25\0";
 /// Shared-memory layout version.
-pub const VERSION: u32 = 24;
+pub const VERSION: u32 = 25;
 /// Maximum remote players stored in `ClientState`.
 pub const MAX_REMOTES: usize = 4;
 /// Maximum shared vehicles mirrored to the DLL in `ClientState`.
@@ -278,6 +278,123 @@ pub enum EventKind {
     LocalSandboxCmd = 33,
     /// Both ways: shared (`flags == 0`) or OneSync world (`flags == 1`) vehicle mechanical & visual damage.
     VehicleDamage = 34,
+    /// Beta.1 Option B game -> client: explicit Primary host F1 story confirmation or objective command.
+    StoryCmd = 35,
+}
+
+/// Bitmask of auxiliary authoritative story flags carried in [`StorySnapshot::flags`].
+pub mod story_flag {
+    /// Host explicitly confirmed a checkpoint retry while in `PendingOutcome`;
+    /// the next `IN_MISSION` rising edge resumes the same `mission_seq` at the bumped `attempt_seq`.
+    pub const RETRY_ARMED: u8 = 1 << 0;
+    /// Live authoritative Primary host is currently connected (`host_id != 0`).
+    pub const HOST_CONNECTED: u8 = 1 << 1;
+    pub const KNOWN: u8 = RETRY_ARMED | HOST_CONNECTED;
+}
+
+/// Authoritative story mission phase (identical discriminants to `coop_proto::StoryPhase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum StoryPhase {
+    #[default]
+    Idle = 0,
+    Active = 1,
+    Cutscene = 2,
+    Paused = 3,
+    PendingOutcome = 4,
+}
+
+impl StoryPhase {
+    pub fn from_u8(v: u8) -> Option<StoryPhase> {
+        match v {
+            0 => Some(StoryPhase::Idle),
+            1 => Some(StoryPhase::Active),
+            2 => Some(StoryPhase::Cutscene),
+            3 => Some(StoryPhase::Paused),
+            4 => Some(StoryPhase::PendingOutcome),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StoryPhase::Idle => "Idle",
+            StoryPhase::Active => "Active",
+            StoryPhase::Cutscene => "Cutscene",
+            StoryPhase::Paused => "Paused",
+            StoryPhase::PendingOutcome => "PendingOutcome",
+        }
+    }
+
+    pub fn is_live_mission(self) -> bool {
+        matches!(self, StoryPhase::Active | StoryPhase::Cutscene | StoryPhase::Paused)
+    }
+}
+
+/// Manually confirmed (or host-disconnect) story outcome (identical discriminants to `coop_proto::StoryOutcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum StoryOutcome {
+    #[default]
+    None = 0,
+    Completed = 1,
+    Abandoned = 2,
+    HostLeft = 3,
+}
+
+impl StoryOutcome {
+    pub fn from_u8(v: u8) -> Option<StoryOutcome> {
+        match v {
+            0 => Some(StoryOutcome::None),
+            1 => Some(StoryOutcome::Completed),
+            2 => Some(StoryOutcome::Abandoned),
+            3 => Some(StoryOutcome::HostLeft),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StoryOutcome::None => "None",
+            StoryOutcome::Completed => "Completed",
+            StoryOutcome::Abandoned => "Abandoned",
+            StoryOutcome::HostLeft => "HostLeft",
+        }
+    }
+}
+
+/// Explicit Primary host F1 story actions (identical discriminants to `coop_proto::StoryAction`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StoryAction {
+    ConfirmRetry = 1,
+    ConfirmAbandon = 2,
+    ConfirmComplete = 3,
+    SetObjective = 4,
+    ClearObjective = 5,
+}
+
+impl StoryAction {
+    pub fn from_u8(v: u8) -> Option<StoryAction> {
+        match v {
+            1 => Some(StoryAction::ConfirmRetry),
+            2 => Some(StoryAction::ConfirmAbandon),
+            3 => Some(StoryAction::ConfirmComplete),
+            4 => Some(StoryAction::SetObjective),
+            5 => Some(StoryAction::ClearObjective),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StoryAction::ConfirmRetry => "ConfirmRetry",
+            StoryAction::ConfirmAbandon => "ConfirmAbandon",
+            StoryAction::ConfirmComplete => "ConfirmComplete",
+            StoryAction::SetObjective => "SetObjective",
+            StoryAction::ClearObjective => "ClearObjective",
+        }
+    }
 }
 
 impl EventKind {
@@ -305,9 +422,22 @@ impl EventKind {
             32 => EventKind::ActivityStatus,
             33 => EventKind::LocalSandboxCmd,
             34 => EventKind::VehicleDamage,
+            35 => EventKind::StoryCmd,
             _ => EventKind::None,
         }
     }
+}
+
+/// Decoded payload of an [`EventKind::StoryCmd`] SPSC event bound to an exact
+/// `(session_id, mission_seq, attempt_seq, expected_revision)` snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoryCmdEvent {
+    pub action: StoryAction,
+    pub session_id: u32,
+    pub mission_seq: u32,
+    pub attempt_seq: u32,
+    pub expected_revision: u32,
+    pub objective_pos: Option<[f32; 3]>,
 }
 
 /// Fixed-size 80-byte event slot for the lock-free SPSC ring buffers.
@@ -617,6 +747,96 @@ impl IpcEvent {
     pub fn bone(&self) -> i32 {
         self._pad0 as i32
     }
+
+    /// Game -> client: explicit Primary host F1 story command (`EventKind::StoryCmd`),
+    /// bound to the exact `(session_id, mission_seq, attempt_seq, expected_revision)` shown in the GUI.
+    pub fn story_cmd(
+        action: StoryAction,
+        session_id: u32,
+        mission_seq: u32,
+        attempt_seq: u32,
+        expected_revision: u32,
+        objective_pos: Option<[f32; 3]>,
+    ) -> IpcEvent {
+        let pos = match (action, objective_pos) {
+            (StoryAction::SetObjective, Some(p)) => p,
+            _ => [0.0; 3],
+        };
+        let packed = u64::from(attempt_seq) | (u64::from(expected_revision) << 32);
+        IpcEvent {
+            kind: EventKind::StoryCmd as u8,
+            flags: action as u8,
+            u32_a: session_id,
+            u32_b: mission_seq,
+            u64_a: packed,
+            f32_a: pos,
+            ..IpcEvent::default()
+        }
+    }
+
+    /// Recommended 1-call helper binding a Host F1 action directly to the live [`StorySnapshot`].
+    pub fn story_cmd_for(snap: &StorySnapshot, action: StoryAction, objective_pos: Option<[f32; 3]>) -> IpcEvent {
+        IpcEvent::story_cmd(action, snap.session_id, snap.mission_seq, snap.attempt_seq, snap.revision, objective_pos)
+    }
+
+    pub fn story_confirm_retry(session_id: u32, mission_seq: u32, attempt_seq: u32, expected_revision: u32) -> IpcEvent {
+        IpcEvent::story_cmd(StoryAction::ConfirmRetry, session_id, mission_seq, attempt_seq, expected_revision, None)
+    }
+
+    pub fn story_confirm_abandon(session_id: u32, mission_seq: u32, attempt_seq: u32, expected_revision: u32) -> IpcEvent {
+        IpcEvent::story_cmd(StoryAction::ConfirmAbandon, session_id, mission_seq, attempt_seq, expected_revision, None)
+    }
+
+    pub fn story_confirm_complete(session_id: u32, mission_seq: u32, attempt_seq: u32, expected_revision: u32) -> IpcEvent {
+        IpcEvent::story_cmd(StoryAction::ConfirmComplete, session_id, mission_seq, attempt_seq, expected_revision, None)
+    }
+
+    pub fn story_set_objective(
+        session_id: u32,
+        mission_seq: u32,
+        attempt_seq: u32,
+        expected_revision: u32,
+        pos: [f32; 3],
+    ) -> IpcEvent {
+        IpcEvent::story_cmd(StoryAction::SetObjective, session_id, mission_seq, attempt_seq, expected_revision, Some(pos))
+    }
+
+    pub fn story_clear_objective(session_id: u32, mission_seq: u32, attempt_seq: u32, expected_revision: u32) -> IpcEvent {
+        IpcEvent::story_cmd(StoryAction::ClearObjective, session_id, mission_seq, attempt_seq, expected_revision, None)
+    }
+
+    /// Decodes an [`EventKind::StoryCmd`] event, rejecting zero session/mission/attempt/revision or non-finite coords.
+    pub fn decode_story_cmd(&self) -> Option<StoryCmdEvent> {
+        if self.event_kind() != EventKind::StoryCmd {
+            return None;
+        }
+        let action = StoryAction::from_u8(self.flags)?;
+        let session_id = self.u32_a;
+        let mission_seq = self.u32_b;
+        let attempt_seq = (self.u64_a & 0xffff_ffff) as u32;
+        let expected_revision = (self.u64_a >> 32) as u32;
+        if session_id == 0 || mission_seq == 0 || attempt_seq == 0 || expected_revision == 0 {
+            return None;
+        }
+        let objective_pos = match action {
+            StoryAction::SetObjective => {
+                if self.f32_a.iter().all(|c| c.is_finite()) {
+                    Some(self.f32_a)
+                } else {
+                    return None;
+                }
+            }
+            _ => None,
+        };
+        Some(StoryCmdEvent {
+            action,
+            session_id,
+            mission_seq,
+            attempt_seq,
+            expected_revision,
+            objective_pos,
+        })
+    }
 }
 
 /// Lock-free Single-Producer Single-Consumer ring buffer of [`IpcEvent`].
@@ -639,6 +859,7 @@ impl SpscQueue {
     pub unsafe fn clear(&self) {
         let head = self.head.load(Ordering::Acquire);
         self.tail.store(head, Ordering::Release);
+        self.dropped.store(0, Ordering::Relaxed);
     }
 
     /// Pushes one event (producer side only). Returns `false` and increments
@@ -1507,7 +1728,81 @@ impl VehLookQueue {
     }
 }
 
-/// Complete shared-memory file layout (v24).
+/// Coherent authoritative story mission snapshot for both Host (Primary) and Guest (Secondary)
+/// GUIs (`64` bytes, 8-byte aligned, seqlock-protected). Strictly Option B: zero cash/balance fields.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C, align(8))]
+pub struct StorySnapshot {
+    pub valid: u8,
+    pub host_id: u8,
+    pub phase: u8,
+    pub last_outcome: u8,
+    pub objective_active: u8,
+    pub flags: u8,
+    pub _pad0: [u8; 2],
+    pub session_id: u32,
+    pub mission_seq: u32,
+    pub attempt_seq: u32,
+    pub revision: u32,
+    pub last_outcome_mission_seq: u32,
+    pub last_outcome_attempt_seq: u32,
+    pub objective_pos: [f32; 3],
+    pub _reserved: [u8; 20],
+}
+
+impl Default for StorySnapshot {
+    fn default() -> StorySnapshot {
+        StorySnapshot {
+            valid: 0,
+            host_id: 0,
+            phase: StoryPhase::Idle as u8,
+            last_outcome: StoryOutcome::None as u8,
+            objective_active: 0,
+            flags: 0,
+            _pad0: [0; 2],
+            session_id: 0,
+            mission_seq: 0,
+            attempt_seq: 0,
+            revision: 0,
+            last_outcome_mission_seq: 0,
+            last_outcome_attempt_seq: 0,
+            objective_pos: [0.0; 3],
+            _reserved: [0; 20],
+        }
+    }
+}
+
+impl StorySnapshot {
+    pub fn is_valid(&self) -> bool {
+        self.valid != 0
+    }
+
+    pub fn story_phase(&self) -> StoryPhase {
+        StoryPhase::from_u8(self.phase).unwrap_or(StoryPhase::Idle)
+    }
+
+    pub fn story_outcome(&self) -> StoryOutcome {
+        StoryOutcome::from_u8(self.last_outcome).unwrap_or(StoryOutcome::None)
+    }
+
+    pub fn objective(&self) -> Option<[f32; 3]> {
+        (self.objective_active != 0 && self.objective_pos.iter().all(|c| c.is_finite())).then_some(self.objective_pos)
+    }
+
+    pub fn is_host(&self, local_player_id: u8) -> bool {
+        self.valid != 0 && self.host_id != 0 && self.host_id == local_player_id
+    }
+
+    pub fn retry_armed(&self) -> bool {
+        self.flags & story_flag::RETRY_ARMED != 0
+    }
+
+    pub fn host_connected(&self) -> bool {
+        self.flags & story_flag::HOST_CONNECTED != 0
+    }
+}
+
+/// Complete shared-memory file layout (v25).
 #[repr(C, align(64))]
 pub struct IpcFile {
     pub header: Header,
@@ -1521,6 +1816,7 @@ pub struct IpcFile {
     pub pose_remote: Region<RemotePoseTable>,
     pub veh_look_g2c: VehLookQueue,
     pub veh_look_c2g: VehLookQueue,
+    pub story: Region<StorySnapshot>,
 }
 
 pub const FILE_SIZE: usize = size_of::<IpcFile>();
@@ -1575,7 +1871,26 @@ const _: () = {
     assert!(size_of::<VehLookQueue>() == 25_216);
     assert!(offset_of!(IpcFile, veh_look_g2c) == 24_256);
     assert!(offset_of!(IpcFile, veh_look_c2g) == 49_472);
-    assert!(FILE_SIZE == 74_688);
+    assert!(size_of::<StorySnapshot>() == 64);
+    assert!(align_of::<StorySnapshot>() == 8);
+    assert!(size_of::<StorySnapshot>().is_multiple_of(8));
+    assert!(size_of::<StorySnapshot>() <= 4096);
+    assert!(offset_of!(StorySnapshot, valid) == 0);
+    assert!(offset_of!(StorySnapshot, host_id) == 1);
+    assert!(offset_of!(StorySnapshot, phase) == 2);
+    assert!(offset_of!(StorySnapshot, last_outcome) == 3);
+    assert!(offset_of!(StorySnapshot, objective_active) == 4);
+    assert!(offset_of!(StorySnapshot, flags) == 5);
+    assert!(offset_of!(StorySnapshot, session_id) == 8);
+    assert!(offset_of!(StorySnapshot, mission_seq) == 12);
+    assert!(offset_of!(StorySnapshot, attempt_seq) == 16);
+    assert!(offset_of!(StorySnapshot, revision) == 20);
+    assert!(offset_of!(StorySnapshot, last_outcome_mission_seq) == 24);
+    assert!(offset_of!(StorySnapshot, last_outcome_attempt_seq) == 28);
+    assert!(offset_of!(StorySnapshot, objective_pos) == 32);
+    assert!(offset_of!(StorySnapshot, _reserved) == 44);
+    assert!(offset_of!(IpcFile, story) == 74_688);
+    assert!(FILE_SIZE == 74_816);
     // `scenario_hash` reuses the 4-byte pad right after `deck_offset`; v23 appends `tasks` to both records.
     assert!(offset_of!(LocalSnapshot, scenario_hash) == offset_of!(LocalSnapshot, deck_offset) + 12);
     assert!(offset_of!(LocalSnapshot, owned) == offset_of!(LocalSnapshot, scenario_hash) + 4);
@@ -1645,7 +1960,7 @@ impl Ipc {
     pub fn open_existing(path: &Path) -> io::Result<Ipc> {
         let meta = std::fs::metadata(path)?;
         if meta.len() < FILE_SIZE as u64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "IPC file smaller than v24 layout"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "IPC file smaller than v25 layout"));
         }
         let map = platform::Mapping::open(path, FILE_SIZE)?;
         // SAFETY: mapping is valid for `FILE_SIZE`.
@@ -1766,6 +2081,14 @@ impl Ipc {
 
     pub fn write_remote_poses(&self, value: &RemotePoseTable) {
         self.file().pose_remote.write(value);
+    }
+
+    pub fn read_story(&self) -> Option<StorySnapshot> {
+        self.file().story.read()
+    }
+
+    pub fn write_story(&self, value: &StorySnapshot) {
+        self.file().story.write(value);
     }
 
     /// Game -> client: enqueue one vehicle recipe appearance snapshot.
@@ -2284,9 +2607,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v24_layout_and_feature_flags_are_exact() {
-        assert_eq!(VERSION, 24);
-        assert_eq!(FILE_SIZE, 74_688);
+    fn v25_layout_and_feature_flags_are_exact() {
+        assert_eq!(MAGIC, *b"LARPC25\0");
+        assert_eq!(VERSION, 25);
+        assert_eq!(FILE_SIZE, 74_816);
         assert_eq!(feature::DEFAULT & feature::CLIMB_ASSIST, 0, "climb assist stays OFF");
         for f in [
             feature::VEHICLES,
@@ -2358,6 +2682,93 @@ mod tests {
 
         let sb = IpcEvent::local_sandbox_cmd(sandbox::CMD_SPAWN_VEHICLE, 0x3d45_e1e6_9ec0_9232);
         assert_eq!((sb.event_kind(), sb.flags, sb.u64_a), (EventKind::LocalSandboxCmd, sandbox::CMD_SPAWN_VEHICLE, 0x3d45_e1e6_9ec0_9232));
+
+        let sc_retry = IpcEvent::story_confirm_retry(4, 1, 2, 9);
+        assert_eq!(
+            sc_retry.decode_story_cmd(),
+            Some(StoryCmdEvent {
+                action: StoryAction::ConfirmRetry,
+                session_id: 4,
+                mission_seq: 1,
+                attempt_seq: 2,
+                expected_revision: 9,
+                objective_pos: None,
+            })
+        );
+        let sc_abandon = IpcEvent::story_confirm_abandon(4, 1, 2, 10);
+        assert_eq!(
+            sc_abandon.decode_story_cmd(),
+            Some(StoryCmdEvent {
+                action: StoryAction::ConfirmAbandon,
+                session_id: 4,
+                mission_seq: 1,
+                attempt_seq: 2,
+                expected_revision: 10,
+                objective_pos: None,
+            })
+        );
+        let sc_complete = IpcEvent::story_confirm_complete(4, 2, 1, 11);
+        assert_eq!(
+            sc_complete.decode_story_cmd(),
+            Some(StoryCmdEvent {
+                action: StoryAction::ConfirmComplete,
+                session_id: 4,
+                mission_seq: 2,
+                attempt_seq: 1,
+                expected_revision: 11,
+                objective_pos: None,
+            })
+        );
+        let sc_obj = IpcEvent::story_set_objective(4, 2, 3, u32::MAX, [100.0, -50.0, 12.5]);
+        assert_eq!(
+            sc_obj.decode_story_cmd(),
+            Some(StoryCmdEvent {
+                action: StoryAction::SetObjective,
+                session_id: 4,
+                mission_seq: 2,
+                attempt_seq: 3,
+                expected_revision: u32::MAX,
+                objective_pos: Some([100.0, -50.0, 12.5]),
+            })
+        );
+        let sc_clr = IpcEvent::story_clear_objective(4, 2, 3, 12);
+        assert_eq!(
+            sc_clr.decode_story_cmd(),
+            Some(StoryCmdEvent {
+                action: StoryAction::ClearObjective,
+                session_id: 4,
+                mission_seq: 2,
+                attempt_seq: 3,
+                expected_revision: 12,
+                objective_pos: None,
+            })
+        );
+        let snap = StorySnapshot {
+            valid: 1,
+            host_id: 1,
+            phase: StoryPhase::Active as u8,
+            session_id: 8,
+            mission_seq: 2,
+            attempt_seq: 3,
+            revision: 15,
+            ..StorySnapshot::default()
+        };
+        assert_eq!(
+            IpcEvent::story_cmd_for(&snap, StoryAction::ConfirmRetry, None).decode_story_cmd(),
+            Some(StoryCmdEvent {
+                action: StoryAction::ConfirmRetry,
+                session_id: 8,
+                mission_seq: 2,
+                attempt_seq: 3,
+                expected_revision: 15,
+                objective_pos: None,
+            })
+        );
+        assert_eq!(IpcEvent::story_set_objective(0, 1, 1, 2, [1.0, 2.0, 3.0]).decode_story_cmd(), None);
+        assert_eq!(IpcEvent::story_set_objective(1, 0, 1, 2, [1.0, 2.0, 3.0]).decode_story_cmd(), None);
+        assert_eq!(IpcEvent::story_set_objective(1, 1, 0, 2, [1.0, 2.0, 3.0]).decode_story_cmd(), None);
+        assert_eq!(IpcEvent::story_set_objective(1, 1, 1, 0, [1.0, 2.0, 3.0]).decode_story_cmd(), None);
+        assert_eq!(IpcEvent::story_set_objective(1, 1, 1, 2, [f32::NAN, 0.0, 0.0]).decode_story_cmd(), None);
     }
 
     #[test]

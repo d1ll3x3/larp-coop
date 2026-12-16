@@ -1,4 +1,4 @@
-//! Non-blocking reader for the `coop-ipc` v23 shared file, turning atomic
+//! Non-blocking reader for the `coop-ipc` v25 shared file, turning atomic
 //! header values and seqlock snapshots into clean UI telemetry.
 
 use std::path::{Path, PathBuf};
@@ -539,5 +539,33 @@ mod tests {
             activity_line(&st).as_deref(),
             Some("Checkpoint 2/5 [Active] · 40% · 95s · Score 400")
         );
+    }
+
+    #[test]
+    fn ipc_monitor_maps_live_v25_shared_file_with_expected_magic_and_size() {
+        let dir = std::env::temp_dir().join(format!("coop-launcher-ipc25-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ipc_path = dir.join(coop_ipc::FILE_NAME);
+        let ipc = Ipc::open(&ipc_path).expect("open fresh v25 IPC");
+        let hdr = ipc.header();
+        assert_eq!(hdr.magic, *b"LARPC25\0");
+        assert_eq!(hdr.version, 25);
+        assert_eq!(hdr.struct_size, 74_816);
+        ipc.header_raw().client_heartbeat.store(1, std::sync::atomic::Ordering::Release);
+        ipc.header_raw().server_connected.store(1, std::sync::atomic::Ordering::Release);
+        ipc.header_raw().assigned_role.store(Protagonist::Primary as u8, std::sync::atomic::Ordering::Release);
+        ipc.header_raw().local_player_id.store(1, std::sync::atomic::Ordering::Release);
+
+        let mut mon = IpcMonitor::new(ipc_path.clone());
+        mon.poll(true, true, None);
+        assert!(mon.status().client_live);
+        assert!(mon.status().server_connected);
+        assert_eq!(mon.status().local_role, "Primary");
+        assert_eq!(mon.status().overall, OverallStatus::Connected);
+
+        drop(mon);
+        drop(ipc);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

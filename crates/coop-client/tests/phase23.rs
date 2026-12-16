@@ -336,10 +336,11 @@ fn vehicles_ownership_impacts_revive_and_wanted_end_to_end() {
         g[0].saw(EventKind::VehicleDespawn, |e| e.u32_a == net_id) && g.iter().all(|x| x.ipc.header().vehicle_count == 0)
     });
 
-    // `inspect --json` shows the v24 Phase 2/3/4 fields.
+    // `inspect --json` shows the current IPC Phase 2/3/4/Story fields.
     let out = Command::new(env!("CARGO_BIN_EXE_coop-client")).args(["inspect", "--ipc", p1.to_str().unwrap(), "--once", "--json"]).output().expect("inspect runs");
     let json = String::from_utf8_lossy(&out.stdout);
-    assert!(json.contains("\"version\":24") && json.contains("\"party\":{") && json.contains("\"vehicles\":["), "{json}");
+    let expected_ver = format!("\"version\":{}", coop_ipc::VERSION);
+    assert!(json.contains(&expected_ver) && json.contains("\"party\":{") && json.contains("\"vehicles\":[") && json.contains("\"story\":{"), "{json}");
 
     let _ = std::fs::remove_file(p1);
     let _ = std::fs::remove_file(p2);

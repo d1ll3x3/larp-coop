@@ -215,6 +215,8 @@ natives! {
     IsWeaponValid = 0xa30c_cb4c_6c83_8ee9 @ 0x4a8_ba90;
     // (weapon) -> bool.
     IsWeaponAGun = 0x1142_46a2_8fa4_1d68 @ 0x4a8_ae30;
+    // (ped, bool): sets infinite reserve ammo across all weapons (`FUN_141db4130`).
+    SetPedInfiniteAmmoAll = 0xb974_9640_0434_a90c @ 0x4a9_0bd0;
     // (ped, bool).
     SetPedInfiniteAmmoClip = 0x4943_58be_0455_e1f9 @ 0x4a9_0c30;
     // (ped, collection, loadout).
@@ -582,11 +584,13 @@ natives! {
     SetPedMovementClipset = 0xee6a_12b8_ebb9_4842 @ 0x4bd_a2a0;
     // (ped: Entity [2]): two cells; clears the active movement clipset override on CPedMotionData (+0x218 -> 0).
     ResetPedMovementClipset = 0x67ce_305f_ca5a_9dd2 @ 0x4bc_8360;
-    // Reload mirror (build 1.0.2.1; handlers disassembled: each reads only the 16-byte ped id).
-    // (ped: Entity [2], weapon hash [1], ammo [1]) -> bool: four cells as the handler reads them.
+    // Reload mirror (build 1.0.2.1; verified against decompiled handlers).
+    // (ped: Entity [2], out_guid_ptr: *mut [u32; 4] [1]): three cells; packs primary-hand weapon inventory GUID (`FUN_14213c840`).
+    GetCurrentPedWeaponGuid = 0x4507_ab24_f1a1_bd0e @ 0x4a8_5010;
+    // (ped: Entity [2], guid_ptr: *const [u32; 4] [1], ammo: i32 [1]) -> bool: four cells; empties/sets clip by inventory GUID (`FUN_144aa3f60`).
     SetAmmoInClip = 0x29a3_4b68_232d_56cb @ 0x4a8_e1c0;
     // (ped: Entity [2]) -> bool: two cells; resolves the ped and asks its weapon to reload (`0x144aa6150`),
-    // which only succeeds when the clip is not full (`0x1450aa7c0`).
+    // which succeeds when clip < max AND (reserve_ammo > 0 || infinite_ammo) (`0x1450aa8f0`).
     MakePedReload = 0x0081_04ec_861e_1aee @ 0x4a8_bda0;
     // (ped: Entity [2]): two cells (the documented bool is never read); gives the reload task (`0x1444df610`).
     TaskReloadWeapon = 0xa946_32d2_9d2d_6e90 @ 0x44c_7f90;
@@ -823,7 +827,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_place() {
-        assert_eq!(NATIVES.len(), 294);
+        assert_eq!(NATIVES.len(), 296);
         for (i, (native, id, at)) in NATIVES.iter().enumerate() {
             assert_eq!(*native as usize, i);
             assert!(NATIVES[..i].iter().all(|(_, other, place)| other != id && place != at), "{native:?} twice");

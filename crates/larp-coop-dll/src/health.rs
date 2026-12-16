@@ -176,11 +176,15 @@ pub struct SessionHealth {
     pub script_veh_peak: u32,
     pub pending_veh_req_peak: u32,
     pub pending_veh_set_seen: bool,
+    pub pending_veh_set_cur: u32,
     pub pending_veh_set_peak: u32,
+    pub ref_pool_cur_pct: u8,
     pub ref_pool_peak_pct: u8,
     pub ref_pool_seen: bool,
+    pub veh_pool_cur: u32,
     pub veh_pool_peak: u32,
     pub veh_pool_cap: u32,
+    pub ped_pool_cur: u32,
     pub ped_pool_peak: u32,
     pub ped_pool_cap: u32,
     pub alloc_frag_peak: u8,
@@ -214,11 +218,15 @@ impl Default for SessionHealth {
             script_veh_peak: 0,
             pending_veh_req_peak: 0,
             pending_veh_set_seen: false,
+            pending_veh_set_cur: 0,
             pending_veh_set_peak: 0,
+            ref_pool_cur_pct: 0,
             ref_pool_peak_pct: 0,
             ref_pool_seen: false,
+            veh_pool_cur: 0,
             veh_pool_peak: 0,
             veh_pool_cap: 0,
+            ped_pool_cur: 0,
             ped_pool_peak: 0,
             ped_pool_cap: 0,
             alloc_frag_peak: 0,
@@ -376,6 +384,7 @@ impl SessionHealth {
         }
         if let Some(pend_set) = sample.pending_veh_set {
             self.pending_veh_set_seen = true;
+            self.pending_veh_set_cur = pend_set;
             self.pending_veh_set_peak = self.pending_veh_set_peak.max(pend_set);
         }
         if let Some((used, cap)) = sample.ref_pool
@@ -383,13 +392,16 @@ impl SessionHealth {
         {
             self.ref_pool_seen = true;
             let pct = ((u64::from(used) * 100) / u64::from(cap)).min(100) as u8;
+            self.ref_pool_cur_pct = pct;
             self.ref_pool_peak_pct = self.ref_pool_peak_pct.max(pct);
         }
         if let Some((used, cap)) = sample.veh_pool {
+            self.veh_pool_cur = used;
             self.veh_pool_peak = self.veh_pool_peak.max(used);
             self.veh_pool_cap = cap;
         }
         if let Some((used, cap)) = sample.ped_pool {
+            self.ped_pool_cur = used;
             self.ped_pool_peak = self.ped_pool_peak.max(used);
             self.ped_pool_cap = cap;
         }
@@ -417,7 +429,7 @@ impl SessionHealth {
         f64::from(self.total_warps()) / mins
     }
 
-    /// Returns `true` if either script vehicles or peds crossed 80 % of the engine ceiling.
+    /// Returns `true` if any **peak** pool metric crossed its warning threshold during the session.
     pub fn near_entity_ceiling(&self) -> bool {
         let sv_warn = self.script_veh_seen
             && self.script_veh_peak.saturating_mul(100) >= ENGINE_SCRIPT_VEH_CAP.saturating_mul(POOL_WARN_PCT);
@@ -425,6 +437,18 @@ impl SessionHealth {
         let ped_warn = self.ped_pool_peak.saturating_mul(100) >= ped_cap.saturating_mul(POOL_WARN_PCT);
         let pend_warn = self.pending_veh_set_seen && self.pending_veh_set_peak >= 60;
         let ref_warn = self.ref_pool_seen && self.ref_pool_peak_pct >= 75;
+        sv_warn || ped_warn || pend_warn || ref_warn
+    }
+
+    /// Returns `true` if any **current** (live) pool metric is currently at or above its warning
+    /// threshold, distinguishing active pool pressure from a recovered historical peak.
+    pub fn currently_near_entity_ceiling(&self) -> bool {
+        let sv_warn = self.script_veh_seen
+            && self.script_veh_cur.saturating_mul(100) >= ENGINE_SCRIPT_VEH_CAP.saturating_mul(POOL_WARN_PCT);
+        let ped_cap = if self.ped_pool_cap > 0 { self.ped_pool_cap.min(ENGINE_PED_CAP) } else { ENGINE_PED_CAP };
+        let ped_warn = self.ped_pool_cap > 0 && self.ped_pool_cur.saturating_mul(100) >= ped_cap.saturating_mul(POOL_WARN_PCT);
+        let pend_warn = self.pending_veh_set_seen && self.pending_veh_set_cur >= 60;
+        let ref_warn = self.ref_pool_seen && self.ref_pool_cur_pct >= 75;
         sv_warn || ped_warn || pend_warn || ref_warn
     }
 
@@ -449,22 +473,31 @@ impl SessionHealth {
             "n/a".into()
         };
         let veh_pool_txt = if self.veh_pool_cap > 0 {
-            format!("{}/{}", self.veh_pool_peak, self.veh_pool_cap)
+            format!("{}/{}(cur {})", self.veh_pool_peak, self.veh_pool_cap, self.veh_pool_cur)
         } else {
             "n/a".into()
         };
         let ped_pool_txt = if self.ped_pool_cap > 0 {
-            format!("{}/{} (limit {})", self.ped_pool_peak, self.ped_pool_cap, ENGINE_PED_CAP)
+            format!("{}/{}(cur {},limit {})", self.ped_pool_peak, self.ped_pool_cap, self.ped_pool_cur, ENGINE_PED_CAP)
         } else {
             "n/a".into()
         };
         let extras = match (self.pending_veh_set_seen, self.ref_pool_seen) {
-            (true, true) => format!(" pend_veh={}/100 ref_pool={}%", self.pending_veh_set_peak, self.ref_pool_peak_pct),
+            (true, true) => format!(
+                " pend_veh={}/100 ref_pool={}%(cur {}%)",
+                self.pending_veh_set_peak, self.ref_pool_peak_pct, self.ref_pool_cur_pct
+            ),
             (true, false) => format!(" pend_veh={}/100", self.pending_veh_set_peak),
-            (false, true) => format!(" ref_pool={}%", self.ref_pool_peak_pct),
+            (false, true) => format!(" ref_pool={}%(cur {}%)", self.ref_pool_peak_pct, self.ref_pool_cur_pct),
             (false, false) => String::new(),
         };
-        let warn = if self.near_entity_ceiling() { " [POOL_WARN]" } else { "" };
+        let warn = if self.currently_near_entity_ceiling() {
+            " [POOL_WARN]"
+        } else if self.near_entity_ceiling() {
+            " [POOL_WARN_PEAK]"
+        } else {
+            ""
+        };
         format!(
             "health [{kind} {elapsed_min:.1}m]: tps/min={tpm:.2} (ped={} stuck={} veh={} max_jump={:.1}m) | \
              relocs={} (recreate_tp={} other={} sec_park={} reclaim={} restore={}) | \
@@ -628,5 +661,45 @@ mod tests {
         assert_eq!(parse_report_interval_ms(None), HEALTH_REPORT_EVERY_MS);
         assert_eq!(parse_report_interval_ms(Some("100")), HEALTH_REPORT_EVERY_MS);
         assert_eq!(parse_report_interval_ms(Some("30000")), 30_000.0);
+    }
+
+    #[test]
+    fn session_health_distinguishes_live_pool_pressure_from_recovered_peak() {
+        let mut s = SessionHealth::default();
+        s.begin(0.0);
+        s.observe_pools(PoolSample {
+            script_vehs: Some(7),
+            pending_veh_reqs: Some(0),
+            pending_veh_set: Some(0),
+            ref_pool: Some((570, 1000)),
+            veh_pool: Some((371, 700)),
+            ped_pool: Some((546, 600)),
+            alloc_frag_pct: 4,
+        });
+        assert!(s.near_entity_ceiling());
+        assert!(s.currently_near_entity_ceiling());
+        let live_warn = s.format_report("periodic", 120_000.0);
+        assert!(live_warn.contains("ped=546/600(cur 546,limit 600)"));
+        assert!(live_warn.contains("veh=371/700(cur 371)"));
+        assert!(live_warn.contains("ref_pool=57%(cur 57%)"));
+        assert!(live_warn.ends_with(" [POOL_WARN]"));
+
+        // Live pools recover below thresholds -> peak stays recorded with [POOL_WARN_PEAK] + live `cur`.
+        s.observe_pools(PoolSample {
+            script_vehs: Some(11),
+            pending_veh_reqs: Some(0),
+            pending_veh_set: Some(0),
+            ref_pool: Some((320, 1000)),
+            veh_pool: Some((180, 700)),
+            ped_pool: Some((260, 600)),
+            alloc_frag_pct: 4,
+        });
+        assert!(s.near_entity_ceiling());
+        assert!(!s.currently_near_entity_ceiling());
+        let recovered = s.format_report("final", 240_000.0);
+        assert!(recovered.contains("ped=546/600(cur 260,limit 600)"));
+        assert!(recovered.contains("veh=371/700(cur 180)"));
+        assert!(recovered.contains("ref_pool=57%(cur 32%)"));
+        assert!(recovered.ends_with(" [POOL_WARN_PEAK]"));
     }
 }

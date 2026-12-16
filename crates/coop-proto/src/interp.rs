@@ -139,6 +139,17 @@ pub enum Shown {
     Boundary,
 }
 
+/// Flags identifying non-ground-locomotion states whose coasted velocity and
+/// `move_speed` are preserved even once position extrapolation hits [`COAST_MS`].
+const NON_GROUND_COAST_FLAGS: u16 = pflag::PAUSED
+    | pflag::DEAD
+    | pflag::RAGDOLL
+    | pflag::IN_VEHICLE
+    | pflag::ON_DECK
+    | pflag::SWIMMING
+    | pflag::JUMPING
+    | pflag::FALLING;
+
 pub fn is_boundary(a: &PlayerState, b: &PlayerState) -> bool {
     a.has(pflag::IN_VEHICLE) != b.has(pflag::IN_VEHICLE)
         || a.has(pflag::ON_DECK) != b.has(pflag::ON_DECK)
@@ -211,6 +222,7 @@ impl Track {
         self.recent.clear();
         self.lateness.clear();
         self.heard_ms = f64::MIN;
+        self.adapted_ms = f64::MIN;
     }
 
     fn measure(&mut self, raw: f64, now_ms: f64) {
@@ -239,30 +251,38 @@ impl Track {
 
     pub fn push(&mut self, state: PlayerState, now_ms: f64) {
         let skew = now_ms - f64::from(state.time_ms);
-        let restarted = self.samples.back().is_some_and(|last| state.time_ms < last.time_ms && last.time_ms - state.time_ms >= 10_000);
-        if restarted {
-            self.recent.clear();
-            self.lateness.clear();
-        }
-        self.measure(skew, now_ms);
         match self.samples.back() {
             Some(last) if state.time_ms <= last.time_ms => {
                 if last.time_ms - state.time_ms < 10_000 {
-                    // Paused player resending frozen sample: refresh liveness and flags.
-                    if state.time_ms == last.time_ms {
+                    // Only a genuinely paused player refreshes liveness on a frozen
+                    // timestamp; never feed duplicate or older samples into jitter.
+                    if state.time_ms == last.time_ms && state.has(pflag::PAUSED) {
                         if let Some(back) = self.samples.back_mut() {
                             back.flags = state.flags;
+                            back.vel = state.vel;
+                            back.move_speed = state.move_speed;
                         }
                         self.heard_ms = now_ms;
                     }
                     return;
                 }
                 self.samples.clear();
+                self.recent.clear();
+                self.lateness.clear();
+                self.adapted_ms = f64::MIN;
                 self.skew = skew;
             }
-            Some(_) => self.skew = smooth_skew(self.skew, skew),
+            Some(last) => {
+                if last.has(pflag::PAUSED) && !state.has(pflag::PAUSED) && (skew - self.skew).abs() > SKEW_STEP_RESET_MS {
+                    self.recent.clear();
+                    self.lateness.clear();
+                    self.adapted_ms = f64::MIN;
+                }
+                self.skew = smooth_skew(self.skew, skew);
+            }
             None => self.skew = skew,
         }
+        self.measure(skew, now_ms);
         if self.samples.len() == SAMPLES {
             self.samples.pop_front();
         }
@@ -281,7 +301,8 @@ impl Track {
         let newest = *self.samples.back()?;
         let when = now_ms - self.skew - self.delay_ms;
         if when >= f64::from(newest.time_ms) {
-            let ms = (when - f64::from(newest.time_ms)).min(COAST_MS);
+            let over_ms = when - f64::from(newest.time_ms);
+            let ms = over_ms.min(COAST_MS);
             let mut s = newest;
             if !s.has(pflag::PAUSED) {
                 // Keep coasting continuous with bounded lead without stacking full lead + full coast.
@@ -299,8 +320,15 @@ impl Track {
                 } else {
                     0.0
                 };
-                let total_ms = (ms + lead_ms).min(COAST_MS);
+                let raw_total_ms = over_ms + lead_ms;
+                let total_ms = raw_total_ms.min(COAST_MS);
                 s.pos = step(s.pos, s.vel, (total_ms / 1000.0) as f32);
+                // Once on-foot coasting hits its ceiling, position is frozen; clear stale
+                // linear velocity and move_speed without mutating or inferring any flags.
+                if raw_total_ms >= COAST_MS && (s.flags & NON_GROUND_COAST_FLAGS) == 0 {
+                    s.vel = [0.0; 3];
+                    s.move_speed = 0.0;
+                }
             }
             return Some((s, Shown::Coasting(ms as u32)));
         }
@@ -593,23 +621,18 @@ impl VehicleTrack {
 
     pub fn push(&mut self, state: VehicleState, now_ms: f64) {
         let skew = now_ms - f64::from(state.time_ms);
-        let restarted = self.samples.back().is_some_and(|last| {
-            last.owner_id != state.owner_id || (state.time_ms < last.time_ms && last.time_ms - state.time_ms >= 10_000)
-        });
-        if restarted {
-            self.recent.clear();
-            self.lateness.clear();
-            self.adapted_ms = f64::MIN;
-        }
-        self.measure(skew, now_ms);
         match self.samples.back() {
             Some(last) if last.owner_id != state.owner_id => {
                 self.samples.clear();
+                self.recent.clear();
+                self.lateness.clear();
+                self.adapted_ms = f64::MIN;
                 self.skew = skew;
             }
             Some(last) if state.time_ms <= last.time_ms => {
                 if last.time_ms - state.time_ms < 10_000 {
-                    // Late or duplicate: refresh liveness (and flags on frozen timer).
+                    // Late or duplicate: refresh liveness (and flags on frozen timer)
+                    // without feeding stale timestamps into jitter estimation.
                     if state.time_ms == last.time_ms
                         && let Some(back) = self.samples.back_mut()
                     {
@@ -620,11 +643,15 @@ impl VehicleTrack {
                 }
                 // The owner's clock restarted.
                 self.samples.clear();
+                self.recent.clear();
+                self.lateness.clear();
+                self.adapted_ms = f64::MIN;
                 self.skew = skew;
             }
             Some(_) => self.skew = smooth_skew(self.skew, skew),
             None => self.skew = skew,
         }
+        self.measure(skew, now_ms);
         if self.samples.len() == VEHICLE_SAMPLES {
             self.samples.pop_front();
         }
@@ -1000,5 +1027,36 @@ mod tests {
         assert!(matches!(how, Shown::Coasting(_)));
         let max_x = 0.33 + 10.0 * (COAST_MS as f32 / 1000.0) + 1e-3;
         assert!(far_coast.pos[0] <= max_x, "capped coast+lead: {} <= {max_x}", far_coast.pos[0]);
+        assert_eq!(far_coast.vel, [0.0; 3], "exhausted on-foot coast clears stale velocity");
+        assert_eq!(far_coast.move_speed, 0.0, "exhausted on-foot coast clears stale move_speed");
+    }
+
+    #[test]
+    fn duplicate_and_old_timestamps_do_not_inflate_jitter_or_keep_unpaused_alive() {
+        let mut tr = Track::adaptive();
+        for i in 0..40u32 {
+            let t = 1_000 + i * 20;
+            let mut s = state(t, i as f32 * 0.08, 4.0);
+            s.move_speed = 4.0;
+            tr.push(s, f64::from(t) + 20.0);
+        }
+        let settled = tr.delay_ms();
+        let newest = *tr.newest().unwrap();
+        let last_recv = tr.heard_ms();
+        // Old packet and unpaused duplicate packet must neither bump heard_ms nor inflate delay_ms.
+        tr.push(PlayerState { time_ms: newest.time_ms - 40, ..newest }, last_recv + 45.0);
+        tr.push(newest, last_recv + 2_000.0);
+        assert_eq!(tr.heard_ms(), last_recv);
+        assert!((tr.delay_ms() - settled).abs() < 1e-6);
+        assert!(tr.sample(last_recv + STALE_MS + 1.0).is_none());
+
+        // Genuinely paused duplicate refreshes liveness without inflating delay_ms.
+        let paused = PlayerState { flags: pflag::PAUSED, vel: [0.0; 3], move_speed: 0.0, ..newest };
+        tr.push(paused, last_recv + 2_500.0);
+        assert_eq!(tr.heard_ms(), last_recv + 2_500.0);
+        assert!((tr.delay_ms() - settled).abs() < 1e-6);
+        let (s, _) = tr.sample(last_recv + 5_000.0).unwrap();
+        assert!(s.has(pflag::PAUSED));
+        assert_eq!(s.pos, newest.pos);
     }
 }

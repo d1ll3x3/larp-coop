@@ -3,9 +3,9 @@
 //! game-side traffic vehicle & pedestrian steering helpers (pure Rust,
 //! unit-tested on both Linux and Windows).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-use coop_ipc::POOL_PCT_UNKNOWN;
+use coop_ipc::{POOL_PCT_UNKNOWN, ZoneControlState};
 use coop_proto::{VehicleKind, vflag};
 
 use crate::native::Entity;
@@ -148,6 +148,21 @@ impl AmbientSuppressionGate {
     /// - Leaving suppression (`true -> false`) must hold continuously for
     ///   [`AMBIENT_TRANSITION_HOLD_MS`] so rapid cell-seam crossings never flash ambient traffic.
     pub fn step(&mut self, server_connected: bool, want_suppress: bool, now_ms: f64) -> bool {
+        self.step_with_release(server_connected, want_suppress, false, now_ms)
+    }
+
+    /// Like [`Self::step`], but when `immediate_release` is `true` while `!want_suppress`
+    /// (for example a same-cell `Mirror -> Owner` ownership promotion where the server's
+    /// dwell already committed the handoff and local mirrors were released immediately),
+    /// restores local ambient population on the same tick instead of holding a 3.5 s
+    /// ghost-town window.
+    pub fn step_with_release(
+        &mut self,
+        server_connected: bool,
+        want_suppress: bool,
+        immediate_release: bool,
+        now_ms: f64,
+    ) -> bool {
         if !server_connected {
             self.reset();
             return false;
@@ -158,7 +173,8 @@ impl AmbientSuppressionGate {
             self.pending_since_ms = None;
             return self.active;
         }
-        if !self.active {
+        if !self.active || immediate_release {
+            self.active = false;
             self.pending_since_ms = None;
             return false;
         }
@@ -174,6 +190,254 @@ impl AmbientSuppressionGate {
         }
         self.active
     }
+}
+
+/// Returns `true` when the client was promoted from Mirror (`!is_owner`) to Cell Owner
+/// (`is_owner`) inside the **exact same shared cell** (not a `128 m` cell-seam crossing).
+///
+/// In this transition the server already enforced ownership dwell and the DLL tears down
+/// mirrored entities and restores native police immediately, so local ambient density
+/// should also restore immediately instead of sitting at `0.0` for `3.5 s`.
+pub fn is_same_cell_owner_promotion(prev: ZoneControlState, cur: ZoneControlState, open_world_on: bool) -> bool {
+    open_world_on
+        && prev.owner_id != 0
+        && prev.profile != 0
+        && prev.solo == 0
+        && prev.is_owner == 0
+        && cur.owner_id != 0
+        && cur.profile != 0
+        && cur.solo == 0
+        && cur.is_owner != 0
+        && prev.cell_x == cur.cell_x
+        && prev.cell_y == cur.cell_y
+}
+
+/// Whether the ambient sweeper is allowed to run on this tick.
+///
+/// Even while [`AmbientSuppressionGate`] holds road suppression across a cross-cell
+/// seam dwell (`suppress_active == true`), active entity sweeping must stop immediately
+/// once `!want_suppress` (Owner / Solo) so the sweeper never destroys the Owner's own
+/// world or newly restored native police.
+pub fn should_run_ambient_sweep(suppress_active: bool, want_suppress: bool, in_cutscene: bool) -> bool {
+    suppress_active && want_suppress && !in_cutscene
+}
+
+/// Pre-check result from the engine's verified destroy-component metadata before
+/// marking an entity as mission-owned or enqueuing a deferred destroy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroyReadiness {
+    /// Destroy route valid, destroy component present, and pending-destroy bit clear.
+    Ready,
+    /// Pending-destroy flag (`VEH_DESTROY_FLAG_OFF & 0x1` or `PED_DESTROY_FLAG_OFF & 0x3`)
+    /// is already set by the engine: do not re-mark or re-enqueue.
+    AlreadyPending,
+    /// Unreadable record, unsupported destroy route, missing site, or null destroy component:
+    /// never pin with `SetEntityAsMissionEntity`.
+    NotDestroyable,
+}
+
+/// Concrete outcome returned by a guarded destroy call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroyOutcome {
+    /// Freshly enqueued into the engine's deferred-destroy queue.
+    Queued,
+    /// Skipped because the engine already marked the entity pending destruction.
+    AlreadyPending,
+    /// Skipped because the entity cannot be destroyed through this path.
+    NotDestroyable,
+}
+
+/// Unique live pool key `(record_ptr, entity_number)` verified by `rt::destroy`.
+/// Changes automatically if a pool slot is freed and reused by another entity.
+pub type SweepEntityKey = (usize, u32);
+
+/// Maximum entries held per pool kind in [`AmbientSweepTracker`] (bounded above pool caps).
+pub const SWEEP_TRACKER_CAP: usize = 2048;
+
+/// Why an entity is currently suppressed from redundant sweep attempts while it remains
+/// continuously alive in the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepTrackKind {
+    Queued,
+    AlreadyPending,
+    NotDestroyable,
+}
+
+/// Single-pass sweeper outcome counters distinguishing genuine queued removals from
+/// pending, unremovable, and deduplicated redundant skips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SweepPassCounts {
+    /// Destroy-eligible candidates for which a fresh `SetEntityAsMissionEntity` + destroy ran.
+    pub attempted: u32,
+    /// Freshly enqueued into the engine's deferred-destroy queue (`DestroyOutcome::Queued`).
+    pub queued: u32,
+    /// Skipped before marking because the engine's pending-destroy bit was already set.
+    pub already_pending: u32,
+    /// Skipped before marking because the entity is not destroyable through `rt::destroy`.
+    pub not_destroyable: u32,
+    /// Skipped immediately in the pool scan because the live `(record, entity_num)` was
+    /// already handled on an earlier pass and has not left the pool yet.
+    pub redundant_skipped: u32,
+}
+
+/// Session-wide cumulative sweeper counters separating real queued removals from skips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SweepTotals {
+    pub attempted: u32,
+    pub queued: u32,
+    pub already_pending: u32,
+    pub not_destroyable: u32,
+    pub redundant_skipped: u32,
+}
+
+impl SweepTotals {
+    /// Accumulates one sweep pass and returns `true` when a milestone log line should emit
+    /// (first queued removal or each 100-entity boundary on queued removals).
+    pub fn record_pass(&mut self, pass: SweepPassCounts) -> bool {
+        let before_queued = self.queued;
+        self.attempted = self.attempted.saturating_add(pass.attempted);
+        self.queued = self.queued.saturating_add(pass.queued);
+        self.already_pending = self.already_pending.saturating_add(pass.already_pending);
+        self.not_destroyable = self.not_destroyable.saturating_add(pass.not_destroyable);
+        self.redundant_skipped = self.redundant_skipped.saturating_add(pass.redundant_skipped);
+        pass.queued > 0 && (before_queued == 0 || before_queued / 100 != self.queued / 100)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrackedSweepEntry {
+    kind: SweepTrackKind,
+    seen_this_pass: bool,
+}
+
+/// Presence-pruned deduplication tracker for `sweep_ambient` (zero speculative timers).
+///
+/// Once a live `(record, entity_num)` has been enqueued for destruction, observed already
+/// pending destruction, or found not destroyable, subsequent passes skip it in O(1) before
+/// allocating script handles or re-marking `SetEntityAsMissionEntity`. Entries are evicted
+/// automatically as soon as the entity disappears from its scanned pool or when suppression
+/// turns off.
+#[derive(Debug, Default)]
+pub struct AmbientSweepTracker {
+    vehs: HashMap<SweepEntityKey, TrackedSweepEntry>,
+    peds: HashMap<SweepEntityKey, TrackedSweepEntry>,
+}
+
+impl AmbientSweepTracker {
+    pub fn reset(&mut self) {
+        self.vehs.clear();
+        self.peds.clear();
+    }
+
+    pub fn tracked_veh_count(&self) -> usize {
+        self.vehs.len()
+    }
+
+    pub fn tracked_ped_count(&self) -> usize {
+        self.peds.len()
+    }
+
+    /// Starts a new sweep pass by clearing per-pass presence markers.
+    pub fn begin_pass(&mut self) {
+        for e in self.vehs.values_mut() {
+            e.seen_this_pass = false;
+        }
+        for e in self.peds.values_mut() {
+            e.seen_this_pass = false;
+        }
+    }
+
+    /// If `key` is already tracked in the vehicle table, marks it still present this pass
+    /// and returns its [`SweepTrackKind`] so the caller skips redundant FFI work.
+    pub fn observe_tracked_veh(&mut self, key: SweepEntityKey) -> Option<SweepTrackKind> {
+        let entry = self.vehs.get_mut(&key)?;
+        entry.seen_this_pass = true;
+        Some(entry.kind)
+    }
+
+    /// If `key` is already tracked in the ped table, marks it still present this pass
+    /// and returns its [`SweepTrackKind`] so the caller skips redundant FFI work.
+    pub fn observe_tracked_ped(&mut self, key: SweepEntityKey) -> Option<SweepTrackKind> {
+        let entry = self.peds.get_mut(&key)?;
+        entry.seen_this_pass = true;
+        Some(entry.kind)
+    }
+
+    /// Records a vehicle handle after queueing or skipping it during this pass.
+    pub fn track_veh(&mut self, key: SweepEntityKey, kind: SweepTrackKind) {
+        if self.vehs.len() < SWEEP_TRACKER_CAP || self.vehs.contains_key(&key) {
+            self.vehs.insert(key, TrackedSweepEntry { kind, seen_this_pass: true });
+        }
+    }
+
+    /// Records a ped handle after queueing or skipping it during this pass.
+    pub fn track_ped(&mut self, key: SweepEntityKey, kind: SweepTrackKind) {
+        if self.peds.len() < SWEEP_TRACKER_CAP || self.peds.contains_key(&key) {
+            self.peds.insert(key, TrackedSweepEntry { kind, seen_this_pass: true });
+        }
+    }
+
+    /// Prunes entries that are no longer present in whichever pools were actually scanned
+    /// this pass (`scanned_peds` may be `false` when vehicles saturated the pass budget).
+    pub fn finish_pass(&mut self, scanned_vehs: bool, scanned_peds: bool) {
+        if scanned_vehs {
+            self.vehs.retain(|_, e| e.seen_this_pass);
+        }
+        if scanned_peds {
+            self.peds.retain(|_, e| e.seen_this_pass);
+        }
+    }
+}
+
+/// Pure eligibility policy for sweeping an ambient vehicle candidate.
+///
+/// Protects non-ambient (`pop_type == 7` permanent, `8` mission/script, `9` replay) and
+/// active-mission entities. A cancelled async `VehicleAsk` (`is_orphan_ask`) may only reap
+/// an **empty** `pop_type == 8` shell outside story missions — it never bypasses `in_mission`,
+/// `pop_type == 7` permanent story vehicles, or occupied vehicles.
+pub fn can_sweep_ambient_vehicle(
+    pop_type: u32,
+    in_mission: bool,
+    is_mission_entity: bool,
+    is_orphan_ask: bool,
+    has_any_occupant: bool,
+) -> bool {
+    if in_mission && is_mission_entity {
+        return false;
+    }
+    if is_ambient_population(pop_type) {
+        return true;
+    }
+    // `rt::ask_vehicle` spawns unoccupied script vehicles (`pop_type == 8`): only an empty
+    // non-mission `pop_type == 8` shell near a cancelled ask may be reaped as an orphan.
+    is_orphan_ask && !in_mission && pop_type == 8 && !has_any_occupant
+}
+
+/// Pure eligibility policy for sweeping a vehicle occupant alongside an ambient vehicle.
+///
+/// Never bypassed by `is_orphan_ask`: protects players, protected peds (local player,
+/// remote stand-ins, parked/companion protagonists, mirrored/owner-published peds),
+/// permanent/mission/script peds (`pop_type >= 7`), and mission entities during a mission.
+pub fn can_sweep_ambient_occupant(
+    protected_ped: bool,
+    is_player: bool,
+    pop_type: u32,
+    in_mission: bool,
+    is_mission_entity: bool,
+) -> bool {
+    !protected_ped && !is_player && is_ambient_population(pop_type) && !(in_mission && is_mission_entity)
+}
+
+/// Pure eligibility policy for sweeping an on-foot ambient ped candidate.
+pub fn can_sweep_ambient_ped(
+    protected_ped: bool,
+    is_player: bool,
+    pop_type: u32,
+    in_mission: bool,
+    is_mission_entity: bool,
+    in_vehicle: bool,
+) -> bool {
+    !protected_ped && !is_player && !in_vehicle && is_ambient_population(pop_type) && !(in_mission && is_mission_entity)
 }
 
 /// Population types the title gives its own random ambient peds and vehicles.
@@ -235,6 +499,26 @@ pub fn owner_ped_density_multiplier(foot_peds: usize, foot_quota: usize) -> f32 
         0.50
     } else {
         0.20
+    }
+}
+
+/// Pool-pressure-aware wrapper over [`owner_ped_density_multiplier`] reusing the existing
+/// verified watermarks ([`POP_EVICT_EARLY_PCT`] `65%` and [`POP_WATERMARK_HALT_PCT`] `75%`):
+///
+/// - `ped_pool_pct == POOL_PCT_UNKNOWN` or `< 65%`: unchanged [`owner_ped_density_multiplier`].
+/// - `65%..75%`: capped at `0.20` to ease pressure early without emptying sidewalks.
+/// - `>= 75%`: `0.0` so Owner stops feeding the engine's `600`-ped ceiling in dense areas.
+pub fn owner_ped_density_with_pressure(foot_peds: usize, foot_quota: usize, ped_pool_pct: u8) -> f32 {
+    let base = owner_ped_density_multiplier(foot_peds, foot_quota);
+    if ped_pool_pct == POOL_PCT_UNKNOWN {
+        return base;
+    }
+    if ped_pool_pct >= POP_WATERMARK_HALT_PCT {
+        0.0
+    } else if ped_pool_pct >= POP_EVICT_EARLY_PCT {
+        base.min(0.20)
+    } else {
+        base
     }
 }
 
@@ -1577,5 +1861,121 @@ mod tests {
             }
             other => panic!("expected Drive, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ambient_sweep_tracker_dedups_prunes_by_pool_and_handles_slot_reuse() {
+        let mut tracker = AmbientSweepTracker::default();
+        let v1: SweepEntityKey = (0x1_0000, 0x0004_0001);
+        let p1: SweepEntityKey = (0x2_0000, 0x0006_0001);
+        let p2: SweepEntityKey = (0x2_0400, 0x0006_0002);
+
+        tracker.begin_pass();
+        assert_eq!(tracker.observe_tracked_veh(v1), None);
+        tracker.track_veh(v1, SweepTrackKind::Queued);
+        tracker.track_ped(p1, SweepTrackKind::AlreadyPending);
+        tracker.track_ped(p2, SweepTrackKind::NotDestroyable);
+        tracker.finish_pass(true, true);
+        assert_eq!(tracker.tracked_veh_count(), 1);
+        assert_eq!(tracker.tracked_ped_count(), 2);
+
+        // Pass 2: v1 still alive, vehicles saturate budget so peds are NOT scanned ->
+        // peds must NOT be pruned prematurely when `scanned_peds == false`.
+        tracker.begin_pass();
+        assert_eq!(tracker.observe_tracked_veh(v1), Some(SweepTrackKind::Queued));
+        tracker.finish_pass(true, false);
+        assert_eq!(tracker.tracked_veh_count(), 1);
+        assert_eq!(tracker.tracked_ped_count(), 2);
+
+        // Pass 3: v1 freed and slot reused with a new entity_num -> new entity_num is NOT suppressed
+        // and old v1 is evicted on finish_pass; p1 freed while p2 remains live.
+        let v1_reused: SweepEntityKey = (0x1_0000, 0x0104_0001);
+        tracker.begin_pass();
+        assert_eq!(tracker.observe_tracked_veh(v1_reused), None);
+        assert_eq!(tracker.observe_tracked_ped(p2), Some(SweepTrackKind::NotDestroyable));
+        tracker.finish_pass(true, true);
+        assert_eq!(tracker.tracked_veh_count(), 0);
+        assert_eq!(tracker.tracked_ped_count(), 1);
+
+        // Reset clears both pools completely.
+        tracker.reset();
+        assert_eq!(tracker.tracked_veh_count(), 0);
+        assert_eq!(tracker.tracked_ped_count(), 0);
+    }
+
+    #[test]
+    fn ambient_sweep_policies_protect_story_mission_and_non_ambient_entities() {
+        // Normal ambient vehicles (pop_type 1..=6) are sweepable outside mission or non-mission.
+        assert!(can_sweep_ambient_vehicle(4, false, false, false, false));
+        assert!(can_sweep_ambient_vehicle(6, true, false, false, true));
+        // Mission vehicle during active mission is NEVER sweepable — even near an orphaned ask!
+        assert!(!can_sweep_ambient_vehicle(8, true, true, true, false));
+        assert!(!can_sweep_ambient_vehicle(4, true, true, true, false));
+        // Permanent story vehicle (pop_type 7) is NEVER sweepable — even near an orphaned ask!
+        assert!(!can_sweep_ambient_vehicle(7, false, false, true, false));
+        // Orphaned async VehicleAsk may ONLY reap an empty pop_type 8 shell outside missions.
+        assert!(can_sweep_ambient_vehicle(8, false, false, true, false));
+        assert!(!can_sweep_ambient_vehicle(8, false, false, true, true), "occupied pop_type 8 is preserved");
+        assert!(!can_sweep_ambient_vehicle(8, false, false, false, false), "non-orphan pop_type 8 is preserved");
+
+        // Occupants & on-foot peds: players, protected peds, permanent/mission peds are always kept.
+        assert!(can_sweep_ambient_occupant(false, false, 6, false, false));
+        assert!(!can_sweep_ambient_occupant(true, false, 6, false, false));
+        assert!(!can_sweep_ambient_occupant(false, true, 6, false, false));
+        assert!(!can_sweep_ambient_occupant(false, false, 7, false, false));
+        assert!(!can_sweep_ambient_occupant(false, false, 8, false, false));
+        assert!(!can_sweep_ambient_occupant(false, false, 6, true, true));
+
+        assert!(can_sweep_ambient_ped(false, false, 6, false, false, false));
+        assert!(!can_sweep_ambient_ped(false, false, 6, false, false, true));
+        assert!(!can_sweep_ambient_ped(true, false, 6, false, false, false));
+        assert!(!can_sweep_ambient_ped(false, true, 6, false, false, false));
+        assert!(!can_sweep_ambient_ped(false, false, 7, false, false, false));
+        assert!(!can_sweep_ambient_ped(false, false, 6, true, true, false));
+    }
+
+    #[test]
+    fn owner_promotion_restores_immediately_while_cross_cell_seam_retains_dwell_without_sweeping() {
+        let mirror_cell = ZoneControlState { cell_x: 16, cell_y: 12, owner_id: 2, is_owner: 0, solo: 0, profile: 1, ..Default::default() };
+        let same_cell_owner = ZoneControlState { cell_x: 16, cell_y: 12, owner_id: 1, is_owner: 1, solo: 0, profile: 1, ..Default::default() };
+        let other_cell_owner = ZoneControlState { cell_x: 17, cell_y: 12, owner_id: 1, is_owner: 1, solo: 0, profile: 1, ..Default::default() };
+
+        assert!(is_same_cell_owner_promotion(mirror_cell, same_cell_owner, true));
+        assert!(!is_same_cell_owner_promotion(mirror_cell, same_cell_owner, false));
+        assert!(!is_same_cell_owner_promotion(mirror_cell, other_cell_owner, true));
+
+        // Same-cell promotion releases road suppression on the exact same tick (0 ms).
+        let mut gate_same = AmbientSuppressionGate::default();
+        assert!(gate_same.step_with_release(true, true, false, 187_684.0));
+        assert!(!gate_same.step_with_release(true, false, true, 203_692.0));
+
+        // Cross-cell seam crossing keeps 3.5 s road suppression debounce, while sweeping stops at 0 ms!
+        let mut gate_seam = AmbientSuppressionGate::default();
+        assert!(gate_seam.step_with_release(true, true, false, 187_684.0));
+        let suppress = gate_seam.step_with_release(true, false, false, 203_692.0);
+        assert!(suppress, "cross-cell release still debounces road population for 3.5 s");
+        assert!(
+            !should_run_ambient_sweep(suppress, false, false),
+            "active sweeper must stop immediately once !want_suppress"
+        );
+        assert!(should_run_ambient_sweep(true, true, false));
+        assert!(!should_run_ambient_sweep(true, true, true));
+
+        // Pool-pressure-aware Owner ped density uses verified 65%/75% watermarks without breaking <65%.
+        assert_eq!(owner_ped_density_with_pressure(4, 6, POOL_PCT_UNKNOWN), 0.90);
+        assert_eq!(owner_ped_density_with_pressure(11, 6, 50), 0.50);
+        assert_eq!(owner_ped_density_with_pressure(11, 6, POP_EVICT_EARLY_PCT), 0.20);
+        assert_eq!(owner_ped_density_with_pressure(0, 6, POP_WATERMARK_HALT_PCT), 0.0);
+
+        // SweepTotals milestone triggers on real queued counts only, never on skipped/pending counts.
+        let mut totals = SweepTotals::default();
+        assert!(!totals.record_pass(SweepPassCounts { already_pending: 12, not_destroyable: 4, redundant_skipped: 50, ..Default::default() }));
+        assert!(totals.record_pass(SweepPassCounts { attempted: 3, queued: 3, ..Default::default() }));
+        assert!(!totals.record_pass(SweepPassCounts { attempted: 5, queued: 5, redundant_skipped: 20, ..Default::default() }));
+        assert!(totals.record_pass(SweepPassCounts { attempted: 95, queued: 95, ..Default::default() }));
+        assert_eq!(totals.queued, 103);
+        assert_eq!(totals.already_pending, 12);
+        assert_eq!(totals.not_destroyable, 4);
+        assert_eq!(totals.redundant_skipped, 70);
     }
 }

@@ -1,20 +1,22 @@
 //! `coop-client` — Symmetric co-op client bridge CLI (`larp_coop.dll` <-> `coop-server`).
 
 mod bridge;
-mod client;
-mod inspect;
 
+use coop_client::inspect;
+
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use coop_ipc::feature;
 use coop_proto::Protagonist;
 
-use crate::client::{Client, ClientConfig};
+use coop_client::client::{Client, ClientConfig};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+const MAX_SECRET_STDIN_BYTES: usize = 4096;
 
 #[derive(Parser, Debug)]
 #[command(name = "coop-client", version, about = "Symmetric co-op client bridge (larp-coop v2)")]
@@ -27,8 +29,12 @@ struct Cli {
     server: Option<String>,
 
     /// Shared session secret (BLAKE3 authenticated encryption).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "secret_stdin")]
     secret: Option<String>,
+
+    /// Read the shared session secret from stdin instead of argv (mutually exclusive with --secret).
+    #[arg(long, conflicts_with = "secret")]
+    secret_stdin: bool,
 
     /// Player display name.
     #[arg(long, default_value = "Player")]
@@ -87,6 +93,45 @@ enum Cmd {
     },
 }
 
+fn read_secret_from_reader<R: Read>(reader: R) -> Result<String> {
+    let mut buf = Vec::new();
+    reader
+        .take((MAX_SECRET_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .context("reading session secret from stdin")?;
+    if buf.len() > MAX_SECRET_STDIN_BYTES {
+        bail!("--secret-stdin input exceeds {MAX_SECRET_STDIN_BYTES} bytes");
+    }
+    if buf.contains(&0) {
+        bail!("--secret-stdin must not contain NUL bytes");
+    }
+    let text = String::from_utf8(buf).map_err(|_| anyhow::anyhow!("--secret-stdin input must be valid UTF-8"))?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.contains(['\r', '\n']) {
+        bail!("--secret-stdin expects a single-line secret");
+    }
+    if trimmed.trim().is_empty() {
+        bail!("--secret-stdin received an empty secret");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_secret<R: Read>(cli_secret: Option<String>, secret_stdin: bool, reader: R) -> Result<String> {
+    if cli_secret.is_some() && secret_stdin {
+        bail!("--secret and --secret-stdin are mutually exclusive");
+    }
+    if secret_stdin {
+        return read_secret_from_reader(reader);
+    }
+    let Some(secret) = cli_secret else {
+        bail!("--secret <secret> or --secret-stdin is required");
+    };
+    if secret.trim().is_empty() {
+        bail!("--secret must not be empty");
+    }
+    Ok(secret)
+}
+
 fn parse_vec3(s: &str) -> Result<[f32; 3], String> {
     let parts: Vec<f32> = s.split(',').map(|p| p.trim().parse::<f32>().map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
     if parts.len() != 3 || !parts.iter().all(|v| v.is_finite()) {
@@ -137,9 +182,7 @@ fn main() -> Result<()> {
     let Some(server) = cli.server else {
         bail!("--server <host:port> is required (or use `coop-client inspect`)");
     };
-    let Some(secret) = cli.secret else {
-        bail!("--secret <secret> is required");
-    };
+    let secret = resolve_secret(cli.secret, cli.secret_stdin, std::io::stdin().lock())?;
     let Some(role) = Protagonist::parse(&cli.role) else {
         bail!("invalid --role '{}': expected auto, primary, or secondary", cli.role);
     };
@@ -161,4 +204,42 @@ fn main() -> Result<()> {
     let mut client = Client::connect(cfg)?;
     client.run(&STOP);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_rejects_secret_and_secret_stdin_together() {
+        let err = Cli::try_parse_from([
+            "coop-client",
+            "--server",
+            "127.0.0.1:27060",
+            "--secret",
+            "abc",
+            "--secret-stdin",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn resolve_secret_preserves_flag_and_parses_stdin_safely() {
+        assert_eq!(resolve_secret(Some("legacy-key".into()), false, &b""[..]).unwrap(), "legacy-key");
+        assert_eq!(resolve_secret(None, true, &b"piped-key\n"[..]).unwrap(), "piped-key");
+        assert_eq!(resolve_secret(None, true, &b"piped-key\r\n"[..]).unwrap(), "piped-key");
+        assert_eq!(resolve_secret(None, true, &b"piped-key"[..]).unwrap(), "piped-key");
+
+        assert!(resolve_secret(None, false, &b""[..]).is_err());
+        assert!(resolve_secret(Some("   ".into()), false, &b""[..]).is_err());
+        assert!(resolve_secret(Some("a".into()), true, &b"b\n"[..]).is_err());
+        assert!(resolve_secret(None, true, &b""[..]).is_err());
+        assert!(resolve_secret(None, true, &b"   \r\n"[..]).is_err());
+        assert!(resolve_secret(None, true, &b"line1\nline2\n"[..]).is_err());
+        assert!(resolve_secret(None, true, &b"a\0b\n"[..]).is_err());
+        assert!(resolve_secret(None, true, &[0xff, 0xfe][..]).is_err());
+        let oversized = vec![b'x'; MAX_SECRET_STDIN_BYTES + 1];
+        assert!(resolve_secret(None, true, oversized.as_slice()).is_err());
+    }
 }

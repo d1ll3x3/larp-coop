@@ -1,5 +1,5 @@
 //! The Win32 side: `DllMain`, VEH crash logger initialization, worker thread,
-//! title image search, script-thread ride, and v21 IPC publishing.
+//! title image search, script-thread ride, and v25 IPC publishing.
 
 #[macro_use]
 pub mod log;
@@ -230,13 +230,14 @@ pub(crate) fn qa_autoboot_enabled() -> bool {
     std::env::var("LARP_COOP_QA_AUTOBOOT").is_ok_and(|v| v.trim() == "1")
 }
 
-/// Synthesizes a brief Win32 virtual-key press (`keybd_event` down -> 120 ms -> up)
+/// Synthesizes a Win32 virtual-key press (`keybd_event` down -> `hold_ms` -> up)
 /// for unattended QA automation. Resolves `user32.dll` dynamically so there is no
 /// link-time `user32.lib` dependency. Strictly gated by [`qa_autoboot_enabled`].
-pub(crate) fn qa_tap_vk(vk: u8) {
+pub(crate) fn qa_hold_vk(vk: u8, hold_ms: u64) {
     if !qa_autoboot_enabled() || vk == 0 {
         return;
     }
+    let hold_ms = hold_ms.clamp(50, 8_000);
     type KeybdEventFn = unsafe extern "system" fn(u8, u8, u32, usize);
     type MapVirtualKeyAFn = unsafe extern "system" fn(u32, u32) -> u32;
     const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
@@ -270,9 +271,13 @@ pub(crate) fn qa_tap_vk(vk: u8) {
             0
         };
         keybd_event(vk, scan, ext, 0);
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(hold_ms));
         keybd_event(vk, scan, ext | KEYEVENTF_KEYUP, 0);
     }
+}
+
+pub(crate) fn qa_tap_vk(vk: u8) {
+    qa_hold_vk(vk, 120);
 }
 
 /// Waits `ms`, publishing a heartbeat every 500 ms (and mapping the shared
@@ -360,6 +365,12 @@ fn worker_main() {
         "task-tree probe: {}",
         if task_probe_off { "disabled (LARP_COOP_TASK_PROBE=0)" } else { "enabled (read-only: local player + stand-ins, task signatures sent, task mirror coverage reports)" }
     );
+    let story_probe_on = env::var_any(env::STORY_PROBE, env::STORY_PROBE_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_story_probe_on(story_probe_on);
+    if story_probe_on {
+        log!("story probe: enabled (LARP_COOP_STORY_PROBE=1, strictly read-only Stage 0 telemetry on already-read signals)");
+    }
     let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),

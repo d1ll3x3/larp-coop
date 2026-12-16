@@ -1,14 +1,6 @@
 //! `coop-server` — Dedicated authoritative co-op server CLI.
 
-mod activities;
-mod clock;
-mod combat;
-mod revive;
 mod save_srv;
-mod server;
-mod vehicles;
-mod wanted;
-mod zones;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,8 +10,8 @@ use anyhow::{Result, bail};
 use clap::Parser;
 use coop_proto::{DEFAULT_PORT, MAX_PLAYERS, PopProfile};
 
-use crate::clock::parse_clock_start;
-use crate::server::{Server, ServerConfig};
+use coop_server::clock::parse_clock_start;
+use coop_server::server::{Server, ServerConfig};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 

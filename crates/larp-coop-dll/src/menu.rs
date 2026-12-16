@@ -8,11 +8,15 @@
 
 use core::fmt::Write;
 
+use coop_ipc::{StoryAction, StoryPhase};
+
 use crate::combat::joaat;
 use crate::hud::HudText;
+use crate::mission::{RegroupMenuHint, StoryMenuState};
 
-/// Number of selectable rows in the in-game `F7` Co-op Menu.
-pub const MENU_ROWS: usize = 12;
+/// Number of selectable rows in the in-game `F1` Co-op Menu (`hud.rs` renders a 4-row
+/// scrollable window, so HUD rect budget stays bounded inside `MAX_RECTS_PER_FRAME`).
+pub const MENU_ROWS: usize = 14;
 /// Initial hold delay before directional key auto-repeat starts (ms).
 pub const KEY_REPEAT_DELAY_MS: f64 = 320.0;
 /// Repeat cadence while holding a directional key (ms).
@@ -93,6 +97,9 @@ pub enum MenuAction {
     SetFriendlyFire(bool),
     SetNameplates(bool),
     Resync,
+    /// Primary Host explicit story confirmation or waypoint objective command
+    /// (verified against `qa/STORY_CONTRACT.md` permissions before IPC push).
+    Story(StoryAction),
 }
 
 /// Zero-allocation render snapshot passed to [`crate::hud::HudEngine`].
@@ -163,6 +170,12 @@ pub struct CoopMenu {
     rep_right: RepeatKey,
     toast: HudText<36>,
     toast_until_ms: f64,
+    regroup_hint: RegroupMenuHint,
+    story: StoryMenuState,
+    /// Row 12 cycle index: `0` Complete, `1` Retry, `2` Abandon.
+    story_confirm_idx: usize,
+    /// Row 13 cycle index: `0` Mark Waypoint, `1` Clear Objective.
+    story_obj_idx: usize,
 }
 
 impl Default for CoopMenu {
@@ -188,6 +201,10 @@ impl Default for CoopMenu {
             rep_right: RepeatKey::default(),
             toast: HudText::new(),
             toast_until_ms: f64::MIN,
+            regroup_hint: RegroupMenuHint::Teammate,
+            story: StoryMenuState::default(),
+            story_confirm_idx: 0,
+            story_obj_idx: 0,
         }
     }
 }
@@ -213,6 +230,33 @@ impl CoopMenu {
     pub fn sync_catalog(&mut self, cur_1based: usize, total: usize) {
         self.char_idx = cur_1based;
         self.char_total = total;
+    }
+
+    /// Updates Row 0's voluntary host-regroup label from live session host health.
+    pub fn sync_regroup(&mut self, hint: RegroupMenuHint) {
+        self.regroup_hint = hint;
+    }
+
+    /// Updates Rows 12-13 with live authoritative story contract state and smart defaults
+    /// when transitioning between live mission phases and `PendingOutcome`.
+    pub fn sync_story(&mut self, next: StoryMenuState) {
+        let prev_phase = self.story.phase;
+        let prev_obj = self.story.objective_active;
+        self.story = next;
+        if next.phase != prev_phase {
+            if next.phase.is_live_mission() {
+                self.story_confirm_idx = 1; // Retry is the live-phase confirmation action.
+            } else if next.phase == StoryPhase::PendingOutcome {
+                self.story_confirm_idx = 0; // Complete default once mission ends.
+            }
+        }
+        if next.objective_active != prev_obj || next.phase != prev_phase {
+            if next.phase == StoryPhase::PendingOutcome && next.objective_active {
+                self.story_obj_idx = 1; // Clear only in PendingOutcome.
+            } else if !next.objective_active {
+                self.story_obj_idx = 0; // Mark Waypoint when no objective is active.
+            }
+        }
     }
 
     /// Shows a short confirmation message at the bottom of the menu card.
@@ -313,6 +357,22 @@ impl CoopMenu {
                     self.set_toast(if next { "3D NAMEPLATES ON" } else { "3D NAMEPLATES OFF" }, now_ms);
                     return MenuAction::SetNameplates(next);
                 }
+                12 => {
+                    if self.story.valid && self.story.is_host && self.story.phase != StoryPhase::Idle {
+                        self.story_confirm_idx = if delta == 1 {
+                            (self.story_confirm_idx + 1) % 3
+                        } else {
+                            (self.story_confirm_idx + 2) % 3
+                        };
+                    }
+                    return MenuAction::None;
+                }
+                13 => {
+                    if self.story.valid && self.story.is_host && self.story.phase != StoryPhase::Idle {
+                        self.story_obj_idx = 1 - self.story_obj_idx;
+                    }
+                    return MenuAction::None;
+                }
                 _ => {}
             }
         }
@@ -323,7 +383,13 @@ impl CoopMenu {
 
         match self.selected {
             0 => {
-                self.set_toast("WARPING TO TEAMMATE...", now_ms);
+                let msg = match self.regroup_hint {
+                    RegroupMenuHint::Teammate => "WARPING TO TEAMMATE...",
+                    RegroupMenuHint::HostReady { .. } => "REGROUPING...",
+                    RegroupMenuHint::HostWaiting(_) => "HOST NOT READY",
+                    RegroupMenuHint::AlreadyWithHost => "ALREADY WITH HOST",
+                };
+                self.set_toast(msg, now_ms);
                 MenuAction::TeleportTeammate
             }
             1 => {
@@ -387,7 +453,77 @@ impl CoopMenu {
                 self.set_toast("RESYNCING CO-OP...", now_ms);
                 MenuAction::Resync
             }
+            12 => self.activate_story_confirm(now_ms),
+            13 => self.activate_story_objective(now_ms),
             _ => MenuAction::None,
+        }
+    }
+
+    fn activate_story_confirm(&mut self, now_ms: f64) -> MenuAction {
+        if !self.story.connected || !self.story.valid {
+            self.set_toast("NO LINK", now_ms);
+            return MenuAction::None;
+        }
+        if !self.story.is_host {
+            self.set_toast("HOST ONLY", now_ms);
+            return MenuAction::None;
+        }
+        if self.story.phase == StoryPhase::Idle || self.story.mission_seq == 0 {
+            self.set_toast("NO MISSION", now_ms);
+            return MenuAction::None;
+        }
+        let action = match self.story_confirm_idx {
+            0 => StoryAction::ConfirmComplete,
+            1 => StoryAction::ConfirmRetry,
+            _ => StoryAction::ConfirmAbandon,
+        };
+        match action {
+            StoryAction::ConfirmRetry => {
+                if self.story.phase == StoryPhase::PendingOutcome && self.story.retry_armed {
+                    self.set_toast("RETRY ON", now_ms);
+                    return MenuAction::None;
+                }
+                MenuAction::Story(action)
+            }
+            StoryAction::ConfirmComplete | StoryAction::ConfirmAbandon => {
+                if self.story.phase != StoryPhase::PendingOutcome {
+                    self.set_toast("END FIRST", now_ms);
+                    return MenuAction::None;
+                }
+                MenuAction::Story(action)
+            }
+            _ => MenuAction::None,
+        }
+    }
+
+    fn activate_story_objective(&mut self, now_ms: f64) -> MenuAction {
+        if !self.story.connected || !self.story.valid {
+            self.set_toast("NO LINK", now_ms);
+            return MenuAction::None;
+        }
+        if !self.story.is_host {
+            self.set_toast("HOST ONLY", now_ms);
+            return MenuAction::None;
+        }
+        if self.story.phase == StoryPhase::Idle || self.story.mission_seq == 0 {
+            self.set_toast("NO MISSION", now_ms);
+            return MenuAction::None;
+        }
+        if self.story_obj_idx == 0 {
+            if !self.story.phase.is_live_mission() {
+                self.set_toast("BAD PHASE", now_ms);
+                return MenuAction::None;
+            }
+            // Always delegate to live `rt::waypoint()` + `submit_story_host_action` in `game.rs`
+            // so newly placed waypoints never suffer the 500 ms periodic waypoint cache lag and
+            // success toasts only display after actual IPC queue delivery.
+            MenuAction::Story(StoryAction::SetObjective)
+        } else {
+            if !self.story.objective_active {
+                self.set_toast("NO OBJ", now_ms);
+                return MenuAction::None;
+            }
+            MenuAction::Story(StoryAction::ClearObjective)
         }
     }
 
@@ -397,7 +533,23 @@ impl CoopMenu {
             return MenuView::default();
         }
         let mut rows = [HudText::<32>::new(); MENU_ROWS];
-        let _ = write!(rows[0], "TP TO TEAMMATE");
+        match self.regroup_hint {
+            RegroupMenuHint::Teammate => {
+                let _ = write!(rows[0], "TP TO TEAMMATE");
+            }
+            RegroupMenuHint::HostReady { dist_m: Some(d) } => {
+                let _ = write!(rows[0], "REGROUP HOST {d}M");
+            }
+            RegroupMenuHint::HostReady { dist_m: None } => {
+                let _ = write!(rows[0], "REGROUP HOST");
+            }
+            RegroupMenuHint::HostWaiting(tag) => {
+                let _ = write!(rows[0], "HOST: {tag}");
+            }
+            RegroupMenuHint::AlreadyWithHost => {
+                let _ = write!(rows[0], "WITH HOST");
+            }
+        }
         let _ = write!(rows[1], "TP TO WAYPOINT");
         let _ = write!(rows[2], "HEAL + CLEAR STARS");
         let _ = write!(rows[3], "SPAWN: <{}>", MENU_VEHICLES[self.veh_idx].0);
@@ -415,6 +567,46 @@ impl CoopMenu {
         let _ = write!(rows[9], "FRIENDLY FIRE: <{}>", if self.friendly_fire { "ON" } else { "OFF" });
         let _ = write!(rows[10], "3D NAMEPLATES: <{}>", if self.nameplates { "ON" } else { "OFF" });
         let _ = write!(rows[11], "RESYNC CO-OP");
+        if !self.story.valid {
+            let _ = write!(rows[12], "STORY: OFF");
+            let _ = write!(rows[13], "OBJ: NONE");
+        } else if !self.story.is_host {
+            match self.story.phase {
+                StoryPhase::Idle => {
+                    let _ = write!(rows[12], "STORY: IDLE");
+                }
+                StoryPhase::PendingOutcome => {
+                    let _ = write!(rows[12], "STORY: WAIT");
+                }
+                StoryPhase::Active | StoryPhase::Cutscene | StoryPhase::Paused => {
+                    let _ = write!(rows[12], "STORY: M{}", self.story.mission_seq);
+                }
+            }
+            if self.story.objective_active {
+                let _ = write!(rows[13], "OBJ: MARKED");
+            } else {
+                let _ = write!(rows[13], "OBJ: HOST");
+            }
+        } else if self.story.phase == StoryPhase::Idle {
+            let _ = write!(rows[12], "STORY: IDLE");
+            let _ = write!(rows[13], "OBJ: NONE");
+        } else {
+            let confirm_label = match self.story_confirm_idx {
+                0 => "DONE",
+                1 if self.story.phase == StoryPhase::PendingOutcome && self.story.retry_armed => "RETRY*",
+                1 => "RETRY",
+                _ => "ABORT",
+            };
+            let _ = write!(rows[12], "STORY:<{confirm_label}>");
+            let obj_label = if self.story_obj_idx == 0 {
+                if self.story.local_waypoint_active { "MARK" } else { "SET WP" }
+            } else if self.story.objective_active {
+                "CLEAR"
+            } else {
+                "NONE"
+            };
+            let _ = write!(rows[13], "OBJ:<{obj_label}>");
+        }
 
         let toast = if now_ms < self.toast_until_ms {
             self.toast
@@ -521,5 +713,180 @@ mod tests {
         // Backspace closes the menu cleanly.
         assert_eq!(m.step(MenuKeys { back: true, ..MenuKeys::default() }, false, false, 1_400.0), MenuAction::None);
         assert!(!m.is_open());
+    }
+
+    #[test]
+    fn coop_menu_displays_dynamic_host_regroup_states_on_row_zero() {
+        let mut m = CoopMenu::default();
+        let _ = m.step(MenuKeys { toggle: true, ..MenuKeys::default() }, true, true, 10.0);
+
+        m.sync_regroup(RegroupMenuHint::HostReady { dist_m: Some(140) });
+        assert_eq!(m.view(20.0).rows[0].as_str(), "REGROUP HOST 140M");
+        assert_eq!(
+            m.step(MenuKeys { accept: true, ..MenuKeys::default() }, true, true, 30.0),
+            MenuAction::TeleportTeammate
+        );
+        assert_eq!(m.view(40.0).toast.as_str(), "REGROUPING...");
+
+        m.sync_regroup(RegroupMenuHint::HostWaiting("CUTSCENE"));
+        assert_eq!(m.view(50.0).rows[0].as_str(), "HOST: CUTSCENE");
+
+        m.sync_regroup(RegroupMenuHint::AlreadyWithHost);
+        assert_eq!(m.view(60.0).rows[0].as_str(), "WITH HOST");
+
+        m.sync_regroup(RegroupMenuHint::Teammate);
+        assert_eq!(m.view(70.0).rows[0].as_str(), "TP TO TEAMMATE");
+    }
+
+    #[test]
+    fn coop_menu_story_rows_enforce_host_only_permissions_and_honest_labels() {
+        let mut m = CoopMenu::default();
+        let none = MenuKeys::default();
+        let down = MenuKeys { down: true, ..none };
+        let accept = MenuKeys { accept: true, ..none };
+        let right = MenuKeys { right: true, ..none };
+
+        // Open menu and step down to Row 12 (STORY).
+        let _ = m.step(MenuKeys { toggle: true, ..none }, true, true, 10.0);
+        for i in 0..12 {
+            let t = 20.0 + f64::from(i) * 50.0;
+            let _ = m.step(down, true, true, t);
+            let _ = m.step(none, true, true, t + 20.0);
+        }
+        assert_eq!(m.view(700.0).selected, 12);
+
+        // 1. Guest in Active mission: Row 12 and Row 13 NEVER emit Story actions.
+        m.sync_story(StoryMenuState {
+            connected: true,
+            valid: true,
+            is_host: false,
+            phase: StoryPhase::Active,
+            mission_seq: 1,
+            attempt_seq: 1,
+            retry_armed: false,
+            objective_active: true,
+            local_waypoint_active: true,
+        });
+        assert_eq!(m.view(710.0).rows[12].as_str(), "STORY: M1");
+        assert_eq!(m.view(710.0).rows[13].as_str(), "OBJ: MARKED");
+        assert_eq!(m.step(accept, true, true, 720.0), MenuAction::None);
+        assert_eq!(m.view(730.0).toast.as_str(), "HOST ONLY");
+        let _ = m.step(none, true, true, 740.0);
+        let _ = m.step(down, true, true, 760.0);
+        let _ = m.step(none, true, true, 780.0);
+        assert_eq!(m.view(790.0).selected, 13);
+        assert_eq!(m.step(accept, true, true, 800.0), MenuAction::None);
+        assert_eq!(m.view(810.0).toast.as_str(), "HOST ONLY");
+        let _ = m.step(none, true, true, 820.0);
+
+        // 2. Host in Active mission: Row 13 shows `OBJ:<SET WP>` when cached waypoint flag is false,
+        //    yet still delegates activation to live `rt::waypoint()` in `game.rs` (eliminating 500 ms
+        //    waypoint poll lag) and never sets a premature success toast before IPC queue push.
+        m.sync_story(StoryMenuState {
+            connected: true,
+            valid: true,
+            is_host: true,
+            phase: StoryPhase::Active,
+            mission_seq: 1,
+            attempt_seq: 1,
+            retry_armed: false,
+            objective_active: false,
+            local_waypoint_active: false,
+        });
+        assert_eq!(m.view(830.0).rows[13].as_str(), "OBJ:<SET WP>");
+        assert_eq!(m.step(accept, true, true, 840.0), MenuAction::Story(StoryAction::SetObjective));
+        assert_ne!(m.view(850.0).toast.as_str(), "OBJ SET", "success toast must wait for IPC push");
+        let _ = m.step(none, true, true, 860.0);
+
+        m.sync_story(StoryMenuState {
+            connected: true,
+            valid: true,
+            is_host: true,
+            phase: StoryPhase::Active,
+            mission_seq: 1,
+            attempt_seq: 1,
+            retry_armed: false,
+            objective_active: false,
+            local_waypoint_active: true,
+        });
+        assert_eq!(m.view(870.0).rows[13].as_str(), "OBJ:<MARK>");
+        assert_eq!(m.step(accept, true, true, 880.0), MenuAction::Story(StoryAction::SetObjective));
+        assert_ne!(m.view(890.0).toast.as_str(), "OBJ SET", "success toast must wait for IPC push");
+        let _ = m.step(none, true, true, 900.0);
+
+        // Toggle Row 13 right to Clear Objective when active.
+        m.sync_story(StoryMenuState {
+            connected: true,
+            valid: true,
+            is_host: true,
+            phase: StoryPhase::Active,
+            mission_seq: 1,
+            attempt_seq: 1,
+            retry_armed: false,
+            objective_active: true,
+            local_waypoint_active: true,
+        });
+        let _ = m.step(right, true, true, 920.0);
+        let _ = m.step(none, true, true, 940.0);
+        assert_eq!(m.step(accept, true, true, 960.0), MenuAction::Story(StoryAction::ClearObjective));
+        assert_ne!(m.view(970.0).toast.as_str(), "OBJ CLEAR", "success toast must wait for IPC push");
+        let _ = m.step(none, true, true, 980.0);
+
+        // 3. Move back up to Row 12: Active phase defaults to RETRY and blocks COMPLETE/ABANDON.
+        let up = MenuKeys { up: true, ..none };
+        let _ = m.step(up, true, true, 1_000.0);
+        let _ = m.step(none, true, true, 1_020.0);
+        assert_eq!(m.view(1_030.0).selected, 12);
+        assert_eq!(m.view(1_030.0).rows[12].as_str(), "STORY:<RETRY>");
+        assert_eq!(m.step(accept, true, true, 1_040.0), MenuAction::Story(StoryAction::ConfirmRetry));
+        assert_ne!(m.view(1_050.0).toast.as_str(), "RETRY OK", "success toast must wait for IPC push");
+        let _ = m.step(none, true, true, 1_060.0);
+
+        // Cycle to ABANDON during Active -> blocked.
+        let _ = m.step(right, true, true, 1_080.0);
+        let _ = m.step(none, true, true, 1_100.0);
+        assert_eq!(m.step(accept, true, true, 1_120.0), MenuAction::None);
+        assert_eq!(m.view(1_130.0).toast.as_str(), "END FIRST");
+        let _ = m.step(none, true, true, 1_140.0);
+
+        // 4. PendingOutcome defaults to DONE; emits ConfirmComplete without premature toast.
+        m.sync_story(StoryMenuState {
+            connected: true,
+            valid: true,
+            is_host: true,
+            phase: StoryPhase::PendingOutcome,
+            mission_seq: 1,
+            attempt_seq: 2,
+            retry_armed: false,
+            objective_active: false,
+            local_waypoint_active: true,
+        });
+        assert_eq!(m.view(1_150.0).rows[12].as_str(), "STORY:<DONE>");
+        assert_eq!(m.step(accept, true, true, 1_160.0), MenuAction::Story(StoryAction::ConfirmComplete));
+        assert_ne!(m.view(1_170.0).toast.as_str(), "DONE OK", "success toast must wait for IPC push");
+        let _ = m.step(none, true, true, 1_180.0);
+
+        // Cycle to RETRY when already armed -> blocked; cycle to ABANDON -> allowed.
+        m.sync_story(StoryMenuState {
+            connected: true,
+            valid: true,
+            is_host: true,
+            phase: StoryPhase::PendingOutcome,
+            mission_seq: 1,
+            attempt_seq: 2,
+            retry_armed: true,
+            objective_active: false,
+            local_waypoint_active: true,
+        });
+        let _ = m.step(right, true, true, 1_200.0);
+        let _ = m.step(none, true, true, 1_220.0);
+        assert_eq!(m.step(accept, true, true, 1_240.0), MenuAction::None);
+        assert_eq!(m.view(1_250.0).toast.as_str(), "RETRY ON");
+        let _ = m.step(none, true, true, 1_260.0);
+
+        let _ = m.step(right, true, true, 1_280.0);
+        let _ = m.step(none, true, true, 1_300.0);
+        assert_eq!(m.step(accept, true, true, 1_320.0), MenuAction::Story(StoryAction::ConfirmAbandon));
+        assert_ne!(m.view(1_330.0).toast.as_str(), "ABANDONED", "success toast must wait for IPC push");
     }
 }

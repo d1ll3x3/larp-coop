@@ -9,37 +9,34 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
 `unshare -rnm`)** and **native Windows**, tuned for transatlantic links (~130 ms RTT). One player plays the
 *primary* protagonist (the host by default), the other the *secondary* one.
 
-> **Honest status:** everything is covered by automated tests (unit tests, real UDP under simulated network chaos,
-> Wine), a **first ~8 minute run inside `larp.exe` (Linux, Proton, AMD)** with a bot worked, and **local 2-window
-> host + client tests** verified crash-free startup, visible dual protagonists standing beside each other on the same
-> floor, automatic `CHANGE_PLAYER_PED` secondary-protagonist switching on the joining client, clock/weather sync and
-> map blips. The third 2-window run showed three gaps that are now fixed **in tests only** (pending the next live run):
-> outfits that did not match, duplicated vehicles, and stand-ins left beside the vehicle they should sit in. Block 1
-> (smoother on-foot movement with copied jumps, vehicle steering polish, shared map waypoints over shared-file
-> version 4) is likewise **verified by tests only** so far, as are Block 2 (weapons, aiming and zero-damage gunfire,
-> crouch/climb/vault, going down with proximity revive, name-tag screen positions; protocol v2, shared-file
-> version 5) and Block 3 (mission/cutscene detection and story-script guards, guest cutscene hold & regroup,
-> lightweight host-to-guest combat mirror of up to 12 nearby combat/mission people with hit forwarding, and shared
-> mission cash via official grant transactions; shared-file version 6, 7936 B), and Phase 3 (fists, melee weapons and
-> throwables told apart, the `MELEE` pose bit, explosions shown in every game with zero damage, a 4-state revive with
-> a shared 0-100 % progress and clean interruption, curb climb assist; protocol v3, shared-file version 7, 8320 B), and
-> Phases 4 & 5 (the party's shared wanted level with no doubled police near the host, the host's 8 nearest street
-> vehicles at 5 Hz and up to 16 shared people with passers-by, guest streets emptied near the host, the clock within
-> 5 game seconds and the host's wind, wind direction and rain on every guest; protocol v4, shared-file version 8,
-> 9344 B). Windows and a real long-distance
-> session are still untested. See the table below, `NOTES.md`, and [`ROADMAP.md`](ROADMAP.md).
+## Current development build
 
-> **v2 (`2.0.0-alpha.11` pre-release on branch `v2`):** a dedicated `coop-server` with symmetric `coop-client`s
-> (protocol v22, shared-file version 22, 22 016 B) adds Phase 2 shared vehicles with atomic network ownership
-> (first in empty driver seat drives & owns, street-vehicle adoption, zero-collision 3D boat-deck riding, anti-carjacking),
-> Phase 3 impacts, co-op downed/revive, shared wanted level and held server clock, plus Phase 4 OneSync `128x128 m`
-> spatial cell authority, entity recycle pooling, cubic-Hermite traffic smoothing, and co-op activities with an in-game
-> vector HUD. Live-tested in `larp.exe` across multiple 15+ minute runs with 0 crashes; see `NOTES.md` § 0 and
-> `ROADMAP.md`. `2.0.0-alpha.11` adds stand-in fidelity (unit-tested, not yet live-tested): the exact weapon in hand
-> (`GIVE_WEAPON_TO_PED`, drawn and visible), hip-fire aim, tracers that leave the shooter (with the gun's own muzzle flash
-> when the shot passes clear of the local player), punches at whatever is in front (a player, a passer-by, a punching bag,
-> or the air), copied fence/wall/ladder climbs, and scenarios such as smoking or sitting (`pflag::CLIMBING`,
-> `pflag::SCENARIO`; the shared-file layout is unchanged). The sections below still describe the earlier peer-to-peer releases.
+**2.0.0-beta.1 (local candidate — offline checks & packaging complete; live real-game validation pending, not published)** uses a dedicated server, one client per player, **protocol 26**, and **shared memory IPC version 25 (`LARPC25`, `74_816` bytes)**. The [validation record](qa/BETA.md) and [network/soak report](qa/BETA_NETWORK_RESULTS.md) record the complete offline verification (`570/570` workspace tests, `6/6` 30-min soak in `1863.05 s`, `68/68` Python QA, `PACKAGE: OK`, `9/9` SHA-256 `OK`, and `WINE: PASS` with `376/376` Windows tests) alongside the remaining live in-game release gates.
+
+> **Important status notice:** All automated offline, 30-minute simulated soak, packaging, checksum, and isolated Wine checks have passed for `2.0.0-beta.1`. This candidate is **not published** yet: live in-game visual free-roam validation, live 2-mission Story testing, and live real-save reload/restore testing remain pending.
+
+### What is included in the `2.0.0-beta.1` candidate (verified offline)
+- **Host-authoritative Story Co-op (Option B safe degradation — `coop-proto` v26, `coop-ipc` v25, `coop-server`, `coop-client`, `larp_coop.dll`):**
+  - Authoritative server `StoryCoordinator` (`Idle -> Active / Cutscene / Paused -> PendingOutcome -> Idle`) with wrap-safe monotonic epochs (`session_id`, `mission_seq`, `attempt_seq`, `revision`) and Rev 2 CAS-bound `StoryCmd` (`attempt_seq` + `expected_revision`) so double-clicks and delayed stale commands cannot mutate newer attempts.
+  - Falling `IN_MISSION` transitions strictly to neutral `PendingOutcome` and **never** infers mission victory, completion, or failure.
+  - Primary Host-only F1 menu rows (`STORY:<DONE|RETRY|ABORT>`, `OBJ:<MARK|CLEAR>`) with map-waypoint-sourced objectives (never invented coordinates) and honest non-save toasts; Guest HUD cards, objective radar/3D badge, and voluntary F1 regroup (never auto-warps or touches cutscene controls).
+  - Fail-closed mission ally protection (`MISSION_FRIENDLY` via bidirectional relationship checks and targeted `IsPedInCombat(ped, host)`) plus an opt-in, off-by-default read-only Stage 0 telemetry probe (`LARP_COOP_STORY_PROBE=1`).
+- **Open-world ambient sweeper & health hardening (`larp_coop.dll`):** Option A fixes from [qa/AMBIENT_REVIEW.md](qa/AMBIENT_REVIEW.md) separating attempted vs. committed vs. pending deletions, preventing `MISSION` tagging of non-removable entities, preserving players/protagonists/shared/mission entities, and tracking live vs. peak pool occupancy.
+- **On-foot locomotion, vehicle exit & campaign save-sync hardening (`larp_coop.dll`, `coop-proto`, `coop-launcher`, `coop-server`):** preserves all `alpha.57` locomotion and vehicle-exit fixes plus scoped, fail-closed campaign save sync backed by real loopback Launcher <-> Server E2E regressions ([qa/SAVE_HANDOFF.md](qa/SAVE_HANDOFF.md)).
+- **Free-roam QA tooling (`coop-client`, `qa/`):** `--secret-stdin`, extended `inspect --json` remote movement and `"story"` telemetry, the `movement-matrix` single-instance bot scenario, and free-roam preflight rejection of non-Idle story phases.
+
+### Explicit `2.0.0-beta.1` limitations
+- **Independent story scripts & Option B manual confirmation:** each game still runs its own story scripts. The engine does not automatically detect mission objectives, checkpoints, or completion; the Primary Host confirms Retry/Complete/Abandon or marks/clears a waypoint objective manually via F1.
+- **No save, cash, inventory, or story-global mutation:** confirming a mission outcome in F1 updates co-op session state only and **never** writes or mutates disk save files, balances, or story globals.
+- **Pending live validation:** live 1-instance + bot free-roam visuals ([qa/LIVE_CHECK.md](qa/LIVE_CHECK.md), [qa/FREE_ROAM_QA.md](qa/FREE_ROAM_QA.md)), live 2-mission Story Stage 0 + F1 trials ([qa/STORY_PROBE.md](qa/STORY_PROBE.md)), and live campaign save/exit/reload/restore + native Windows NTFS reparse-point checks ([qa/SAVE_HANDOFF.md](qa/SAVE_HANDOFF.md)) remain pending.
+
+Use `coop-client inspect --ipc PATH --once --json` to inspect live IPC v25 headers (`LARPC25`, `74_816` B), local/remote mission & cutscene flags, and the authoritative `"story"` snapshot. For guided test procedures, see [Beta.1 validation & live guides](qa/BETA.md), [one-game free-roam QA](qa/FREE_ROAM_QA.md), [live desktop check](qa/LIVE_CHECK.md), and [two-mission Story probe guide](qa/STORY_PROBE.md).
+
+<details>
+<summary>Historical architecture, commands and limitations from earlier releases</summary>
+
+The sections below describe older builds. Check the current executables'
+`--help` output before using commands from these notes.
 
 ## Architecture
 
@@ -191,6 +188,8 @@ A clean exit with code 0 on close was reported by the tester (it is not in `larp
 | Character switching | Automatic local role switch via `CHANGE_PLAYER_PED` (`0x0AB768C90340657C`, preserving and restoring the original story ped on death/disconnect/takeover; opt-out `LARP_COOP_AUTO_ROLE_SWITCH=0`), or manual via the game's character wheel. |
 | Visual delay | The other player is shown 0.10–0.26 s in the past (which is what keeps them smooth). |
 | Partly tested live | See the "Still to confirm" column and `NOTES.md`. |
+
+</details>
 
 ## License
 

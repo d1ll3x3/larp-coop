@@ -81,6 +81,9 @@ pub const CROUCH_MAX_RETRIES: u8 = 3;
 /// Post-climb jump suppression window (ms) preventing trailing `CTaskJump` vault bits
 /// from firing a spurious second `TASK_JUMP` right after landing over an obstacle.
 pub const POST_CLIMB_JUMP_SUPPRESS_MS: f64 = 450.0;
+/// Post-vehicle-exit jump suppression window (ms) preventing exit/bailout/truck-bed
+/// `pflag::JUMPING` bits from firing a spurious `TASK_JUMP` right out of a vehicle door.
+pub const POST_VEH_EXIT_JUMP_SUPPRESS_MS: f64 = 600.0;
 
 /// Fail-closed live ped readiness state evaluated before issuing any movement or stance task.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -243,6 +246,9 @@ impl CrouchController {
             if p.ticks_held < CROUCH_HOLD_MAX_TICKS && (now_ms - p.since_ms) < CROUCH_HOLD_MAX_MS {
                 return true;
             }
+            if live_stance.is_none() {
+                return false;
+            }
         }
         let needs_apply = match confirmed {
             Some(c) => c != want_crouch,
@@ -257,7 +263,8 @@ impl CrouchController {
 
     /// Advances the crouch stance controller for one tick.
     pub fn step(&mut self, want_crouch: bool, live_stance: Option<u32>, able: bool, now_ms: f64) -> CrouchStep {
-        if want_crouch != self.last_wanted {
+        let toggled = want_crouch != self.last_wanted;
+        if toggled {
             self.last_wanted = want_crouch;
             self.retries = 0;
             if self.pending.is_some_and(|p| p.target_crouch != want_crouch) {
@@ -282,12 +289,16 @@ impl CrouchController {
                 self.pending = Some(p);
                 return CrouchStep::Hold;
             }
-            // Hold budget elapsed: release primary slot so locomotion never freezes.
+            // Hold budget elapsed: clear pending. If retry cooldown has not elapsed yet (or no
+            // live stance probe is available), release the primary slot so locomotion never freezes.
             self.pending = None;
             if live_stance.is_none() {
                 self.applied_crouch = p.target_crouch;
+                return CrouchStep::Idle;
             }
-            return CrouchStep::Idle;
+            if now_ms - self.last_cmd_ms < CROUCH_RETRY_MS {
+                return CrouchStep::Idle;
+            }
         }
 
         let needs_apply = match confirmed {
@@ -300,7 +311,7 @@ impl CrouchController {
             return CrouchStep::Idle;
         }
 
-        if self.retries >= CROUCH_MAX_RETRIES || now_ms - self.last_cmd_ms < CROUCH_RETRY_MS {
+        if self.retries >= CROUCH_MAX_RETRIES || (!toggled && now_ms - self.last_cmd_ms < CROUCH_RETRY_MS) {
             return CrouchStep::Idle;
         }
 
@@ -432,6 +443,7 @@ impl FootWalker {
     /// Clears cached orders (call on teleport, vehicle entry, or mode handoff).
     pub fn forget(&mut self) {
         self.mode = WalkerMode::Idle;
+        self.was_moving = false;
         self.ended_streak = 0;
         self.dir_ema = None;
     }
@@ -477,9 +489,9 @@ impl FootWalker {
         let remote_moving = if o.paused {
             false
         } else if self.was_moving {
-            remote_speed >= MOVING_OFF_MPS || o.sprinting
+            remote_speed >= MOVING_OFF_MPS
         } else {
-            remote_speed >= MOVING_ON_MPS || o.sprinting
+            remote_speed >= MOVING_ON_MPS
         };
         self.was_moving = remote_moving;
 
@@ -671,6 +683,96 @@ pub fn sprint_move_rate(sprinting: bool, crouching: bool, blend: f32, along_m: f
     (extra > 0.01).then_some(1.0 + extra)
 }
 
+/// Single-tick output of [`SwimWalker::step`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SwimStep {
+    /// Issue `TASK_GO_STRAIGHT_TO_COORD` with these parameters when `Some`.
+    pub order: Option<walk::Walk>,
+    /// Continuous `SET_PED_DESIRED_MOVE_BLEND_RATIO` (`1.0..=3.0`) while actively swimming.
+    pub desired_blend: Option<f32>,
+}
+
+/// Pure order-memory and interruption tracker for native 3D swimming (`TASK_GO_STRAIGHT_TO_COORD`).
+///
+/// Mirrors [`FootWalker`]'s cached-order and `GET_SCRIPT_TASK_STATUS` interruption recovery so
+/// steady swimming keeps continuous blend updates without re-issuing redundant move tasks,
+/// while genuine handoffs, exits, teleports, idle treading, or interrupted native tasks cleanly
+/// invalidate the cached order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwimWalker {
+    order: Option<walk::Walk>,
+    told_ms: f64,
+    age_ticks: u32,
+    ended_streak: u8,
+}
+
+impl Default for SwimWalker {
+    fn default() -> Self {
+        Self { order: None, told_ms: f64::MIN, age_ticks: 0, ended_streak: 0 }
+    }
+}
+
+impl SwimWalker {
+    /// Clears cached swim orders (call on teleport, mode handoff, exit, or task clear).
+    pub fn forget(&mut self) {
+        self.order = None;
+        self.told_ms = f64::MIN;
+        self.age_ticks = 0;
+        self.ended_streak = 0;
+    }
+
+    /// Whether a cached `TASK_GO_STRAIGHT_TO_COORD` swim order is currently active.
+    pub const fn is_active(&self) -> bool {
+        self.order.is_some()
+    }
+
+    /// Whether the caller should probe `GET_SCRIPT_TASK_STATUS(ped, CMD_ID_GO_STRAIGHT)` this tick.
+    pub const fn wants_go_status(&self) -> bool {
+        self.order.is_some() && self.age_ticks >= 2
+    }
+
+    /// Plans one tick of native swim task issuance and continuous move-blend updates.
+    pub fn step(
+        &mut self,
+        next: Option<walk::Walk>,
+        blend: Option<f32>,
+        go_task_ended: bool,
+        now_ms: f64,
+        tune: &Tune,
+    ) -> SwimStep {
+        let Some(next) = next else {
+            self.forget();
+            return SwimStep::default();
+        };
+
+        if self.order.is_some() && go_task_ended {
+            self.ended_streak = self.ended_streak.saturating_add(1);
+        } else {
+            self.ended_streak = 0;
+        }
+        let interrupted = self.ended_streak >= TASK_ENDED_CONFIRM_TICKS;
+
+        let desired_blend = blend.unwrap_or(next.pace).clamp(1.0, 3.0);
+        let had_order = self.order.is_some();
+        let soon = now_ms - self.told_ms < GO_RENEW_MIN_MS;
+        let should_issue = !had_order
+            || interrupted
+            || ((!soon || walk::changes_kind(self.order.as_ref(), &next))
+                && walk::worth_telling(self.order.as_ref(), &next, tune));
+
+        if should_issue {
+            self.order = Some(next);
+            self.told_ms = now_ms;
+            self.age_ticks = 0;
+            self.ended_streak = 0;
+            SwimStep { order: Some(next), desired_blend: Some(desired_blend) }
+        } else {
+            self.age_ticks = self.age_ticks.saturating_add(1);
+            SwimStep { order: None, desired_blend: Some(desired_blend) }
+        }
+    }
+}
+
 /// Pure single-owner rising-edge jump controller with post-climb suppression and early landing release.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JumpController {
@@ -707,7 +809,19 @@ impl JumpController {
     /// Suppresses trailing `CTaskJump` bits for [`POST_CLIMB_JUMP_SUPPRESS_MS`] right after a climb/vault.
     pub fn note_climb_activity(&mut self, now_ms: f64) {
         self.hold_until_ms = f64::MIN;
-        self.suppress_until_ms = now_ms + POST_CLIMB_JUMP_SUPPRESS_MS;
+        if now_ms.is_finite() {
+            self.suppress_until_ms = self.suppress_until_ms.max(now_ms + POST_CLIMB_JUMP_SUPPRESS_MS);
+        }
+    }
+
+    /// Syncs jump rising-edge state and suppresses exit/bailout jump bits for
+    /// [`POST_VEH_EXIT_JUMP_SUPPRESS_MS`] when leaving a vehicle or deck.
+    pub fn note_vehicle_exit(&mut self, now_ms: f64, remote_jumping: bool) {
+        self.was_jumping = remote_jumping;
+        self.hold_until_ms = f64::MIN;
+        if now_ms.is_finite() {
+            self.suppress_until_ms = self.suppress_until_ms.max(now_ms + POST_VEH_EXIT_JUMP_SUPPRESS_MS);
+        }
     }
 
     pub fn is_holding(&self, now_ms: f64) -> bool {
@@ -715,11 +829,10 @@ impl JumpController {
     }
 
     /// Keeps rising-edge state in sync on non-Jump ticks so consecutive jumps
-    /// (Jump #1 -> land -> Locomotion -> Jump #2) never stay latched at `was_jumping = true`.
+    /// (Jump #1 -> land -> Locomotion -> Jump #2) never stay latched and overlap bits
+    /// during Parkour/Ladder/Swim/Ragdoll never fire a delayed jump on mode exit.
     pub fn observe_remote(&mut self, remote_jumping: bool) {
-        if !remote_jumping {
-            self.was_jumping = false;
-        }
+        self.was_jumping = remote_jumping;
     }
 
     pub fn step(&mut self, remote_jumping: bool, near: bool, gate: TaskGate, now_ms: f64) -> JumpAction {
@@ -958,5 +1071,371 @@ mod tests {
         jc.observe_remote(false);
         let j4 = jc.step(true, true, g, 3_000.0);
         assert!(j4.trigger && j4.hold_walk, "second jump must fire cleanly after observe_remote(false)");
+    }
+
+    #[test]
+    fn swim_walker_preserves_steady_order_recovers_interruption_and_clears_on_idle_or_forget() {
+        let mut sw = SwimWalker::default();
+        let tune = Tune::DEFAULT;
+        let order = walk::Walk { to: [0.0, 3.0, 0.0], pace: 2.0, heading: 0.0 };
+
+        // Tick 0: issues initial swim order immediately with continuous blend.
+        let s0 = sw.step(Some(order), Some(2.0), false, 1_000.0, &tune);
+        assert_eq!(s0.order, Some(order));
+        assert_eq!(s0.desired_blend, Some(2.0));
+        assert!(sw.is_active());
+        assert!(!sw.wants_go_status());
+
+        // Ticks 1..2: preserves cached order, emits continuous blend, arms task-status probe at age >= 2.
+        let s1 = sw.step(Some(order), Some(2.0), false, 1_016.0, &tune);
+        assert_eq!(s1.order, None);
+        assert_eq!(s1.desired_blend, Some(2.0));
+        assert!(!sw.wants_go_status());
+        let s2 = sw.step(Some(order), Some(2.0), false, 1_033.0, &tune);
+        assert_eq!(s2.order, None);
+        assert!(sw.wants_go_status(), "probe armed after 2 ticks");
+
+        // Single-tick status glitch does not reissue; 2 consecutive ticks recover immediately even inside GO_RENEW_MIN_MS.
+        let s3 = sw.step(Some(order), Some(2.0), true, 1_050.0, &tune);
+        assert_eq!(s3.order, None, "waits for 2nd confirmation tick");
+        let s4 = sw.step(Some(order), Some(2.0), false, 1_066.0, &tune);
+        assert_eq!(s4.order, None, "glitch resets streak");
+        let s5 = sw.step(Some(order), Some(2.0), true, 1_083.0, &tune);
+        assert_eq!(s5.order, None);
+        let s6 = sw.step(Some(order), Some(2.0), true, 1_090.0, &tune);
+        assert_eq!(s6.order, Some(order), "confirmed interruption reissues immediately");
+
+        // Target drift past GO_RENEW_MIN_MS renews cleanly.
+        let moved = walk::Walk { to: [0.0, 4.0, 0.0], pace: 2.0, heading: 0.0 };
+        let s7 = sw.step(Some(moved), Some(2.0), false, 1_250.0, &tune);
+        assert_eq!(s7.order, Some(moved));
+
+        // Idle treading clears cached order so resuming to the exact same destination reissues immediately.
+        let idle = sw.step(None, None, false, 1_270.0, &tune);
+        assert_eq!(idle, SwimStep::default());
+        assert!(!sw.is_active());
+        let resumed = sw.step(Some(moved), Some(2.0), false, 1_285.0, &tune);
+        assert_eq!(resumed.order, Some(moved));
+
+        // Explicit forget() (teleport / handoff / exit) invalidates cached order and allows immediate reissue.
+        sw.forget();
+        assert!(!sw.is_active());
+        let after_tp = sw.step(Some(moved), Some(2.0), false, 1_300.0, &tune);
+        assert_eq!(after_tp.order, Some(moved));
+    }
+
+    #[test]
+    fn foot_walker_ends_motion_cleanly_after_coast_zeroes_velocity_even_with_sprint_flag() {
+        let mut w = FootWalker::default();
+        let tune = Tune::DEFAULT;
+
+        // Remote sprints North -> FootWalker enters Moving with sprint move-rate boost.
+        let sprint = w.step(
+            &FootObs {
+                here: [0.0, 0.0, 1.0],
+                facing: 0.0,
+                target_pos: [0.0, 2.5, 1.0],
+                target_vel: [0.0, 7.0, 0.0],
+                target_heading: 0.0,
+                target_move_speed: 7.0,
+                sprinting: true,
+                now_ms: 1_000.0,
+                ..FootObs::default()
+            },
+            &tune,
+        );
+        assert!(matches!(sprint.order, FootOrder::GoStraight(_)));
+        assert!(sprint.move_rate.is_some_and(|r| r > 1.0));
+
+        // Packet stall hits COAST_MS (250 ms): interp clears vel & move_speed to 0 while keeping pflag::SPRINT intact.
+        let frozen_pos = [0.0, 4.25, 1.0];
+        let coast_end = w.step(
+            &FootObs {
+                here: [0.0, 3.35, 1.0],
+                facing: 0.0,
+                target_pos: frozen_pos,
+                target_vel: [0.0, 0.0, 0.0],
+                target_heading: 0.0,
+                target_move_speed: 0.0,
+                sprinting: true,
+                now_ms: 1_250.0,
+                ..FootObs::default()
+            },
+            &tune,
+        );
+        assert_eq!(coast_end.move_rate, Some(1.0), "sprint boost must reset immediately when coast ends");
+        match coast_end.order {
+            FootOrder::GoStraight(go) => {
+                assert_eq!(go.to, frozen_pos, "must settle to exact frozen point, not project a 4.5 m phantom sprint horizon");
+                assert_eq!(go.heading, 0.0);
+                assert!(go.pace <= 1.25, "close settle pace must be calm, got {}", go.pace);
+            }
+            other => panic!("expected Settling GoStraight to frozen spot, got {other:?}"),
+        }
+
+        // Once the stand-in reaches the frozen spot, it stops once and emits zero further tasks over 1 s at 60 Hz.
+        let arrived = w.step(
+            &FootObs {
+                here: [0.0, 4.10, 1.0],
+                facing: 0.0,
+                target_pos: frozen_pos,
+                target_vel: [0.0, 0.0, 0.0],
+                target_heading: 0.0,
+                target_move_speed: 0.0,
+                sprinting: true,
+                now_ms: 1_500.0,
+                ..FootObs::default()
+            },
+            &tune,
+        );
+        assert_eq!(arrived.order, FootOrder::StandStill);
+        assert!(w.is_standing());
+        for i in 1..=60 {
+            let t = 1_500.0 + f64::from(i) * (1_000.0 / 60.0);
+            let idle = w.step(
+                &FootObs {
+                    here: [0.0, 4.10, 1.0],
+                    facing: 0.0,
+                    target_pos: frozen_pos,
+                    target_vel: [0.0, 0.0, 0.0],
+                    target_heading: 0.0,
+                    target_move_speed: 0.0,
+                    sprinting: true,
+                    now_ms: t,
+                    ..FootObs::default()
+                },
+                &tune,
+            );
+            assert_eq!(idle.order, FootOrder::None, "must stay settled after coast expiry at t={t}");
+        }
+    }
+
+    #[test]
+    fn put_keep_tasks_forget_reconciles_walker_and_respects_relocate_cooldown() {
+        let mut walker = FootWalker::default();
+        let mut stuck = walk::StuckWatch::default();
+        let tune = Tune::DEFAULT;
+        let target = [0.0, 0.90, 1.0];
+        let mut here = [0.0, 0.0, 1.0];
+        let dt = 1_000.0 / 60.0;
+
+        // Blocked behind a railing at 0.90 m (inside 0.45..1.49 m close band) until StuckWatch triggers.
+        let mut relocated_at = None;
+        for i in 0..200 {
+            let now = 1_000.0 + f64::from(i) * dt;
+            if stuck.step(here, target, walker.is_walking(), now) {
+                // Mirrors win/game.rs: put_keep_tasks(id, slot.pos) + self.forget_orders().
+                here = target;
+                walker.forget();
+                relocated_at = Some(now);
+                break;
+            }
+            let _ = walker.step(
+                &FootObs { here, facing: 0.0, target_pos: target, target_heading: 0.0, now_ms: now, ..FootObs::default() },
+                &tune,
+            );
+        }
+        let t_reloc = relocated_at.expect("close-band stuck recovery must fire");
+        assert!((walk::STUCK_CLOSE_MS..=(walk::STUCK_CLOSE_MS + 2.0 * dt)).contains(&(t_reloc - 1_000.0)));
+        assert!(!walker.is_walking(), "forget() clears cached Settling order after put_keep_tasks");
+
+        // Next tick at relocated spot immediately reconciles to StandStill (replacing task preserved by put_keep_tasks).
+        let after = walker.step(
+            &FootObs { here, facing: 0.0, target_pos: target, target_heading: 0.0, now_ms: t_reloc + dt, ..FootObs::default() },
+            &tune,
+        );
+        assert_eq!(after.order, FootOrder::StandStill);
+        assert!(walker.is_standing());
+
+        // Even if the ped immediately falls 3 m behind again, relocate cooldown blocks back-to-back warps.
+        assert!(!stuck.step([0.0, -3.0, 1.0], target, true, t_reloc + walk::STUCK_RELOCATE_COOLDOWN_MS - 1.0));
+    }
+
+    #[test]
+    fn crouch_fast_tap_toggle_and_retry_match_wants_exclusive_without_idle_waste() {
+        let mut cc = CrouchController::default();
+
+        // Crouch ON at t=1000, confirmed at t=1033.
+        assert!(cc.wants_exclusive(true, Some(0), true, 1_000.0));
+        assert_eq!(cc.step(true, Some(0), true, 1_000.0), CrouchStep::Apply { stance: 1 });
+        assert!(!cc.wants_exclusive(true, Some(1), true, 1_033.0));
+
+        // Fast crouch-tap release at t=1150 (150 ms < CROUCH_RETRY_MS=280 ms):
+        // wants_exclusive and step must agree and immediately emit Apply(0), never Idle.
+        assert!(cc.wants_exclusive(false, Some(1), true, 1_150.0));
+        assert_eq!(
+            cc.step(false, Some(1), true, 1_150.0),
+            CrouchStep::Apply { stance: 0 },
+            "fast crouch release must not be blocked by CROUCH_RETRY_MS"
+        );
+        assert!(!cc.wants_exclusive(false, Some(0), true, 1_183.0));
+
+        // Retry path when caller only invokes step() while wants_exclusive() is true:
+        // after hold budget expires, retry at t=2280 must emit Apply(1) immediately on first tick.
+        let mut cc_retry = CrouchController::default();
+        assert!(cc_retry.wants_exclusive(true, Some(0), true, 2_000.0));
+        assert_eq!(cc_retry.step(true, Some(0), true, 2_000.0), CrouchStep::Apply { stance: 1 });
+        assert!(cc_retry.wants_exclusive(true, Some(0), true, 2_016.0));
+        assert_eq!(cc_retry.step(true, Some(0), true, 2_016.0), CrouchStep::Hold);
+        assert!(cc_retry.wants_exclusive(true, Some(0), true, 2_032.0));
+        assert_eq!(cc_retry.step(true, Some(0), true, 2_032.0), CrouchStep::Hold);
+        assert!(!cc_retry.wants_exclusive(true, Some(0), true, 2_048.0), "yields to locomotion after 2 hold ticks");
+        assert!(cc_retry.wants_exclusive(true, Some(0), true, 2_280.0), "retry due at 280 ms");
+        assert_eq!(
+            cc_retry.step(true, Some(0), true, 2_280.0),
+            CrouchStep::Apply { stance: 1 },
+            "retry fires on the exact tick wants_exclusive re-entered CrouchTransition"
+        );
+
+        // When live_stance is None (no CPedLoco probe), never re-enter CrouchTransition 280 ms later.
+        let mut cc_noprobe = CrouchController::default();
+        assert_eq!(cc_noprobe.step(true, None, true, 3_000.0), CrouchStep::Apply { stance: 1 });
+        assert_eq!(cc_noprobe.step(true, None, true, 3_016.0), CrouchStep::Hold);
+        assert_eq!(cc_noprobe.step(true, None, true, 3_032.0), CrouchStep::Hold);
+        assert!(!cc_noprobe.wants_exclusive(true, None, true, 3_048.0));
+        assert!(!cc_noprobe.wants_exclusive(true, None, true, 3_400.0), "must not re-flip mode without live probe");
+    }
+
+    #[test]
+    fn jump_observe_remote_ignores_overlap_bit_and_sharp_turns_renew_cleanly() {
+        let mut jc = JumpController::default();
+        let g = settled_gate();
+
+        // Overlapping pflag::JUMPING during a long climb/swim (> POST_CLIMB_JUMP_SUPPRESS_MS)
+        // must NOT fire a phantom delayed jump when the climb/swim mode exits.
+        jc.note_climb_activity(1_000.0);
+        jc.observe_remote(true);
+        let delayed = jc.step(true, true, g, 1_600.0);
+        assert!(!delayed.trigger, "trailing overlap jump bit must not trigger delayed TASK_JUMP");
+
+        // Once pflag::JUMPING drops and rises again genuinely, the new jump fires cleanly.
+        jc.observe_remote(false);
+        let real_jump = jc.step(true, true, g, 1_800.0);
+        assert!(real_jump.trigger && real_jump.hold_walk);
+
+        // Sharp 180-degree running reversal renews once GO_RENEW_MIN_MS elapses and reverses horizon cleanly.
+        let mut w = FootWalker::default();
+        let tune = Tune::DEFAULT;
+        let north = w.step(
+            &FootObs {
+                here: [0.0, 0.0, 1.0],
+                target_pos: [0.0, 1.0, 1.0],
+                target_vel: [0.0, 4.5, 0.0],
+                target_move_speed: 4.5,
+                now_ms: 1_000.0,
+                ..FootObs::default()
+            },
+            &tune,
+        );
+        match north.order {
+            FootOrder::GoStraight(g) => assert!(g.to[1] > 5.0),
+            other => panic!("expected North GoStraight, got {other:?}"),
+        }
+        // Inside GO_RENEW_MIN_MS (50 ms): throttled against single-frame jitter.
+        let early_rev = w.step(
+            &FootObs {
+                here: [0.0, 0.5, 1.0],
+                target_pos: [0.0, 1.0, 1.0],
+                target_vel: [0.0, -4.5, 0.0],
+                target_move_speed: 4.5,
+                target_heading: std::f32::consts::PI,
+                now_ms: 1_050.0,
+                ..FootObs::default()
+            },
+            &tune,
+        );
+        assert_eq!(early_rev.order, FootOrder::None);
+        // At GO_RENEW_MIN_MS (110 ms): immediately flips horizon South.
+        let rev = w.step(
+            &FootObs {
+                here: [0.0, 0.8, 1.0],
+                target_pos: [0.0, 0.6, 1.0],
+                target_vel: [0.0, -4.5, 0.0],
+                target_move_speed: 4.5,
+                target_heading: std::f32::consts::PI,
+                now_ms: 1_110.0,
+                ..FootObs::default()
+            },
+            &tune,
+        );
+        match rev.order {
+            FootOrder::GoStraight(g) => assert!(g.to[1] < -3.0, "180 deg turn projects South: {:?}", g.to),
+            other => panic!("expected South GoStraight on 180 deg turn, got {other:?}"),
+        }
+
+        // Standing heading wrap across 0 / 2*PI does NOT falsely trigger TASK_ACHIEVE_HEADING.
+        let mut w_wrap = FootWalker::default();
+        let wrap = w_wrap.step(
+            &FootObs {
+                here: [0.0, 0.0, 1.0],
+                facing: 0.05,
+                target_pos: [0.0, 0.0, 1.0],
+                target_heading: std::f32::consts::TAU - 0.05,
+                now_ms: 2_000.0,
+                ..FootObs::default()
+            },
+            &tune,
+        );
+        assert_eq!(wrap.order, FootOrder::StandStill, "0.10 rad wraparound delta must stand still, not spin");
+    }
+
+    #[test]
+    fn jump_controller_suppresses_spurious_jump_on_vehicle_exit_and_same_tick_put_reconcile() {
+        // Finding #4: JumpController::note_vehicle_exit suppresses pflag::JUMPING on the exact exit tick
+        // AND for POST_VEH_EXIT_JUMP_SUPPRESS_MS (600 ms), then fires cleanly on a genuine later jump.
+        let mut jc = JumpController::default();
+        let g = settled_gate();
+        jc.note_vehicle_exit(1_000.0, true);
+        // Exact exit tick with pflag::JUMPING high -> must NOT trigger.
+        let on_exit = jc.step(true, true, g, 1_000.0);
+        assert!(!on_exit.trigger && !on_exit.hold_walk, "exit tick jump bit must be suppressed");
+        // Even a fresh rising edge inside POST_VEH_EXIT_JUMP_SUPPRESS_MS (e.g. bailout tumble) -> suppressed.
+        jc.observe_remote(false);
+        let mid_grace = jc.step(true, true, g, 1_000.0 + POST_VEH_EXIT_JUMP_SUPPRESS_MS - 50.0);
+        assert!(!mid_grace.trigger && !mid_grace.hold_walk, "jump inside 600 ms post-exit window must be suppressed");
+        // Still high after suppression window -> no delayed phantom jump because was_jumping stayed synced.
+        let trailing = jc.step(true, true, g, 1_000.0 + POST_VEH_EXIT_JUMP_SUPPRESS_MS + 50.0);
+        assert!(!trailing.trigger, "trailing jump bit after exit suppression must not fire delayed jump");
+        // Drops and rises genuinely after suppression -> fires cleanly!
+        jc.observe_remote(false);
+        let genuine = jc.step(true, true, g, 1_000.0 + POST_VEH_EXIT_JUMP_SUPPRESS_MS + 100.0);
+        assert!(genuine.trigger && genuine.hold_walk, "genuine post-exit jump must fire cleanly");
+
+        // Finding #8: close-band put_keep_tasks reconcile updates FootWalker on the SAME tick (no 1-tick pop)
+        // and turns smoothly via AchieveHeading when heading differs instead of hard snapping.
+        let mut w = FootWalker::default();
+        let mut sw = walk::StuckWatch::default();
+        let tune = Tune::DEFAULT;
+        let blocked = [0.0, 0.0, 1.0];
+        let target = [0.0, 0.85, 1.0];
+        // Arm walker with a GoStraight toward target, then stay blocked until close-band stuck recovery triggers.
+        let init = w.step(
+            &FootObs { here: blocked, facing: 0.0, target_pos: target, target_heading: 0.0, now_ms: 1_000.0, ..FootObs::default() },
+            &tune,
+        );
+        assert!(matches!(init.order, FootOrder::GoStraight(_)));
+        assert!(!sw.step(blocked, target, w.is_walking(), 1_000.0));
+        let relocate_t = 1_000.0 + walk::STUCK_CLOSE_MS;
+        assert!(sw.step(blocked, target, w.is_walking(), relocate_t));
+        // Same-tick reconcile after put_keep_tasks(target): forget() + step(here = target) -> immediate StandStill.
+        w.forget();
+        let reconciled = w.step(
+            &FootObs { here: target, facing: 0.0, target_pos: target, target_heading: 0.0, now_ms: relocate_t, ..FootObs::default() },
+            &tune,
+        );
+        assert_eq!(reconciled.order, FootOrder::StandStill, "same-tick reconcile must replace stale GoStraight immediately");
+
+        // If facing differs by > 0.48 rad after close-band put_keep_tasks (no hard heading snap), same-tick
+        // reconcile emits native AchieveHeading instead of teleport-snapping orientation.
+        w.forget();
+        let turn_reconcile = w.step(
+            &FootObs { here: target, facing: 0.0, target_pos: target, target_heading: 1.5, now_ms: relocate_t + 16.0, ..FootObs::default() },
+            &tune,
+        );
+        assert!(
+            matches!(turn_reconcile.order, FootOrder::AchieveHeading { heading, timeout_ms } if (heading - 1.5).abs() < 1e-4 && timeout_ms > 0),
+            "expected AchieveHeading(1.5), got {:?}",
+            turn_reconcile.order
+        );
     }
 }

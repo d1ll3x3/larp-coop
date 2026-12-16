@@ -24,6 +24,8 @@ pub mod pose;
 pub mod reliable;
 pub mod save_sync;
 pub mod seal;
+pub mod story;
+pub mod transport;
 
 use std::fmt;
 
@@ -31,9 +33,10 @@ pub use pose::{MAX_POSE_BONES, PackedBone, PedPoseState, PoseBuffer, PoseEntityK
 
 pub use reliable::{ACK_FLUSH_MS, MAX_RETRIES, OutboundReliable, RELIABLE_HEADER_BYTES, RETRANSMIT_MS, ReliableChannel};
 pub use seal::{HEADER as SEAL_HEADER, Key, OpenError, ReplayGuard, TAG as SEAL_TAG, new_run};
+pub use story::{StoryAction, StoryCmd, StoryOutcome, StoryPhase, StoryState, story_flag};
 
-/// Wire protocol version (`v2.5` — native vehicle damage sync).
-pub const VERSION: u8 = 25;
+/// Wire protocol version (`v2.6` — Option B authoritative story mission sync).
+pub const VERSION: u8 = 26;
 /// Maximum sealed UDP datagram size (bytes) to avoid IP fragmentation.
 pub const MAX_DATAGRAM: usize = 1100;
 /// Maximum concurrent players supported by a `coop-server` instance.
@@ -1049,6 +1052,10 @@ pub enum ReliableMsg {
         weather_hash: Option<u32>,
         friendly_fire: Option<bool>,
     },
+    /// Beta.1 Option B Primary host client -> server: explicit F1 story confirmation or objective mark.
+    StoryCmd(StoryCmd),
+    /// Beta.1 Option B server -> all clients: authoritative story mission state snapshot.
+    StoryState(StoryState),
 }
 
 /// Wire packet decoded after BLAKE3 opening.
@@ -1139,6 +1146,8 @@ pub mod kind {
     pub const ACTIVITY_STATUS: u8 = 52;
     pub const CLIENT_HEALTH_REPORT: u8 = 53;
     pub const ADMIN_WORLD: u8 = 54;
+    pub const STORY_CMD: u8 = 55;
+    pub const STORY_STATE: u8 = 56;
 
     pub fn is_reliable(k: u8) -> bool {
         k >= 16
@@ -1191,6 +1200,8 @@ impl ReliableMsg {
             ReliableMsg::ActivityStatus { .. } => kind::ACTIVITY_STATUS,
             ReliableMsg::ClientHealthReport { .. } => kind::CLIENT_HEALTH_REPORT,
             ReliableMsg::AdminWorld { .. } => kind::ADMIN_WORLD,
+            ReliableMsg::StoryCmd(_) => kind::STORY_CMD,
+            ReliableMsg::StoryState(_) => kind::STORY_STATE,
         }
     }
 }
@@ -1721,6 +1732,36 @@ pub fn encode_reliable_payload(msg: &ReliableMsg) -> Vec<u8> {
                 w.u32(wh);
             }
         }
+        ReliableMsg::StoryCmd(cmd) => {
+            w.u8(cmd.action as u8);
+            w.u32(cmd.session_id);
+            w.u32(cmd.mission_seq);
+            w.u32(cmd.attempt_seq);
+            w.u32(cmd.expected_revision);
+            w.u32(cmd.cmd_seq);
+            if cmd.action == StoryAction::SetObjective {
+                w.vec3(cmd.objective_pos.unwrap_or([0.0; 3]));
+            }
+        }
+        ReliableMsg::StoryState(st) => {
+            w.u8(st.host_id);
+            w.u8(st.phase as u8);
+            w.u8(st.last_outcome as u8);
+            w.u8(st.flags & story_flag::KNOWN);
+            w.u32(st.session_id);
+            w.u32(st.mission_seq);
+            w.u32(st.attempt_seq);
+            w.u32(st.revision);
+            w.u32(st.last_outcome_mission_seq);
+            w.u32(st.last_outcome_attempt_seq);
+            match st.objective_pos {
+                Some(pos) => {
+                    w.u8(1);
+                    w.vec3(pos);
+                }
+                None => w.u8(0),
+            }
+        }
     }
     w.finish()
 }
@@ -2029,6 +2070,54 @@ pub fn decode_reliable_payload(k: u8, payload: &[u8]) -> Result<ReliableMsg, Dec
             let weather_hash = if mask & (1 << 4) != 0 { Some(r.u32()?) } else { None };
             let friendly_fire = if mask & (1 << 5) != 0 { Some(mask & (1 << 6) != 0) } else { None };
             ReliableMsg::AdminWorld { clock_hour, clock_minute, freeze_clock, weather_hash, friendly_fire }
+        }
+        kind::STORY_CMD => {
+            let action = StoryAction::from_u8(r.u8()?).ok_or(DecodeError::InvalidValue)?;
+            let session_id = r.u32()?;
+            let mission_seq = r.u32()?;
+            let attempt_seq = r.u32()?;
+            let expected_revision = r.u32()?;
+            let cmd_seq = r.u32()?;
+            let objective_pos = if action == StoryAction::SetObjective { Some(r.coord3()?) } else { None };
+            let cmd = StoryCmd { action, session_id, mission_seq, attempt_seq, expected_revision, cmd_seq, objective_pos };
+            if !cmd.is_well_formed() {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::StoryCmd(cmd)
+        }
+        kind::STORY_STATE => {
+            let host_id = r.u8()?;
+            let phase = StoryPhase::from_u8(r.u8()?).ok_or(DecodeError::InvalidValue)?;
+            let last_outcome = StoryOutcome::from_u8(r.u8()?).ok_or(DecodeError::InvalidValue)?;
+            let flags = r.u8()?;
+            let session_id = r.u32()?;
+            let mission_seq = r.u32()?;
+            let attempt_seq = r.u32()?;
+            let revision = r.u32()?;
+            let last_outcome_mission_seq = r.u32()?;
+            let last_outcome_attempt_seq = r.u32()?;
+            let has_obj = r.u8()?;
+            if has_obj > 1 {
+                return Err(DecodeError::InvalidValue);
+            }
+            let objective_pos = if has_obj == 1 { Some(r.coord3()?) } else { None };
+            let st = StoryState {
+                host_id,
+                phase,
+                last_outcome,
+                flags,
+                session_id,
+                mission_seq,
+                attempt_seq,
+                revision,
+                last_outcome_mission_seq,
+                last_outcome_attempt_seq,
+                objective_pos,
+            };
+            if !st.is_well_formed() {
+                return Err(DecodeError::InvalidValue);
+            }
+            ReliableMsg::StoryState(st)
         }
         other => return Err(DecodeError::UnknownKind(other)),
     };
@@ -2643,7 +2732,7 @@ mod tests {
     #[test]
     fn phase4_messages_roundtrip_and_worst_case_batches_stay_under_1050_bytes() {
         let key = Key::from_secret("phase4-mtu");
-        assert_eq!(VERSION, 25);
+        assert_eq!(VERSION, 26);
 
         // VehicleDamage reliable message roundtrips losslessly well under MTU.
         let dmg_msg = ReliableMsg::VehicleDamage {
@@ -3037,5 +3126,208 @@ mod tests {
         assert_eq!(parse_model_key("0x0"), None);
         assert_eq!(parse_model_key("0xnot_hex"), None);
         assert_eq!(parse_model_key("   "), None);
+    }
+
+    #[test]
+    fn story_reliable_messages_roundtrip_and_reject_malformed_payloads() {
+        let key = Key::from_secret("v26-story-secret");
+        let cmds = [
+            StoryCmd {
+                action: StoryAction::ConfirmRetry,
+                session_id: 7,
+                mission_seq: 1,
+                attempt_seq: 1,
+                expected_revision: 3,
+                cmd_seq: 1,
+                objective_pos: None,
+            },
+            StoryCmd {
+                action: StoryAction::ConfirmAbandon,
+                session_id: 7,
+                mission_seq: 1,
+                attempt_seq: 2,
+                expected_revision: 4,
+                cmd_seq: 2,
+                objective_pos: None,
+            },
+            StoryCmd {
+                action: StoryAction::ConfirmComplete,
+                session_id: 7,
+                mission_seq: 2,
+                attempt_seq: 1,
+                expected_revision: u32::MAX,
+                cmd_seq: u32::MAX,
+                objective_pos: None,
+            },
+            StoryCmd {
+                action: StoryAction::SetObjective,
+                session_id: u32::MAX,
+                mission_seq: 2,
+                attempt_seq: 1,
+                expected_revision: 6,
+                cmd_seq: 4,
+                objective_pos: Some([120.5, -340.25, 18.0]),
+            },
+            StoryCmd {
+                action: StoryAction::ClearObjective,
+                session_id: 7,
+                mission_seq: 2,
+                attempt_seq: 1,
+                expected_revision: 7,
+                cmd_seq: 5,
+                objective_pos: None,
+            },
+        ];
+        for (i, cmd) in cmds.into_iter().enumerate() {
+            let msg = ReliableMsg::StoryCmd(cmd);
+            let payload = encode_reliable_payload(&msg);
+            assert_eq!(decode_reliable_payload(kind::STORY_CMD, &payload), Ok(msg.clone()));
+            let frame = OutboundReliable { kind: msg.kind(), rel_seq: i as u32 + 1, ack: 0, ack_bits: 0, payload };
+            let sealed = seal_reliable(&key, 1, 99, i as u32 + 1, &frame);
+            assert!(sealed.len() <= MAX_DATAGRAM);
+            assert_eq!(
+                open_packet(&key, &sealed).unwrap().1,
+                Packet::Reliable { rel_seq: i as u32 + 1, ack: 0, ack_bits: 0, msg }
+            );
+        }
+
+        let states = [
+            StoryState::idle(1),
+            StoryState {
+                host_id: 1,
+                phase: StoryPhase::Active,
+                last_outcome: StoryOutcome::None,
+                flags: story_flag::HOST_CONNECTED,
+                session_id: 3,
+                mission_seq: 1,
+                attempt_seq: 2,
+                revision: 5,
+                last_outcome_mission_seq: 0,
+                last_outcome_attempt_seq: 0,
+                objective_pos: Some([50.0, 60.0, 7.0]),
+            },
+            StoryState {
+                host_id: 1,
+                phase: StoryPhase::PendingOutcome,
+                last_outcome: StoryOutcome::None,
+                flags: story_flag::HOST_CONNECTED | story_flag::RETRY_ARMED,
+                session_id: 3,
+                mission_seq: 1,
+                attempt_seq: 3,
+                revision: 6,
+                last_outcome_mission_seq: 0,
+                last_outcome_attempt_seq: 0,
+                objective_pos: None,
+            },
+            StoryState {
+                host_id: 1,
+                phase: StoryPhase::Idle,
+                last_outcome: StoryOutcome::Completed,
+                flags: story_flag::HOST_CONNECTED,
+                session_id: 3,
+                mission_seq: 0,
+                attempt_seq: 0,
+                revision: 7,
+                last_outcome_mission_seq: 1,
+                last_outcome_attempt_seq: 3,
+                objective_pos: None,
+            },
+        ];
+        for (i, st) in states.into_iter().enumerate() {
+            let msg = ReliableMsg::StoryState(st);
+            let payload = encode_reliable_payload(&msg);
+            assert_eq!(decode_reliable_payload(kind::STORY_STATE, &payload), Ok(msg.clone()));
+            let frame = OutboundReliable { kind: msg.kind(), rel_seq: i as u32 + 10, ack: 0, ack_bits: 0, payload };
+            let sealed = seal_reliable(&key, 0, 77, i as u32 + 10, &frame);
+            assert!(sealed.len() <= MAX_DATAGRAM);
+            assert_eq!(
+                open_packet(&key, &sealed).unwrap().1,
+                Packet::Reliable { rel_seq: i as u32 + 10, ack: 0, ack_bits: 0, msg }
+            );
+        }
+
+        // Invalid action / zero ids (session, mission, attempt, expected_revision, cmd_seq) / out-of-bounds coords are rejected.
+        let valid_cmd = StoryCmd {
+            action: StoryAction::ConfirmRetry,
+            session_id: 1,
+            mission_seq: 1,
+            attempt_seq: 1,
+            expected_revision: 2,
+            cmd_seq: 1,
+            objective_pos: None,
+        };
+        for bad in [
+            StoryCmd { session_id: 0, ..valid_cmd },
+            StoryCmd { mission_seq: 0, ..valid_cmd },
+            StoryCmd { attempt_seq: 0, ..valid_cmd },
+            StoryCmd { expected_revision: 0, ..valid_cmd },
+            StoryCmd { cmd_seq: 0, ..valid_cmd },
+            StoryCmd { action: StoryAction::SetObjective, objective_pos: Some([MAX_COORD + 1.0, 0.0, 0.0]), ..valid_cmd },
+        ] {
+            let raw = encode_reliable_payload(&ReliableMsg::StoryCmd(bad));
+            assert_eq!(decode_reliable_payload(kind::STORY_CMD, &raw), Err(DecodeError::InvalidValue));
+        }
+        let mut bad_action = encode_reliable_payload(&ReliableMsg::StoryCmd(valid_cmd));
+        bad_action[0] = 0;
+        assert_eq!(decode_reliable_payload(kind::STORY_CMD, &bad_action), Err(DecodeError::InvalidValue));
+
+        // Invalid state combinations (zero revision, objective while Idle, RETRY_ARMED while Active, unknown flags, host_id/flag mismatch).
+        let bad_states = [
+            StoryState {
+                revision: 0,
+                ..StoryState::idle(1)
+            },
+            StoryState {
+                objective_pos: Some([1.0, 2.0, 3.0]),
+                ..StoryState::idle(1)
+            },
+            StoryState {
+                host_id: 1,
+                phase: StoryPhase::Active,
+                last_outcome: StoryOutcome::None,
+                flags: story_flag::HOST_CONNECTED | story_flag::RETRY_ARMED,
+                session_id: 1,
+                mission_seq: 1,
+                attempt_seq: 1,
+                revision: 1,
+                last_outcome_mission_seq: 0,
+                last_outcome_attempt_seq: 0,
+                objective_pos: None,
+            },
+            StoryState {
+                host_id: 1,
+                phase: StoryPhase::Idle,
+                last_outcome: StoryOutcome::None,
+                flags: 0,
+                session_id: 1,
+                mission_seq: 0,
+                attempt_seq: 0,
+                revision: 1,
+                last_outcome_mission_seq: 0,
+                last_outcome_attempt_seq: 0,
+                objective_pos: None,
+            },
+            StoryState {
+                host_id: 1,
+                phase: StoryPhase::Idle,
+                last_outcome: StoryOutcome::Completed,
+                flags: story_flag::HOST_CONNECTED,
+                session_id: 1,
+                mission_seq: 0,
+                attempt_seq: 0,
+                revision: 1,
+                last_outcome_mission_seq: 0,
+                last_outcome_attempt_seq: 0,
+                objective_pos: None,
+            },
+        ];
+        for bad in bad_states {
+            let raw = encode_reliable_payload(&ReliableMsg::StoryState(bad));
+            assert_eq!(decode_reliable_payload(kind::STORY_STATE, &raw), Err(DecodeError::InvalidValue));
+        }
+        // Unknown flag bits directly on wire must also be rejected.
+        let mut raw_flag = encode_reliable_payload(&ReliableMsg::StoryState(StoryState::idle(1)));
+        raw_flag[3] = 0x80;
+        assert_eq!(decode_reliable_payload(kind::STORY_STATE, &raw_flag), Err(DecodeError::InvalidValue));
     }
 }

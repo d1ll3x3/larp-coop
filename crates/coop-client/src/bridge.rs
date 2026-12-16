@@ -1,14 +1,23 @@
-//! `coop-client bridge` — Live IPC automation bridge for scripted QA & agent-driven testing.
+//! `coop-client bridge` — Live IPC automation bridge & scripted QA peer driver.
 //!
 //! Opens an existing `coop-ipc` shared-memory file and submits sandbox, world, or
 //! activity commands through the lock-free header atomic mailboxes (never competing
-//! with `coop-client`'s exclusive SPSC queue ownership).
+//! with `coop-client`'s exclusive SPSC queue ownership), or drives a second
+//! simulated game instance (`qa-peer`) at 30 Hz for unattended end-to-end QA.
 
-use std::path::Path;
+mod qa;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use coop_ipc::{Ipc, sandbox};
+use coop_ipc::{
+    AttachState, EventKind, Ipc, IpcEvent, LocalPopSnapshot, LocalSnapshot, OwnedVehicle, PopPedSlot, PopVehSlot,
+    TaskSigSlot, sandbox,
+};
+use coop_proto::{DRIVER_SEAT, PopPedKind, PopVehKind, VehicleKind, pflag, pop_pflag, vflag};
 
 #[derive(Subcommand, Debug)]
 pub enum BridgeAction {
@@ -17,7 +26,7 @@ pub enum BridgeAction {
         #[arg(default_value = "heli")]
         model: String,
     },
-    /// Heal local player, repair current vehicle, and clear wanted level.
+    /// Heal local player, repair current/nearby owned vehicle, and clear wanted level.
     Heal,
     /// Teleport local player (or driven vehicle) to the active map waypoint.
     TpWaypoint,
@@ -31,7 +40,7 @@ pub enum BridgeAction {
     },
     /// Restore original story protagonist.
     RestoreChar,
-    /// Apply deterministic test damage to the current vehicle (`mask` default 0x0f = tyres+windows+doors+body).
+    /// Apply deterministic test damage to the current/nearby owned vehicle (`mask` default 15 = tyres+windows+doors+body).
     DamageVeh {
         #[arg(default_value_t = 0x0f)]
         mask: u64,
@@ -45,9 +54,15 @@ pub enum BridgeAction {
         #[arg(default_value = "toggle")]
         mode: String,
     },
-    /// Tap a virtual key in-game (requires `LARP_COOP_QA_AUTOBOOT=1` in the DLL; e.g. `enter`, `up`, `down`, `esc`, `f1`, `space`, `backspace`, or VK code).
+    /// Tap a virtual key in-game (requires `LARP_COOP_QA_AUTOBOOT=1` in the DLL).
     TapKey {
         key: String,
+    },
+    /// Hold a virtual key in-game for `ms` milliseconds (requires `LARP_COOP_QA_AUTOBOOT=1` in the DLL).
+    HoldKey {
+        key: String,
+        #[arg(default_value_t = 1500)]
+        ms: u64,
     },
     /// Update authoritative clock/weather/friendly-fire via server admin command.
     World {
@@ -61,6 +76,21 @@ pub enum BridgeAction {
         weather: Option<String>,
         #[arg(long)]
         friendly_fire: Option<bool>,
+    },
+    /// Drive a second `coop-client`'s IPC file as a scripted live QA peer (`standin-combat`, `mirror-host`, `follow-owner`, `movement-matrix`).
+    QaPeer {
+        /// Scenario name: `standin-combat`, `mirror-host`, `follow-owner`, or `movement-matrix`.
+        #[arg(long)]
+        scenario: String,
+        /// Origin coordinates `x,y,z` around which to stage the scenario.
+        #[arg(long, allow_hyphen_values = true)]
+        origin: String,
+        /// Total duration in seconds.
+        #[arg(long, default_value_t = 36)]
+        duration: u64,
+        /// Optional host IPC path to track live player coordinates (`follow-owner`, `movement-matrix`, or live aim).
+        #[arg(long)]
+        follow_ipc: Option<PathBuf>,
     },
 }
 
@@ -82,7 +112,50 @@ fn parse_u32_hex_or_dec(raw: &str) -> Result<u32> {
     }
 }
 
+fn parse_vk(key: &str) -> Result<u64> {
+    let vk: u64 = match key.to_ascii_lowercase().as_str() {
+        "enter" | "return" => 0x0D,
+        "esc" | "escape" => 0x1B,
+        "backspace" | "back" => 0x08,
+        "space" => 0x20,
+        "shift" => 0x10,
+        "ctrl" => 0x11,
+        "left" => 0x25,
+        "up" => 0x26,
+        "right" => 0x27,
+        "down" => 0x28,
+        "f1" => 0x70,
+        "w" => b'W' as u64,
+        "a" => b'A' as u64,
+        "s" => b'S' as u64,
+        "d" => b'D' as u64,
+        "e" => b'E' as u64,
+        "f" => b'F' as u64,
+        "p" => b'P' as u64,
+        _ => parse_u64_hex_or_dec(key)?,
+    };
+    if vk == 0 || vk > 0xFE {
+        bail!("invalid virtual key '{key}' ({vk:#x})");
+    }
+    Ok(vk)
+}
+
+fn parse_vec3(raw: &str) -> Result<[f32; 3]> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 3 {
+        bail!("expected 'x,y,z' for coordinates, got '{raw}'");
+    }
+    Ok([
+        parts[0].trim().parse::<f32>().context("parsing x")?,
+        parts[1].trim().parse::<f32>().context("parsing y")?,
+        parts[2].trim().parse::<f32>().context("parsing z")?,
+    ])
+}
+
 pub fn run(ipc_path: &Path, action: BridgeAction) -> Result<()> {
+    if let BridgeAction::QaPeer { scenario, origin, duration, follow_ipc } = action {
+        return run_qa_peer(ipc_path, &scenario, parse_vec3(&origin)?, duration, follow_ipc.as_deref());
+    }
     let ipc = Ipc::open_existing(ipc_path).with_context(|| format!("opening IPC {}", ipc_path.display()))?;
     match action {
         BridgeAction::SpawnVeh { model } => {
@@ -145,26 +218,15 @@ pub fn run(ipc_path: &Path, action: BridgeAction) -> Result<()> {
             println!("{{\"ok\":true,\"cmd\":\"menu\",\"mode\":\"{mode}\"}}");
         }
         BridgeAction::TapKey { key } => {
-            let vk: u64 = match key.to_ascii_lowercase().as_str() {
-                "enter" | "return" => 0x0D,
-                "esc" | "escape" => 0x1B,
-                "backspace" | "back" => 0x08,
-                "space" => 0x20,
-                "left" => 0x25,
-                "up" => 0x26,
-                "right" => 0x27,
-                "down" => 0x28,
-                "f1" => 0x70,
-                "e" => b'E' as u64,
-                "f" => b'F' as u64,
-                "p" => b'P' as u64,
-                _ => parse_u64_hex_or_dec(&key)?,
-            };
-            if vk == 0 || vk > 0xFE {
-                bail!("invalid virtual key '{key}' ({vk:#x})");
-            }
+            let vk = parse_vk(&key)?;
             ipc.submit_sandbox_cmd(sandbox::CMD_QA_TAP_KEY, vk);
             println!("{{\"ok\":true,\"cmd\":\"tap-key\",\"vk\":\"{vk:#x}\"}}");
+        }
+        BridgeAction::HoldKey { key, ms } => {
+            let vk = parse_vk(&key)?;
+            let clamped = ms.clamp(50, 8_000);
+            ipc.submit_sandbox_cmd(sandbox::CMD_QA_TAP_KEY, vk | (clamped << 8));
+            println!("{{\"ok\":true,\"cmd\":\"hold-key\",\"vk\":\"{vk:#x}\",\"ms\":{clamped}}}");
         }
         BridgeAction::World { hour, min, freeze, weather, friendly_fire } => {
             let weather_hash = match weather {
@@ -174,6 +236,513 @@ pub fn run(ipc_path: &Path, action: BridgeAction) -> Result<()> {
             ipc.submit_world_cmd(hour, min, freeze, weather_hash, friendly_fire);
             println!("{{\"ok\":true,\"cmd\":\"world\"}}");
         }
+        BridgeAction::QaPeer { .. } => unreachable!(),
     }
+    Ok(())
+}
+
+/// Drives a second `coop-client` through its shared-memory IPC file as a scripted live
+/// simulated game instance (30 Hz) to test real locomotion, crouch-aim, firing, reload,
+/// drive-by, bidirectional vehicle damage, and OneSync Mirror mode end-to-end.
+fn run_qa_peer(
+    ipc_path: &Path,
+    scenario: &str,
+    mut origin: [f32; 3],
+    duration_secs: u64,
+    follow_ipc_path: Option<&Path>,
+) -> Result<()> {
+    const MODEL_SEDAN: u64 = 0x65a4_6d35_b8a9_cfad;
+    const MODEL_COUPE: u64 = 0x3d45_e1e6_9ec0_9232;
+    const MODEL_SECONDARY: u64 = 0x6b13_b6b4_3f95_9856;
+    const PED_MODELS: [u64; 4] = [
+        0x8a7a_70e9_6c6f_56a8,
+        0xe6cb_a91c_740f_aa34,
+        0x1ac3_3233_2a7e_7c3f,
+        0xda41_2f9f_9201_73bc,
+    ];
+    const WEAPON_PISTOL: u32 = 0x362c_337e;
+    const TASK_RELOAD_ID: u16 = 0x0154;
+
+    qa::validate(scenario, duration_secs, follow_ipc_path.is_some())?;
+    anyhow::ensure!(origin.iter().all(|v| v.is_finite()), "invalid QA origin");
+    let ipc = Ipc::open_existing(ipc_path).context("open the dedicated QA client first")?;
+    let follow_ipc = follow_ipc_path.map(Ipc::open_existing).transpose().context("opening follow IPC")?;
+    if let Some(path) = follow_ipc_path {
+        anyhow::ensure!(path.canonicalize()? != ipc_path.canonicalize()?, "QA and game IPC must differ");
+    }
+    let _lease = qa::Lease::claim(&ipc)?;
+    let initial = ipc.header();
+    let mut last_tick = initial.server_tick;
+    let mut last_client = initial.client_heartbeat;
+    let mut last_host = follow_ipc.as_ref().map(|f| f.header().game_heartbeat);
+    let mut evidence = qa::Evidence::default();
+    let drops = || (ipc.game_to_client().dropped(), ipc.client_to_game().dropped());
+    let initial_drops = drops();
+    let mut healthy_at = 0.0_f32;
+    let mut owner_at = 0.0_f32;
+
+    // Place scenarios directly in front of the live player's facing direction if `follow_ipc` is provided,
+    // so the stand-in, shared car, and OneSync NPCs stay squarely inside the camera frustum.
+    let (mut fwd, mut right) = follow_ipc
+        .as_ref()
+        .and_then(|f| f.read_local())
+        .filter(|l| l.valid != 0 && l.heading.is_finite())
+        .map(|l| {
+            let (sh, ch) = l.heading.sin_cos();
+            ([-sh, ch], [ch, sh])
+        })
+        .unwrap_or(([0.0, 1.0], [1.0, 0.0]));
+    let (init_fwd, init_right) = (fwd, right);
+    let at_rel = move |base: [f32; 3], f: f32, r: f32, dz: f32| -> [f32; 3] {
+        [
+            base[0] + init_fwd[0] * f + init_right[0] * r,
+            base[1] + init_fwd[1] * f + init_right[1] * r,
+            base[2] + dz,
+        ]
+    };
+    let mut logged_matrix_phase: u8 = 0;
+
+    let start = Instant::now();
+    let total = Duration::from_secs(duration_secs);
+    let mut veh_registered = false;
+    let mut veh_net_id: u32 = 0;
+    let mut veh_dmg_sent = false;
+    let mut veh_repair_sent = false;
+    let mut pop_dmg_sent = false;
+    let mut shots: u8 = 0;
+    let mut next_shot_t: f32 = 10.5;
+    let mut driveby_shots_done: u8 = 0;
+    let mut wanted_raised = false;
+    let mut wanted_cleared = false;
+    let mut guest_dmg_received = 0u32;
+
+    eprintln!("[qa-peer] started scenario='{scenario}' origin={origin:.2?} duration={duration_secs}s");
+
+    while start.elapsed() < total {
+        let elapsed_ms = start.elapsed().as_millis() as u32;
+        let t = start.elapsed().as_secs_f32();
+
+        let h = ipc.header();
+        anyhow::ensure!(h.game_pid == std::process::id(), "lost QA IPC ownership");
+        anyhow::ensure!(drops() == initial_drops, "IPC queue overflow");
+        if h.server_connected && h.remote_count > 0 && h.server_tick != last_tick && h.client_heartbeat != last_client {
+            last_tick = h.server_tick;
+            last_client = h.client_heartbeat;
+            healthy_at = t;
+            evidence.observe(t, h.party_wanted);
+        }
+        anyhow::ensure!(t - healthy_at < 4.0, "missing live server, client or remote player for 4s");
+
+        // Drain events sent from coop-client (captures assigned shared vehicle net_id and any guest damage).
+        while let Some(ev) = unsafe { ipc.client_to_game().pop() } {
+            match ev.event_kind() {
+                EventKind::VehicleSpawned if veh_registered && ev.u32_b == 77 && ev.u32_a != 0
+                    && ev.player_id == h.local_player_id && ev.u64_a == MODEL_SEDAN => {
+                    evidence.registered = true;
+                    veh_net_id = ev.u32_a;
+                    eprintln!("[qa-peer t={t:.1}s] shared vehicle registered as net_id={veh_net_id}");
+                }
+                EventKind::VehicleDamage => {
+                    guest_dmg_received += 1;
+                    let (is_pop, nid, eng, body, _, ent, tyres, win, door, _, ep) = ev.decode_vehicle_damage();
+                    eprintln!(
+                        "[qa-peer t={t:.1}s] received VehicleDamage is_pop={is_pop} nid={nid} eng={eng} body={body} ent={ent} tyres={tyres:#x} win={win:#x} door={door:#x} ep={ep}"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // Keep game heartbeat alive so coop-client treats this peer as a live game instance.
+        let hdr = ipc.header_raw();
+        hdr.game_heartbeat.fetch_add(1, Ordering::Release);
+        hdr.attach_state.store(AttachState::Attached as u8, Ordering::Release);
+
+        let mut local = LocalSnapshot {
+            valid: 1,
+            role: if scenario == "mirror-host" { 1 } else { 2 },
+            engine_ok: 1,
+            natives_found: 296,
+            natives_total: 296,
+            time_ms: elapsed_ms.max(1),
+            health: 200,
+            max_health: 200,
+            model_key: MODEL_SECONDARY,
+            pos: [origin[0] + 4.5, origin[1] + 2.0, origin[2]],
+            ..LocalSnapshot::default()
+        };
+
+        match scenario {
+            "standin-combat" => {
+                // Aim roughly toward a safe sky/side point (never directly through local player).
+                let aim_target = at_rel(origin, 22.0, 12.0, 1.4);
+                if t < 5.0 {
+                    // Phase 1: Walk smoothly in front of the player's camera (arc at 3.5..6.5 m ahead).
+                    let ang = t * 1.1;
+                    let r = 1.6;
+                    local.pos = at_rel(origin, 4.8 + ang.sin() * r, ang.cos() * r, 0.0);
+                    let df = ang.cos() * r * 1.1;
+                    let dr = -ang.sin() * r * 1.1;
+                    local.vel = [fwd[0] * df + right[0] * dr, fwd[1] * df + right[1] * dr, 0.0];
+                    local.move_speed = local.vel[0].hypot(local.vel[1]);
+                    local.heading = (-local.vel[0]).atan2(local.vel[1]).rem_euclid(std::f32::consts::TAU);
+                } else if t < 9.0 {
+                    // Phase 2: Crouch & crouch-walk right in front of camera.
+                    let u = (t - 5.0) * 0.9;
+                    local.flags = pflag::CROUCH;
+                    local.pos = at_rel(origin, 4.5, u.sin() * 1.4, 0.0);
+                    let dr = u.cos() * 1.26;
+                    local.vel = [right[0] * dr, right[1] * dr, 0.0];
+                    local.move_speed = local.vel[0].hypot(local.vel[1]);
+                    local.heading = (-local.vel[0]).atan2(local.vel[1]).rem_euclid(std::f32::consts::TAU);
+                } else if t < 15.0 {
+                    // Phase 3: Equip pistol, aim, crouch-while-aiming, fire 3 shots, then trigger reload!
+                    local.pos = at_rel(origin, 4.5, 0.0, 0.0);
+                    local.weapon_hash = WEAPON_PISTOL;
+                    local.aim_at = aim_target;
+                    local.heading = (-fwd[0]).atan2(fwd[1]).rem_euclid(std::f32::consts::TAU);
+                    if t < 12.6 {
+                        local.flags = pflag::AIM | if t >= 10.5 { pflag::CROUCH } else { 0 };
+                        if t >= next_shot_t && shots < 3 {
+                            shots = shots.wrapping_add(1);
+                            next_shot_t = t + 0.65;
+                            eprintln!("[qa-peer t={t:.1}s] on-foot shot #{shots}");
+                        }
+                    } else {
+                        // Emit verified reload task 0x154 while holding gun!
+                        local.flags = pflag::AIM;
+                        local.tasks = TaskSigSlot { len: 1, _pad0: 0, ids: [TASK_RELOAD_ID, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+                    }
+                    local.shots = shots;
+                } else if t < 30.0 {
+                    // Phase 4: Shared vehicle drive + drive-by aim/fire + visual damage + engine off + repair!
+                    let drive_t = (t - 15.0).clamp(0.0, 10.0);
+                    let lat = (drive_t * 0.45).sin() * 2.5;
+                    let v_lat = if t < 25.0 { (drive_t * 0.45).cos() * 1.1 } else { 0.0 };
+                    let car_pos = at_rel(origin, 7.0, lat, 0.3);
+                    let car_vel = [right[0] * v_lat, right[1] * v_lat, 0.0];
+                    let car_h = (-right[0]).atan2(right[1]).rem_euclid(std::f32::consts::TAU);
+                    if !veh_registered {
+                        veh_registered = true;
+                        let _ = unsafe {
+                            ipc.game_to_client().push(IpcEvent::vehicle_register(
+                                77,
+                                MODEL_SEDAN,
+                                VehicleKind::Ground as u8,
+                                car_pos,
+                                car_h,
+                            ))
+                        };
+                        eprintln!("[qa-peer t={t:.1}s] requested shared vehicle registration at {car_pos:.1?}");
+                    }
+                    local.pos = car_pos;
+                    local.vel = car_vel;
+                    local.heading = car_h;
+                    local.weapon_hash = WEAPON_PISTOL;
+                    local.aim_at = aim_target;
+                    if veh_net_id != 0 {
+                        local.flags = pflag::IN_VEHICLE | if (18.5..24.0).contains(&t) { pflag::AIM } else { 0 };
+                        local.vehicle_net_id = veh_net_id;
+                        local.seat = DRIVER_SEAT;
+                        if t >= 19.5 && driveby_shots_done == 0 {
+                            driveby_shots_done = 1;
+                            shots = shots.wrapping_add(1);
+                            eprintln!("[qa-peer t={t:.1}s] drive-by shot #1");
+                        } else if t >= 21.0 && driveby_shots_done == 1 {
+                            driveby_shots_done = 2;
+                            shots = shots.wrapping_add(1);
+                            eprintln!("[qa-peer t={t:.1}s] drive-by shot #2");
+                        }
+                        local.shots = shots;
+                        let engine_on = t < 26.0;
+                        local.owned[0] = OwnedVehicle {
+                            net_id: veh_net_id,
+                            flags: if engine_on { vflag::ENGINE_ON } else { vflag::HANDBRAKE },
+                            kind: VehicleKind::Ground as u8,
+                            active: 1,
+                            time_ms: elapsed_ms.max(1),
+                            pos: car_pos,
+                            vel: car_vel,
+                            rot: [0.0, 0.0, car_h],
+                            steer_i8: 0,
+                            _pad0: 0,
+                            yaw_rate_mrad: 0,
+                            _pad1: 0,
+                        };
+                        if t >= 22.0 && !veh_dmg_sent {
+                            veh_dmg_sent = true;
+                            let _ = unsafe {
+                                ipc.game_to_client().push(IpcEvent::vehicle_damage(
+                                    false, veh_net_id, 320, 350, 400, 400, 0x03, 0x41, 0x01, 120, 0,
+                                ))
+                            };
+                            eprintln!("[qa-peer t={t:.1}s] sent VehicleDamage (tyres+win+door+35%hp) for veh #{veh_net_id}");
+                        }
+                        if t >= 27.5 && !veh_repair_sent {
+                            veh_repair_sent = true;
+                            let _ = unsafe {
+                                ipc.game_to_client().push(IpcEvent::vehicle_damage(
+                                    false, veh_net_id, 1000, 1000, 1000, 1000, 0, 0, 0, 0, 1,
+                                ))
+                            };
+                            eprintln!("[qa-peer t={t:.1}s] sent VehicleDamage full repair (ep=1) for veh #{veh_net_id}");
+                        }
+                    }
+                } else {
+                    evidence.exited = veh_repair_sent && veh_dmg_sent && shots == 5 && driveby_shots_done == 2;
+                    // Phase 5: Exited vehicle -> standing beside car (verifies zero phantom burst on exit!).
+                    local.pos = at_rel(origin, 4.5, -1.5, 0.0);
+                    local.heading = std::f32::consts::PI;
+                    local.weapon_hash = WEAPON_PISTOL;
+                    local.shots = shots;
+                    if veh_net_id != 0 {
+                        let car_h = (-right[0]).atan2(right[1]).rem_euclid(std::f32::consts::TAU);
+                        local.owned[0] = OwnedVehicle {
+                            net_id: veh_net_id,
+                            flags: vflag::HANDBRAKE,
+                            kind: VehicleKind::Ground as u8,
+                            active: 1,
+                            time_ms: elapsed_ms.max(1),
+                            pos: at_rel(origin, 7.0, 0.0, 0.3),
+                            vel: [0.0; 3],
+                            rot: [0.0, 0.0, car_h],
+                            steer_i8: 0,
+                            _pad0: 0,
+                            yaw_rate_mrad: 0,
+                            _pad1: 0,
+                        };
+                    }
+                }
+            }
+            "mirror-host" => {
+                // Act as Host Primary #1 right beside the real game (Mirror Secondary #2),
+                // streaming OneSync cars, walking sidewalk pedestrians, and an armed patrolling cop!
+                local.pos = [origin[0] + 7.5, origin[1] + 2.0, origin[2]];
+                local.heading = 1.57;
+
+                let mut pop = LocalPopSnapshot::default();
+                // 2 OneSync street vehicles: #1 moving coupe, #2 parked damaged sedan.
+                let car1_x = origin[0] + 6.0 + (t * 0.5).sin() * 8.0;
+                let car1_vx = (t * 0.5).cos() * 4.0;
+                pop.vehs[0] = PopVehSlot {
+                    active: 1,
+                    kind: PopVehKind::Ambient as u8,
+                    veh_kind: VehicleKind::Ground as u8,
+                    steer_i8: 0,
+                    net_id: 1,
+                    flags: vflag::ENGINE_ON,
+                    model_hash: MODEL_COUPE,
+                    pos: [car1_x, origin[1] + 9.0, origin[2] + 0.3],
+                    vel: [car1_vx, 0.0, 0.0],
+                    rot: [0.0, 0.0, if car1_vx >= 0.0 { 4.71 } else { 1.57 }],
+                    age_ms: 0,
+                    _pad0: 0,
+                };
+                pop.vehs[1] = PopVehSlot {
+                    active: 1,
+                    kind: PopVehKind::Ambient as u8,
+                    veh_kind: VehicleKind::Ground as u8,
+                    steer_i8: 0,
+                    net_id: 2,
+                    flags: vflag::HANDBRAKE,
+                    model_hash: MODEL_SEDAN,
+                    pos: [origin[0] + 5.5, origin[1] - 4.0, origin[2] + 0.3],
+                    vel: [0.0; 3],
+                    rot: [0.0, 0.0, 0.0],
+                    age_ms: 0,
+                    _pad0: 0,
+                };
+                pop.veh_count = 2;
+
+                if t >= 3.5 && !pop_dmg_sent {
+                    pop_dmg_sent = true;
+                    let _ = unsafe {
+                        // Damaged (smoke, burst tyres, smashed windows, broken door) without igniting fuel tank.
+                        ipc.game_to_client().push(IpcEvent::vehicle_damage(
+                            true, 2, 520, 450, 800, 550, 0x03, 0x41, 0x01, 110, 0,
+                        ))
+                    };
+                    eprintln!("[qa-peer t={t:.1}s] sent OneSync Pop VehicleDamage for pop veh #2");
+                }
+
+                // 3 walking sidewalk pedestrians (ids 101..=103).
+                for (i, &model_hash) in PED_MODELS.iter().enumerate().take(3) {
+                    let phase = t * 0.7 + (i as f32) * 1.4;
+                    let px = origin[0] + 3.5 + (i as f32) * 2.2 + phase.sin() * 2.5;
+                    let vx = phase.cos() * 1.75;
+                    pop.peds[i] = PopPedSlot {
+                        active: 1,
+                        kind: PopPedKind::Ambient as u8,
+                        seat: 0,
+                        _pad0: 0,
+                        net_id: (101 + i) as u16,
+                        veh_net_id: 0,
+                        flags: 0,
+                        health: 200,
+                        weapon: 0,
+                        model_hash,
+                        pos: [px, origin[1] + 4.5 + (i as f32) * 1.2, origin[2]],
+                        vel: [vx, 0.0, 0.0],
+                        heading: if vx >= 0.0 { 4.71 } else { 1.57 },
+                        age_ms: 0,
+                    };
+                }
+
+                // 1 armed Police Officer (id 104):
+                // 0..14s: 0-star peaceful patrol (MUST NOT shoot 0-star Mirror player!)
+                // 14..23s: wanted=2 + COMBAT flag ON (engages Mirror player)
+                // 23..end: wanted=0 + COMBAT flag OFF (stands down cleanly!)
+                let cop_hostile = (14.0..23.0).contains(&t);
+                if t >= 14.0 && !wanted_raised {
+                    wanted_raised = true;
+                    eprintln!("[qa-peer t={t:.1}s] raising party wanted -> 2 (cop hostile)");
+                }
+                if t >= 23.0 && !wanted_cleared {
+                    wanted_cleared = true;
+                    eprintln!("[qa-peer t={t:.1}s] clearing party wanted -> 0 (cop calm)");
+                }
+                let party_epoch = ipc.read_client().map_or(1, |c| c.party.wanted_epoch.max(1));
+                local.wanted_level = if cop_hostile { 2 } else { 0 };
+                local.wanted_epoch = party_epoch;
+                pop.peds[3] = PopPedSlot {
+                    active: 1,
+                    kind: PopPedKind::Police as u8,
+                    seat: 0,
+                    _pad0: 0,
+                    net_id: 104,
+                    veh_net_id: 0,
+                    flags: if cop_hostile { pop_pflag::COMBAT } else { 0 },
+                    health: 200,
+                    weapon: WEAPON_PISTOL,
+                    model_hash: PED_MODELS[3],
+                    pos: [origin[0] + 6.5, origin[1] + 0.5, origin[2]],
+                    vel: [0.0; 3],
+                    heading: 1.57,
+                    age_ms: 0,
+                };
+                pop.ped_count = 4;
+                ipc.write_pop_local(&pop);
+            }
+            "follow-owner" => {
+                // Continuously follow the live Host player read from `follow_ipc` at +12 m.
+                let host = follow_ipc.as_ref().context("missing owner IPC")?;
+                let beat = host.header().game_heartbeat;
+                if Some(beat) != last_host && let Some(l) = host.read_local()
+                    && l.valid != 0 && l.pos.iter().all(|v| v.is_finite()) && l.pos[0].abs() + l.pos[1].abs() > 1.0 {
+                    last_host = Some(beat);
+                    evidence.followed = true;
+                    owner_at = t;
+                    origin = l.pos;
+                }
+                anyhow::ensure!(t - owner_at < 4.0, "owner stopped publishing valid positions");
+                local.pos = [origin[0] + 12.0, origin[1] + 4.0, origin[2]];
+            }
+            "movement-matrix" => {
+                // When `--follow-ipc` is provided, fail closed if the host IPC never publishes
+                // live advancing positions within 4 s; anchor on the first valid sample and
+                // re-anchor only when the live host relocates > 12 m away.
+                if let Some(host) = follow_ipc.as_ref() {
+                    let beat = host.header().game_heartbeat;
+                    if Some(beat) != last_host
+                        && let Some(l) = host.read_local()
+                        && l.valid != 0
+                        && l.pos.iter().all(|v| v.is_finite())
+                        && l.pos[0].abs() + l.pos[1].abs() > 1.0
+                    {
+                        last_host = Some(beat);
+                        qa::update_matrix_follow_anchor(
+                            evidence.followed,
+                            &mut origin,
+                            &mut fwd,
+                            &mut right,
+                            l.pos,
+                            l.heading,
+                        );
+                        evidence.followed = true;
+                        owner_at = t;
+                    }
+                    anyhow::ensure!(t - owner_at < 4.0, "owner stopped publishing valid positions");
+                }
+
+                let sample = qa::movement_matrix_sample(t, origin, fwd, right, veh_net_id);
+                if sample.phase_bit != 0 && logged_matrix_phase != sample.phase_bit {
+                    logged_matrix_phase = sample.phase_bit;
+                    let label = match sample.phase_bit {
+                        qa::matrix_phase::SPRINT => "1/7 straight 5s sprint (5.6m/s)",
+                        qa::matrix_phase::COAST_AND_PAUSE => "2/7 real PlayerState drop (COAST_MS expiry), pause/resume & 90deg turn",
+                        qa::matrix_phase::SLOW_AND_TURN => "3/7 slow 0.45m/s walk, brisk run & sharp 180deg reversal",
+                        qa::matrix_phase::CROUCH => "4/7 standstill -> fast <280ms crouch tap -> standing crouch ON/OFF -> crouch-walk",
+                        qa::matrix_phase::JUMP => "5/7 standing jump -> land -> running jump",
+                        qa::matrix_phase::SCENARIO => "6/7 4.2m ScenarioStep::Approach cancel -> smoking hold -> normal exit",
+                        qa::matrix_phase::VEHICLE_EXIT => "7/7 unarmed parked sedan -> 450ms door settle -> post-exit grace walk",
+                        _ => "transition",
+                    };
+                    eprintln!("[qa-peer t={t:.1}s] movement-matrix phase {label}");
+                }
+                evidence.matrix_phases |= sample.phase_bit;
+
+                if sample.want_vehicle_register && !veh_registered {
+                    veh_registered = true;
+                    let _ = unsafe {
+                        ipc.game_to_client().push(IpcEvent::vehicle_register(
+                            77,
+                            MODEL_SEDAN,
+                            VehicleKind::Ground as u8,
+                            sample.car_pos,
+                            sample.car_heading,
+                        ))
+                    };
+                    eprintln!(
+                        "[qa-peer t={t:.1}s] requested parked shared sedan registration at {:.1?}",
+                        sample.car_pos
+                    );
+                }
+
+                local.valid = if sample.drop_player_state { 0 } else { 1 };
+                local.pos = sample.pos;
+                local.vel = sample.vel;
+                local.move_speed = sample.move_speed;
+                local.heading = sample.heading;
+                local.flags = sample.flags;
+                local.scenario_hash = sample.scenario_hash;
+                if veh_net_id != 0 {
+                    if sample.in_vehicle {
+                        local.vehicle_net_id = veh_net_id;
+                        local.seat = DRIVER_SEAT;
+                    }
+                    local.owned[0] = OwnedVehicle {
+                        net_id: veh_net_id,
+                        flags: vflag::HANDBRAKE,
+                        kind: VehicleKind::Ground as u8,
+                        active: 1,
+                        time_ms: elapsed_ms.max(1),
+                        pos: sample.car_pos,
+                        vel: [0.0; 3],
+                        rot: [0.0, 0.0, sample.car_heading],
+                        steer_i8: 0,
+                        _pad0: 0,
+                        yaw_rate_mrad: 0,
+                        _pad1: 0,
+                    };
+                    if sample.vehicle_exited {
+                        evidence.exited = true;
+                    }
+                }
+            }
+            other => bail!(
+                "unknown qa-peer scenario '{other}' (expected standin-combat, mirror-host, follow-owner, or movement-matrix)"
+            ),
+        }
+
+        ipc.write_local(&local);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+
+    let end = ipc.header();
+    anyhow::ensure!(end.server_connected && end.remote_count > 0 && start.elapsed().as_secs_f32() - healthy_at < 2.0,
+        "peer disconnected or stale at completion");
+    anyhow::ensure!(drops() == initial_drops && ipc.game_to_client().is_empty(), "lost or pending IPC events");
+    evidence.verify(scenario, follow_ipc.is_some())?;
+    eprintln!("[qa-peer] completed scenario='{scenario}' (guest_dmg_received={guest_dmg_received})");
     Ok(())
 }

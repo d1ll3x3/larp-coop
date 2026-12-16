@@ -84,6 +84,9 @@ pub mod env {
     /// `0` turns off the read-only local task-tree probe (diagnostic log lines only).
     pub const TASK_PROBE: &str = "LARP_COOP_TASK_PROBE";
     pub const TASK_PROBE_ALT: &str = "COOP_TASK_PROBE";
+    /// `1` enables the strictly read-only Stage 0 story observation log (off by default).
+    pub const STORY_PROBE: &str = "LARP_COOP_STORY_PROBE";
+    pub const STORY_PROBE_ALT: &str = "COOP_STORY_PROBE";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";

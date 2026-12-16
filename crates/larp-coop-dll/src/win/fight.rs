@@ -40,6 +40,17 @@ pub struct PartyCtx {
     pub now: f64,
 }
 
+/// Summary of local revive/respawn transitions observed during [`Fight::party_tick`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PartyTickOutcome {
+    /// Whether Downed entry, revive get-up, resurrection, or team-wipe rejoin moved/mutated `me` this tick.
+    pub revive_transition: bool,
+    /// Whether `NetworkResurrectLocalPlayer` swapped the local player ped handle this tick.
+    pub ped_replaced: bool,
+    /// Whether a Secondary post-wipe rejoin window is currently active.
+    pub wipe_rejoin_active: bool,
+}
+
 #[derive(Default)]
 pub struct Fight {
     clock: ClockHold,
@@ -279,11 +290,17 @@ impl Fight {
     ///
     /// # Safety
     /// On the script thread.
-    pub unsafe fn party_tick(&mut self, c: &PartyCtx) {
+    pub unsafe fn party_tick(&mut self, c: &PartyCtx) -> PartyTickOutcome {
         if c.loading {
-            return;
+            return PartyTickOutcome {
+                revive_transition: false,
+                ped_replaced: false,
+                wipe_rejoin_active: c.enabled && c.is_secondary && c.now < self.wipe_rejoin_until_ms,
+            };
         }
         crash::push(c.now as u32, phase::REVIVE, c.server as u64, u64::from(self.downed.is_down()));
+        let mut revive_transition = false;
+        let mut ped_replaced = false;
         // SAFETY (whole body): as this function's; every command with the cells its handler reads.
         unsafe {
             let me = c.me;
@@ -374,6 +391,9 @@ impl Fight {
             if let Some(why) = step.why {
                 log!("revive: {why}");
             }
+            if step.go_down {
+                revive_transition = true;
+            }
             if step.go_down && !c.in_vehicle {
                 call(Native::ClearPedTasks, Args::new().entity(me).flag(false));
             }
@@ -404,6 +424,7 @@ impl Fight {
                 dest
             };
             if let Some(up) = step.get_up {
+                revive_transition = true;
                 call(Native::ClearPedTasks, Args::new().entity(me).flag(false));
                 call(Native::AnimpostfxStopAll, Args::new());
                 let (cushioned, base) = match self.reserve.applied() {
@@ -433,6 +454,7 @@ impl Fight {
             let mut target = me;
             let back = if c.enabled { self.revive.step_with(c.server, dead, here, catch_death, c.now) } else { None };
             if let Some(back) = back {
+                revive_transition = true;
                 call(Native::AnimpostfxStopAll, Args::new());
                 // First the same ped, in place: keeps the exact player ped (its character,
                 // outfit and weapons). The title's local-player resurrect can bring back its
@@ -462,6 +484,9 @@ impl Fight {
                         Args::new().vector(back.at).float(heading_rad).int(0).int(0).vector([0.0; 3]).flag(false),
                     );
                     if let Some(cur) = call(Native::PlayerPedId, Args::new()).and_then(entity_of) {
+                        if cur != me {
+                            ped_replaced = true;
+                        }
                         target = cur;
                     }
                     call(Native::ResurrectPed, Args::new().entity(target));
@@ -519,6 +544,7 @@ impl Fight {
             {
                 let cur_far = coords(target).is_some_and(|here| far(here, p_pos) > 5.0);
                 if cur_far {
+                    revive_transition = true;
                     let dest = teleport_beside_primary(target, p_pos, p_head);
                     log!("revive: team wipe follow-up — Secondary placed beside Primary at {dest:.1?}");
                     self.wipe_rejoin_until_ms = 0.0;
@@ -544,6 +570,11 @@ impl Fight {
                 if shield_edge == Some(false) {
                     log!("revive: post-revive shield expired; normal vulnerability restored");
                 }
+            }
+            PartyTickOutcome {
+                revive_transition,
+                ped_replaced,
+                wipe_rejoin_active: c.enabled && c.is_secondary && c.now < self.wipe_rejoin_until_ms,
             }
         }
     }

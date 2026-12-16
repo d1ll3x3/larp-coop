@@ -104,7 +104,7 @@ impl ReliableChannel {
         if ack == 0 {
             return;
         }
-        self.pending.retain(|p| !is_acked(p.rel_seq, ack, ack_bits));
+        self.pending.retain(|p| p.last_sent_ms.is_none() || !is_acked(p.rel_seq, ack, ack_bits));
     }
 
     /// Records an incoming reliable sequence number and returns `true` iff it is new
@@ -125,7 +125,7 @@ impl ReliableChannel {
         if seq_gt(rel_seq, self.remote_ack) {
             let diff = rel_seq.wrapping_sub(self.remote_ack);
             if diff <= 32 {
-                self.remote_ack_bits = (self.remote_ack_bits << diff) | (1u32 << (diff - 1));
+                self.remote_ack_bits = self.remote_ack_bits.checked_shl(diff).unwrap_or(0) | (1u32 << (diff - 1));
             } else {
                 self.remote_ack_bits = 0;
             }
@@ -151,7 +151,13 @@ impl ReliableChannel {
         let mut out = Vec::new();
         let (ack, ack_bits) = self.ack_pair();
         let mut drop_failed = false;
+        // The peer can only acknowledge its newest packet and 32 predecessors.
+        // Count sequence distance, not queue length: selective ACKs leave holes.
+        let oldest = self.pending.front().map_or(0, |p| p.rel_seq);
         for p in &mut self.pending {
+            if p.rel_seq.wrapping_sub(oldest) > u32::BITS {
+                break;
+            }
             let due = match p.last_sent_ms {
                 None => true,
                 Some(t) => now_ms.saturating_sub(t) >= RETRANSMIT_MS,
@@ -224,6 +230,48 @@ pub fn is_acked(seq: u32, ack: u32, ack_bits: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_burst_recovers_first_lost_message_after_reordered_acknowledgements() {
+        for first in [1, u32::MAX - 15] {
+            let mut tx = ReliableChannel { next_seq: first, ..Default::default() };
+            let mut rx = ReliableChannel::new();
+            for index in 0..128 {
+                tx.enqueue(16, vec![index]);
+            }
+            let mut delivered = Vec::new();
+            for step in 0..30 {
+                let now = step * 200;
+                let batch = tx.poll_sends(now);
+                for packet in batch.iter().rev() {
+                    if step == 0 && packet.rel_seq == first { continue; }
+                    if rx.on_receive(packet.rel_seq) {
+                        delivered.push(packet.payload[0]);
+                    }
+                }
+                if let Some((ack, bits)) = rx.take_immediate_ack(now) && step != 1 {
+                    tx.on_ack(ack, bits);
+                }
+                if tx.pending_len() == 0 { break; }
+            }
+            delivered.sort_unstable();
+            assert_eq!(delivered.len(), 128);
+            assert_eq!(delivered, (0..128).collect::<Vec<_>>());
+            assert!(!tx.has_failed());
+            assert_eq!(tx.pending_len(), 0);
+        }
+    }
+
+    #[test]
+    fn ack_jump_by_exactly_32_keeps_only_the_previous_high_bit() {
+        let mut rx = ReliableChannel::new();
+        assert!(rx.on_receive(1));
+        assert!(rx.on_receive(2));
+        assert!(rx.on_receive(34));
+        assert_eq!(rx.ack_pair(), (34, 1 << 31));
+        assert!(!rx.on_receive(2));
+        assert!(rx.on_receive(33));
+    }
 
     #[test]
     fn ack_bitmask_retires_in_order_and_out_of_order_packets() {

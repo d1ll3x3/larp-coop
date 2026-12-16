@@ -144,6 +144,11 @@ for s in "$P"/*.sh; do bash -n "$s" || bad "bash -n $s"; done
 "$P/coop-server" --version >/dev/null && ok "coop-server runs ($("$P/coop-server" --version))" || bad "coop-server does not run"
 "$P/coop-client" --version >/dev/null && ok "coop-client runs ($("$P/coop-client" --version))" || bad "coop-client does not run"
 
+echo "== hashes"
+sha256sum "$WIN_ZIP" "$LIN_TGZ" dist/shared/larp_coop.dll \
+  dist/windows/coop-server.exe dist/windows/coop-client.exe dist/windows/coop-launcher.exe \
+  dist/linux/coop-server dist/linux/coop-client dist/linux/coop-launcher | tee dist/PACKAGES-SHA256SUMS.txt
+
 IPC1=$ROOT/$X/c1.ipc
 IPC2=$ROOT/$X/c2.ipc
 PORT=$(python3 -I -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
@@ -164,15 +169,11 @@ for _ in $(seq 1 40); do
 done
 kill -TERM "$C1_PID" "$C2_PID" "$SRV_PID" 2>/dev/null || true
 wait "$C1_PID" "$C2_PID" "$SRV_PID" 2>/dev/null || true
-if [ -n "$found" ] && echo "$found" | grep -q '"version":24'; then
-  ok "extracted package smoke: coop-server + 2 coop-clients connected, IPC v24 inspect verified"
+if [ -n "$found" ] && echo "$found" | grep -q '"magic":"LARPC25"' && echo "$found" | grep -q '"version":25' && echo "$found" | grep -q '"struct_size":74816' && echo "$found" | grep -q '"story":'; then
+  ok "extracted package smoke: coop-server + 2 coop-clients connected, IPC v25 (LARPC25, 74816 B) inspect verified"
 else
   bad "extracted package smoke failed (see $X/*.out)"
 fi
 
-echo "== hashes"
-sha256sum "$WIN_ZIP" "$LIN_TGZ" dist/shared/larp_coop.dll \
-  dist/windows/coop-server.exe dist/windows/coop-client.exe dist/windows/coop-launcher.exe \
-  dist/linux/coop-server dist/linux/coop-client dist/linux/coop-launcher | tee dist/PACKAGES-SHA256SUMS.txt
 if [ "$fail" != 0 ]; then echo "PACKAGE: FAIL"; exit 1; fi
 echo "PACKAGE: OK"

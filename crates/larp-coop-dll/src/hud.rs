@@ -13,7 +13,8 @@
 
 use core::fmt::{self, Write};
 
-use coop_ipc::{ActivityState, PartyState, RemotePlayerSlot, get_str};
+use crate::mission::GuestStoryPhase;
+use coop_ipc::{ActivityState, PartyState, RemotePlayerSlot, StoryOutcome, get_str};
 use coop_proto::{activity, pflag};
 
 /// Hard per-frame cap on `DrawRectRt` primitives.
@@ -356,6 +357,37 @@ impl HudEngine {
         nameplates_enabled: bool,
         menu: Option<&crate::menu::MenuView>,
         plan: &mut HudPlan,
+        project: impl FnMut([f32; 3]) -> Option<[f32; 2]>,
+    ) {
+        self.build_with_story(input, nameplates_enabled, menu, None, plan, project);
+    }
+
+    /// Full HUD build including optional advisory guest story/cutscene guidance,
+    /// floating 3D teammate nameplates, and the in-game `F1` Co-op Menu.
+    pub fn build_with_story(
+        &mut self,
+        input: &HudInput<'_>,
+        nameplates_enabled: bool,
+        menu: Option<&crate::menu::MenuView>,
+        story_guidance: Option<GuestStoryPhase>,
+        plan: &mut HudPlan,
+        project: impl FnMut([f32; 3]) -> Option<[f32; 2]>,
+    ) {
+        self.build_with_story_objective(input, nameplates_enabled, menu, story_guidance, None, plan, project);
+    }
+
+    /// Full HUD build including optional authoritative story guidance, an optional
+    /// Host-marked Guest story objective coordinate (never invented), floating 3D
+    /// teammate nameplates, and the in-game `F1` Co-op Menu.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_story_objective(
+        &mut self,
+        input: &HudInput<'_>,
+        nameplates_enabled: bool,
+        menu: Option<&crate::menu::MenuView>,
+        story_guidance: Option<GuestStoryPhase>,
+        story_objective: Option<[f32; 3]>,
+        plan: &mut HudPlan,
         mut project: impl FnMut([f32; 3]) -> Option<[f32; 2]>,
     ) {
         plan.clear();
@@ -363,8 +395,9 @@ impl HudEngine {
         // 1. Update activity state & 5-second Victory/Failed result latch.
         let active_banner = self.observe_activity(input.activity, input.now_ms);
 
-        // Compute radar/pause-map target whenever an active objective has valid world coords.
-        if let Some(act) = input.activity
+        // Compute radar/pause-map target whenever an active Phase 4 activity OR an explicit
+        // Host-marked story objective has valid world coords (activity retains priority in free roam).
+        let activity_has_target = if let Some(act) = input.activity
             && matches!(act.state, phase_code::COUNTDOWN | phase_code::ACTIVE)
             && has_valid_target_pos(act.target_pos)
         {
@@ -374,7 +407,13 @@ impl HudEngine {
                 CHECKPOINT_RADIUS_M
             };
             plan.radar = Some(RadarTarget { pos: act.target_pos, radius_m });
-        }
+            true
+        } else {
+            if let Some(obj_pos) = story_objective.filter(|&p| has_valid_target_pos(p)) {
+                plan.radar = Some(RadarTarget { pos: obj_pos, radius_m: CHECKPOINT_RADIUS_M });
+            }
+            false
+        };
 
         // Suppress screen quads and 3D beacons during story cutscenes.
         if input.in_cutscene {
@@ -454,9 +493,16 @@ impl HudEngine {
         // 3. Priority 1: Bottom-Center Local Rescue / Ally Revive Card.
         self.emit_bottom_revive_card(input, &downed_allies[..downed_count], fast_pulse, plan);
 
-        // 4. Priority 2: Top-Center Co-op Activity Card (active phase or 5s Victory/Failed banner).
+        // 4. Priority 2: Top-Center Co-op Activity Card, or advisory Guest Story/Cutscene Guidance.
+        // While the F1 menu is open, Row 0 already surfaces live host regroup status; yield the
+        // top-center story card quads so the F1 menu + toast never clip inside the 350-rect cap.
+        let menu_open = menu.is_some_and(|m| m.open);
         if let Some(banner) = active_banner {
             self.emit_top_activity_card(input, banner, fast_pulse, plan);
+        } else if let Some(phase) = story_guidance
+            && !menu_open
+        {
+            emit_guest_story_card(phase, plan);
         }
 
         // 5. Priority 3: Floating 3D Downed Teammate Rescue Badges.
@@ -471,10 +517,9 @@ impl HudEngine {
             }
         }
 
-        // 6. Priority 4: 3D Projected World Waypoint Reticle & Badge (`GOAL 185M` / `ZONE 32M`).
-        if let Some(act) = input.activity
-            && matches!(act.state, phase_code::COUNTDOWN | phase_code::ACTIVE)
-            && has_valid_target_pos(act.target_pos)
+        // 6. Priority 4: 3D Projected World Waypoint Reticle & Badge (`GOAL 185M` / `ZONE 32M` / `OBJ 140M`).
+        if activity_has_target
+            && let Some(act) = input.activity
             && plan.remaining_rects() >= 20
         {
             let world_anchor = [act.target_pos[0], act.target_pos[1], act.target_pos[2] + 1.5];
@@ -483,6 +528,16 @@ impl HudEngine {
                 let outside_holdout = act.kind == activity::KIND_HOLDOUT
                     && is_outside_holdout(input.local_pos, act.target_pos, &act.label);
                 emit_waypoint_badge(act.kind, dist_opt, outside_holdout, screen, fast_pulse, plan);
+            }
+        } else if !activity_has_target
+            && !menu_open
+            && let Some(obj_pos) = story_objective.filter(|&p| has_valid_target_pos(p))
+            && plan.remaining_rects() >= 20
+        {
+            let world_anchor = [obj_pos[0], obj_pos[1], obj_pos[2] + 1.5];
+            if let Some(screen) = project(world_anchor) {
+                let dist_opt = input.local_pos.map(|lp| dist_xy(lp, obj_pos));
+                emit_story_objective_badge(dist_opt, screen, plan);
             }
         }
 
@@ -495,10 +550,11 @@ impl HudEngine {
             emit_coop_menu(mv, plan);
         }
 
-        // 8. Priority 6: Floating 3D Teammate Nameplates (name + HP bar + PAUSED / distance).
+        // 8. Priority 6: Floating 3D Teammate Nameplates (name + HP bar + PAUSED/CUTSCENE / distance).
+        // Require >= 64 remaining rects so a nameplate never starts rendering and gets half-clipped.
         if nameplates_enabled {
             for r in input.remotes.iter() {
-                if plan.remaining_rects() < 40 {
+                if plan.remaining_rects() < 64 {
                     break;
                 }
                 if r.active == 0
@@ -831,6 +887,127 @@ impl HudEngine {
     }
 }
 
+fn emit_guest_story_card(phase: GuestStoryPhase, plan: &mut HudPlan) {
+    let accent = match phase {
+        GuestStoryPhase::HostInCutscene { .. } => {
+            let _ = write!(plan.top_header, "HOST IN CUTSCENE");
+            let _ = write!(plan.top_action, "FREE ROAM - WAIT");
+            COL_AMBER
+        }
+        GuestStoryPhase::CutsceneEndedRegroup { dist_m, .. } => {
+            let _ = write!(plan.top_header, "CUTSCENE ENDED");
+            if let Some(d) = dist_m {
+                let _ = write!(plan.top_action, "F1 REGROUP  {d}M");
+            } else {
+                let _ = write!(plan.top_action, "F1 TO REGROUP");
+            }
+            COL_EMERALD
+        }
+        GuestStoryPhase::CheckpointRetryRegroup { attempt_seq, dist_m, .. } => {
+            let _ = write!(plan.top_header, "RETRY ATTEMPT {attempt_seq}");
+            if let Some(d) = dist_m {
+                let _ = write!(plan.top_action, "F1 REGROUP  {d}M");
+            } else {
+                let _ = write!(plan.top_action, "F1 TO REGROUP");
+            }
+            COL_AMBER
+        }
+        GuestStoryPhase::HostMissionObjective { obj_dist_m, host_dist_m, far, .. } => {
+            if let Some(d) = obj_dist_m {
+                let _ = write!(plan.top_header, "MISSION OBJ {d}M");
+            } else {
+                let _ = write!(plan.top_header, "MISSION OBJ");
+            }
+            if far {
+                if let Some(d) = host_dist_m {
+                    let _ = write!(plan.top_action, "F1 REGROUP  {d}M");
+                } else {
+                    let _ = write!(plan.top_action, "F1 TO REGROUP");
+                }
+            } else {
+                let _ = write!(plan.top_action, "HOST MARKED OBJ");
+            }
+            COL_CYAN
+        }
+        GuestStoryPhase::HostInMission { dist_m, far, .. } => {
+            let _ = write!(plan.top_header, "HOST IN MISSION");
+            if far {
+                if let Some(d) = dist_m {
+                    let _ = write!(plan.top_action, "F1 REGROUP  {d}M");
+                } else {
+                    let _ = write!(plan.top_action, "F1 TO REGROUP");
+                }
+            } else {
+                let _ = write!(plan.top_action, "STAY WITH HOST");
+            }
+            COL_CYAN
+        }
+        GuestStoryPhase::HostMissionPaused { .. } => {
+            let _ = write!(plan.top_header, "HOST IN MISSION");
+            let _ = write!(plan.top_action, "HOST PAUSED");
+            COL_AMBER
+        }
+        GuestStoryPhase::PendingHostOutcome { retry_armed } => {
+            if retry_armed {
+                let _ = write!(plan.top_header, "MISSION RETRY");
+            } else {
+                let _ = write!(plan.top_header, "MISSION ENDED");
+            }
+            let _ = write!(plan.top_action, "WAITING FOR HOST");
+            COL_AMBER
+        }
+        GuestStoryPhase::HostPendingConfirm { retry_armed } => {
+            if retry_armed {
+                let _ = write!(plan.top_header, "RETRY ARMED");
+            } else {
+                let _ = write!(plan.top_header, "MISSION ENDED");
+            }
+            let _ = write!(plan.top_action, "F1 TO CONFIRM");
+            COL_AMBER
+        }
+        GuestStoryPhase::OutcomeBanner { outcome, .. } => match outcome {
+            StoryOutcome::Completed => {
+                let _ = write!(plan.top_header, "MISSION COMPLETE");
+                let _ = write!(plan.top_action, "CONFIRMED BY HOST");
+                COL_EMERALD
+            }
+            StoryOutcome::Abandoned => {
+                let _ = write!(plan.top_header, "MISSION ABANDONED");
+                let _ = write!(plan.top_action, "CONFIRMED BY HOST");
+                COL_AMBER
+            }
+            StoryOutcome::HostLeft => {
+                let _ = write!(plan.top_header, "MISSION CLOSED");
+                let _ = write!(plan.top_action, "HOST LEFT SESSION");
+                COL_CRIMSON
+            }
+            StoryOutcome::None => {
+                let _ = write!(plan.top_header, "MISSION ENDED");
+                let _ = write!(plan.top_action, "WAITING FOR HOST");
+                COL_AMBER
+            }
+        },
+    };
+
+    let header_scale = 1.9;
+    let action_scale = 1.7;
+    let w_hdr = measure_text_w(plan.top_header.len(), header_scale);
+    let w_act = measure_text_w(plan.top_action.len(), action_scale);
+    let card_w = (w_hdr.max(w_act) + 42.0 * PX_W).max(320.0 * PX_W);
+    let card_h = 58.0 * PX_H;
+    let cx = 0.50;
+    let cy = 0.060;
+
+    plan.push_rect(cx, cy, card_w, card_h, COL_BG_DARK);
+    plan.push_rect(cx, cy - 0.5 * card_h + 1.5 * PX_H, card_w, 3.0 * PX_H, accent);
+
+    let top_y = cy - 0.5 * card_h;
+    let hdr_copy = plan.top_header;
+    let act_copy = plan.top_action;
+    draw_text_centered(plan, hdr_copy.as_bytes(), cx, top_y + 11.0 * PX_H, header_scale, accent);
+    draw_text_centered(plan, act_copy.as_bytes(), cx, top_y + 32.0 * PX_H, action_scale, COL_TEXT);
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ActivityCardMode {
     Live,
@@ -949,6 +1126,43 @@ fn emit_waypoint_badge(
     draw_text_centered(plan, badge_copy.as_bytes(), pill_cx, text_top, scale, COL_TEXT_SUB);
 }
 
+fn emit_story_objective_badge(dist_opt: Option<f32>, screen: [f32; 2], plan: &mut HudPlan) {
+    if let Some(d) = dist_opt {
+        let m = d.round() as u32;
+        let _ = write!(plan.waypoint_badge, "OBJ {m}M");
+    } else {
+        let _ = write!(plan.waypoint_badge, "OBJ");
+    }
+
+    let accent = COL_AMBER;
+    let rx = screen[0].clamp(0.08, 0.92);
+    let ry = screen[1].clamp(0.16, 0.80);
+
+    let arm_w = 10.0 * PX_W;
+    let arm_h = 2.5 * PX_H;
+    let vert_w = 2.5 * PX_W;
+    let vert_h = 10.0 * PX_H;
+    let gap_x = 9.0 * PX_W;
+    let gap_y = 9.0 * PX_H;
+    plan.push_rect(rx - gap_x, ry, vert_w, vert_h, accent);
+    plan.push_rect(rx + gap_x, ry, vert_w, vert_h, accent);
+    plan.push_rect(rx, ry - gap_y, arm_w, arm_h, accent);
+    plan.push_rect(rx, ry + gap_y, arm_w, arm_h, accent);
+
+    let scale = 1.6;
+    let badge_copy = plan.waypoint_badge;
+    let text_w = measure_text_w(badge_copy.len(), scale);
+    let pill_w = text_w + 20.0 * PX_W;
+    let pill_h = 22.0 * PX_H;
+    let pill_cx = rx.clamp(0.06 + 0.5 * pill_w, 0.94 - 0.5 * pill_w);
+    let pill_cy = (ry - 24.0 * PX_H).clamp(0.12, 0.77);
+
+    plan.push_rect(pill_cx, pill_cy, pill_w, pill_h, COL_BG_BADGE);
+    plan.push_rect(pill_cx, pill_cy - 0.5 * pill_h + 1.0 * PX_H, pill_w, 2.0 * PX_H, accent);
+    let text_top = pill_cy - 0.5 * (GLYPH_H as f32 * scale * PX_H) + 0.5 * PX_H;
+    draw_text_centered(plan, badge_copy.as_bytes(), pill_cx, text_top, scale, COL_TEXT_SUB);
+}
+
 fn emit_teammate_nameplate(r: &RemotePlayerSlot, dist_opt: Option<f32>, screen: [f32; 2], plan: &mut HudPlan) {
     let raw_name = get_str(&r.name);
     let mut label = HudText::<28>::new();
@@ -960,6 +1174,8 @@ fn emit_teammate_nameplate(r: &RemotePlayerSlot, dist_opt: Option<f32>, screen: 
     }
     if r.flags & pflag::PAUSED != 0 {
         let _ = write!(label, " PAUSED");
+    } else if r.flags & pflag::IN_CUTSCENE != 0 {
+        let _ = write!(label, " CUTSCENE");
     } else if let Some(d) = dist_opt
         && d >= 15.0
     {
@@ -974,7 +1190,7 @@ fn emit_teammate_nameplate(r: &RemotePlayerSlot, dist_opt: Option<f32>, screen: 
     } else {
         COL_CRIMSON
     };
-    let accent = if r.flags & pflag::PAUSED != 0 { COL_AMBER } else { COL_CYAN };
+    let accent = if r.flags & (pflag::PAUSED | pflag::IN_CUTSCENE) != 0 { COL_AMBER } else { COL_CYAN };
 
     let scale = 1.4;
     let text_w = measure_text_w(label.len(), scale);
@@ -2184,5 +2400,318 @@ mod tests {
             |_| Some([0.55, 0.45]),
         );
         assert!(plan.rects.is_empty());
+    }
+
+    #[test]
+    fn guest_story_guidance_banners_render_within_budget_and_never_claim_completion() {
+        let mut eng = HudEngine::default();
+        let mut plan = HudPlan::default();
+        let party = PartyState::default();
+        let mut host = make_remote(1, [40.0, 0.0, 10.0], 0, 0, false);
+        put_str(&mut host.name, "Host");
+        host.health = 200;
+        host.max_health = 200;
+        host.flags = pflag::IN_MISSION | pflag::IN_CUTSCENE;
+        let remotes = [host];
+
+        let mut menu = crate::menu::CoopMenu::default();
+        let _ = menu.step(crate::menu::MenuKeys { toggle: true, ..Default::default() }, true, true, 100.0);
+        menu.sync_regroup(crate::mission::RegroupMenuHint::HostWaiting("CUTSCENE"));
+        menu.set_toast(crate::mission::RegroupBlockReason::HostInCutscene.toast(), 100.0);
+        let mv = menu.view(120.0);
+
+        let phases = [
+            (GuestStoryPhase::HostInCutscene { host_id: 1, in_mission: true }, "HOST IN CUTSCENE", "FREE ROAM - WAIT"),
+            (GuestStoryPhase::CutsceneEndedRegroup { host_id: 1, in_mission: false, dist_m: Some(140) }, "CUTSCENE ENDED", "F1 REGROUP  140M"),
+            (GuestStoryPhase::HostInMission { host_id: 1, dist_m: Some(95), far: true }, "HOST IN MISSION", "F1 REGROUP  95M"),
+            (GuestStoryPhase::HostInMission { host_id: 1, dist_m: Some(12), far: false }, "HOST IN MISSION", "STAY WITH HOST"),
+            (GuestStoryPhase::HostMissionPaused { host_id: 1 }, "HOST IN MISSION", "HOST PAUSED"),
+        ];
+
+        for (phase, exp_hdr, exp_act) in phases {
+            // 1. Gameplay view (F1 closed): full 2-line story guidance card + 3D host nameplate render cleanly.
+            eng.build_with_story(
+                &HudInput {
+                    in_cutscene: false,
+                    local_pos: Some([0.0, 0.0, 10.0]),
+                    party: &party,
+                    remotes: &remotes,
+                    activity: None,
+                    now_ms: 120.0,
+                },
+                true,
+                None,
+                Some(phase),
+                &mut plan,
+                |_| Some([0.55, 0.45]),
+            );
+            assert_eq!(plan.top_header.as_str(), exp_hdr);
+            assert_eq!(plan.top_action.as_str(), exp_act);
+            // Never claim mission completion, victory, or failure from flag transitions.
+            for forbidden in ["COMPLETE", "VICTORY", "PASSED", "FAILED"] {
+                assert!(!plan.top_header.as_str().contains(forbidden));
+                assert!(!plan.top_action.as_str().contains(forbidden));
+            }
+            assert!(plan.rects.len() < 220, "story card + nameplate must stay lightweight: {}", plan.rects.len());
+
+            // 2. With F1 menu open (including longest Row 0 + toast), menu renders with headroom and zero clipping.
+            eng.build_with_story(
+                &HudInput {
+                    in_cutscene: false,
+                    local_pos: Some([0.0, 0.0, 10.0]),
+                    party: &party,
+                    remotes: &remotes,
+                    activity: None,
+                    now_ms: 120.0,
+                },
+                true,
+                Some(&mv),
+                Some(phase),
+                &mut plan,
+                |_| Some([0.55, 0.45]),
+            );
+            assert!(plan.rects.len() < MAX_RECTS_PER_FRAME, "open F1 menu must never clip: {}", plan.rects.len());
+        }
+
+        // Active co-op activity owns the top-center card without overlapping story guidance.
+        let act = make_activity(
+            phase_code::ACTIVE,
+            activity::KIND_HOLDOUT,
+            50,
+            60,
+            100,
+            [10.0, 10.0, 10.0],
+            "Zone Holdout: HOLD ZONE",
+        );
+        eng.build_with_story(
+            &HudInput {
+                in_cutscene: false,
+                local_pos: Some([10.0, 10.0, 10.0]),
+                party: &party,
+                remotes: &remotes,
+                activity: Some(&act),
+                now_ms: 200.0,
+            },
+            false,
+            None,
+            Some(GuestStoryPhase::HostInCutscene { host_id: 1, in_mission: true }),
+            &mut plan,
+            |_| None,
+        );
+        assert_eq!(plan.top_header.as_str(), "CO-OP HOLDOUT  01:00");
+
+        // Local cutscene suppresses all 2D guidance quads.
+        eng.build_with_story(
+            &HudInput {
+                in_cutscene: true,
+                local_pos: Some([0.0, 0.0, 10.0]),
+                party: &party,
+                remotes: &remotes,
+                activity: None,
+                now_ms: 300.0,
+            },
+            true,
+            Some(&mv),
+            Some(GuestStoryPhase::HostInCutscene { host_id: 1, in_mission: true }),
+            &mut plan,
+            |_| Some([0.55, 0.45]),
+        );
+        assert!(plan.rects.is_empty());
+    }
+
+    #[test]
+    fn story_contract_cards_objective_badge_and_all_f1_rows_stay_within_hud_budget() {
+        let mut eng = HudEngine::default();
+        let mut plan = HudPlan::default();
+        let party = PartyState::default();
+        let remotes = [make_remote(1, [200.0, 0.0, 10.0], 0, 0, false)];
+
+        let contract_phases = [
+            (
+                GuestStoryPhase::CheckpointRetryRegroup { host_id: 1, attempt_seq: 2, dist_m: Some(180) },
+                "RETRY ATTEMPT 2",
+                "F1 REGROUP  180M",
+            ),
+            (
+                GuestStoryPhase::HostMissionObjective {
+                    host_id: 1,
+                    mission_seq: 1,
+                    attempt_seq: 1,
+                    obj_dist_m: Some(140),
+                    host_dist_m: Some(90),
+                    far: true,
+                },
+                "MISSION OBJ 140M",
+                "F1 REGROUP  90M",
+            ),
+            (
+                GuestStoryPhase::PendingHostOutcome { retry_armed: false },
+                "MISSION ENDED",
+                "WAITING FOR HOST",
+            ),
+            (
+                GuestStoryPhase::PendingHostOutcome { retry_armed: true },
+                "MISSION RETRY",
+                "WAITING FOR HOST",
+            ),
+            (
+                GuestStoryPhase::HostPendingConfirm { retry_armed: false },
+                "MISSION ENDED",
+                "F1 TO CONFIRM",
+            ),
+            (
+                GuestStoryPhase::OutcomeBanner { outcome: StoryOutcome::Completed, mission_seq: 1 },
+                "MISSION COMPLETE",
+                "CONFIRMED BY HOST",
+            ),
+            (
+                GuestStoryPhase::OutcomeBanner { outcome: StoryOutcome::Abandoned, mission_seq: 1 },
+                "MISSION ABANDONED",
+                "CONFIRMED BY HOST",
+            ),
+            (
+                GuestStoryPhase::OutcomeBanner { outcome: StoryOutcome::HostLeft, mission_seq: 1 },
+                "MISSION CLOSED",
+                "HOST LEFT SESSION",
+            ),
+        ];
+
+        for (phase, exp_hdr, exp_act) in contract_phases {
+            eng.build_with_story_objective(
+                &HudInput {
+                    in_cutscene: false,
+                    local_pos: Some([0.0, 0.0, 10.0]),
+                    party: &party,
+                    remotes: &remotes,
+                    activity: None,
+                    now_ms: 150.0,
+                },
+                true,
+                None,
+                Some(phase),
+                Some([0.0, 140.0, 10.0]),
+                &mut plan,
+                |_| Some([0.55, 0.45]),
+            );
+            assert_eq!(plan.top_header.as_str(), exp_hdr);
+            assert_eq!(plan.top_action.as_str(), exp_act);
+            // Confirmation cards must never claim a game save was written.
+            assert!(!plan.top_header.as_str().contains("SAVE"));
+            assert!(!plan.top_action.as_str().contains("SAVE"));
+            assert_eq!(plan.waypoint_badge.as_str(), "OBJ 140M");
+            assert!(plan.radar.is_some());
+            assert!(
+                plan.rects.len() <= MAX_RECTS_PER_FRAME,
+                "story card + objective badge exceeded HUD cap: {}",
+                plan.rects.len()
+            );
+        }
+
+        // Sweep every selectable row (`0..MENU_ROWS`, including new Story/Objective rows 12-13)
+        // with open F1 menu + longest toast and confirm zero clipping inside MAX_RECTS_PER_FRAME.
+        let mut menu = crate::menu::CoopMenu::default();
+        let none = crate::menu::MenuKeys::default();
+        let down = crate::menu::MenuKeys { down: true, ..none };
+        let _ = menu.step(crate::menu::MenuKeys { toggle: true, ..none }, true, true, 10.0);
+        menu.sync_story(crate::mission::StoryMenuState {
+            connected: true,
+            valid: true,
+            is_host: true,
+            phase: coop_ipc::StoryPhase::PendingOutcome,
+            mission_seq: 2,
+            attempt_seq: 2,
+            retry_armed: true,
+            objective_active: true,
+            local_waypoint_active: true,
+        });
+        menu.set_toast("ABANDONED", 10.0);
+        for row in 0..crate::menu::MENU_ROWS {
+            let mv = menu.view(20.0);
+            assert_eq!(mv.selected, row);
+            // Open F1 menu alone (every row + longest toast) must stay well below MAX_RECTS_PER_FRAME.
+            eng.build_with_story_objective(
+                &HudInput {
+                    in_cutscene: false,
+                    local_pos: Some([0.0, 0.0, 10.0]),
+                    party: &party,
+                    remotes: &remotes,
+                    activity: None,
+                    now_ms: 20.0,
+                },
+                false,
+                Some(&mv),
+                Some(GuestStoryPhase::HostPendingConfirm { retry_armed: true }),
+                Some([0.0, 140.0, 10.0]),
+                &mut plan,
+                |_| Some([0.55, 0.45]),
+            );
+            if matches!(row, 0 | 12 | 13) {
+                assert!(
+                    plan.rects.len() < MAX_RECTS_PER_FRAME,
+                    "open F1 menu regroup/story row {row} must never clip: {}",
+                    plan.rects.len()
+                );
+            } else {
+                assert!(
+                    plan.rects.len() <= MAX_RECTS_PER_FRAME,
+                    "open F1 menu row {row} exceeded HUD cap: {}",
+                    plan.rects.len()
+                );
+            }
+            // With 3D nameplates enabled, total frame rects must remain strictly bounded at <= MAX_RECTS_PER_FRAME.
+            eng.build_with_story_objective(
+                &HudInput {
+                    in_cutscene: false,
+                    local_pos: Some([0.0, 0.0, 10.0]),
+                    party: &party,
+                    remotes: &remotes,
+                    activity: None,
+                    now_ms: 20.0,
+                },
+                true,
+                Some(&mv),
+                Some(GuestStoryPhase::HostPendingConfirm { retry_armed: true }),
+                Some([0.0, 140.0, 10.0]),
+                &mut plan,
+                |_| Some([0.55, 0.45]),
+            );
+            assert!(
+                plan.rects.len() <= MAX_RECTS_PER_FRAME,
+                "open F1 menu row {row} + nameplate exceeded HUD cap: {}",
+                plan.rects.len()
+            );
+            let t = 40.0 + (row as f64) * 40.0;
+            let _ = menu.step(down, true, true, t);
+            let _ = menu.step(none, true, true, t + 10.0);
+        }
+
+        // Free-roam Phase 4 activity still owns both top banner AND radar/3D waypoint badge.
+        let act = make_activity(
+            phase_code::ACTIVE,
+            activity::KIND_CHECKPOINT_RUN,
+            25,
+            90,
+            120,
+            [50.0, 0.0, 10.0],
+            "Street Sprint",
+        );
+        eng.build_with_story_objective(
+            &HudInput {
+                in_cutscene: false,
+                local_pos: Some([0.0, 0.0, 10.0]),
+                party: &party,
+                remotes: &remotes,
+                activity: Some(&act),
+                now_ms: 500.0,
+            },
+            false,
+            None,
+            Some(GuestStoryPhase::HostInMission { host_id: 1, dist_m: Some(200), far: true }),
+            Some([0.0, 140.0, 10.0]),
+            &mut plan,
+            |_| Some([0.50, 0.50]),
+        );
+        assert_eq!(plan.waypoint_badge.as_str(), "GOAL 50M");
+        assert_eq!(plan.radar.unwrap().pos, [50.0, 0.0, 10.0]);
     }
 }

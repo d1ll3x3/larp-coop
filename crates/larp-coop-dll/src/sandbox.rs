@@ -184,19 +184,22 @@ struct PendingWaypointTp {
     is_vehicle: bool,
     xy: [f32; 2],
     fallback_z: f32,
+    near_z_only: bool,
+    started_in_mission: bool,
     since: f64,
 }
 
-/// Outcome of one [`WaypointTeleporter::tick`] step.
+/// Outcome of one [`WaypointTeleporter::tick`] or [`WaypointTeleporter::tick_guarded`] step.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TeleportOutcome {
     Idle,
     Streaming,
     Landed { at: Vec3 },
     TimedOut { at: Vec3 },
+    Cancelled,
 }
 
-/// Collision-safe asynchronous teleport to the map waypoint.
+/// Collision-safe asynchronous teleport to the map waypoint or a known host elevation.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WaypointTeleporter {
     pending: Option<PendingWaypointTp>,
@@ -207,10 +210,25 @@ impl WaypointTeleporter {
         self.pending.is_some()
     }
 
+    /// Returns the currently streaming `(entity, is_vehicle)` handle, if any.
+    pub fn pending_entity(&self) -> Option<(Entity, bool)> {
+        self.pending.map(|p| (p.entity, p.is_vehicle))
+    }
+
+    /// Whether the active streaming teleport is a voluntary regroup (`start_near_z`).
+    pub fn is_regroup(&self) -> bool {
+        self.pending.is_some_and(|p| p.near_z_only)
+    }
+
+    /// Whether the local player was already flagged `in_mission` when this teleport started.
+    pub fn started_in_mission(&self) -> bool {
+        self.pending.is_some_and(|p| p.started_in_mission)
+    }
+
     /// Begins a waypoint teleport for `entity` (`me` or the driven vehicle).
     pub fn start(&mut self, w: &mut impl WaypointTeleportWorld, entity: Entity, is_vehicle: bool, waypoint: Vec3, now: f64) -> TeleportOutcome {
         self.cancel(w);
-        if !waypoint[0].is_finite() || !waypoint[1].is_finite() {
+        if entity == [0, 0] || !waypoint[0].is_finite() || !waypoint[1].is_finite() {
             return TeleportOutcome::Idle;
         }
         let initial_z = if waypoint[2].is_finite() && waypoint[2].abs() > 1.0 {
@@ -232,7 +250,63 @@ impl WaypointTeleporter {
         let hold_at = [xy[0], xy[1], initial_z];
         w.set_frozen(entity, true);
         w.set_coords(entity, hold_at);
-        self.pending = Some(PendingWaypointTp { entity, is_vehicle, xy, fallback_z: initial_z, since: now });
+        self.pending = Some(PendingWaypointTp {
+            entity,
+            is_vehicle,
+            xy,
+            fallback_z: initial_z,
+            near_z_only: false,
+            started_in_mission: false,
+            since: now,
+        });
+        TeleportOutcome::Streaming
+    }
+
+    /// Begins a voluntary regroup teleport to a known live 3D elevation `target`
+    /// (never falls back to 120 m sky altitude at sea level and rejects roofs far above `target[2]`).
+    pub fn start_near_z(&mut self, w: &mut impl WaypointTeleportWorld, entity: Entity, is_vehicle: bool, target: Vec3, now: f64) -> TeleportOutcome {
+        self.start_near_z_with_mission(w, entity, is_vehicle, target, false, now)
+    }
+
+    /// Same as [`Self::start_near_z`], recording whether the local player was already in a
+    /// mission at start so an unexpected mission transition mid-regroup cancels cleanly.
+    pub fn start_near_z_with_mission(
+        &mut self,
+        w: &mut impl WaypointTeleportWorld,
+        entity: Entity,
+        is_vehicle: bool,
+        target: Vec3,
+        started_in_mission: bool,
+        now: f64,
+    ) -> TeleportOutcome {
+        self.cancel(w);
+        if entity == [0, 0] || !target.iter().all(|c| c.is_finite()) {
+            return TeleportOutcome::Idle;
+        }
+        let xy = [target[0], target[1]];
+        let hint_z = target[2];
+        w.request_collision(target);
+        if let Some(gz) = Self::probe_near_ground(w, xy, hint_z) {
+            let at = [xy[0], xy[1], gz + if is_vehicle { 0.55 } else { 0.15 }];
+            w.set_coords(entity, at);
+            w.set_frozen(entity, false);
+            if is_vehicle {
+                w.ground_vehicle(entity);
+            }
+            return TeleportOutcome::Landed { at };
+        }
+        let hold_at = [xy[0], xy[1], hint_z + 0.5];
+        w.set_frozen(entity, true);
+        w.set_coords(entity, hold_at);
+        self.pending = Some(PendingWaypointTp {
+            entity,
+            is_vehicle,
+            xy,
+            fallback_z: hold_at[2],
+            near_z_only: true,
+            started_in_mission,
+            since: now,
+        });
         TeleportOutcome::Streaming
     }
 
@@ -242,13 +316,44 @@ impl WaypointTeleporter {
         }
     }
 
+    /// Advances the active teleport only when local safety (`allow`) and entity ownership
+    /// (`entity_still_owned`) both hold; otherwise cancels and unfreezes immediately.
+    pub fn tick_guarded(
+        &mut self,
+        w: &mut impl WaypointTeleportWorld,
+        allow: bool,
+        entity_still_owned: bool,
+        now: f64,
+    ) -> TeleportOutcome {
+        if self.pending.is_none() {
+            return TeleportOutcome::Idle;
+        }
+        if !allow || !entity_still_owned {
+            self.cancel(w);
+            return TeleportOutcome::Cancelled;
+        }
+        self.tick(w, now)
+    }
+
     pub fn tick(&mut self, w: &mut impl WaypointTeleportWorld, now: f64) -> TeleportOutcome {
         let Some(p) = self.pending else {
             return TeleportOutcome::Idle;
         };
         w.request_collision([p.xy[0], p.xy[1], p.fallback_z]);
-        if let Some(gz) = Self::probe_any_ground(w, p.xy, p.fallback_z) {
-            let at = [p.xy[0], p.xy[1], gz + if p.is_vehicle { 0.75 } else { 0.5 }];
+        let found = if p.near_z_only {
+            Self::probe_near_ground(w, p.xy, p.fallback_z - 0.5)
+        } else {
+            Self::probe_any_ground(w, p.xy, p.fallback_z)
+        };
+        if let Some(gz) = found {
+            let lift = if p.is_vehicle {
+                if p.near_z_only { 0.55 } else { 0.75 }
+            } else if p.near_z_only {
+                0.15
+            } else {
+                0.5
+            };
+            let at = [p.xy[0], p.xy[1], gz + lift];
             w.set_coords(p.entity, at);
             w.set_frozen(p.entity, false);
             if p.is_vehicle {
@@ -266,15 +371,30 @@ impl WaypointTeleporter {
         TeleportOutcome::Streaming
     }
 
+    fn probe_near_ground(w: &mut impl WaypointTeleportWorld, xy: [f32; 2], hint_z: f32) -> Option<f32> {
+        for dz in [2.0_f32, 0.6_f32] {
+            if let Some(gz) = w.probe_ground([xy[0], xy[1], hint_z + dz])
+                && gz.is_finite()
+                && (gz - hint_z).abs() <= 6.0
+            {
+                return Some(gz);
+            }
+        }
+        None
+    }
+
     fn probe_any_ground(w: &mut impl WaypointTeleportWorld, xy: [f32; 2], hint_z: f32) -> Option<f32> {
         if hint_z.is_finite()
             && hint_z.abs() > 1.0
             && let Some(gz) = w.probe_ground([xy[0], xy[1], hint_z + 25.0])
+            && gz.is_finite()
         {
             return Some(gz);
         }
         for z in WAYPOINT_PROBE_ZS {
-            if let Some(gz) = w.probe_ground([xy[0], xy[1], z]) {
+            if let Some(gz) = w.probe_ground([xy[0], xy[1], z])
+                && gz.is_finite()
+            {
                 return Some(gz);
             }
         }
@@ -383,6 +503,21 @@ mod tests {
         frozen: bool,
         last_pos: Option<Vec3>,
         grounded: bool,
+        unfrozen_entities: Vec<Entity>,
+        coords_writes: usize,
+    }
+
+    impl FakeTpWorld {
+        fn new(ground: Option<f32>) -> Self {
+            Self {
+                ground,
+                frozen: false,
+                last_pos: None,
+                grounded: false,
+                unfrozen_entities: Vec::new(),
+                coords_writes: 0,
+            }
+        }
     }
 
     impl WaypointTeleportWorld for FakeTpWorld {
@@ -392,9 +527,13 @@ mod tests {
         }
         fn set_coords(&mut self, _entity: Entity, at: Vec3) {
             self.last_pos = Some(at);
+            self.coords_writes += 1;
         }
-        fn set_frozen(&mut self, _entity: Entity, frozen: bool) {
+        fn set_frozen(&mut self, entity: Entity, frozen: bool) {
             self.frozen = frozen;
+            if !frozen {
+                self.unfrozen_entities.push(entity);
+            }
         }
         fn ground_vehicle(&mut self, _entity: Entity) {
             self.grounded = true;
@@ -403,7 +542,7 @@ mod tests {
 
     #[test]
     fn waypoint_teleporter_waits_for_ground_collision_and_always_unfreezes() {
-        let mut w = FakeTpWorld { ground: None, frozen: false, last_pos: None, grounded: false };
+        let mut w = FakeTpWorld::new(None);
         let mut tp = WaypointTeleporter::default();
         let ent = [7, 1];
         assert_eq!(tp.start(&mut w, ent, true, [500.0, -300.0, 0.0], 1_000.0), TeleportOutcome::Streaming);
@@ -419,6 +558,87 @@ mod tests {
         assert_eq!(tp.start(&mut w, ent, false, [100.0, 200.0, 0.0], 5_000.0), TeleportOutcome::Streaming);
         assert!(w.frozen);
         assert!(matches!(tp.tick(&mut w, 5_000.0 + WAYPOINT_TP_TIMEOUT_MS), TeleportOutcome::TimedOut { .. }));
+        assert!(!w.frozen && !tp.is_active());
+    }
+
+    #[test]
+    fn start_near_z_preserves_sea_level_and_rejects_high_roofs_above_host() {
+        let ent = [9, 1];
+        // 1. Sea-level host (`z = 0.4`, abs <= 1.0): lands immediately at beach level without freezing or jumping to 120 m.
+        let mut w = FakeTpWorld::new(Some(0.35));
+        let mut tp = WaypointTeleporter::default();
+        assert_eq!(
+            tp.start_near_z(&mut w, ent, false, [40.0, 50.0, 0.4], 1_000.0),
+            TeleportOutcome::Landed { at: [40.0, 50.0, 0.5] }
+        );
+        assert!(!w.frozen && !tp.is_active());
+
+        // 2. Host under an overpass/roof (`z = 10.0`, roof probe returns `28.0`): rejects the roof, streams,
+        // and lands cleanly once the actual floor (`10.1`) resolves (or releases at `10.5` on timeout).
+        w.ground = Some(28.0);
+        assert_eq!(tp.start_near_z(&mut w, ent, false, [40.0, 50.0, 10.0], 2_000.0), TeleportOutcome::Streaming);
+        assert_eq!(w.last_pos, Some([40.0, 50.0, 10.5]));
+        assert_eq!(tp.tick(&mut w, 2_200.0), TeleportOutcome::Streaming);
+        w.ground = Some(10.1);
+        assert_eq!(
+            tp.tick(&mut w, 2_300.0),
+            TeleportOutcome::Landed { at: [40.0, 50.0, 10.25] }
+        );
+        assert!(!w.frozen && !tp.is_active());
+    }
+
+    #[test]
+    fn guarded_waypoint_teleporter_cancels_and_unfreezes_on_interrupt_entity_loss_or_bad_probe() {
+        let ped = [11, 1];
+        let veh = [22, 1];
+        let mut w = FakeTpWorld::new(None);
+        let mut tp = WaypointTeleporter::default();
+
+        // 1. Null entity handle is rejected without freezing.
+        assert_eq!(tp.start(&mut w, [0, 0], false, [10.0, 20.0, 5.0], 100.0), TeleportOutcome::Idle);
+        assert_eq!(tp.start_near_z(&mut w, [0, 0], false, [10.0, 20.0, 5.0], 100.0), TeleportOutcome::Idle);
+        assert!(!w.frozen && !tp.is_active());
+
+        // 2. Local interrupt (cutscene/loading/revival) mid-regroup cancels and unfreezes without extra coords writes.
+        assert_eq!(
+            tp.start_near_z_with_mission(&mut w, ped, false, [200.0, 300.0, 12.0], false, 1_000.0),
+            TeleportOutcome::Streaming
+        );
+        assert!(w.frozen && tp.is_regroup() && !tp.started_in_mission());
+        assert_eq!(tp.pending_entity(), Some((ped, false)));
+        let writes_before = w.coords_writes;
+        assert_eq!(tp.tick_guarded(&mut w, false, true, 1_100.0), TeleportOutcome::Cancelled);
+        assert!(!w.frozen && !tp.is_active());
+        assert_eq!(w.coords_writes, writes_before);
+        assert_eq!(w.unfrozen_entities, vec![ped]);
+
+        // 3. Losing ownership of a streaming vehicle (e.g. ejected/destroyed mid-warp) cancels and unfreezes it.
+        w.unfrozen_entities.clear();
+        assert_eq!(
+            tp.start_near_z_with_mission(&mut w, veh, true, [400.0, 500.0, 15.0], true, 2_000.0),
+            TeleportOutcome::Streaming
+        );
+        assert!(w.frozen && tp.started_in_mission());
+        assert_eq!(tp.pending_entity(), Some((veh, true)));
+        assert_eq!(tp.tick_guarded(&mut w, true, false, 2_100.0), TeleportOutcome::Cancelled);
+        assert!(!w.frozen && !w.grounded && !tp.is_active());
+        assert_eq!(w.unfrozen_entities, vec![veh]);
+
+        // 4. Starting a new warp unfreezes the previous entity handle cleanly.
+        w.unfrozen_entities.clear();
+        assert_eq!(tp.start(&mut w, veh, true, [100.0, 100.0, 0.0], 3_000.0), TeleportOutcome::Streaming);
+        assert!(w.frozen && !tp.is_regroup());
+        assert_eq!(tp.start_near_z(&mut w, ped, false, [120.0, 120.0, 8.0], 3_100.0), TeleportOutcome::Streaming);
+        assert_eq!(w.unfrozen_entities, vec![veh]);
+        assert_eq!(tp.pending_entity(), Some((ped, false)));
+
+        // 5. Non-finite ground probe is ignored instead of teleporting entity to NaN/Inf.
+        w.ground = Some(f32::NAN);
+        assert_eq!(tp.tick_guarded(&mut w, true, true, 3_200.0), TeleportOutcome::Streaming);
+        w.ground = Some(f32::INFINITY);
+        assert_eq!(tp.start(&mut w, ped, false, [50.0, 60.0, 20.0], 4_000.0), TeleportOutcome::Streaming);
+        assert!(tp.is_active());
+        tp.cancel(&mut w);
         assert!(!w.frozen && !tp.is_active());
     }
 }

@@ -490,6 +490,7 @@ struct LastSentEntity {
     in_combat: bool,
     kind: WorldEntityKind,
     last_sent_ms: u64,
+    last_model_ms: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -606,10 +607,48 @@ impl ZoneAuthority {
         !self.coupled_pairs.iter().any(|&(a, b)| a == player_id || b == player_id)
     }
 
+    /// Advance the model timer only when this recipient actually receives an
+    /// update for this entity. A stationary entity can skip many server ticks.
+    pub fn model_due(&mut self, recipient: u8, id: WorldEntityId, now_ms: u64, interval_ms: u64) -> bool {
+        let Some(last) = self.recipients.get_mut(&recipient).and_then(|r| r.known.get_mut(&id)) else {
+            return true;
+        };
+        if now_ms.saturating_sub(last.last_model_ms) < interval_ms {
+            return false;
+        }
+        last.last_model_ms = now_ms;
+        true
+    }
+
+    /// The new game link has no cached models or deltas from its predecessor.
+    pub fn reset_recipient(&mut self, id: u8) {
+        self.recipients.remove(&id);
+    }
+
+    /// True if `player_id` currently owns at least one active non-solo cell.
+    pub fn owns_any_shared_cell(&self, player_id: u8) -> bool {
+        self.cells.values().any(|r| r.owner_id == player_id && !r.solo)
+    }
+
+    /// True if any recipient still tracks canonical entity `id` (including pending despawns).
+    pub fn any_recipient_knows(&self, id: WorldEntityId) -> bool {
+        self.recipients.values().any(|r| r.known.contains_key(&id))
+    }
+
+    /// True if `recipient_id` currently tracks canonical entity `id`.
+    pub fn recipient_knows(&self, recipient_id: u8, id: WorldEntityId) -> bool {
+        self.recipients.get(&recipient_id).is_some_and(|r| r.known.contains_key(&id))
+    }
+
     /// Returns the number of world entities currently tracked on `recipient_id`.
     #[cfg(test)]
     pub fn recipient_known_count(&self, recipient_id: u8) -> usize {
         self.recipients.get(&recipient_id).map_or(0, |r| r.known.len())
+    }
+
+    #[cfg(test)]
+    pub fn set_next_entity_id_for_test(&mut self, next: WorldEntityId) {
+        self.next_entity_id = next;
     }
 
     /// Updates player snapshots, recomputes solo/shared coupling and single-owner
@@ -719,7 +758,7 @@ impl ZoneAuthority {
                 });
                 // Transfer world entities physically inside this cell to the new owner.
                 for e in self.entities.values_mut() {
-                    if e.cell() == cell && old_owner == Some(e.owner_id) {
+                    if e.cell() == cell && e.owner_id != new_owner {
                         e.owner_id = new_owner;
                     }
                 }
@@ -902,9 +941,11 @@ impl ZoneAuthority {
             return None;
         }
         let cell = CellId::from_pos(spec.pos);
-        if let Some(rec) = self.cells.get(&cell)
-            && rec.owner_id != owner_id
-        {
+        if let Some(rec) = self.cells.get(&cell) {
+            if rec.owner_id != owner_id {
+                return None;
+            }
+        } else if !self.cells.values().any(|r| r.owner_id == owner_id) {
             return None;
         }
         let id = self.alloc_entity_id();
@@ -941,6 +982,14 @@ impl ZoneAuthority {
         in_combat: bool,
         now_ms: u64,
     ) -> bool {
+        let cell = CellId::from_pos(pos);
+        if let Some(rec) = self.cells.get(&cell) {
+            if rec.owner_id != owner_id {
+                return false;
+            }
+        } else if !self.cells.values().any(|r| r.owner_id == owner_id) {
+            return false;
+        }
         let Some(ent) = self.entities.get_mut(&id) else {
             return false;
         };
@@ -970,7 +1019,7 @@ impl ZoneAuthority {
         for _ in 0..65_000 {
             let id = self.next_entity_id.clamp(1, 65_000);
             self.next_entity_id = if id >= 65_000 { 1 } else { id + 1 };
-            if !self.entities.contains_key(&id) {
+            if !self.entities.contains_key(&id) && !self.any_recipient_knows(id) {
                 return id;
             }
         }
@@ -1052,6 +1101,7 @@ impl ZoneAuthority {
                     in_combat: ent.in_combat,
                     kind: ent.kind,
                     last_sent_ms: now_ms,
+                    last_model_ms: last.last_model_ms,
                 };
                 ops.push(WorldWireOp::Update {
                     id: ent.id,
@@ -1233,6 +1283,7 @@ fn snapshot_from_entity(e: &WorldEntity, now_ms: u64) -> LastSentEntity {
         in_combat: e.in_combat,
         kind: e.kind,
         last_sent_ms: now_ms,
+        last_model_ms: now_ms,
     }
 }
 
@@ -2008,9 +2059,12 @@ mod tests {
         let ups = z.plan_recipient_ops(2, 1_500);
         assert!(matches!(ups.as_slice(), [WorldWireOp::Update { id: uid, .. }] if *uid == id));
 
+        assert!(!z.model_due(2, id, 1_500, 1_000));
         // Stationary until keepalive (2000 ms) -> suppressed at +1000 ms, emitted at +2000 ms.
         assert!(z.plan_recipient_ops(2, 2_500).is_empty());
         let ka = z.plan_recipient_ops(2, 3_500);
+        assert!(z.model_due(2, id, 3_500, 1_000));
+        assert!(!z.model_due(2, id, 3_600, 1_000));
         assert!(matches!(ka.as_slice(), [WorldWireOp::Update { id: uid, .. }] if *uid == id));
     }
 
@@ -2324,5 +2378,66 @@ mod tests {
         z.update_players(&[p1, p2], 2_000);
         assert_eq!(z.assignment(CellId { cx: 1, cy: 0 }).unwrap().owner_id, 1);
         assert_eq!(z.assignment(CellId { cx: 2, cy: 0 }).unwrap().owner_id, 1);
+    }
+
+    #[test]
+    fn non_owner_cannot_register_outside_cells_and_stray_entities_transfer_on_activation() {
+        let mut z = ZoneAuthority::new(PopulationProfile::Medium);
+        let mut p1 = PlayerZoneInput::healthy(1, [120.0, 60.0, 0.0]);
+        let mut p2 = PlayerZoneInput::healthy(2, [125.0, 60.0, 0.0]);
+        z.update_players(&[p1, p2], 1_000);
+        assert_eq!(z.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, 1);
+        assert!(z.owns_any_shared_cell(1));
+        assert!(!z.owns_any_shared_cell(2));
+
+        // Non-owner cannot register in an outside cell (2,0) that is not in active cell_members.
+        assert!(z.register_entity(2, veh_spec(WorldEntityKind::TrafficVehicle, [260.0, 60.0, 0.0], [0.0; 3]), 1_000).is_none());
+
+        // Owner 1 registers an entity in outside cell (2,0) (135 m from Player 2).
+        let edge_veh = z
+            .register_entity(1, veh_spec(WorldEntityKind::TrafficVehicle, [260.0, 60.0, 0.0], [0.0; 3]), 1_000)
+            .unwrap();
+        assert_eq!(z.entity(edge_veh).unwrap().owner_id, 1);
+
+        // Player 1 pauses -> ownership of active cells transfers to Player 2.
+        p1.paused = true;
+        z.update_players(&[p1, p2], 2_000);
+        assert!(!z.owns_any_shared_cell(1));
+        assert!(z.owns_any_shared_cell(2));
+        // Once Player 1 owns no cells, updating its stray entity in outside cell (2,0) must also fail.
+        assert!(!z.update_entity(1, edge_veh, [261.0, 60.0, 0.0], [0.0; 3], 0.0, None, 0, false, 2_100));
+
+        // Player 2 steps into cell (1,0), newly activating cell (2,0) (old_owner = None -> new_owner = 2):
+        // the stray entity inside (2,0) must transfer to Player 2 instead of remaining stuck on Player 1.
+        p2.pos = [135.0, 60.0, 0.0];
+        z.update_players(&[p1, p2], 2_500);
+        assert_eq!(z.assignment(CellId { cx: 2, cy: 0 }).unwrap().owner_id, 2);
+        assert_eq!(z.entity(edge_veh).unwrap().owner_id, 2);
+
+        // Updating an entity into a cell owned by another player is rejected.
+        let mut z2 = ZoneAuthority::new(PopulationProfile::Medium);
+        let a = PlayerZoneInput::healthy(1, [20.0, 60.0, 0.0]);
+        let b_far = PlayerZoneInput::healthy(2, [400.0, 60.0, 0.0]);
+        z2.update_players(&[a, b_far], 1_000);
+        let b_adj = PlayerZoneInput::healthy(2, [145.0, 60.0, 0.0]);
+        z2.update_players(&[a, b_adj], 2_000);
+        assert_eq!(z2.assignment(CellId { cx: 0, cy: 0 }).unwrap().owner_id, 1);
+        assert_eq!(z2.assignment(CellId { cx: 1, cy: 0 }).unwrap().owner_id, 2);
+        let car = z2.register_entity(1, veh_spec(WorldEntityKind::TrafficVehicle, [120.0, 60.0, 0.0], [5.0, 0.0, 0.0]), 2_000).unwrap();
+        assert!(!z2.update_entity(1, car, [135.0, 60.0, 0.0], [5.0, 0.0, 0.0], 0.0, None, 0, false, 2_100));
+
+        // Canonical ID allocation skips IDs still awaiting despawn on a recipient.
+        let mut z3 = ZoneAuthority::new(PopulationProfile::Medium);
+        let h1 = PlayerZoneInput::healthy(1, [20.0, 20.0, 0.0]);
+        let h2 = PlayerZoneInput::healthy(2, [25.0, 20.0, 0.0]);
+        z3.update_players(&[h1, h2], 1_000);
+        let first = z3.register_entity(1, veh_spec(WorldEntityKind::TrafficVehicle, [22.0, 20.0, 0.0], [0.0; 3]), 1_000).unwrap();
+        assert_eq!(first, 1);
+        let _ = z3.plan_recipient_ops(2, 1_000);
+        assert!(z3.any_recipient_knows(first));
+        assert!(z3.remove_entity(1, first));
+        z3.next_entity_id = 1;
+        let next = z3.register_entity(1, ped_spec(WorldEntityKind::Npc, [22.0, 20.0, 0.0], false), 1_100).unwrap();
+        assert_ne!(next, first, "must not reuse canonical id before recipient despawns it");
     }
 }

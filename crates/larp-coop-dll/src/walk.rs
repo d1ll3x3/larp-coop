@@ -18,11 +18,39 @@ pub const STAND_SPEED: f32 = 0.25;
 pub const STAND_TURN: f32 = 0.28;
 pub const LEAD_MAX_M: f32 = 5.5;
 pub const STUCK_GAP_M: f32 = 1.5;
+/// Closer blocked-settle gap (m) above `LEAVE_STAND_M` (`0.45 m`) where a ped blocked by a railing or doorframe still recovers.
+pub const STUCK_CLOSE_GAP_M: f32 = 0.45;
 pub const STUCK_MOVED_M: f32 = 0.3;
+/// Close-band progress credit (m) so legitimate short settles (`0.72 -> 0.46 m`) reset the anchor while micro-oscillation still recovers.
+pub const STUCK_CLOSE_MOVED_M: f32 = 0.22;
+/// Vertical error window (m) ignored by `FootWalker` (`LEAVE_STAND_DZ_M`) so sloped curbs never false-arm 3D stuck recovery.
+pub const STUCK_SLOPE_IGNORE_DZ_M: f32 = 0.65;
+/// Vertical elevation gain (m) toward the target floor that counts as genuine stair progress on switchback/spiral stairs.
+pub const STUCK_STAIR_PROGRESS_DZ_M: f32 = 0.25;
+/// Live ped horizontal speed (m/s) and sustained displacement (m) crediting curved paths / obstacle skirting without drifting far away.
+pub const STUCK_CURVE_SPEED_MS: f32 = 0.55;
+pub const STUCK_CURVE_MOVED_M: f32 = 1.25;
+pub const STUCK_CURVE_MAX_DRIFT_M: f32 = 0.90;
+/// Ped-capsule collision suppression radii (m) when another friendly ped physically occupies `target` in doorways/elevators.
+pub const STUCK_CAPSULE_OCCUPIED_M: f32 = 0.85;
+pub const STUCK_CAPSULE_CLEAR_M: f32 = 1.05;
+pub const STUCK_CAPSULE_MAX_DZ_M: f32 = 1.2;
 pub const STUCK_MS: f64 = 1500.0;
+/// Longer patience (ms) inside the `0.45..1.49 m` close-settle band so normal settling/turning never false-warps.
+pub const STUCK_CLOSE_MS: f64 = 2_400.0;
 /// Faster stuck recovery (ms) when separated vertically across floors/stairs (`|dz| >= 1.35 m`).
 pub const STUCK_FLOOR_MS: f64 = 750.0;
 pub const STUCK_FLOOR_DZ_M: f32 = 1.35;
+/// Minimum cooldown (ms) after a relocation before `StuckWatch` can fire another stuck warp.
+pub const STUCK_RELOCATE_COOLDOWN_MS: f64 = 1_500.0;
+/// Grace window (ms) after leaving a vehicle or deck during which stuck recovery is suppressed.
+pub const POST_VEH_EXIT_GRACE_MS: f64 = 1_800.0;
+/// Brief hold (ms) after `IsPedInAnyVehicle` flips false so the door-step-out / roll tail of `CTaskExitVehicle` finishes natively.
+pub const EXIT_SETTLE_HOLD_MS: f64 = 350.0;
+/// Expanded soft/hard warp radius (m) during post-vehicle-exit grace so bailout tumbles never snap back prematurely.
+pub const EXIT_GRACE_WARP_M: f32 = 28.0;
+/// Gap threshold (m) below which `LargeGapRecovery` holds off during post-vehicle-exit grace (true cross-map teleports still recover).
+pub const EXIT_GRACE_HARD_TP_M: f32 = 45.0;
 pub const STUCK_LOG_MS: f64 = 5000.0;
 /// Maximum distance (m) at which melee playback may hold on-foot catch-up (farther walks/warps first).
 pub const MELEE_CATCHUP_MAX_GAP_M: f32 = 3.0;
@@ -79,8 +107,10 @@ pub const BOARD_START_MAX_SPEED_MS: f32 = 4.5;
 pub const BOARD_FALLBACK_MS: f64 = 4_800.0;
 /// Maximum duration (ms) to wait for animated `TASK_LEAVE_VEHICLE` before warping beside `slot.pos`.
 pub const EXIT_TIMEOUT_MS: f64 = 3_200.0;
-/// Maximum gap (m) from `slot.pos` allowed while waiting for `TASK_LEAVE_VEHICLE` to finish.
+/// Maximum gap (m) from `slot.pos` allowed while waiting for normal low-speed `TASK_LEAVE_VEHICLE` to finish.
 pub const EXIT_MAX_GAP_M: f32 = 16.0;
+/// Larger gap allowance (m) during high-speed bailouts (`> BOARD_MAX_VEH_SPEED_MS`) so `TASK_LEAVE_VEHICLE(4160)` animates cleanly.
+pub const EXIT_BAILOUT_MAX_GAP_M: f32 = 35.0;
 /// `TASK_LEAVE_VEHICLE` flag for normal door/climb exit.
 pub const LEAVE_FLAGS_NORMAL: i32 = 0;
 /// `TASK_LEAVE_VEHICLE` flag for high-speed jump/bail out (`> 9.0 m/s`).
@@ -208,7 +238,7 @@ pub fn move_blend(slot: &RemotePlayerSlot, here: Vec3, tune: &Tune) -> Option<f3
     }
     let vel_speed = slot.vel[0].hypot(slot.vel[1]);
     let speed = vel_speed.max(slot.move_speed);
-    if speed >= STAND_SPEED || slot.flags & pflag::SPRINT != 0 {
+    if speed >= STAND_SPEED {
         let way = if vel_speed > STAND_SPEED {
             [slot.vel[0] / vel_speed, slot.vel[1] / vel_speed]
         } else {
@@ -243,7 +273,7 @@ pub fn walk_for(slot: &RemotePlayerSlot, here: Vec3, facing: f32, tune: &Tune) -
     }
     let vel_speed = slot.vel[0].hypot(slot.vel[1]);
     let speed = vel_speed.max(slot.move_speed);
-    if speed >= STAND_SPEED || slot.flags & pflag::SPRINT != 0 {
+    if speed >= STAND_SPEED {
         let way = if vel_speed > STAND_SPEED {
             [slot.vel[0] / vel_speed, slot.vel[1] / vel_speed]
         } else {
@@ -283,7 +313,7 @@ pub enum Foot {
 
 pub fn foot_plan(slot: &RemotePlayerSlot, here: Vec3, facing: f32, standing: bool, tune: &Tune) -> Foot {
     let speed = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed);
-    let still = (slot.flags & pflag::PAUSED != 0) || (speed < STAND_SPEED && slot.flags & pflag::SPRINT == 0);
+    let still = (slot.flags & pflag::PAUSED != 0) || speed < STAND_SPEED;
     if !still || far(here, slot.pos) > STAND_WITHIN_M {
         return match walk_for(slot, here, facing, tune) {
             Some(w) => Foot::Walk(w),
@@ -297,12 +327,79 @@ pub fn foot_plan(slot: &RemotePlayerSlot, here: Vec3, facing: f32, standing: boo
     if standing { Foot::Nothing } else { Foot::StandStill }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StuckAnchor {
+    at: Vec3,
+    target_at: Vec3,
+    start_gap: f32,
+    since: f64,
+}
+
+/// Live observations fed to [`StuckWatch::step_observed`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StuckObs {
+    pub here: Vec3,
+    pub target: Vec3,
+    pub walking: bool,
+    /// Live stand-in horizontal ground speed (m/s) when available (`GET_ENTITY_VELOCITY`).
+    pub live_speed: Option<f32>,
+    /// Friendly ped capsule position (e.g. local player) that may physically occupy `target`.
+    pub blocker_pos: Option<Vec3>,
+}
+
+/// Effective on-foot warp radius (m), expanded during combat footwork and post-vehicle-exit grace.
+pub fn effective_warp_limit(base_warp_m: f32, combat_paused: bool, veh_grace_active: bool) -> f32 {
+    let mut limit = base_warp_m;
+    if combat_paused {
+        limit = limit.max(MELEE_WARP_M);
+    }
+    if veh_grace_active {
+        limit = limit.max(EXIT_GRACE_WARP_M);
+    }
+    limit
+}
+
+/// Whether `LargeGapRecovery` teleports should hold off during post-vehicle-exit grace
+/// (suppresses high-speed bailout drift below [`EXIT_GRACE_HARD_TP_M`] while allowing true cross-map teleports).
+pub fn suppress_large_gap_during_veh_grace(gap: f32, veh_grace_active: bool) -> bool {
+    veh_grace_active && gap.is_finite() && gap < EXIT_GRACE_HARD_TP_M
+}
+
+/// Whether curb-assist `TASK_CLIMB` is permitted in `OnFootMode::Locomotion`.
+pub const fn allow_curb_assist(near_vehicle: bool, veh_grace_active: bool) -> bool {
+    !near_vehicle && !veh_grace_active
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StuckWatch {
-    anchor: Option<(Vec3, f64)>,
+    anchor: Option<StuckAnchor>,
     logged_ms: Option<f64>,
     paused_until: f64,
+    cooldown_until: f64,
+    veh_grace_until: f64,
     pub unlogged: u32,
+}
+
+impl Default for StuckWatch {
+    fn default() -> Self {
+        Self {
+            anchor: None,
+            logged_ms: None,
+            paused_until: f64::MIN,
+            cooldown_until: f64::MIN,
+            veh_grace_until: f64::MIN,
+            unlogged: 0,
+        }
+    }
+}
+
+fn forward_progress(disp: Vec3, origin: Vec3, goal: Vec3) -> f32 {
+    let to_goal = [goal[0] - origin[0], goal[1] - origin[1], goal[2] - origin[2]];
+    let dist = (to_goal[0] * to_goal[0] + to_goal[1] * to_goal[1] + to_goal[2] * to_goal[2]).sqrt();
+    if dist <= 1e-4 || !dist.is_finite() {
+        return 0.0;
+    }
+    (disp[0] * to_goal[0] + disp[1] * to_goal[1] + disp[2] * to_goal[2]) / dist
 }
 
 impl StuckWatch {
@@ -310,35 +407,113 @@ impl StuckWatch {
     /// [`STUCK_COMBAT_GRACE_MS`] after it ends, and the anchor starts over.
     pub fn pause_for_action(&mut self, now: f64) {
         self.anchor = None;
-        self.paused_until = now + STUCK_COMBAT_GRACE_MS;
+        if now.is_finite() {
+            self.paused_until = self.paused_until.max(now + STUCK_COMBAT_GRACE_MS);
+        }
     }
 
     /// Whether a combat action (or its grace) holds stuck recovery now.
     pub fn paused(&self, now: f64) -> bool {
-        now < self.paused_until
+        now.is_finite() && now < self.paused_until
+    }
+
+    /// Suppresses stuck recovery briefly while leaving a vehicle or deck so
+    /// `TASK_LEAVE_VEHICLE` is never interrupted by a sideways relocation.
+    pub fn pause_for_vehicle_exit(&mut self, now: f64) {
+        self.anchor = None;
+        if now.is_finite() {
+            self.veh_grace_until = self.veh_grace_until.max(now + POST_VEH_EXIT_GRACE_MS);
+        }
+    }
+
+    /// Whether post-vehicle-exit grace is currently suppressing stuck recovery.
+    pub fn vehicle_grace_active(&self, now: f64) -> bool {
+        now.is_finite() && now < self.veh_grace_until
+    }
+
+    /// Records an external relocation (soft/hard warp or climb settle) so stuck recovery
+    /// does not immediately chain a consecutive warp on the next ticks.
+    pub fn note_relocate(&mut self, now: f64) {
+        self.anchor = None;
+        if now.is_finite() {
+            self.cooldown_until = self.cooldown_until.max(now + STUCK_RELOCATE_COOLDOWN_MS);
+        }
     }
 
     pub fn step(&mut self, here: Vec3, target: Vec3, walking: bool, now: f64) -> bool {
-        if now < self.paused_until {
+        self.step_observed(StuckObs { here, target, walking, live_speed: None, blocker_pos: None }, now)
+    }
+
+    pub fn step_observed(&mut self, obs: StuckObs, now: f64) -> bool {
+        let StuckObs { here, target, walking, live_speed, blocker_pos } = obs;
+        if !now.is_finite() || !here.iter().chain(target.iter()).all(|c| c.is_finite()) {
             self.anchor = None;
             return false;
         }
-        let anchor = match self.anchor {
-            Some((at, since)) if walking && far(here, target) >= STUCK_GAP_M && far(here, at) <= STUCK_MOVED_M => (at, since),
-            _ => {
-                self.anchor = Some((here, now));
-                return false;
-            }
+        if now < self.paused_until || now < self.veh_grace_until || now < self.cooldown_until {
+            self.anchor = None;
+            return false;
+        }
+        let gap_xy = far_xy(here, target);
+        let dz = target[2] - here[2];
+        let gap_3d = far(here, target);
+        // Align with FootWalker (`LEAVE_STAND_DZ_M = 0.65 m`): ignore vertical slope/curb offset <= 0.65 m.
+        let effective_gap = if dz.abs() <= STUCK_SLOPE_IGNORE_DZ_M { gap_xy } else { gap_3d };
+        if !walking || !effective_gap.is_finite() || effective_gap < STUCK_CLOSE_GAP_M {
+            self.anchor = None;
+            return false;
+        }
+        // Two adult ped capsules naturally hold ~0.65-0.95 m separation when sharing a doorway/elevator:
+        // do not warp onto a target physically occupied by the local player's capsule.
+        if effective_gap < STUCK_GAP_M
+            && gap_xy <= STUCK_CAPSULE_CLEAR_M
+            && let Some(blocker) = blocker_pos
+            && blocker.iter().all(|c| c.is_finite())
+            && far_xy(blocker, target) <= STUCK_CAPSULE_OCCUPIED_M
+            && (blocker[2] - target[2]).abs() <= STUCK_CAPSULE_MAX_DZ_M
+        {
+            self.anchor = None;
+            return false;
+        }
+        let Some(anchor) = self.anchor else {
+            self.anchor = Some(StuckAnchor { at: here, target_at: target, start_gap: gap_3d, since: now });
+            return false;
         };
-        let limit_ms = if (target[2] - here[2]).abs() >= STUCK_FLOOR_DZ_M && far(here, target) >= 2.2 {
+        if now < anchor.since {
+            self.anchor = Some(StuckAnchor { at: here, target_at: target, start_gap: gap_3d, since: now });
+            return false;
+        }
+        // Reset the timer only on genuine progress:
+        // 1) Direct forward projection toward the anchor or current target (tighter 0.22 m credit in close band);
+        // 2) Vertical stair climb progress toward the target floor (handles 180-deg switchback & spiral stairs);
+        // 3) Active curve/prop skirting at real walking speed without drifting steadily away from target.
+        let disp = [here[0] - anchor.at[0], here[1] - anchor.at[1], here[2] - anchor.at[2]];
+        let move_thresh = if effective_gap >= STUCK_GAP_M { STUCK_MOVED_M } else { STUCK_CLOSE_MOVED_M };
+        let progress_old = forward_progress(disp, anchor.at, anchor.target_at);
+        let progress_cur = forward_progress(disp, anchor.at, target);
+        let target_dz = target[2] - anchor.at[2];
+        let stair_z_progress = target_dz.abs() > STUCK_SLOPE_IGNORE_DZ_M
+            && (disp[2] * target_dz.signum()) >= STUCK_STAIR_PROGRESS_DZ_M;
+        let moved_xy = disp[0].hypot(disp[1]);
+        let curve_skirting = live_speed.is_some_and(|s| s.is_finite() && s >= STUCK_CURVE_SPEED_MS)
+            && moved_xy >= STUCK_CURVE_MOVED_M
+            && gap_3d <= anchor.start_gap + STUCK_CURVE_MAX_DRIFT_M;
+        if progress_old >= move_thresh || progress_cur >= move_thresh || stair_z_progress || curve_skirting {
+            self.anchor = Some(StuckAnchor { at: here, target_at: target, start_gap: gap_3d, since: now });
+            return false;
+        }
+        let limit_ms = if dz.abs() >= STUCK_FLOOR_DZ_M && gap_3d >= 2.2 {
             STUCK_FLOOR_MS
-        } else {
+        } else if effective_gap >= STUCK_GAP_M {
             STUCK_MS
+        } else {
+            STUCK_CLOSE_MS
         };
-        if now - anchor.1 < limit_ms {
+        if now - anchor.since < limit_ms {
             return false;
         }
         self.anchor = None;
+        self.cooldown_until = now + STUCK_RELOCATE_COOLDOWN_MS;
         self.unlogged += 1;
         true
     }
@@ -382,7 +557,7 @@ pub fn on_foot_vel_assist(here: Vec3, current_vel: Vec3, slot: &RemotePlayerSlot
     let dz = (slot.pos[2] - here[2]).abs();
     let gap_xy = dx.hypot(dy);
     let remote_speed = slot.vel[0].hypot(slot.vel[1]).max(slot.move_speed);
-    if remote_speed < 0.25 && slot.flags & pflag::SPRINT == 0 && gap_xy < FOOT_ASSIST_STOP_GAP_M {
+    if remote_speed < 0.25 && gap_xy < FOOT_ASSIST_STOP_GAP_M {
         return None;
     }
     if !(FOOT_ASSIST_MIN_GAP_M..=FOOT_ASSIST_MAX_GAP_M).contains(&gap_xy) || dz > FOOT_ASSIST_MAX_DZ_M {
@@ -666,13 +841,24 @@ impl StanceController {
         self.settle_due_ms.is_some()
     }
 
-    /// Keeps `was_climbing` and the grounded pre-climb takeoff spot fresh on non-climb
-    /// ticks so consecutive vaults/climbs always detect their rising edge and takeoff spot.
-    pub fn observe_approach(&mut self, flags: u16, target: Vec3) {
+    /// Keeps climb/ladder transition state and the grounded pre-climb takeoff spot fresh on
+    /// non-climb ticks so consecutive ladders/climbs never inherit stale mount timers and
+    /// long (> 1.1 s) climbs still arm post-climb settle when exiting directly to ground locomotion.
+    pub fn observe_approach(&mut self, flags: u16, target: Vec3, now: f64) {
         if flags & pflag::CLIMBING != 0 {
             return;
         }
+        let fell = self.was_climbing;
         self.was_climbing = false;
+        self.ladder_since_ms = None;
+        self.last_ladder_cmd_ms = f64::MIN;
+        if flags & pflag::SWIMMING != 0 {
+            self.settle_due_ms = None;
+            self.settle_stall_since_ms = None;
+        } else if fell && now.is_finite() {
+            self.settle_due_ms = Some(now + CLIMB_SETTLE_DELAY_MS);
+            self.settle_stall_since_ms = None;
+        }
         if target.iter().all(|c| c.is_finite()) {
             if flags & pflag::JUMPING == 0 {
                 self.pre_climb_pos = Some(target);
@@ -1215,7 +1401,7 @@ pub fn swim_plan(slot: &RemotePlayerSlot, here: Vec3, facing: f32, tune: &Tune) 
         act.pause_stuck = true;
     }
 
-    let moving = !paused && (speed >= SWIM_IDLE_SPEED_MS || slot.flags & pflag::SPRINT != 0);
+    let moving = !paused && speed >= SWIM_IDLE_SPEED_MS;
     if moving || gap_xy > SWIM_IDLE_GAP_M || (underwater && dz.abs() > SWIM_UNDERWATER_DZ_VEL_M) {
         let way = if vel_xy > SWIM_IDLE_SPEED_MS {
             [slot.vel[0] / vel_xy, slot.vel[1] / vel_xy]
@@ -1230,7 +1416,7 @@ pub fn swim_plan(slot: &RemotePlayerSlot, here: Vec3, facing: f32, tune: &Tune) 
         } else {
             slot.pos
         };
-        let mut pace = if slot.flags & pflag::SPRINT != 0 {
+        let mut pace = if moving && slot.flags & pflag::SPRINT != 0 {
             3.0
         } else if speed > 1.8 || gap_xy > 3.0 {
             2.0
@@ -1551,6 +1737,7 @@ enum BoardingPhase {
     },
     Exiting {
         started_ms: f64,
+        bailout: bool,
     },
     /// The remote player sits in `net_id` but its vehicle is not here yet (still streaming or
     /// spawning): when it appears, they are already inside, so they are seated at once.
@@ -1561,22 +1748,39 @@ enum BoardingPhase {
 }
 
 /// Pure state machine driving animated vehicle enter & exit for cars, bikes, boats, and aircraft.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VehicleBoarding {
     phase: BoardingPhase,
     /// Whether the remote player was seen on foot since this stand-in began (or was reset):
     /// someone first seen already in a vehicle never walks up to its door.
     seen_on_foot: bool,
+    /// Brief post-detach hold so the door-step-out / roll tail of `CTaskExitVehicle` finishes natively.
+    exit_settle_until_ms: f64,
+}
+
+impl Default for VehicleBoarding {
+    fn default() -> Self {
+        Self {
+            phase: BoardingPhase::OnFoot,
+            seen_on_foot: false,
+            exit_settle_until_ms: f64::MIN,
+        }
+    }
 }
 
 impl VehicleBoarding {
     pub fn reset(&mut self) {
-        self.phase = BoardingPhase::OnFoot;
-        self.seen_on_foot = false;
+        *self = Self::default();
     }
 
     pub fn is_active(&self) -> bool {
         !matches!(self.phase, BoardingPhase::OnFoot | BoardingPhase::WaitingVehicle { .. })
+    }
+
+    /// Whether the ped just detached from a vehicle seat via animated `TASK_LEAVE_VEHICLE`
+    /// and should let the door-step-out / stand-up animation tail finish before issuing walk/stand tasks.
+    pub fn exit_settle_holding(&self, now: f64) -> bool {
+        now.is_finite() && now < self.exit_settle_until_ms
     }
 
     /// Currently confirmed `(vehicle_net_id, seat)` when fully seated.
@@ -1592,6 +1796,7 @@ impl VehicleBoarding {
             self.seen_on_foot = true;
         }
         if obs.want_in_vehicle && obs.vehicle_net_id != 0 {
+            self.exit_settle_until_ms = f64::MIN;
             if !obs.vehicle_present {
                 self.phase = BoardingPhase::WaitingVehicle { net_id: obs.vehicle_net_id, seat: obs.seat };
                 return BoardingStep::WaitVehicleMissing;
@@ -1671,13 +1876,20 @@ impl VehicleBoarding {
                 }
             }
         } else {
+            let bailout_now = obs.vehicle_speed > BOARD_MAX_VEH_SPEED_MS;
+            let exit_gap_limit = |bailout: bool| if bailout { EXIT_BAILOUT_MAX_GAP_M } else { EXIT_MAX_GAP_M };
             match self.phase {
-                BoardingPhase::Exiting { started_ms } => {
+                BoardingPhase::Exiting { started_ms, bailout } => {
+                    let is_bailout = bailout || bailout_now;
                     if !obs.in_any_vehicle {
                         self.phase = BoardingPhase::OnFoot;
+                        if now.is_finite() {
+                            self.exit_settle_until_ms = now + EXIT_SETTLE_HOLD_MS;
+                        }
                         BoardingStep::FinishExit { warp_out: false, cancel_entry: false }
-                    } else if now - started_ms >= EXIT_TIMEOUT_MS || obs.gap_to_slot > EXIT_MAX_GAP_M {
+                    } else if now - started_ms >= EXIT_TIMEOUT_MS || obs.gap_to_slot > exit_gap_limit(is_bailout) {
                         self.phase = BoardingPhase::OnFoot;
+                        self.exit_settle_until_ms = f64::MIN;
                         BoardingStep::FinishExit { warp_out: true, cancel_entry: false }
                     } else {
                         BoardingStep::Exiting
@@ -1686,35 +1898,33 @@ impl VehicleBoarding {
                 BoardingPhase::Seated { .. } => {
                     if !obs.in_any_vehicle {
                         self.phase = BoardingPhase::OnFoot;
+                        if now.is_finite() {
+                            self.exit_settle_until_ms = now + EXIT_SETTLE_HOLD_MS;
+                        }
                         BoardingStep::FinishExit { warp_out: false, cancel_entry: false }
-                    } else if obs.gap_to_slot > EXIT_MAX_GAP_M {
+                    } else if obs.gap_to_slot > exit_gap_limit(bailout_now) {
                         self.phase = BoardingPhase::OnFoot;
+                        self.exit_settle_until_ms = f64::MIN;
                         BoardingStep::FinishExit { warp_out: true, cancel_entry: false }
                     } else {
-                        let leave_flags = if obs.vehicle_speed > BOARD_MAX_VEH_SPEED_MS {
-                            LEAVE_FLAGS_BAILOUT
-                        } else {
-                            LEAVE_FLAGS_NORMAL
-                        };
-                        self.phase = BoardingPhase::Exiting { started_ms: now };
+                        let leave_flags = if bailout_now { LEAVE_FLAGS_BAILOUT } else { LEAVE_FLAGS_NORMAL };
+                        self.phase = BoardingPhase::Exiting { started_ms: now, bailout: bailout_now };
                         BoardingStep::StartExit { leave_flags }
                     }
                 }
                 BoardingPhase::Entering { .. } => {
                     self.phase = BoardingPhase::OnFoot;
                     if obs.in_any_vehicle {
-                        if obs.gap_to_slot > EXIT_MAX_GAP_M {
+                        if obs.gap_to_slot > exit_gap_limit(bailout_now) {
+                            self.exit_settle_until_ms = f64::MIN;
                             BoardingStep::FinishExit { warp_out: true, cancel_entry: false }
                         } else {
-                            let leave_flags = if obs.vehicle_speed > BOARD_MAX_VEH_SPEED_MS {
-                                LEAVE_FLAGS_BAILOUT
-                            } else {
-                                LEAVE_FLAGS_NORMAL
-                            };
-                            self.phase = BoardingPhase::Exiting { started_ms: now };
+                            let leave_flags = if bailout_now { LEAVE_FLAGS_BAILOUT } else { LEAVE_FLAGS_NORMAL };
+                            self.phase = BoardingPhase::Exiting { started_ms: now, bailout: bailout_now };
                             BoardingStep::StartExit { leave_flags }
                         }
                     } else if obs.getting_in {
+                        self.exit_settle_until_ms = f64::MIN;
                         BoardingStep::FinishExit { warp_out: false, cancel_entry: true }
                     } else {
                         BoardingStep::OnFoot
@@ -1723,15 +1933,12 @@ impl VehicleBoarding {
                 BoardingPhase::OnFoot | BoardingPhase::WaitingVehicle { .. } => {
                     self.phase = BoardingPhase::OnFoot;
                     if obs.in_any_vehicle {
-                        if obs.gap_to_slot > EXIT_MAX_GAP_M {
+                        if obs.gap_to_slot > exit_gap_limit(bailout_now) {
+                            self.exit_settle_until_ms = f64::MIN;
                             BoardingStep::FinishExit { warp_out: true, cancel_entry: false }
                         } else {
-                            let leave_flags = if obs.vehicle_speed > BOARD_MAX_VEH_SPEED_MS {
-                                LEAVE_FLAGS_BAILOUT
-                            } else {
-                                LEAVE_FLAGS_NORMAL
-                            };
-                            self.phase = BoardingPhase::Exiting { started_ms: now };
+                            let leave_flags = if bailout_now { LEAVE_FLAGS_BAILOUT } else { LEAVE_FLAGS_NORMAL };
+                            self.phase = BoardingPhase::Exiting { started_ms: now, bailout: bailout_now };
                             BoardingStep::StartExit { leave_flags }
                         }
                     } else {
@@ -2756,5 +2963,499 @@ mod tests {
         assert_eq!(r.step(277.0, 3_200.0), LargeGapAction::Hold);
         assert_eq!(r.step(277.0, 3_500.0), LargeGapAction::Recreate);
         assert_eq!(r.attempts(), 0);
+    }
+
+    #[test]
+    fn stuck_watch_recovers_in_close_band_and_clears_stale_idle_anchor() {
+        let mut sw = StuckWatch::default();
+        // Standing idle for 5 s (walking = false) must never leave a stale anchor that triggers on tick 1.
+        for i in 0..=300 {
+            let t = f64::from(i) * (1_000.0 / 60.0);
+            assert!(!sw.step([0.0, 0.0, 1.0], [2.5, 0.0, 1.0], false, t));
+        }
+        assert!(!sw.step([0.0, 0.0, 1.0], [2.5, 0.0, 1.0], true, 6_000.0), "tick 1 of walking must arm a fresh anchor");
+
+        // Sub-0.45 m settle band never triggers stuck recovery.
+        let mut sw_near = StuckWatch::default();
+        for i in 0..=300 {
+            let t = f64::from(i) * (1_000.0 / 60.0);
+            assert!(!sw_near.step([0.0, 0.0, 1.0], [0.38, 0.0, 1.0], true, t));
+        }
+
+        // Blocked in 0.45..1.49 m dead zone (e.g., 0.85 m behind a railing): recovers at STUCK_CLOSE_MS.
+        let mut sw_close = StuckWatch::default();
+        assert!(!sw_close.step([0.0, 0.0, 1.0], [0.85, 0.0, 1.0], true, 1_000.0));
+        assert!(!sw_close.step([0.05, 0.0, 1.0], [0.85, 0.0, 1.0], true, 1_000.0 + STUCK_CLOSE_MS - 1.0));
+        assert!(sw_close.step([0.05, 0.0, 1.0], [0.85, 0.0, 1.0], true, 1_000.0 + STUCK_CLOSE_MS));
+    }
+
+    #[test]
+    fn stuck_watch_distinguishes_slow_legitimate_progress_from_sideways_or_oscillation() {
+        let dt = 1_000.0 / 60.0;
+
+        // 1. Slow legitimate advance (0.35 m/s crawl toward 3.0 m target): never false-warps.
+        let mut sw_slow = StuckWatch::default();
+        for i in 0..240 {
+            let t = f64::from(i) * dt;
+            let y = (0.35 * (t / 1_000.0) as f32).min(2.4);
+            assert!(!sw_slow.step([0.0, y, 1.0], [0.0, 3.0, 1.0], true, t), "slow crawl must not false-warp at t={t}");
+        }
+
+        // 2. Chasing a moving peer at constant 2.2 m gap (3.5 m/s): never false-warps.
+        let mut sw_chase = StuckWatch::default();
+        for i in 0..240 {
+            let t = f64::from(i) * dt;
+            let y = 3.5 * (t / 1_000.0) as f32;
+            assert!(
+                !sw_chase.step([0.0, y, 1.0], [0.0, y + 2.2, 1.0], true, t),
+                "steady chase at constant gap must not false-warp at t={t}"
+            );
+        }
+
+        // 3. Climbing stairs with |dz| >= STUCK_FLOOR_DZ_M while making steady 3D progress: never false-warps.
+        let mut sw_stairs = StuckWatch::default();
+        for i in 0..180 {
+            let t = f64::from(i) * dt;
+            let s = (t / 1_000.0) as f32;
+            let here = [0.0, 0.7 * s, 0.55 * s];
+            assert!(
+                !sw_stairs.step(here, [0.0, 4.5, 3.5], true, t),
+                "steady stair climb must not false-warp at t={t}"
+            );
+        }
+
+        // 4. Sideways fence pacing (sliding +/- 1.0 m along X with zero progress toward +Y): recovers at STUCK_MS.
+        let mut sw_side = StuckWatch::default();
+        let mut side_trigger = None;
+        for i in 0..180 {
+            let t = f64::from(i) * dt;
+            let x = ((t / 250.0) as f32).sin();
+            if sw_side.step([x, 0.0, 1.0], [0.0, 3.0, 1.0], true, t) {
+                side_trigger = Some(t);
+                break;
+            }
+        }
+        let side_t = side_trigger.expect("sideways fence slide must trigger stuck recovery");
+        assert!((STUCK_MS..=(STUCK_MS + dt)).contains(&side_t), "unexpected trigger time {side_t}");
+
+        // 5. Back-and-forth oscillation inside close band (0.9 m gap, +/- 0.18 m): recovers at STUCK_CLOSE_MS.
+        let mut sw_osc = StuckWatch::default();
+        let mut osc_trigger = None;
+        for i in 0..240 {
+            let t = f64::from(i) * dt;
+            let y = 0.18 * ((t / 180.0) as f32).sin();
+            if sw_osc.step([0.0, y, 1.0], [0.0, 0.9, 1.0], true, t) {
+                osc_trigger = Some(t);
+                break;
+            }
+        }
+        let osc_t = osc_trigger.expect("close-band oscillation must trigger stuck recovery");
+        assert!((STUCK_CLOSE_MS..=(STUCK_CLOSE_MS + dt)).contains(&osc_t), "unexpected close trigger {osc_t}");
+
+        // 6. Floor/elevation block (|dz| = 2.0 m, gap = 2.5 m) with sideways jitter: recovers fast in STUCK_FLOOR_MS.
+        let mut sw_floor = StuckWatch::default();
+        let mut floor_trigger = None;
+        for i in 0..120 {
+            let t = f64::from(i) * dt;
+            let x = 0.6 * ((t / 150.0) as f32).sin();
+            if sw_floor.step([x, 0.0, 1.0], [0.0, 1.5, 3.0], true, t) {
+                floor_trigger = Some(t);
+                break;
+            }
+        }
+        let floor_t = floor_trigger.expect("elevation block must trigger fast floor recovery");
+        assert!((STUCK_FLOOR_MS..=(STUCK_FLOOR_MS + dt)).contains(&floor_t), "unexpected floor trigger {floor_t}");
+    }
+
+    #[test]
+    fn stuck_watch_enforces_relocate_cooldown_and_vehicle_exit_grace() {
+        let mut sw = StuckWatch::default();
+        assert!(!sw.step([0.0; 3], [4.0, 0.0, 0.0], true, 1_000.0));
+        assert!(sw.step([0.0; 3], [4.0, 0.0, 0.0], true, 1_000.0 + STUCK_MS));
+
+        // Immediate consecutive relocation is blocked across STUCK_RELOCATE_COOLDOWN_MS, then requires a fresh STUCK_MS.
+        let t_reloc = 1_000.0 + STUCK_MS;
+        assert!(!sw.step([0.0; 3], [4.0, 0.0, 0.0], true, t_reloc + 100.0));
+        assert!(!sw.step([0.0; 3], [4.0, 0.0, 0.0], true, t_reloc + STUCK_RELOCATE_COOLDOWN_MS - 1.0));
+        // Cooldown expires -> arms a fresh anchor, does not fire until another full STUCK_MS passes.
+        let t_cool = t_reloc + STUCK_RELOCATE_COOLDOWN_MS;
+        assert!(!sw.step([0.0; 3], [4.0, 0.0, 0.0], true, t_cool));
+        assert!(!sw.step([0.0; 3], [4.0, 0.0, 0.0], true, t_cool + STUCK_MS - 1.0));
+        assert!(sw.step([0.0; 3], [4.0, 0.0, 0.0], true, t_cool + STUCK_MS));
+
+        // External relocation (e.g., soft warp) also arms the relocate cooldown.
+        let mut sw_ext = StuckWatch::default();
+        sw_ext.note_relocate(5_000.0);
+        assert!(!sw_ext.step([0.0; 3], [4.0, 0.0, 0.0], true, 5_000.0 + STUCK_RELOCATE_COOLDOWN_MS - 1.0));
+        assert!(!sw_ext.step([0.0; 3], [4.0, 0.0, 0.0], true, 5_000.0 + STUCK_RELOCATE_COOLDOWN_MS));
+        assert!(sw_ext.step([0.0; 3], [4.0, 0.0, 0.0], true, 5_000.0 + STUCK_RELOCATE_COOLDOWN_MS + STUCK_MS));
+
+        // Vehicle-exit grace suppresses stuck recovery independently of combat pause_for_action().
+        let mut sw_veh = StuckWatch::default();
+        sw_veh.pause_for_vehicle_exit(10_000.0);
+        assert!(sw_veh.vehicle_grace_active(10_000.0));
+        assert!(!sw_veh.paused(10_000.0), "vehicle grace is independent of combat pause");
+        assert!(!sw_veh.step([0.0; 3], [5.0, 0.0, 0.0], true, 10_000.0 + POST_VEH_EXIT_GRACE_MS - 1.0));
+        assert!(!sw_veh.vehicle_grace_active(10_000.0 + POST_VEH_EXIT_GRACE_MS));
+        let t_after = 10_000.0 + POST_VEH_EXIT_GRACE_MS;
+        assert!(!sw_veh.step([0.0; 3], [5.0, 0.0, 0.0], true, t_after));
+        assert!(sw_veh.step([0.0; 3], [5.0, 0.0, 0.0], true, t_after + STUCK_MS));
+    }
+
+    #[test]
+    fn consecutive_long_ladder_climbs_and_long_wall_settle_reset_via_observe_approach() {
+        let mut sc = StanceController::default();
+
+        // 1. Ladder #1 lasts 3.0 s (> CLIMB_HOLD_MS=1.1 s), then exits directly to Locomotion via observe_approach.
+        let l1 = sc.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING,
+                move_sub: mflag::LADDER,
+                here: [0.0, 0.0, 1.0],
+                target: [0.0, 0.4, 1.5],
+                vel: [0.0, 0.0, 1.2],
+                ..ClimbObs::default()
+            },
+            1_000.0,
+        );
+        assert!(l1.climb && l1.ladder_cmd.is_some() && l1.ladder_track.is_none());
+        // Still on ladder at t=4000 ms (past CLIMB_HOLD_MS).
+        let _ = sc.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING,
+                move_sub: mflag::LADDER,
+                guard: MoveGuard { climbing: true, climbing_ladder: true, ..MoveGuard::default() },
+                here: [0.0, 0.0, 4.5],
+                target: [0.0, 0.0, 4.8],
+                vel: [0.0, 0.0, 1.0],
+                ..ClimbObs::default()
+            },
+            4_000.0,
+        );
+        assert!(!sc.climb_holding(4_000.0));
+
+        // Dismount directly into Swim (or Locomotion): observe_approach must clear stale ladder_since_ms!
+        sc.observe_approach(pflag::SWIMMING, [0.0, 1.0, 0.0], 4_050.0);
+        assert!(!sc.needs_speed_probe(), "dropping into water must not arm ground post-climb settle");
+
+        // 2. Ladder #2 starts 50 s later: must issue native TASK_CLIMB_LADDER on tick 0 (NOT skip to 3D glide!).
+        let l2 = sc.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING,
+                move_sub: mflag::LADDER,
+                here: [10.0, 0.0, 1.0],
+                target: [10.0, 0.4, 1.5],
+                vel: [0.0, 0.0, 1.2],
+                ..ClimbObs::default()
+            },
+            54_000.0,
+        );
+        assert!(l2.climb && l2.ladder_cmd.is_some(), "Ladder #2 must attempt native TASK_CLIMB_LADDER first");
+        assert!(l2.ladder_track.is_none(), "Ladder #2 must not jump straight to 3D fallback glide on tick 0");
+
+        // 3. Long (> 1.1 s) Parkour wall climb exiting directly to Locomotion arms post-climb settle if left behind.
+        let mut sc_wall = StanceController::default();
+        let w1 = sc_wall.step_climb(
+            ClimbObs {
+                flags: pflag::CLIMBING,
+                here: [0.0, 0.0, 1.0],
+                target: [0.0, 0.6, 2.2],
+                ..ClimbObs::default()
+            },
+            1_000.0,
+        );
+        assert!(w1.climb);
+        // Remote finishes climbing at t=2500 ms (> CLIMB_HOLD_MS); arbiter jumps straight to Locomotion.
+        sc_wall.observe_approach(0, [0.0, 3.5, 2.2], 2_500.0);
+        assert!(sc_wall.needs_speed_probe(), "long wall climb exit must arm post-climb settle probe");
+        // After CLIMB_SETTLE_DELAY_MS + CLIMB_SETTLE_STALL_MS stalled behind wall -> settles once!
+        let _ = sc_wall.step_climb(
+            ClimbObs {
+                here: [0.0, 0.0, 1.0],
+                target: [0.0, 3.5, 2.2],
+                actual_speed: 0.0,
+                ..ClimbObs::default()
+            },
+            2_500.0 + CLIMB_SETTLE_DELAY_MS,
+        );
+        let settle = sc_wall.step_climb(
+            ClimbObs {
+                here: [0.0, 0.0, 1.0],
+                target: [0.0, 3.5, 2.2],
+                actual_speed: 0.0,
+                ..ClimbObs::default()
+            },
+            2_500.0 + CLIMB_SETTLE_DELAY_MS + CLIMB_SETTLE_STALL_MS,
+        );
+        assert!(settle.settle, "stand-in stranded behind tall wall after > 1.1 s climb must settle cleanly");
+    }
+
+    #[test]
+    fn stuck_watch_avoids_false_relocations_on_sloped_curbs_and_micro_settle() {
+        let dt = 1_000.0 / 60.0;
+
+        // Finding #2a: sloped curb/porch (gap_xy = 0.30 m, |dz| = 0.40 m <= 0.65 m, gap_3d = 0.50 m).
+        // FootWalker ignores |dz| <= 0.65 m, so StuckWatch must not false-warp on vertical slope error.
+        let mut sw_curb = StuckWatch::default();
+        for i in 0..200 {
+            let t = f64::from(i) * dt;
+            assert!(
+                !sw_curb.step([0.0, 0.0, 0.0], [0.0, 0.30, 0.40], true, t),
+                "sloped curb (gap_xy=0.30, dz=0.40) must not trigger close-band warp at t={t}"
+            );
+        }
+
+        // Finding #2b: legitimate close-band settle from 0.72 m to 0.46 m (0.26 m progress) resets anchor cleanly.
+        let mut sw_micro = StuckWatch::default();
+        assert!(!sw_micro.step([0.0, 0.0, 0.0], [0.0, 0.72, 0.0], true, 0.0));
+        assert!(!sw_micro.step([0.0, 0.26, 0.0], [0.0, 0.72, 0.0], true, STUCK_CLOSE_MS - 100.0));
+        assert!(
+            !sw_micro.step([0.0, 0.26, 0.0], [0.0, 0.72, 0.0], true, STUCK_CLOSE_MS + 100.0),
+            "legitimate 0.26 m close-band settle must reset anchor instead of micro-warping at 2.4 s"
+        );
+    }
+
+    #[test]
+    fn stuck_watch_avoids_false_relocations_on_switchback_stairs() {
+        let dt = 1_000.0 / 60.0;
+        // Finding #3: 180-degree switchback staircase (|dz| = 3.0 m, gap = 3.16 m >= 2.2 m).
+        // Ped climbs lower flight heading South (-Y) while steadily gaining Z toward upper landing.
+        let mut sw_switchback = StuckWatch::default();
+        for i in 0..120 {
+            let t = f64::from(i) * dt;
+            let s = (t / 1_000.0) as f32;
+            let here = [0.0, -1.4 * s, 0.55 * s];
+            assert!(
+                !sw_switchback.step(here, [0.0, 1.0, 3.0], true, t),
+                "180-deg switchback stair climb gaining elevation must not false-warp at t={t}"
+            );
+        }
+    }
+
+    #[test]
+    fn vehicle_boarding_high_speed_bailout_animates_beyond_normal_exit_gap() {
+        // Finding #6b: high-speed bail-out (> 9 m/s, gap 20 m > EXIT_MAX_GAP_M=16 m) must still
+        // issue animated LEAVE_FLAGS_BAILOUT instead of skipping straight to warp_out=true.
+        let mut vb = VehicleBoarding::default();
+        let seated = BoardingObs {
+            want_in_vehicle: true,
+            vehicle_net_id: 9,
+            seat: -1,
+            vehicle_present: true,
+            in_target_seat: true,
+            getting_in: false,
+            in_any_vehicle: true,
+            dist_to_vehicle: Some(0.0),
+            vehicle_speed: 22.0,
+            gap_to_slot: 0.2,
+            is_boat: false,
+            swimming: false,
+        };
+        assert_eq!(vb.step(seated, 1_000.0), BoardingStep::Seated { net_id: 9, seat: -1, newly_seated: true });
+        let bailout = vb.step(
+            BoardingObs {
+                want_in_vehicle: false,
+                vehicle_net_id: 0,
+                in_target_seat: false,
+                in_any_vehicle: true,
+                vehicle_speed: 22.0,
+                gap_to_slot: 20.0,
+                ..seated
+            },
+            1_100.0,
+        );
+        assert_eq!(
+            bailout,
+            BoardingStep::StartExit { leave_flags: LEAVE_FLAGS_BAILOUT },
+            "high-speed bail-out at 20 m gap must animate bailout rather than instant warp_out"
+        );
+    }
+
+    #[test]
+    fn stuck_watch_suppresses_capsule_loop_and_curve_skirting_while_keeping_genuine_recovery() {
+        let dt = 1_000.0 / 60.0;
+
+        // Finding #1: local player's ped capsule stands on `target` while stand-in waits 0.72 m away.
+        // Over 10 s at 60 Hz, capsule separation must produce 0 false relocations.
+        let target = [10.0, 10.0, 1.0];
+        let mut sw = StuckWatch::default();
+        for i in 0..600 {
+            let t = f64::from(i) * dt;
+            let obs = StuckObs {
+                here: [10.0, 9.28, 1.0],
+                target,
+                walking: true,
+                live_speed: Some(0.05),
+                blocker_pos: Some([10.0, 10.0, 1.0]),
+            };
+            assert!(
+                !sw.step_observed(obs, t),
+                "ped-capsule separation with local player occupying target must not warp at t={t}"
+            );
+        }
+        // Once local player steps away (4 m), genuine close-band block at 0.85 m MUST still recover!
+        let mut recovered_at = None;
+        for i in 0..300 {
+            let t = 12_000.0 + f64::from(i) * dt;
+            let obs = StuckObs {
+                here: [10.0, 9.15, 1.0],
+                target,
+                walking: true,
+                live_speed: Some(0.0),
+                blocker_pos: Some([14.0, 10.0, 1.0]),
+            };
+            if sw.step_observed(obs, t) {
+                recovered_at = Some(t);
+                break;
+            }
+        }
+        let rec = recovered_at.expect("genuine close-band block once local player moves away must recover");
+        assert!(
+            (12_000.0 + STUCK_CLOSE_MS..=12_000.0 + STUCK_CLOSE_MS + 50.0).contains(&rec),
+            "expected close-band recovery near {} ms, got {rec}",
+            12_000.0 + STUCK_CLOSE_MS
+        );
+
+        // Finding #3a: curved prop skirting at real walking speed (1.6 m/s) around a circular arc
+        // whose distance to target stays within `start_gap + STUCK_CURVE_MAX_DRIFT_M` must NOT false-warp.
+        let mut sw_curve = StuckWatch::default();
+        let center = [0.0f32, 3.0f32];
+        let radius = 3.0f32;
+        let curve_target = [0.0, 6.0, 0.0];
+        for i in 0..240 {
+            let t = f64::from(i) * dt;
+            let theta = -std::f32::consts::FRAC_PI_2 + ((t as f32 / 1_000.0) * 1.6 / radius);
+            let here = [center[0] + radius * theta.cos(), center[1] + radius * theta.sin(), 0.0];
+            let obs = StuckObs {
+                here,
+                target: curve_target,
+                walking: true,
+                live_speed: Some(1.6),
+                blocker_pos: None,
+            };
+            assert!(
+                !sw_curve.step_observed(obs, t),
+                "active curved prop skirting at 1.6 m/s must not false-warp at t={t}"
+            );
+        }
+
+        // Finding #3b: endless sideways wall drift where gap grows beyond `start_gap + STUCK_CURVE_MAX_DRIFT_M`
+        // (even at high live_speed) MUST still trigger genuine recovery!
+        let mut sw_drift = StuckWatch::default();
+        let mut drift_recovered = false;
+        for i in 0..300 {
+            let t = f64::from(i) * dt;
+            let s = (t / 1_000.0) as f32;
+            let obs = StuckObs {
+                here: [2.2 * s, 0.0, 0.0], // drifting away perpendicularly along a long wall
+                target: [0.0, 2.0, 0.0],
+                walking: true,
+                live_speed: Some(2.2),
+                blocker_pos: None,
+            };
+            if sw_drift.step_observed(obs, t) {
+                drift_recovered = true;
+                break;
+            }
+        }
+        assert!(drift_recovered, "endless wall drift increasing gap beyond drift cap must still recover");
+
+        // Finding #3c: short sideways oscillation (+/- 0.45 m) with live_speed still recovers (moved_xy < 1.25 m).
+        let mut sw_osc = StuckWatch::default();
+        let mut osc_recovered = false;
+        for i in 0..300 {
+            let t = f64::from(i) * dt;
+            let phase = ((t / 250.0) as f32).sin();
+            let obs = StuckObs {
+                here: [0.45 * phase, 0.0, 0.0],
+                target: [0.0, 3.0, 0.0],
+                walking: true,
+                live_speed: Some(1.4),
+                blocker_pos: None,
+            };
+            if sw_osc.step_observed(obs, t) {
+                osc_recovered = true;
+                break;
+            }
+        }
+        assert!(osc_recovered, "sideways oscillation without net progress must still trigger stuck recovery");
+    }
+
+    #[test]
+    fn vehicle_exit_settle_hold_warp_grace_and_curb_assist_guards() {
+        // Finding #5: natural FinishExit arms exit_settle_holding for EXIT_SETTLE_HOLD_MS (350 ms).
+        let mut vb = VehicleBoarding::default();
+        let base = BoardingObs {
+            want_in_vehicle: true,
+            vehicle_net_id: 4,
+            seat: 0,
+            vehicle_present: true,
+            in_target_seat: true,
+            getting_in: false,
+            in_any_vehicle: true,
+            dist_to_vehicle: Some(0.0),
+            vehicle_speed: 0.0,
+            gap_to_slot: 0.2,
+            is_boat: false,
+            swimming: false,
+        };
+        assert_eq!(vb.step(base, 1_000.0), BoardingStep::Seated { net_id: 4, seat: 0, newly_seated: true });
+        assert_eq!(
+            vb.step(BoardingObs { want_in_vehicle: false, vehicle_net_id: 0, in_target_seat: false, ..base }, 1_100.0),
+            BoardingStep::StartExit { leave_flags: LEAVE_FLAGS_NORMAL }
+        );
+        assert!(!vb.exit_settle_holding(1_100.0));
+        assert_eq!(
+            vb.step(
+                BoardingObs { want_in_vehicle: false, vehicle_net_id: 0, in_target_seat: false, in_any_vehicle: false, ..base },
+                1_500.0
+            ),
+            BoardingStep::FinishExit { warp_out: false, cancel_entry: false }
+        );
+        assert!(vb.exit_settle_holding(1_500.0));
+        assert!(vb.exit_settle_holding(1_500.0 + EXIT_SETTLE_HOLD_MS - 1.0));
+        assert!(!vb.exit_settle_holding(1_500.0 + EXIT_SETTLE_HOLD_MS));
+
+        // Re-entering a vehicle immediately clears exit_settle_holding.
+        let mut vb_reenter = VehicleBoarding::default();
+        let _ = vb_reenter.step(base, 1_000.0);
+        let _ = vb_reenter.step(BoardingObs { want_in_vehicle: false, vehicle_net_id: 0, in_target_seat: false, ..base }, 1_100.0);
+        let _ = vb_reenter.step(
+            BoardingObs { want_in_vehicle: false, vehicle_net_id: 0, in_target_seat: false, in_any_vehicle: false, ..base },
+            1_500.0,
+        );
+        assert!(vb_reenter.exit_settle_holding(1_520.0));
+        let _ = vb_reenter.step(BoardingObs { in_target_seat: false, in_any_vehicle: false, dist_to_vehicle: Some(2.0), ..base }, 1_550.0);
+        assert!(!vb_reenter.exit_settle_holding(1_550.0), "starting re-entry clears exit settle hold");
+
+        // Timeout warp_out=true must NOT arm exit_settle_holding.
+        let mut vb_warp = VehicleBoarding::default();
+        let _ = vb_warp.step(base, 1_000.0);
+        let _ = vb_warp.step(BoardingObs { want_in_vehicle: false, vehicle_net_id: 0, in_target_seat: false, ..base }, 1_100.0);
+        assert_eq!(
+            vb_warp.step(
+                BoardingObs { want_in_vehicle: false, vehicle_net_id: 0, in_target_seat: false, in_any_vehicle: true, ..base },
+                1_100.0 + EXIT_TIMEOUT_MS + 10.0,
+            ),
+            BoardingStep::FinishExit { warp_out: true, cancel_entry: false }
+        );
+        assert!(!vb_warp.exit_settle_holding(1_100.0 + EXIT_TIMEOUT_MS + 10.0));
+
+        // Finding #6: effective warp limit and LargeGapRecovery suppression during vehicle grace.
+        assert_eq!(effective_warp_limit(15.0, false, false), 15.0);
+        assert_eq!(effective_warp_limit(8.0, true, false), MELEE_WARP_M);
+        assert_eq!(effective_warp_limit(15.0, true, false), 15.0);
+        assert_eq!(effective_warp_limit(15.0, false, true), EXIT_GRACE_WARP_M);
+        assert_eq!(effective_warp_limit(35.0, false, true), 35.0);
+        assert!(suppress_large_gap_during_veh_grace(26.0, true));
+        assert!(suppress_large_gap_during_veh_grace(EXIT_GRACE_HARD_TP_M - 0.1, true));
+        assert!(!suppress_large_gap_during_veh_grace(EXIT_GRACE_HARD_TP_M, true), "cross-map TP >= 45 m still runs");
+        assert!(!suppress_large_gap_during_veh_grace(26.0, false));
+
+        // Finding #7: curb assist blocked both near vehicles AND during vehicle exit grace.
+        assert!(allow_curb_assist(false, false));
+        assert!(!allow_curb_assist(true, false));
+        assert!(!allow_curb_assist(false, true));
+        assert!(!allow_curb_assist(true, true));
     }
 }

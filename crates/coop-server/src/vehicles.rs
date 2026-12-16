@@ -83,11 +83,14 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 pub struct VehicleRegistry {
     next_id: u32,
     map: BTreeMap<u32, VehicleEntry>,
+    /// Highest accepted `VehicleState` packet number per `(net_id, owner_id)`
+    /// together with the owner `run` that produced it.
+    last_state_pkt: BTreeMap<(u32, u8), (u32, u32)>,
 }
 
 impl VehicleRegistry {
     pub fn new() -> VehicleRegistry {
-        VehicleRegistry { next_id: 1, map: BTreeMap::new() }
+        VehicleRegistry { next_id: 1, map: BTreeMap::new(), last_state_pkt: BTreeMap::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -129,6 +132,7 @@ impl VehicleRegistry {
             return Registered::Full;
         }
         let net_id = self.alloc_id();
+        self.last_state_pkt.retain(|&(vid, _), _| vid != net_id);
         self.map.insert(
             net_id,
             VehicleEntry {
@@ -176,9 +180,31 @@ impl VehicleRegistry {
 
     /// A state from `sender`: kept (and to be relayed) only from the owner.
     pub fn apply_state(&mut self, sender: u8, st: &VehicleState, now_ms: u64) -> bool {
+        self.apply_state_inner(sender, None, st, now_ms)
+    }
+
+    /// A state from `sender` carrying its authenticated `(owner_run, pkt_num)`:
+    /// kept (and to be relayed) only from the current owner and only when
+    /// `pkt_num` is wrap-aware newer than the last accepted state for this
+    /// vehicle in the same owner run.
+    pub fn apply_state_pkt(&mut self, sender: u8, owner_run: u32, pkt_num: u32, st: &VehicleState, now_ms: u64) -> bool {
+        self.apply_state_inner(sender, Some((owner_run, pkt_num)), st, now_ms)
+    }
+
+    fn apply_state_inner(&mut self, sender: u8, pkt: Option<(u32, u32)>, st: &VehicleState, now_ms: u64) -> bool {
         let Some(e) = self.map.get_mut(&st.net_id) else { return false };
         if e.owner_id != sender {
             return false;
+        }
+        if let Some((owner_run, pkt_num)) = pkt {
+            let key = (st.net_id, sender);
+            if let Some(&(prev_run, prev_pkt)) = self.last_state_pkt.get(&key)
+                && prev_run == owner_run
+                && !coop_proto::reliable::seq_gt(pkt_num, prev_pkt)
+            {
+                return false;
+            }
+            self.last_state_pkt.insert(key, (owner_run, pkt_num));
         }
         e.pos = st.pos;
         e.vel = st.vel;
@@ -186,6 +212,38 @@ impl VehicleRegistry {
         e.flags = st.flags;
         e.last_state_ms = now_ms;
         true
+    }
+
+    /// Records a monotonic packet-number floor for `(net_id, owner_id)` in `owner_run`
+    /// so delayed `VehicleState` packets from an earlier tenure or before registration
+    /// cannot rewind the vehicle even if the owner had never delivered a state before.
+    pub fn advance_owner_state_floor(&mut self, net_id: u32, owner_id: u8, owner_run: u32, floor_pkt: u32) {
+        if !self.map.contains_key(&net_id) {
+            return;
+        }
+        let key = (net_id, owner_id);
+        match self.last_state_pkt.get(&key) {
+            Some(&(prev_run, prev_pkt)) if prev_run == owner_run && !coop_proto::reliable::seq_gt(floor_pkt, prev_pkt) => {}
+            _ => {
+                self.last_state_pkt.insert(key, (owner_run, floor_pkt));
+            }
+        }
+    }
+
+    /// Drops per-vehicle state packet cursors for `owner_id` (on peer
+    /// disconnect or same-endpoint reconnect with a fresh run).
+    pub fn clear_owner_state_pkt(&mut self, owner_id: u8) {
+        self.last_state_pkt.retain(|&(_, pid), _| pid != owner_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_id_for_test(&mut self, next: u32) {
+        self.next_id = next.max(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_pkt_len(&self) -> usize {
+        self.last_state_pkt.len()
     }
 
     /// Where `player` sits now (from their `PlayerState`), or `None` on foot.
@@ -211,6 +269,7 @@ impl VehicleRegistry {
     pub fn despawn(&mut self, sender: u8, net_id: u32) -> bool {
         if self.map.get(&net_id).is_some_and(|e| e.owner_id == sender) {
             self.map.remove(&net_id);
+            self.last_state_pkt.retain(|&(vid, _), _| vid != net_id);
             return true;
         }
         false
@@ -220,6 +279,7 @@ impl VehicleRegistry {
     pub fn migrate(&mut self, players: &[PlayerAt], now_ms: u64) -> Vec<RegistryEvent> {
         let mut out = Vec::new();
         if players.is_empty() {
+            self.last_state_pkt.clear();
             for id in std::mem::take(&mut self.map).into_keys() {
                 out.push(RegistryEvent::Despawned { net_id: id });
             }
@@ -265,6 +325,7 @@ impl VehicleRegistry {
             self.map.remove(&id);
             out.push(RegistryEvent::Despawned { net_id: id });
         }
+        self.last_state_pkt.retain(|&(vid, pid), _| self.map.contains_key(&vid) && present(pid));
         out
     }
 }
@@ -409,5 +470,131 @@ mod tests {
         assert_eq!(r.get(id).unwrap().driver(), Some(1));
         assert!(r.migrate(&[at(1, 0.0), at(2, 0.0)], 100).is_empty(), "zero ownership ping-pong");
         assert_eq!(r.get(id).unwrap().owner_id, 1);
+    }
+
+    #[test]
+    fn vehicle_state_pkt_ordering_isolates_vehicles_runs_transfers_wrap_and_lifetimes() {
+        let mut r = VehicleRegistry::new();
+        let Registered::New(v1) = r.register(1, 10, 0xca5, VehicleKind::Ground, [0.0; 3], 0.0, 0) else { panic!() };
+        let Registered::New(v2) = r.register(1, 11, 0xb1e, VehicleKind::Bike, [50.0, 0.0, 0.0], 0.0, 0) else { panic!() };
+
+        let st = |net_id, x, flags| VehicleState { net_id, owner_id: 1, pos: [x, 0.0, 0.0], flags, ..VehicleState::default() };
+
+        // Same owner, same run: pkt 5 accepted, stale pkt 4 and duplicate pkt 5 rejected.
+        assert!(r.apply_state_pkt(1, 10, 5, &st(v1, 50.0, 0x1), 100));
+        assert_eq!(r.get(v1).unwrap().pos[0], 50.0);
+        assert_eq!(r.get(v1).unwrap().last_state_ms, 100);
+        assert!(!r.apply_state_pkt(1, 10, 4, &st(v1, 40.0, 0x2), 110));
+        assert!(!r.apply_state_pkt(1, 10, 5, &st(v1, 45.0, 0x2), 115));
+        assert_eq!(r.get(v1).unwrap().pos[0], 50.0);
+        assert_eq!(r.get(v1).unwrap().flags, 0x1);
+        assert_eq!(r.get(v1).unwrap().last_state_ms, 100);
+        assert!(r.apply_state_pkt(1, 10, 6, &st(v1, 60.0, 0x3), 120));
+        assert_eq!(r.get(v1).unwrap().pos[0], 60.0);
+
+        // Other vehicle from same owner/run accepts lower pkt 3, then rejects pkt 2.
+        assert!(r.apply_state_pkt(1, 10, 3, &st(v2, 30.0, 0), 125));
+        assert_eq!(r.get(v2).unwrap().pos[0], 30.0);
+        assert!(!r.apply_state_pkt(1, 10, 2, &st(v2, 20.0, 0), 130));
+        assert_eq!(r.get(v2).unwrap().pos[0], 30.0);
+        assert!(r.apply_state_pkt(1, 10, 4, &st(v2, 35.0, 0), 135));
+        assert_eq!(r.get(v2).unwrap().pos[0], 35.0);
+
+        // Non-owner and unknown vehicle states never leak ordering metadata.
+        assert_eq!(r.state_pkt_len(), 2);
+        assert!(!r.apply_state_pkt(2, 20, 1, &st(v1, 99.0, 0), 140));
+        assert!(!r.apply_state_pkt(1, 10, 9, &st(999, 99.0, 0), 140));
+        assert_eq!(r.state_pkt_len(), 2);
+
+        // Wrap-aware 32-bit sequence ordering on v1 (advance around the ring in valid half-space steps).
+        assert!(r.apply_state_pkt(1, 10, 0x7000_0000, &st(v1, 65.0, 0), 145));
+        assert!(r.apply_state_pkt(1, 10, 0xd000_0000, &st(v1, 68.0, 0), 148));
+        assert!(r.apply_state_pkt(1, 10, u32::MAX - 1, &st(v1, 70.0, 0), 150));
+        assert!(r.apply_state_pkt(1, 10, u32::MAX, &st(v1, 71.0, 0), 160));
+        assert!(r.apply_state_pkt(1, 10, 1, &st(v1, 72.0, 0), 170));
+        assert!(!r.apply_state_pkt(1, 10, u32::MAX, &st(v1, 69.0, 0), 180));
+        assert!(!r.apply_state_pkt(1, 10, 0, &st(v1, 68.0, 0), 185));
+        assert!(r.apply_state_pkt(1, 10, 2, &st(v1, 73.0, 0), 190));
+        assert_eq!(r.get(v1).unwrap().pos[0], 73.0);
+
+        // Owner transfer 1 -> 2: new owner starts fresh in its own run; old owner is rejected.
+        r.set_occupancy(1, None);
+        assert_eq!(r.request_control(2, v1, DRIVER_SEAT), Some(2));
+        assert!(r.apply_state_pkt(2, 20, 2, &st(v1, 80.0, 0), 200));
+        assert!(!r.apply_state_pkt(2, 20, 1, &st(v1, 79.0, 0), 205));
+        assert!(!r.apply_state_pkt(1, 10, 3, &st(v1, 99.0, 0), 210));
+        assert_eq!(r.get(v1).unwrap().pos[0], 80.0);
+
+        // Owner transfer back 2 -> 1 in same run 10: stale pre-transfer pkt 1 is still blocked, pkt 3 accepted.
+        r.set_occupancy(2, None);
+        assert_eq!(r.request_control(1, v1, DRIVER_SEAT), Some(1));
+        assert!(!r.apply_state_pkt(1, 10, 1, &st(v1, 75.0, 0), 220));
+        assert!(r.apply_state_pkt(1, 10, 3, &st(v1, 85.0, 0), 225));
+        assert_eq!(r.get(v1).unwrap().pos[0], 85.0);
+
+        // Legitimate reconnect with a new owner run resets ordering cleanly without growing metadata.
+        let before_reconnect = r.state_pkt_len();
+        assert!(r.apply_state_pkt(1, 11, 1, &st(v1, 90.0, 0), 230));
+        assert_eq!(r.state_pkt_len(), before_reconnect);
+        assert!(!r.apply_state_pkt(1, 11, 1, &st(v1, 89.0, 0), 235));
+        assert!(r.apply_state_pkt(1, 11, 2, &st(v1, 91.0, 0), 240));
+
+        // Explicit owner clear (reconnect/disconnect) and despawn/migrate keep metadata bounded.
+        r.clear_owner_state_pkt(1);
+        assert_eq!(r.state_pkt_len(), 1, "only owner 2's entry for v1 remains");
+        assert!(r.apply_state_pkt(1, 12, 1, &st(v1, 92.0, 0), 250));
+        assert!(r.despawn(1, v1));
+        assert_eq!(r.state_pkt_len(), 0, "despawning v1 drops all owner cursors for v1");
+
+        // Stale empty cleanup and player disconnect in migrate prune remaining cursors.
+        assert!(r.apply_state_pkt(1, 12, 2, &st(v2, 40.0, 0), 300));
+        assert_eq!(r.state_pkt_len(), 1);
+        r.set_occupancy(1, None);
+        assert_eq!(r.migrate(&[at(2, 0.0)], 400), vec![RegistryEvent::OwnerChanged { net_id: v2, new_owner_id: 2 }]);
+        assert_eq!(r.state_pkt_len(), 0, "disconnected owner 1 pruned during migrate");
+        assert!(r.apply_state_pkt(2, 20, 5, &st(v2, 41.0, 0), 410));
+        assert_eq!(r.state_pkt_len(), 1);
+        assert_eq!(r.migrate(&[], 500), vec![RegistryEvent::Despawned { net_id: v2 }]);
+        assert_eq!(r.state_pkt_len(), 0, "empty session clears all cursors");
+    }
+
+    #[test]
+    fn owner_state_floor_blocks_aba_without_prior_state_preserves_other_vehicle_wraps_and_recycles() {
+        let mut r = VehicleRegistry::new();
+        let Registered::New(v1) = r.register(1, 10, 0xca5, VehicleKind::Ground, [0.0; 3], 0.0, 0) else { panic!() };
+        let Registered::New(v2) = r.register(1, 11, 0xb1e, VehicleKind::Bike, [50.0, 0.0, 0.0], 0.0, 0) else { panic!() };
+        let st = |net_id, owner_id, x| VehicleState { net_id, owner_id, pos: [x, 0.0, 0.0], ..VehicleState::default() };
+
+        // A never delivers a VehicleState for v1 before yielding to B, then regains v1 at pkt 20.
+        r.set_occupancy(1, None);
+        assert_eq!(r.request_control(2, v1, DRIVER_SEAT), Some(2));
+        assert!(r.apply_state_pkt(2, 20, 5, &st(v1, 2, 80.0), 100));
+        r.set_occupancy(2, None);
+        assert_eq!(r.request_control(1, v1, DRIVER_SEAT), Some(1));
+        r.advance_owner_state_floor(v1, 1, 10, 20);
+        // Delayed first-tenure pkt 11 for v1 is blocked, while interleaved v2 pkt 19 stays accepted.
+        assert!(!r.apply_state_pkt(1, 10, 11, &st(v1, 1, 5.0), 110));
+        assert_eq!(r.get(v1).unwrap().pos[0], 80.0);
+        assert!(r.apply_state_pkt(1, 10, 19, &st(v2, 1, 55.0), 115));
+        assert_eq!(r.get(v2).unwrap().pos[0], 55.0);
+        assert!(r.apply_state_pkt(1, 10, 21, &st(v1, 1, 85.0), 120));
+        assert_eq!(r.get(v1).unwrap().pos[0], 85.0);
+
+        // Wrap-aware floor advancement across u32::MAX -> 2.
+        r.advance_owner_state_floor(v1, 1, 10, 0x7000_0000);
+        r.advance_owner_state_floor(v1, 1, 10, 0xd000_0000);
+        r.advance_owner_state_floor(v1, 1, 10, u32::MAX - 1);
+        r.advance_owner_state_floor(v1, 1, 10, 2);
+        assert!(!r.apply_state_pkt(1, 10, u32::MAX, &st(v1, 1, 1.0), 130));
+        assert!(r.apply_state_pkt(1, 10, 3, &st(v1, 1, 90.0), 135));
+
+        // Despawn + recycled net_id clears prior floor cleanly and accepts new vehicle states.
+        assert!(r.despawn(1, v1));
+        r.set_next_id_for_test(v1);
+        let Registered::New(recycled) = r.register(1, 99, 0x999, VehicleKind::Ground, [10.0, 0.0, 0.0], 0.0, 200) else { panic!() };
+        assert_eq!(recycled, v1, "test must force recycled net_id");
+        r.advance_owner_state_floor(recycled, 1, 10, 1);
+        assert!(r.apply_state_pkt(1, 10, 2, &st(recycled, 1, 15.0), 210));
+        assert_eq!(r.get(recycled).unwrap().pos[0], 15.0);
     }
 }
