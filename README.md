@@ -71,6 +71,10 @@ The mod runs inside the game and exchanges state with a local Rust client. The c
 | v2 development | [beta4 branch](https://github.com/d1ll3x3/larp-coop/tree/beta4) |
 | Original 0.4.0 code on `main` | [Architecture, build instructions and test history](LEGACY.md) · [Roadmap](ROADMAP.md) |
 
+## Credits
+
+[Meet the projects behind LARP Co-op](NOTICE.md#project-credits) and see how their work informed movement, traffic, mission support and network testing.
+
 ---
 
 <img align="left" src="docs/brand/logo.png" width="58" alt="LARP Co-op emblem">

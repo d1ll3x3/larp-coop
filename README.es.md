@@ -64,6 +64,10 @@ El mod se comunica con un cliente local escrito en Rust. Este cliente se conecta
 | Desarrollo de la v2 | [Rama beta4](https://github.com/d1ll3x3/larp-coop/tree/beta4) |
 | Código original 0.4.0 en `main` | [Arquitectura, compilación y pruebas](LEGACY.md) · [Hoja de ruta](ROADMAP.md) |
 
+## Créditos
+
+[Conoce los proyectos que han contribuido a LARP Co-op](NOTICE.md#project-credits) y cómo nos han servido para trabajar en el movimiento, el tráfico, las misiones y las pruebas de red.
+
 ---
 
 <img align="left" src="docs/brand/logo.png" width="58" alt="Emblema de LARP Co-op">
