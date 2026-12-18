@@ -18,4 +18,8 @@ Returning to the original owner did not immediately return script usage to basel
 3. Watch newly visible pedestrians, drivers and passengers. Note whether an invalid pose occurs on foot, on a seat change or immediately after a vehicle disappears.
 4. Repeat with a human driver before attributing replay artifacts to real sessions. A recording cannot react to local obstacles. The clearance check approximates bodies using positions and cannot guarantee shape separation for long vehicles.
 
-No live validation yet. No assertion of crash freedom or complete animation coverage.
+## First RC5 live replay
+
+The loaded DLL reported RC5. Across 105 seconds the mirror went from 75 live vehicles out of 158 registered to 8 out of 152. The log recorded 38 traffic warps. Script vehicle usage started at 3, peaked at 83 and ended the recovery window at 79. The player reported collisions, road clipping and T-poses. The automated replay completed but visual quality failed.
+
+Investigate which handles occupy script slots after mirror retirement, and compare with a real guest before drawing conclusions about replay effects.
