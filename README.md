@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.4"><img alt="Beta 4 RC4" src="https://img.shields.io/badge/beta-4%20RC4-ff694d?style=flat-square&amp;labelColor=102739"></a>
+  <a href="https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.5"><img alt="Beta 4 RC5" src="https://img.shields.io/badge/beta-4%20RC5-ff694d?style=flat-square&amp;labelColor=102739"></a>
   <img alt="2–4 players" src="https://img.shields.io/badge/players-2%E2%80%934-11deca?style=flat-square&amp;labelColor=102739">
   <img alt="Game build 1.0.2.1" src="https://img.shields.io/badge/build-1.0.2.1-11deca?style=flat-square&amp;labelColor=102739">
   <a href="LICENSE"><img alt="GPL-3.0 or later" src="https://img.shields.io/badge/license-GPL--3.0%2B-11deca?style=flat-square&amp;labelColor=102739"></a>
@@ -23,14 +23,16 @@
 
 ## Play the beta
 
+> **Experimental RC5** · Traffic can disappear over time. Vehicle collisions, road clipping and NPC T-poses remain under investigation.
+
 Pick a driver, ride shotgun or bring a second car. Nearby players share traffic, police pursuits, weather and time of day. If a teammate goes down, get close to revive them.
 
-| Platform | Download · 2.0.0-beta.4.4 | Open after extracting |
+| Platform | Download · 2.0.0-beta.4.5 | Open after extracting |
 | :--- | :--- | :--- |
-| **Windows** · x64 | [Windows ZIP](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/larp-coop-windows-x86_64.zip) | `coop-launcher.exe` |
-| **Linux** · x64 + Proton | [Linux tar.gz](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/larp-coop-linux-x86_64.tar.gz) | `./coop-launcher` |
+| **Windows** · x64 | [Windows ZIP](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.5/larp-coop-windows-x86_64.zip) | `coop-launcher.exe` |
+| **Linux** · x64 + Proton | [Linux tar.gz](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.5/larp-coop-linux-x86_64.tar.gz) | `./coop-launcher` |
 
-[Release notes](https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.4) · [SHA-256 checksums](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/PACKAGES-SHA256SUMS.txt)
+[Release notes](https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.5) · [SHA-256 checksums](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.5/PACKAGES-SHA256SUMS.txt)
 
 > [!IMPORTANT]
 > Everyone needs a working **larp** installation, their own game files for **build 1.0.2.1** and the same mod version. Back up your saves before testing. Start with two players in free roam. Extra player slots and story missions are experimental.
@@ -67,7 +69,7 @@ The mod runs inside the game and exchanges state with a local Rust client. The c
 
 | Looking for | Start here |
 | :--- | :--- |
-| Source for the download above | [Beta.4 RC4 source](https://github.com/d1ll3x3/larp-coop/tree/v2.0.0-beta.4.4) · [Package verification](https://github.com/d1ll3x3/larp-coop/blob/v2.0.0-beta.4.4/qa/RC4_PACKAGE.md) |
+| Source for the download above | [Beta.4 RC5 source](https://github.com/d1ll3x3/larp-coop/tree/v2.0.0-beta.4.5) · [Package verification](https://github.com/d1ll3x3/larp-coop/blob/v2.0.0-beta.4.5/qa/RC5_TRAFFIC.md) |
 | v2 development | [beta4 branch](https://github.com/d1ll3x3/larp-coop/tree/beta4) |
 | Original 0.4.0 code on `main` | [Architecture, build instructions and test history](LEGACY.md) · [Roadmap](ROADMAP.md) |
 

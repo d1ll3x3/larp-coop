@@ -16,14 +16,16 @@
 
 ## Juega a la beta
 
+> **RC5 experimental** · El tráfico puede desaparecer con el tiempo. Seguimos investigando los choques, las ruedas bajo el suelo y los NPC en T.
+
 De 2 a 4 jugadores. Podéis viajar en el mismo vehículo o conducir por separado. Cuando estáis cerca compartís tráfico, persecuciones, clima y hora del día. Si alguien cae, acércate para reanimarlo.
 
-| Plataforma | Descarga · 2.0.0-beta.4.4 | Abre tras descomprimir |
+| Plataforma | Descarga · 2.0.0-beta.4.5 | Abre tras descomprimir |
 | :--- | :--- | :--- |
-| **Windows** · x64 | [ZIP para Windows](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/larp-coop-windows-x86_64.zip) | `coop-launcher.exe` |
-| **Linux** · x64 + Proton | [tar.gz para Linux](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/larp-coop-linux-x86_64.tar.gz) | `./coop-launcher` |
+| **Windows** · x64 | [ZIP para Windows](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.5/larp-coop-windows-x86_64.zip) | `coop-launcher.exe` |
+| **Linux** · x64 + Proton | [tar.gz para Linux](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.5/larp-coop-linux-x86_64.tar.gz) | `./coop-launcher` |
 
-[Notas de la versión](https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.4) · [Sumas de comprobación SHA-256](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/PACKAGES-SHA256SUMS.txt)
+[Notas de la versión](https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.5) · [Sumas de comprobación SHA-256](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.5/PACKAGES-SHA256SUMS.txt)
 
 > [!IMPORTANT]
 > Cada jugador necesita una instalación funcional de **larp**, sus propios archivos del juego para la **versión 1.0.2.1** y la misma versión del mod. Haz una copia de seguridad de tus partidas. Recomendamos empezar en modo libre con dos personas. Las plazas adicionales y las misiones de historia son experimentales.
@@ -60,7 +62,7 @@ El mod se comunica con un cliente local escrito en Rust. Este cliente se conecta
 
 | Qué buscas | Dónde encontrarlo |
 | :--- | :--- |
-| Código de la versión descargable | [Beta.4 RC4](https://github.com/d1ll3x3/larp-coop/tree/v2.0.0-beta.4.4) · [Pruebas del paquete](https://github.com/d1ll3x3/larp-coop/blob/v2.0.0-beta.4.4/qa/RC4_PACKAGE.md) |
+| Código de la versión descargable | [Beta.4 RC5](https://github.com/d1ll3x3/larp-coop/tree/v2.0.0-beta.4.5) · [Pruebas del paquete](https://github.com/d1ll3x3/larp-coop/blob/v2.0.0-beta.4.5/qa/RC5_TRAFFIC.md) |
 | Desarrollo de la v2 | [Rama beta4](https://github.com/d1ll3x3/larp-coop/tree/beta4) |
 | Código original 0.4.0 en `main` | [Arquitectura, compilación y pruebas](LEGACY.md) · [Hoja de ruta](ROADMAP.md) |
 
