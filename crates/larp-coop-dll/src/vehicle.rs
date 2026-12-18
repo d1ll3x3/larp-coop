@@ -1565,6 +1565,11 @@ pub struct CollisionGate {
 }
 
 impl CollisionGate {
+    /// Match the engine freeze applied before the first steering tick.
+    pub fn traffic_spawn(vid: Entity, frozen: bool) -> Self {
+        Self { entity: Some(vid), frozen, ..Self::default() }
+    }
+
     /// Pre-settled gate for an adopted street vehicle whose surrounding ground
     /// collision is already loaded: enters [`CollisionMode::Drive`] immediately
     /// without freezing or re-grounding the car while still arming
@@ -1577,6 +1582,22 @@ impl CollisionGate {
             load_flag_set: false,
             wait_since: None,
         }
+    }
+
+    /// Traffic has no local driver to release on timeout. Retry the request without
+    /// ever giving gravity one frame on an unloaded road. Preserve the shared-car policy.
+    pub fn step_traffic(&mut self, vid: Entity, loaded: bool, needs_road: bool, now: f64) -> CollisionStep {
+        let was_frozen = self.entity == Some(vid) && self.frozen;
+        let mut step = self.step(vid, loaded, needs_road, now);
+        if step.timed_out {
+            self.ready = false;
+            self.wait_since = Some(now);
+            self.frozen = true;
+            step.mode = CollisionMode::SpawnHold;
+            step.set_frozen = (!was_frozen).then_some(true);
+            step.ground_now = false;
+        }
+        step
     }
 
     /// `loaded`: `HAS_COLLISION_LOADED_AROUND_ENTITY(vid)`; `allow_freeze`:
@@ -2808,6 +2829,24 @@ mod tests {
         // Faster reaches farther (but at most LOOKAHEAD_MAX_M past the bonnet).
         assert!(someone_ahead([0.0, 15.0, 0.0], at, &[[0.0, 14.0, 0.0]]));
         assert!(!someone_ahead([0.0, 15.0, 0.0], at, &[[0.0, BONNET_M + LOOKAHEAD_MAX_M + 3.0, 0.0]]));
+    }
+
+    #[test]
+    fn traffic_never_drives_on_unloaded_mesh_even_after_multiple_timeouts() {
+        let mut gate = CollisionGate::default();
+        let id = [1, 2];
+        assert_eq!(gate.step_traffic(id, false, true, 0.0).set_frozen, Some(true));
+        for n in 1..=3 {
+            let step = gate.step_traffic(id, false, true, n as f64 * COLLISION_TIMEOUT_MS);
+            assert!(step.timed_out && step.request_collision && gate.is_frozen());
+            assert!(!step.ground_now && step.set_frozen.is_none());
+            assert!(matches!(step.mode, CollisionMode::SpawnHold));
+        }
+        let ready = gate.step_traffic(id, true, true, 10_000.0);
+        assert!(ready.ground_now && ready.set_frozen == Some(false));
+        assert!(!gate.step_traffic(id, true, true, 10_020.0).ground_now);
+        assert!(matches!(gate.step_traffic(id, false, true, 10_040.0).mode, CollisionMode::RuntimeHold));
+        assert_eq!(gate.step_traffic(id, false, false, 10_060.0).set_frozen, Some(false));
     }
 
     #[test]

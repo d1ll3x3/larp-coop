@@ -1056,6 +1056,48 @@ pub const POP_VEH_STRAIGHT_YAW_DEADBAND_RAD: f32 = 3.5 * std::f32::consts::PI / 
 /// Tighter heading deadband (`1.0°` in radians) used while actively steering through a turn.
 pub const POP_VEH_TURN_YAW_DEADBAND_RAD: f32 = 1.0 * std::f32::consts::PI / 180.0;
 
+/// Conservative centre clearance for inserting a car, including pending requests
+/// from this frame. Ignore traffic on other road decks and the moving car itself.
+pub fn traffic_space_free(at: Vec3, own: Option<usize>, occupied: &[(Option<usize>, Vec3)]) -> bool {
+    at.iter().all(|v| v.is_finite()) && !occupied.iter().any(|&(id, p)| {
+        (own.is_none() || id != own)
+            && (at[2] - p[2]).abs() < 1.6
+            && (at[0] - p[0]).powi(2) + (at[1] - p[1]).powi(2) < 2.4_f32.powi(2)
+    })
+}
+
+/// Avoid reapplying a network impulse into a nearby body after the engine has
+/// already slowed the car. Only the narrow corridor ahead in the commanded
+/// direction matters. Cars leaving a contact must be free to reverse away.
+pub fn traffic_push_blocked(
+    here: Vec3, current: Vec3, requested: Vec3, own: Option<usize>, occupied: &[(Option<usize>, Vec3)],
+) -> bool {
+    let speed = requested[0].hypot(requested[1]);
+    if speed < 0.2 || !speed.is_finite() {
+        return false;
+    }
+    let dx = requested[0] / speed;
+    let dy = requested[1] / speed;
+    if current[0] * dx + current[1] * dy >= speed {
+        return false;
+    }
+    occupied.iter().any(|&(id, p)| {
+        if (own.is_some() && id == own) || (here[2] - p[2]).abs() >= 1.6 {
+            return false;
+        }
+        let x = p[0] - here[0];
+        let y = p[1] - here[1];
+        let forward = x * dx + y * dy;
+        forward > 0.0 && forward < 4.5 && (x * dy - y * dx).abs() < 1.65
+    })
+}
+
+/// A seat assignment is provisional until the engine reports this exact passenger.
+/// Never displace a local driver or another passenger during a delayed handoff.
+pub fn seat_retry_due(occupant: Option<Entity>, now: f64, next_retry: f64) -> bool {
+    occupant.is_none() && now >= next_retry
+}
+
 /// Speed-scaled warp threshold (`34 m + speed * 0.9`) for mirrored traffic vehicles.
 pub fn pop_veh_warp_limit(speed: f32) -> f32 {
     POP_VEH_WARP_BASE_M + speed.max(0.0) * POP_VEH_WARP_SPEED_SCALE
@@ -1266,7 +1308,13 @@ impl PopVehSmoother {
         };
         let mut cmd_vx = inp.slot_vel[0] + ex * gain_scale;
         let mut cmd_vy = inp.slot_vel[1] + ey * gain_scale;
-        let max_spd = speed + POP_VEH_CATCHUP_CAP_MPS;
+        // Do not launch a parked car at highway speed to repair position drift.
+        let boost = if inp.kind.on_wheels() {
+            (1.5 + 1.6 * speed).min(POP_VEH_CATCHUP_CAP_MPS)
+        } else {
+            POP_VEH_CATCHUP_CAP_MPS
+        };
+        let max_spd = speed + boost;
         let cmd_spd = cmd_vx.hypot(cmd_vy);
         if cmd_spd > max_spd && cmd_spd > 1e-4 {
             cmd_vx *= max_spd / cmd_spd;
@@ -1784,6 +1832,62 @@ mod tests {
         assert!(owner_surplus_sweep_due(f64::MIN, 0.0));
         assert!(!owner_surplus_sweep_due(1_000.0, 1_000.0 + OWNER_SURPLUS_SWEEP_EVERY_MS - 1.0));
         assert!(owner_surplus_sweep_due(1_000.0, 1_000.0 + OWNER_SURPLUS_SWEEP_EVERY_MS));
+    }
+
+    #[test]
+    fn traffic_clearance_respects_decks_previous_requests_and_self() {
+        let id = Some(7usize);
+        let pos = [0.0, 0.0, 2.0];
+        let busy = [(id, pos), (None, [8.0, 0.0, 2.0])];
+        assert!(!traffic_space_free(pos, None, &busy));
+        assert!(traffic_space_free(pos, id, &busy));
+        assert!(!traffic_space_free([7.5, 0.0, 2.0], id, &busy));
+        assert!(traffic_space_free([0.0, 0.0, 6.0], None, &busy));
+        assert!(traffic_space_free([3.5, 0.0, 2.0], None, &busy));
+        assert!(!traffic_space_free([f32::NAN; 3], None, &busy));
+    }
+
+    #[test]
+    fn parked_position_drift_is_corrected_at_walking_speed() {
+        let mut sm = PopVehSmoother::default();
+        let mut current = [0.0; 3];
+        for tick in 1..=90 {
+            let plan = sm.step(PopVehInput {
+                kind: VehicleKind::Ground,
+                slot_pos: [12.0, 0.0, 0.0],
+                slot_vel: [0.0; 3],
+                slot_rot: [0.0; 3],
+                slot_steer_i8: 0,
+                here: [0.0; 3],
+                cur_vel: current,
+                cur_rot: [0.0; 3],
+                on_ground: true,
+                now_ms: f64::from(tick) * 16.0,
+            });
+            let PopVehPlan::Drive { velocity, .. } = plan else { panic!("parked car warped") };
+            assert!(velocity[0] > 0.0 && velocity[0] <= 1.501);
+            current = velocity;
+        }
+    }
+
+    #[test]
+    fn stopped_traffic_does_not_accelerate_through_a_blocker() {
+        let request = [0.0, 10.0, 0.0];
+        let blocked = |other| traffic_push_blocked([0.0; 3], [0.0; 3], request, Some(1), &[(Some(2), other)]);
+        assert!(blocked([0.5, 3.8, 0.0]));
+        assert!(!blocked([0.0, -3.0, 0.0]));
+        assert!(!blocked([3.2, 1.0, 0.0]));
+        assert!(!blocked([0.0, 2.0, 4.0]));
+        let front = [(Some(2), [0.0, 3.0, 0.0])];
+        assert!(!traffic_push_blocked([0.0; 3], request, [0.0, 1.0, 0.0], Some(1), &front));
+        assert!(!traffic_push_blocked([0.0; 3], [0.0; 3], request, Some(2), &front));
+    }
+
+    #[test]
+    fn missing_seat_retries_are_paced_and_never_steal_a_seat() {
+        assert!(!seat_retry_due(Some([3, 0]), 600.0, 500.0));
+        assert!(!seat_retry_due(None, 499.0, 500.0));
+        assert!(seat_retry_due(None, 500.0, 500.0));
     }
 
     #[test]

@@ -9,7 +9,11 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
 `unshare -rnm`)** and **native Windows**, tuned for transatlantic links (~130 ms RTT). One player plays the
 *primary* protagonist (the host by default), the other the *secondary* one.
 
-## Beta 4 RC4 · 2.0.0-beta.4.4
+## Beta 4 RC5 · 2.0.0-beta.4.5 · Local test
+
+This build changes traffic placement and collision loading, reduces corrective acceleration and checks whether mirrored passengers actually occupy their seats. Live results are pending. See [traffic test notes](qa/RC5_TRAFFIC.md).
+
+### Previous release · Beta 4 RC4 · 2.0.0-beta.4.4
 
 **Update the server and every client together.** RC4 uses protocol 30 and IPC 28. Close the game before updating and check the installed DLL in the launcher.
 

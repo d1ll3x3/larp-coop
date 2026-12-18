@@ -217,6 +217,7 @@ struct MirrorPed {
     stage: MirrorPedStage,
     /// `(is_shared_vehicle, veh_net_id)` when seated inside a mirrored or shared vehicle.
     seated_veh: Option<(bool, u32)>,
+    next_seat_check_ms: f64,
     smoother: PopPedSmoother,
     hits: HitWatch,
     was_dead: bool,
@@ -259,7 +260,6 @@ struct MirrorVeh {
     handbrake: Option<bool>,
     engine_on: Option<bool>,
     visuals: vehicle::VehicleVisualSync,
-    seeded_motion: bool,
     hits: HitWatch,
     /// The title's boat anchor released on this mirror (boats only).
     unanchored: bool,
@@ -427,6 +427,7 @@ pub struct WorldPop {
     scratch_bound_peds: Vec<Entity>,
     scratch_adopt_vehs: Vec<AdoptEntityEntry>,
     scratch_adopt_peds: Vec<AdoptEntityEntry>,
+    traffic_positions: Vec<(Option<usize>, Vec3)>,
     scratch_asking_vehs: Vec<(usize, Entity, u64, Vec3)>,
     /// Anti-cascade headroom replacement controller (`pending_veh_evictions == 0` + `350 ms` cooldown).
     headroom_gate: HeadroomDemoteGate,
@@ -3168,17 +3169,31 @@ impl WorldPop {
             }
         }
 
-        // Pre-scan unbound vehicles ONCE per tick ONLY if any mirrored vehicle is waiting in `Asking`.
+        // Use the physical pool rather than the last remote position for spawn clearance.
+        // Include pending asks, which may have no engine record yet.
+        self.traffic_positions.clear();
+        for v in self.mirror_vehs.values() {
+            if let MirrorVehStage::Asking { at, .. } = v.stage {
+                self.traffic_positions.push((None, at));
+            }
+        }
         self.scratch_asking_vehs.clear();
         let has_asking = self
             .mirror_vehs
             .values()
             .any(|v| matches!(v.stage, MirrorVehStage::Asking { .. }));
-        if has_asking {
+        if !self.scratch_veh_order.is_empty() {
             let bound = &self.scratch_bound_vehs;
             let ask_out = &mut self.scratch_asking_vehs;
+            let occupied = &mut self.traffic_positions;
             unsafe {
                 rt::each_vehicle(|rec| {
+                    if let Some(pos) = rt::entity_pos(rec) {
+                        occupied.push((Some(rec), pos));
+                    }
+                    if !has_asking {
+                        return;
+                    }
                     let Some(model) = rt::model_key(rec) else { return };
                     let Some(id) = rt::script_id(rec) else { return };
                     if bound.contains(&id) {
@@ -3284,7 +3299,6 @@ impl WorldPop {
                             handbrake: None,
                             engine_on: Some(want_engine),
                             visuals: vehicle::VehicleVisualSync::default(),
-                            seeded_motion: true,
                             hits: HitWatch::default(),
                             unanchored: false,
                             last_steer_ms: 0.0,
@@ -3299,10 +3313,14 @@ impl WorldPop {
                     self.dense_metrics.record_face_pop_defer();
                     funnel.defer_spawn_rate_queued = funnel.defer_spawn_rate_queued.saturating_add(1);
                     continue;
+                } else if !crate::pool::traffic_space_free(slot.pos, None, &self.traffic_positions) {
+                    funnel.defer_spawn_rate_queued = funnel.defer_spawn_rate_queued.saturating_add(1);
+                    continue;
                 } else if let Some(d) = self.pool.acquire_veh(slot.model_hash)
                     && unsafe { exists(d.id) }
                     && let Some(live_rec) = unsafe { rt::live_vehicle_record(d.record, d.id) }
                 {
+                    let recycled_frozen;
                     // 4b. Try 0-allocation recycle pool HIT (consumes 0 new script-vehicle slots!).
                     let want_siren = slot.flags & vflag::SIRENS != 0;
                     let want_engine = (slot.flags & vflag::ENGINE_ON != 0) || want_siren;
@@ -3317,10 +3335,14 @@ impl WorldPop {
                         call(Native::SetVehicleEngineOn, Args::new().entity(d.id).flag(want_engine).flag(true).flag(!want_engine));
                         call(Native::SetEntityLoadCollisionFlag, Args::new().entity(d.id).flag(true));
                         place(d.id, slot.pos, slot.rot[2].rem_euclid(std::f32::consts::TAU));
-                        freeze(d.id, false);
-                        call(Native::SetEntityVelocity, Args::new().entity(d.id).vector(slot.vel));
+                        // Reused cars are parked frozen. Do not drop them onto an unloaded road.
+                        let loaded = collision_loaded(d.id);
+                        freeze(d.id, !loaded);
+                        recycled_frozen = !loaded;
+                        call(Native::SetEntityVelocity, Args::new().entity(d.id).vector([0.0; 3]));
                         rt::set_visible(d.id, true);
                     }
+                    self.traffic_positions.push((Some(live_rec), slot.pos));
                     self.scratch_bound_vehs.push(d.id);
                     self.mirror_vehs.insert(
                         slot.net_id,
@@ -3331,18 +3353,13 @@ impl WorldPop {
                             veh_kind: local_kind.or_else(|| VehicleKind::from_u8(slot.veh_kind)).unwrap_or_default(),
                             local_kind,
                             stage: MirrorVehStage::Here { record: live_rec, id: d.id, model: slot.model_hash },
-                            gate: if unsafe { collision_loaded(d.id) } {
-                                CollisionGate::adopted_settled(d.id)
-                            } else {
-                                CollisionGate::default()
-                            },
+                            gate: CollisionGate::traffic_spawn(d.id, recycled_frozen),
                             smoother: PopVehSmoother::default(),
                             siren: None,
                             brake_lights: None,
                             handbrake: None,
                             engine_on: Some(want_engine),
                             visuals: vehicle::VehicleVisualSync::default(),
-                            seeded_motion: false,
                             hits: HitWatch::default(),
                             unanchored: false,
                             last_steer_ms: 0.0,
@@ -3400,7 +3417,6 @@ impl WorldPop {
                             handbrake: None,
                             engine_on: None,
                             visuals: vehicle::VehicleVisualSync::default(),
-                            seeded_motion: false,
                             hits: HitWatch::default(),
                             unanchored: false,
                             last_steer_ms: 0.0,
@@ -3423,10 +3439,15 @@ impl WorldPop {
                         MirrorVehStage::Loading { model, since, hold } => {
                             if hold.loaded() {
                                 let m = *model;
+                                if !crate::pool::traffic_space_free(slot.pos, None, &self.traffic_positions) {
+                                    funnel.defer_spawn_rate_queued = funnel.defer_spawn_rate_queued.saturating_add(1);
+                                    continue;
+                                }
                                 if can_launch_mirror_veh_ask(asking_inflight, c.pools)
                                     && rt::ask_vehicle(m, slot.pos, slot.rot[2])
                                 {
                                     let h = std::mem::take(hold);
+                                    self.traffic_positions.push((None, slot.pos));
                                     mv.stage = MirrorVehStage::Asking { model: m, since: c.now, at: slot.pos, hold: h };
                                     funnel.defer_asking_vehicle = funnel.defer_asking_vehicle.saturating_add(1);
                                 } else if c.pools.script_veh_headroom() == 0 {
@@ -3456,9 +3477,12 @@ impl WorldPop {
                         MirrorVehStage::Asking { model, since, at, hold } => {
                             let target_model = *model;
                             let want_at = *at;
-                            let match_idx = self.scratch_asking_vehs.iter().position(|&(_, eid, m, p)| {
-                                m == target_model && !self.scratch_bound_vehs.contains(&eid) && far(p, want_at) < 12.0
-                            });
+                            // Two identical models may complete out of request order.
+                            let match_idx = self.scratch_asking_vehs.iter().enumerate()
+                                .filter(|&(_, &(_, eid, m, p))| m == target_model
+                                    && !self.scratch_bound_vehs.contains(&eid) && far(p, want_at) < 12.0)
+                                .min_by(|(_, a), (_, b)| far(a.3, want_at).total_cmp(&far(b.3, want_at)))
+                                .map(|(i, _)| i);
                             let found = match_idx.map(|idx| {
                                 let (rec, id, _, _) = self.scratch_asking_vehs.swap_remove(idx);
                                 (rec, id)
@@ -3485,10 +3509,13 @@ impl WorldPop {
                                         mv.veh_kind = lk;
                                     }
                                     mv.stage = MirrorVehStage::Here { record, id, model: target_model };
-                                    mv.gate = CollisionGate::default();
+                                    let frozen = !collision_loaded(id);
+                                    if frozen {
+                                        freeze(id, true);
+                                    }
+                                    mv.gate = CollisionGate::traffic_spawn(id, frozen);
                                     mv.smoother.reset();
                                     mv.engine_on = Some(want_engine);
-                                    mv.seeded_motion = false;
                                     mv.unanchored = false;
                                     mv.last_steer_ms = 0.0;
                                     mv.materialized_at_ms = c.now;
@@ -3515,7 +3542,7 @@ impl WorldPop {
                                 remove_this = true;
                             } else {
                                 *record = rt::live_vehicle_record(*record, vid).unwrap_or(0);
-                                let (w, h, to, vis) = steer_mirror_vehicle(vid, mv, slot, c.me, c.now, col_req);
+                                let (w, h, to, vis) = steer_mirror_vehicle(vid, mv, slot, c.me, c.now, col_req, &mut self.traffic_positions);
                                 self.tick_veh_warps = self.tick_veh_warps.saturating_add(w);
                                 self.tick_col_holds = self.tick_col_holds.saturating_add(h);
                                 self.tick_col_timeouts = self.tick_col_timeouts.saturating_add(to);
@@ -3994,6 +4021,7 @@ impl WorldPop {
                             entity_gen: slot.entity_gen,
                             stage: MirrorPedStage::Here { record, id, model: slot.model_hash },
                             seated_veh: None,
+                            next_seat_check_ms: 0.0,
                             smoother: PopPedSmoother::default(),
                             hits: HitWatch::default(),
                             was_dead: false,
@@ -4016,7 +4044,7 @@ impl WorldPop {
                         funnel.defer_ped_pool_watermark = funnel.defer_ped_pool_watermark.saturating_add(1);
                         continue;
                     }
-                    let mut initial_seat = None;
+                    let initial_seat;
                     unsafe {
                         call(Native::ClearPedTasksImmediately, Args::new().entity(d.id).flag(false).flag(true));
                         call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(d.id).flag(true));
@@ -4037,12 +4065,8 @@ impl WorldPop {
                         }
                         place(d.id, spawn_pos, slot.heading);
                         freeze(d.id, false);
+                        initial_seat = prime_ped_pose(d.id, slot, is_human, parent_veh, is_shared_parent, c.now);
                         rt::set_visible(d.id, true);
-                        if is_human && let Some(vid) = parent_veh {
-                            call(Native::SetPedIntoVehicle, Args::new().entity(d.id).entity(vid).int(i32::from(slot.seat)));
-                            call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(d.id).int(1));
-                            initial_seat = Some((is_shared_parent, slot.veh_net_id));
-                        }
                     }
                     if !is_human {
                         live_animals = live_animals.saturating_add(1);
@@ -4055,6 +4079,7 @@ impl WorldPop {
                             entity_gen: slot.entity_gen,
                             stage: MirrorPedStage::Here { record: live_rec, id: d.id, model: slot.model_hash },
                             seated_veh: initial_seat,
+                            next_seat_check_ms: c.now + 500.0,
                             smoother: PopPedSmoother::default(),
                             hits: HitWatch::default(),
                             was_dead: false,
@@ -4102,6 +4127,7 @@ impl WorldPop {
                             entity_gen: slot.entity_gen,
                             stage: MirrorPedStage::Loading { number, model: slot.model_hash, since: c.now, hold },
                             seated_veh: None,
+                            next_seat_check_ms: 0.0,
                             smoother: PopPedSmoother::default(),
                             hits: HitWatch::default(),
                             was_dead: false,
@@ -4163,16 +4189,13 @@ impl WorldPop {
                                                 if slot.kind == PopPedKind::Ambient as u8 {
                                                     calm_ambient_mirror(id, is_human);
                                                 }
-                                                rt::set_visible(id, true);
                                                 if is_police && is_human {
                                                     call(Native::SetPedLawBehaviour, Args::new().entity(id).int(1));
                                                     call(Native::SetDriverAggressiveness, Args::new().entity(id).float(1.0));
                                                 }
-                                                if is_human && let Some(vid) = parent_veh {
-                                                    call(Native::SetPedIntoVehicle, Args::new().entity(id).entity(vid).int(i32::from(slot.seat)));
-                                                    call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(id).int(1));
-                                                    mp.seated_veh = Some((is_shared_parent, slot.veh_net_id));
-                                                }
+                                                mp.seated_veh = prime_ped_pose(id, slot, is_human, parent_veh, is_shared_parent, c.now);
+                                                mp.next_seat_check_ms = c.now + 500.0;
+                                                rt::set_visible(id, true);
                                                 if !is_human {
                                                     live_animals = live_animals.saturating_add(1);
                                                 }
@@ -4326,6 +4349,7 @@ unsafe fn steer_mirror_vehicle(
     me: Entity,
     now: f64,
     col_req: &mut vehicle::CollisionRequestScheduler,
+    occupied: &mut Vec<(Option<usize>, Vec3)>,
 ) -> (u32, u32, u32, u32) {
     unsafe {
         let Some(here) = coords(vid) else { return (0, 0, 0, 0) };
@@ -4343,28 +4367,27 @@ unsafe fn steer_mirror_vehicle(
             unanchor_boat(vid);
             mv.unanchored = true;
         }
-        let target_heading = slot.rot[2].rem_euclid(std::f32::consts::TAU);
-
-        let gate = mv.gate.step(vid, collision_loaded(vid), true, now);
+        let afloat = (mv.veh_kind == VehicleKind::Boat || caps.is_verified_boat())
+            && call(Native::GetEntitySubmergedLevel, Args::new().entity(vid))
+                .map(float_of).is_some_and(|s| s > 0.01);
+        let gate = mv.gate.step_traffic(vid, collision_loaded(vid), !afloat, now);
         let col_hold = u32::from(gate.set_frozen == Some(true));
         let col_to = u32::from(gate.timed_out);
         if gate.set_load_flag {
             call(Native::SetEntityLoadCollisionFlag, Args::new().entity(vid).flag(true));
         }
         if gate.request_collision {
-            col_req.consider((1u64 << 32) | u64::from(slot.net_id), slot.pos);
+            col_req.consider((1u64 << 32) | u64::from(slot.net_id), here);
         }
         if let Some(f) = gate.set_frozen {
             freeze(vid, f);
         }
-        if gate.ground_now && verified_wheeled {
+        if gate.ground_now && verified_wheeled && slot.flags & vflag::ON_WHEELS != 0 {
             call(Native::SetVehicleOnGroundProperly, Args::new().entity(vid).flag(false).int(0).flag(false));
         }
         if matches!(gate.mode, CollisionMode::SpawnHold | CollisionMode::RuntimeHold) {
-            put(vid, vehicle::glide_pos(here, slot.pos));
-            call(Native::SetEntityHeading, Args::new().entity(vid).float(target_heading));
+            // Keep the body at the requested collision location until the road is ready.
             mv.smoother.reset();
-            mv.seeded_motion = false;
             return (0, col_hold, col_to, 0);
         }
 
@@ -4426,18 +4449,9 @@ unsafe fn steer_mirror_vehicle(
             0
         };
 
-        // Zero-lurch seed on the first frame CollisionGate settles (!mv.gate.is_frozen()) for a moving vehicle.
+        // A single control path owns the initial impulse, including the first
+        // tick after a collision hold. Never seed both forward and world velocity.
         let speed = slot.vel[0].hypot(slot.vel[1]);
-        if !mv.gate.is_frozen() && !mv.seeded_motion {
-            mv.seeded_motion = true;
-            if speed > 0.8 {
-                if want_engine && wheeled_drivetrain {
-                    call(Native::SetVehicleForwardSpeed, Args::new().entity(vid).float(speed).flag(false));
-                }
-                call(Native::SetEntityVelocity, Args::new().entity(vid).vector(slot.vel));
-            }
-        }
-
         let on_ground = !verified_wheeled
             || call(Native::IsVehicleOnAllWheels, Args::new().entity(vid)).is_some_and(|r| r[0] as u8 != 0)
             || !asks(Native::IsEntityInAir, vid);
@@ -4457,33 +4471,42 @@ unsafe fn steer_mirror_vehicle(
             on_ground,
             now_ms: now,
         }) {
-            PopVehPlan::Warp { mut pos, heading: h, vel } => {
-                warps = 1;
-                if verified_wheeled {
-                    let mut gz = 0.0f32;
-                    let mut norm = [0.0f32; 4];
-                    let ok = call(
-                        Native::GetGroundZAndNormalFor3dCoord,
-                        Args::new()
-                            .vector([pos[0], pos[1], pos[2] + 1.5])
-                            .cell(&raw mut gz as u64)
-                            .cell(&raw mut norm as u64),
-                    )
-                    .is_some_and(|r| r[0] as u8 != 0);
-                    if ok && gz.is_finite() && (gz - pos[2]).abs() < 4.0 {
-                        pos[2] = gz + 0.15;
-                    }
+            PopVehPlan::Warp { pos, heading: h, vel } => {
+                if !crate::pool::traffic_space_free(pos, live_rec, occupied) {
+                    return (0, col_hold, col_to, vis_applied);
                 }
+                warps = 1;
+                log!("traffic warp id={} gap={:.2}m speed={:.2}m/s dz={:.2}m",
+                    slot.net_id, far(here, pos), speed, pos[2] - here[2]);
+                occupied.push((live_rec, pos));
+                // Preserve the authoritative vehicle origin on slopes and stacked roads.
+                // Recheck the new location before applying speed or grounding the car.
                 place(vid, pos, h);
-                if verified_wheeled {
+                if !afloat && !collision_loaded(vid) {
+                    freeze(vid, true);
+                    mv.gate = CollisionGate::traffic_spawn(vid, true);
+                    mv.smoother.reset();
+                    col_req.consider((1u64 << 32) | u64::from(slot.net_id), pos);
+                    return (warps, 1, col_to, vis_applied);
+                }
+                if verified_wheeled && slot.flags & vflag::ON_WHEELS != 0 {
                     call(Native::SetVehicleOnGroundProperly, Args::new().entity(vid).flag(false).int(0).flag(false));
                 }
-                if speed > 0.8 && want_engine && wheeled_drivetrain {
-                    call(Native::SetVehicleForwardSpeed, Args::new().entity(vid).float(speed).flag(false));
+                if !verified_wheeled || !crate::pool::traffic_push_blocked(pos, [0.0; 3], vel, live_rec, occupied) {
+                    call(Native::SetEntityVelocity, Args::new().entity(vid).vector(vel));
+                } else {
+                    call(Native::SetEntityVelocity, Args::new().entity(vid).vector([0.0; 3]));
                 }
-                call(Native::SetEntityVelocity, Args::new().entity(vid).vector(vel));
             }
             PopVehPlan::Drive { velocity, steer_bias, handbrake, rotation } => {
+                if verified_wheeled && on_ground
+                    && crate::pool::traffic_push_blocked(here, cur_vel, velocity, live_rec, occupied)
+                {
+                    if let Some(rec) = live_rec {
+                        let _ = rt::set_vehicle_controls(rec, steer_bias, 0.0, 1.0, 0.0);
+                    }
+                    return (0, col_hold, col_to, vis_applied);
+                }
                 let want_hb = handbrake || (!want_engine && (slot.flags & vflag::HANDBRAKE != 0) && speed < 0.5);
                 let cur_h = if cur_rot[2].is_finite() { cur_rot[2].rem_euclid(std::f32::consts::TAU) } else { slot.rot[2] };
                 let drive = vehicle::proxy_drive_controls(mv.veh_kind, slot.flags, slot.vel, cur_vel, velocity, cur_h, on_ground, want_hb);
@@ -4495,6 +4518,13 @@ unsafe fn steer_mirror_vehicle(
                 debug_assert!(!vehicle::should_invoke_steer_bias_fallback(write));
                 if write == VehicleControlWrite::Applied {
                     mv.handbrake = Some(want_hb);
+                }
+                // Let the settled suspension sleep. Keep the handbrake but avoid
+                // waking the physics body with a velocity write every frame.
+                if handbrake && verified_wheeled && matches!(rotation, RotationPlan::Nothing)
+                    && cur_vel[0].hypot(cur_vel[1]) < 0.05 && cur_vel[2].abs() < 0.05
+                {
+                    return (0, col_hold, col_to, vis_applied);
                 }
                 // Rotation first, wheel wake OR velocity last (never both on the same tick).
                 match rotation {
@@ -4516,6 +4546,47 @@ unsafe fn steer_mirror_vehicle(
             }
         }
         (warps, col_hold, col_to, vis_applied)
+    }
+}
+
+// A newly created or recycled pedestrian may have no task until the next population
+// scan. Give live humans a native idle before showing them, including failed boardings.
+unsafe fn prime_ped_pose(
+    pid: Entity, slot: &PopPedSlot, human: bool, parent: Option<Entity>, shared: bool, now: f64,
+) -> Option<(bool, u32)> {
+    if !human || slot.flags & pop_pflag::DEAD != 0 {
+        return None;
+    }
+    unsafe {
+        if let Some(vid) = parent {
+            if try_seat_mirror(pid, vid, slot.seat, now, 0.0) {
+                return Some((shared, slot.veh_net_id));
+            }
+        } else {
+            call(Native::TaskStandStill, Args::new().entity(pid).int(-1));
+        }
+    }
+    None
+}
+
+// Check the physical seat, including re-created parents with the same network ID.
+// A missing native result is not proof of an empty seat.
+unsafe fn try_seat_mirror(pid: Entity, vid: Entity, seat: i8, now: f64, retry_at: f64) -> bool {
+    unsafe {
+        let args = || Args::new().entity(vid).int(i32::from(seat));
+        let current = call(Native::GetPedInVehicleSeat, args());
+        if current.and_then(entity_of) == Some(pid) {
+            return true;
+        }
+        call(Native::TaskStandStill, Args::new().entity(pid).int(-1));
+        if let Some(raw) = current
+            && crate::pool::seat_retry_due(entity_of(raw), now, retry_at)
+        {
+            call(Native::SetPedIntoVehicle, Args::new().entity(pid).entity(vid).int(i32::from(seat)));
+            call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(pid).int(1));
+            return call(Native::GetPedInVehicleSeat, args()).and_then(entity_of) == Some(pid);
+        }
+        false
     }
 }
 
@@ -4573,14 +4644,11 @@ unsafe fn drive_mirror_ped(
         // A mirrored vehicle is steered from the cell owner's stream: its occupants stay strictly
         // passive (no local driving AI such as a chase task, which would fight the authoritative
         // steering until the error forces a warp). Combat tasks are only for peds on foot.
-        if let Some(vid) = parent_veh {
-            let seat_key = Some((is_shared_parent, slot.veh_net_id));
-            if mp.seated_veh != seat_key {
-                call(Native::SetBlockingOfNonTemporaryEvents, Args::new().entity(pid).flag(true));
-                call(Native::SetPedKeepTask, Args::new().entity(pid).flag(true));
-                call(Native::SetPedIntoVehicle, Args::new().entity(pid).entity(vid).int(i32::from(slot.seat)));
-                call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(pid).int(1));
-                mp.seated_veh = seat_key;
+        if let Some(vid) = parent_veh.filter(|_| mp.is_human) {
+            if c.now >= mp.next_seat_check_ms {
+                let confirmed = try_seat_mirror(pid, vid, slot.seat, c.now, mp.next_seat_check_ms);
+                mp.next_seat_check_ms = c.now + 500.0;
+                mp.seated_veh = confirmed.then_some((is_shared_parent, slot.veh_net_id));
             }
             mp.smoother.reset_on_foot();
             return;
@@ -4589,6 +4657,7 @@ unsafe fn drive_mirror_ped(
             mp.smoother.reset_on_foot();
             return;
         }
+        mp.next_seat_check_ms = 0.0;
         if mp.seated_veh.take().is_some() {
             place(pid, slot.pos, slot.heading);
             mp.smoother.reset();

@@ -30,6 +30,13 @@ larp-coop is distributed under the GNU General Public License v3.0 or later (see
 - `test-chaos.sh` drives an external, MIT-licensed network chaos relay (`coop-anything/tools/chaos`); it is not
   included in this repository.
 
+## Traffic research
+
+For RC5 we compared vehicle correction, idle handling and observer playback with
+[NextGenM](https://github.com/skbenni/NextGenM/blob/87ab6015f14fb73c6ebf40302058f7c903dc361d/client/core/src/ngm_drive.c)
+and [AmericasM](https://github.com/Vonsek/AmericasM/blob/793811085cd87ee4c9c7c26bcb71034d838db4eb/crates/americasm-client-asi/src/world_sync.rs#L15963-L15980).
+These references informed the review. The traffic changes were implemented independently.
+
 ## Game content
 
 This repository contains no game files, copyrighted game code or assets. The runtime identifiers it checks
