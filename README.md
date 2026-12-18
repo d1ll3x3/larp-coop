@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.2"><img alt="Beta 4 RC2" src="https://img.shields.io/badge/beta-4%20RC2-ff694d?style=flat-square&amp;labelColor=102739"></a>
+  <a href="https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.4"><img alt="Beta 4 RC4" src="https://img.shields.io/badge/beta-4%20RC4-ff694d?style=flat-square&amp;labelColor=102739"></a>
   <img alt="2–4 players" src="https://img.shields.io/badge/players-2%E2%80%934-11deca?style=flat-square&amp;labelColor=102739">
   <img alt="Game build 1.0.2.1" src="https://img.shields.io/badge/build-1.0.2.1-11deca?style=flat-square&amp;labelColor=102739">
   <a href="LICENSE"><img alt="GPL-3.0 or later" src="https://img.shields.io/badge/license-GPL--3.0%2B-11deca?style=flat-square&amp;labelColor=102739"></a>
@@ -25,12 +25,12 @@
 
 Pick a driver, ride shotgun or bring a second car. Nearby players share traffic, police pursuits, weather and time of day. If a teammate goes down, get close to revive them.
 
-| Platform | Download · 2.0.0-beta.4.2 | Open after extracting |
+| Platform | Download · 2.0.0-beta.4.4 | Open after extracting |
 | :--- | :--- | :--- |
-| **Windows** · x64 | [Windows ZIP](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.2/larp-coop-windows-x86_64.zip) | `coop-launcher.exe` |
-| **Linux** · x64 + Proton | [Linux tar.gz](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.2/larp-coop-linux-x86_64.tar.gz) | `./coop-launcher` |
+| **Windows** · x64 | [Windows ZIP](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/larp-coop-windows-x86_64.zip) | `coop-launcher.exe` |
+| **Linux** · x64 + Proton | [Linux tar.gz](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/larp-coop-linux-x86_64.tar.gz) | `./coop-launcher` |
 
-[Release notes](https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.2) · [SHA-256 checksums](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.2/PACKAGES-SHA256SUMS.txt)
+[Release notes](https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.4) · [SHA-256 checksums](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/PACKAGES-SHA256SUMS.txt)
 
 > [!IMPORTANT]
 > Everyone needs a working **larp** installation, their own game files for **build 1.0.2.1** and the same mod version. Back up your saves before testing. Start with two players in free roam. Extra player slots and story missions are experimental.
@@ -45,9 +45,9 @@ Pick a driver, ride shotgun or bring a second car. Nearby players share traffic,
 <details>
 <summary><strong>Roles, outfits and known issues</strong></summary>
 
-- **Primary** and **Secondary** occupy the two story slots. Players three and four use extra NPC slots in RC2.
-- Use **F1 → LOOK → SAVE LOOK** to save an equipped outfit locally. Restore it on the same character model. Full NPC swaps can affect phone access and inventory.
-- RC2 can crash during character changes. Traffic may appear late in busy streets, and shared vehicles can take unexpected damage during handoffs.
+- **Primary** and **Secondary** are the story slots. Other players see the third and fourth players as NPCs. Local NPC swaps are disabled to protect phone and inventory access.
+- Save clothing and hair locally with **F1 → LOOK → SAVE LOOK**. Restore the look on the same model.
+- Update everyone to protocol 30, including the server. Full mode shares active entities across the server. Engine limits still affect visible traffic. Dense streets, driver changes and stability need live testing.
 - Free roam is the best place to start. Mission progression and rewards in a full co-op campaign are still being tested.
 
 </details>
@@ -67,7 +67,7 @@ The mod runs inside the game and exchanges state with a local Rust client. The c
 
 | Looking for | Start here |
 | :--- | :--- |
-| Source for the download above | [Beta.4 RC2 source](https://github.com/d1ll3x3/larp-coop/tree/v2.0.0-beta.4.2) · [Package verification](https://github.com/d1ll3x3/larp-coop/blob/v2.0.0-beta.4.2/qa/BETA4_PACKAGE.md) |
+| Source for the download above | [Beta.4 RC4 source](https://github.com/d1ll3x3/larp-coop/tree/v2.0.0-beta.4.4) · [Package verification](https://github.com/d1ll3x3/larp-coop/blob/v2.0.0-beta.4.4/qa/RC4_PACKAGE.md) |
 | v2 development | [beta4 branch](https://github.com/d1ll3x3/larp-coop/tree/beta4) |
 | Original 0.4.0 code on `main` | [Architecture, build instructions and test history](LEGACY.md) · [Roadmap](ROADMAP.md) |
 

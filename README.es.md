@@ -18,12 +18,12 @@
 
 De 2 a 4 jugadores. Podéis viajar en el mismo vehículo o conducir por separado. Cuando estáis cerca compartís tráfico, persecuciones, clima y hora del día. Si alguien cae, acércate para reanimarlo.
 
-| Plataforma | Descarga · 2.0.0-beta.4.2 | Abre tras descomprimir |
+| Plataforma | Descarga · 2.0.0-beta.4.4 | Abre tras descomprimir |
 | :--- | :--- | :--- |
-| **Windows** · x64 | [ZIP para Windows](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.2/larp-coop-windows-x86_64.zip) | `coop-launcher.exe` |
-| **Linux** · x64 + Proton | [tar.gz para Linux](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.2/larp-coop-linux-x86_64.tar.gz) | `./coop-launcher` |
+| **Windows** · x64 | [ZIP para Windows](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/larp-coop-windows-x86_64.zip) | `coop-launcher.exe` |
+| **Linux** · x64 + Proton | [tar.gz para Linux](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/larp-coop-linux-x86_64.tar.gz) | `./coop-launcher` |
 
-[Notas de la versión](https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.2) · [Sumas de comprobación SHA-256](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.2/PACKAGES-SHA256SUMS.txt)
+[Notas de la versión](https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.4) · [Sumas de comprobación SHA-256](https://github.com/d1ll3x3/larp-coop/releases/download/v2.0.0-beta.4.4/PACKAGES-SHA256SUMS.txt)
 
 > [!IMPORTANT]
 > Cada jugador necesita una instalación funcional de **larp**, sus propios archivos del juego para la **versión 1.0.2.1** y la misma versión del mod. Haz una copia de seguridad de tus partidas. Recomendamos empezar en modo libre con dos personas. Las plazas adicionales y las misiones de historia son experimentales.
@@ -38,9 +38,9 @@ De 2 a 4 jugadores. Podéis viajar en el mismo vehículo o conducir por separado
 <details>
 <summary><strong>Personajes, vestuario y fallos conocidos</strong></summary>
 
-- **Primary** y **Secondary** ocupan las dos plazas de historia. El tercer y cuarto jugador usan personajes adicionales en RC2.
-- Para guardar el aspecto equipado en tu equipo, usa **F1 → LOOK → SAVE LOOK**. Restáuralo en el mismo modelo de personaje. Cambiar a un NPC completo puede afectar al teléfono y al inventario.
-- La RC2 puede cerrarse al cambiar de personaje. En calles concurridas pueden aparecer coches tarde y al cambiar de conductor se han observado daños inesperados.
+- **Primary** y **Secondary** son las plazas de historia. Los jugadores tercero y cuarto se muestran como NPC a los demás. El cambio local a NPC está desactivado para proteger el teléfono y el inventario.
+- Guarda la ropa y el pelo con **F1 → LOOK → SAVE LOOK** y restaura el aspecto en el mismo modelo.
+- Actualizad todos al protocolo 30, incluido el servidor. En modo Full se comparten las entidades activas del servidor. La densidad visible depende del motor. Siguen en pruebas el tráfico urbano, los cambios de conductor y la estabilidad.
 - La campaña cooperativa completa sigue en pruebas, incluido el progreso de las misiones y sus recompensas.
 
 </details>
@@ -60,7 +60,7 @@ El mod se comunica con un cliente local escrito en Rust. Este cliente se conecta
 
 | Qué buscas | Dónde encontrarlo |
 | :--- | :--- |
-| Código de la versión descargable | [Beta.4 RC2](https://github.com/d1ll3x3/larp-coop/tree/v2.0.0-beta.4.2) · [Pruebas del paquete](https://github.com/d1ll3x3/larp-coop/blob/v2.0.0-beta.4.2/qa/BETA4_PACKAGE.md) |
+| Código de la versión descargable | [Beta.4 RC4](https://github.com/d1ll3x3/larp-coop/tree/v2.0.0-beta.4.4) · [Pruebas del paquete](https://github.com/d1ll3x3/larp-coop/blob/v2.0.0-beta.4.4/qa/RC4_PACKAGE.md) |
 | Desarrollo de la v2 | [Rama beta4](https://github.com/d1ll3x3/larp-coop/tree/beta4) |
 | Código original 0.4.0 en `main` | [Arquitectura, compilación y pruebas](LEGACY.md) · [Hoja de ruta](ROADMAP.md) |
 
