@@ -4,7 +4,7 @@
 #     and larp-coop-dll (IPC v28 CreateFileW/MapViewOfFile, VEH crash guard
 #     armed on LoadLibraryW, script-thread ride hook with others suspended, PE
 #     parsing, memory safety checks).
-#  2. Shared-memory IPC v28 across the Linux <-> Wine boundary (protocol v29):
+#  2. Shared-memory IPC v28 across the Linux <-> Wine boundary (protocol v30):
 #     Linux coop-server + Linux coop-client <-> Wine coop-client.exe over UDP,
 #     verifying Wine reads Linux's IPC v28 file via Z:\ and Linux reads Wine's
 #     IPC v28 file, including deterministic roles, positions, waypoints,
@@ -35,7 +35,7 @@ cargo test --offline --locked --target x86_64-pc-windows-msvc -p coop-proto -p c
   | grep -E "^test |test result|panicked|error" | tee "$RUN/unit.txt"
 if grep -qE "FAILED|panicked|^error" "$RUN/unit.txt"; then echo "WINE: FAIL (unit tests)"; exit 1; fi
 
-echo "== IPC v28 + Client-Server across Linux <-> Wine (protocol v29)"
+echo "== IPC v28 + Client-Server across Linux <-> Wine (protocol v30)"
 cargo build --offline --locked --release --target x86_64-unknown-linux-gnu -p coop-server -p coop-client >/dev/null 2>&1
 cargo build --offline --locked --release --target x86_64-pc-windows-msvc -p coop-server -p coop-client >/dev/null 2>&1
 LSRV=target/x86_64-unknown-linux-gnu/release/coop-server

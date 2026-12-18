@@ -169,7 +169,7 @@ impl GlobalPopEntry {
         if is_veh {
             PopVehKind::from_u8(self.kind).is_some()
                 && VehicleKind::from_u8(self.sub_kind).is_some()
-                && (self.flags & !vflag::KNOWN) == 0
+                && (u32::from(self.flags) & !u32::from(vflag::KNOWN)) == 0
         } else {
             PopPedKind::from_u8(self.kind).is_some() && (self.flags & !pop_pflag::KNOWN) == 0
         }
@@ -202,7 +202,7 @@ impl GlobalPopDelta {
             return false;
         }
         if is_veh {
-            (self.flags & !vflag::KNOWN) == 0
+            (u32::from(self.flags) & !u32::from(vflag::KNOWN)) == 0
         } else {
             (self.flags & !pop_pflag::KNOWN) == 0
         }

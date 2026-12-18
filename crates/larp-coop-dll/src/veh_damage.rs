@@ -256,7 +256,12 @@ pub fn plan_damage_apply(prev: Option<VehicleDamageState>, target: VehicleDamage
     {
         plan.set_dirt_tenths = Some(target.dirt_tenths);
     }
-    if is_destroyed(target) && !is_destroyed(base) {
+    // A wreck first seen on join, proxy recreation or handoff is a state, not a
+    // new blast. A synthetic fixed/default baseline cannot prove a live transition.
+    // Still apply the replicated HP and visible damage above.
+    if is_destroyed(target)
+        && prev.is_some_and(|p| p.fixed_epoch == target.fixed_epoch && !is_destroyed(p))
+    {
         plan.explode_vehicle = true;
     }
     plan
@@ -625,7 +630,9 @@ impl VehDamageLedger {
                 committed.door_open_mask = prev.map_or(0, |p| p.door_open_mask);
             }
         }
-        if plan.is_empty() && !deferred {
+        // Cache even a pristine first observation on this handle. Otherwise a later
+        // live destruction is indistinguishable from a wreck first streamed in.
+        if plan.is_empty() && !deferred && prev.is_some() {
             return None;
         }
         Some((plan, committed, deferred))
@@ -1589,6 +1596,28 @@ mod tests {
                 "mechanical HP drop alone on proxy must never emit guest damage"
             );
         }
+    }
+
+    #[test]
+    fn wreck_snapshot_does_not_replay_explosion_after_join_repair_or_proxy_recreation() {
+        let wreck = VehicleDamageState { engine_hp: 0, petrol_hp: 0, entity_hp: 0, ..Default::default() };
+        let mut ledger = VehDamageLedger::default();
+        ledger.receive_remote(false, 7, VehicleDamageState::default());
+        let (initial, state) = ledger.next_apply(false, 7, [1, 0], 10.0).unwrap();
+        assert!(initial.is_empty());
+        ledger.mark_applied(false, 7, [1, 0], state, 10.0);
+        ledger.receive_remote(false, 7, wreck);
+        assert!(ledger.next_apply(false, 7, [1, 0], 20.0).unwrap().0.explode_vehicle);
+        assert!(!ledger.next_apply(false, 7, [2, 0], 20.0).unwrap().0.explode_vehicle);
+        let first = plan_damage_apply(None, wreck);
+        assert!(!first.explode_vehicle);
+        assert_eq!(first.set_engine_hp, Some(0));
+        let broken = VehicleDamageState { door_broken_mask: 1, ..wreck };
+        let refresh = plan_damage_apply(Some(broken), wreck);
+        assert!(refresh.call_fixed_first && !refresh.explode_vehicle);
+        let later = VehicleDamageState { fixed_epoch: 1, ..wreck };
+        assert!(!plan_damage_apply(Some(VehicleDamageState::default()), later).explode_vehicle);
+        assert!(plan_damage_apply(Some(VehicleDamageState::default()), wreck).explode_vehicle);
     }
 
     #[test]

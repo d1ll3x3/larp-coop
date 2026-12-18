@@ -304,6 +304,18 @@ impl GlobalPopCache {
         if sync_epoch > self.sync_epoch {
             self.switch_epoch(sync_epoch);
         }
+        // A retransmission must never rewind a live pose, resurrect a retired ID,
+        // or reset the loss timer with obsolete population totals.
+        if snapshot_seq != 0 && self.snapshot_seq != 0 {
+            if snapshot_seq == self.snapshot_seq {
+                let received = if is_veh { &self.veh_pages_received } else { &self.ped_pages_received };
+                if received.contains(&page_idx) {
+                    return;
+                }
+            } else if self.snapshot_seq.wrapping_sub(snapshot_seq) < 32_768 {
+                return;
+            }
+        }
         self.server_total_peds = server_total_peds;
         self.server_total_vehs = server_total_vehs;
         self.pages_received = self.pages_received.saturating_add(1);
@@ -311,12 +323,6 @@ impl GlobalPopCache {
 
         if snapshot_seq != 0 {
             if snapshot_seq != self.snapshot_seq {
-                // Reject wrap-older snapshot sequences if we already completed a newer one.
-                let older = self.snapshot_seq != 0
-                    && self.snapshot_seq.wrapping_sub(snapshot_seq) < 32_768;
-                if older {
-                    return;
-                }
                 self.snapshot_seq = snapshot_seq;
                 self.ped_page_count = 0;
                 self.veh_page_count = 0;
@@ -950,6 +956,20 @@ mod tests {
             veh_net_id: 0,
             pos: [x, 0.0, 5.0],
             heading: 0.0,
+        }
+    }
+
+    #[test]
+    fn delayed_snapshot_cannot_resurrect_a_despawned_vehicle_or_rewind_totals() {
+        let mut cache = GlobalPopCache::default();
+        let car = mk_entry(7, 1, 2, PopVehKind::Ambient as u8, 10.0);
+        cache.apply_page(1, 2, true, 0, 1, 0, 1, &[car], 100);
+        assert!(cache.vehs.contains_key(&7));
+        cache.apply_despawn(1, 0, 0, &[], &[(7, 1)], 110);
+        for seq in [2, 1] {
+            cache.apply_page(1, seq, true, 0, 1, 0, 1, &[car], 120);
+            assert!(cache.vehs.is_empty());
+            assert_eq!(cache.server_total_vehs, 0);
         }
     }
 

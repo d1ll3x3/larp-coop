@@ -8291,6 +8291,8 @@ unsafe fn step_vehicle_damages(g: &mut Game, zone_owner_shared: bool, now: f64) 
                 g.sync_diag.veh_door_ops = g.sync_diag.veh_door_ops.saturating_add(ops);
                 g.veh_damages.mark_applied(false, nid, id, target, now);
                 continue;
+            } else if !deferred {
+                g.veh_damages.mark_applied(false, nid, id, target, now);
             }
         }
         // Guest -> Owner damage relay: if the local guest shot tyres/windows or rammed this
@@ -8350,6 +8352,8 @@ unsafe fn step_vehicle_damages(g: &mut Game, zone_owner_shared: bool, now: f64) 
             applies += 1;
             let ops = unsafe { apply_vehicle_damage_plan(id, plan) };
             g.sync_diag.veh_door_ops = g.sync_diag.veh_door_ops.saturating_add(ops);
+            g.veh_damages.mark_applied(true, nid32, id, target, now);
+        } else if !deferred {
             g.veh_damages.mark_applied(true, nid32, id, target, now);
         }
     }

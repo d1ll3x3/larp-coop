@@ -3494,12 +3494,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             let me_vel = me_loc.map_or([0.0; 3], |l| l.vel);
             let dist_to_me = |pos: [f32; 3]| -> f32 { me_pos.map_or(0.0, |m| distance(m, pos)) };
 
-            let (projected_vehs, projected_peds, overflow_peds, overflow_vehs): (
-                Vec<(u16, PopVehState, u32)>,
-                Vec<(u16, PopPedState, u32)>,
-                u16,
-                u16,
-            ) = if self.zone.profile == PopProfile::Full as u8 {
+            let (projected_vehs, projected_peds, overflow_peds, overflow_vehs) = if self.zone.profile == PopProfile::Full as u8 {
                 let live_vehs: HashMap<u16, (PopVehState, u32)> = self
                     .pop_vehs
                     .iter()

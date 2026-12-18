@@ -3409,6 +3409,20 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                 retired.push((id, current));
             }
         }
+        // A disconnect drops both local ID maps before the zone election. The election
+        // can reassign the canonical entity even when the successor is now Solo.
+        // Reconcile those unbound records too, retaining only an active adoption lease.
+        for &id in self.pop_ped_meta.keys().chain(self.pop_veh_meta.keys()) {
+            if self.canon_to_owner.contains_key(&id) {
+                continue;
+            }
+            let ent = self.zones.entity(id);
+            if ent.is_some_and(|e| e.handover_until_ms.is_some_and(|u| now_ms < u)) {
+                handovers.push(id);
+            } else {
+                retired.push((id, ent.map(|e| e.owner_id)));
+            }
+        }
         // Under spatial-handover grace (`Full` profile), unlink old owner's local ID while
         // preserving the canonical entity & metadata until the new owner adopts it or grace expires.
         for id in handovers {
@@ -3425,18 +3439,6 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             if let Some(owner) = current {
                 self.zones.remove_entity(owner, id);
             }
-            self.forget_population_id(id);
-        }
-        // Keep global directory and metadata tables 1:1 with `self.zones` after direct
-        // zone-level removals (e.g. Solo owner disconnect or Solo -> Mirror convergence).
-        let orphaned_meta: Vec<WorldEntityId> = self
-            .pop_ped_meta
-            .keys()
-            .chain(self.pop_veh_meta.keys())
-            .copied()
-            .filter(|&id| self.zones.entity(id).is_none())
-            .collect();
-        for id in orphaned_meta {
             self.forget_population_id(id);
         }
         self.sync_detached_occupants();
@@ -3609,7 +3611,7 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
         // Pump paged catch-up, live births, generation-fenced despawns, and distance-only LOD
         // compact deltas to EVERY `welcome_acked` client (Owners, Mirrors, AND Solo peers!).
         if self.pop_profile.is_full() {
-            let global_peers: Vec<(u8, SocketAddr, [f32; 3], [f32; 3], bool)> = self
+            let global_peers: Vec<_> = self
                 .peers
                 .values()
                 .filter(|p| p.welcome_acked)

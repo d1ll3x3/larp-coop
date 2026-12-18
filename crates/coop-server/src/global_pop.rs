@@ -16,6 +16,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+type DespawnBatch = (Vec<(u16, u16)>, Vec<(u16, u16)>);
+
 use coop_proto::{
     GlobalPopDelta, GlobalPopEntry, MAX_GLOBAL_DELTA_ENTRIES, MAX_GLOBAL_PAGE_ENTRIES, ReliableMsg,
     UnreliableMsg, classify_global_lod, pack_speed_q, pop_global_delta_batches,
@@ -141,7 +143,7 @@ struct RecipientSync {
     pending_birth_peds: BTreeSet<u16>,
     pending_birth_vehs: BTreeSet<u16>,
     /// Generation-fenced explicit despawns pending reliable delivery (`reason -> (peds, vehs)`).
-    pending_despawns: BTreeMap<u8, (Vec<(u16, u16)>, Vec<(u16, u16)>)>,
+    pending_despawns: BTreeMap<u8, DespawnBatch>,
     /// Entities known to this recipient's global cache (`net_id -> SentState`).
     known_peds: BTreeMap<u16, SentState>,
     known_vehs: BTreeMap<u16, SentState>,
@@ -424,6 +426,7 @@ impl GlobalPopDirectory {
     }
 
     /// Handles a client's `PopGlobalSyncReq` (missing page retransmission or full resync).
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_sync_req(
         &mut self,
         player_id: u8,
@@ -833,9 +836,9 @@ mod tests {
         let peer_pos = [[0.0, 0.0, 5.0], [2_000.0, 0.0, 5.0], [3_500.0, 0.0, 5.0], [5_000.0, 0.0, 5.0]];
         // Register 800 peds + 840 vehicles = 1,640 active entities across 4 km-separated owners
         // (surpassing BOTH 640 ped and 768 vehicle IPC caps!).
-        for o in 0..4usize {
+        for (o, pos) in peer_pos.iter().enumerate() {
             let owner = (o + 1) as u8;
-            let base_x = peer_pos[o][0];
+            let base_x = pos[0];
             for i in 0..200u16 {
                 let id = (o as u16) * 200 + i + 1;
                 dir.upsert_ped(mk_ped(id, 1, owner, base_x + f32::from(i)), 1.5, i == 0, 1_000);
@@ -848,8 +851,8 @@ mod tests {
         assert_eq!(dir.ped_count(), 800);
         assert_eq!(dir.veh_count(), 840);
 
-        for o in 0..4usize {
-            dir.attach_recipient((o + 1) as u8, peer_pos[o], 1_000);
+        for (o, &pos) in peer_pos.iter().enumerate() {
+            dir.attach_recipient((o + 1) as u8, pos, 1_000);
         }
 
         // Pump 33 ms ticks for 2.5 s -> ALL 4 recipients (Owners & Solo) MUST reach 100% parity (800p/840v)
@@ -884,8 +887,8 @@ mod tests {
         // Active-only retirement: removing an entity sends generation-fenced PopGlobalDespawn to ALL 4 peers.
         assert!(dir.remove_veh(42, pop_despawn_reason::EXPLICIT_OWNER));
         assert_eq!(dir.veh_count(), 839);
-        for o in 0..4usize {
-            let out = dir.plan_peer_tick((o + 1) as u8, peer_pos[o], [0.0; 3], false, 4_000);
+        for (o, &pos) in peer_pos.iter().enumerate() {
+            let out = dir.plan_peer_tick((o + 1) as u8, pos, [0.0; 3], false, 4_000);
             let saw_42 = out.reliable_despawns.iter().any(|m| {
                 matches!(m, ReliableMsg::PopGlobalDespawn { vehicles, .. } if vehicles.contains(&(42, 1)))
             });

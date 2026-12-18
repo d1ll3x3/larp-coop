@@ -59,3 +59,13 @@
 - [ ] **Step 4:** Build and pass adversarial 4-peer multi-km `> 1,500`-entity E2E + loss/reconnect + bandwidth/starvation suite (`global_active_network.rs`) plus full `coop-proto`/`coop-server`/`coop-client` tests & Clippy.
 - [ ] **Step 5:** Audit & generalize co-op mission guest participation (implement contract-preserving fixes + tests; document any contract-change proposals in `qa/MISSION_GUEST_AUDIT.md`).
 - [ ] **Step 6:** Final full verification (`CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 --locked --offline`), Clippy `-D warnings`, Zero-Leak audit, and final `qa/PROGRESS_WORLD.md` update.
+
+## 2026-12-18 · Local integration checkpoint (supersedes the network checklist above)
+
+Wire v30 server directory, client cache and four-peer tests are implemented. The active population includes entities published by peers. Local engine projection still has distance and capacity limits. Unoccupied areas have no autonomous server simulation.
+
+- Reproduced two peds and one vehicle persisting when the host quit after a police/mission reconnect. Reconcile records detached before the zone election and preserve only valid adoption leases. The original combined test now passes.
+- Ignore duplicate and superseded snapshot pages before updating totals. Verify delayed packets cannot replay a removed vehicle from an already received page.
+- A proxy must observe a live vehicle on the same handle and repair epoch before requesting an explicit explosion. Pristine baselines require no native calls. Replicated damage still uses engine physics.
+- Offline checks in batches across Linux (792 passed, one campaign fixture skipped), Windows under Wine (505 passed), Python (88 passed, one dist fixture skipped), strict workspace Clippy and diff checks. Four client processes reached parity with 1,640 active entities across kilometres including loss and reconnect.
+- Pending live verification of crashes, dense traffic, boat and car physics, downed movement, phone, HUD and mission coverage. Assign a distinct build version before packaging because RC3 uses wire v29. No release or installation.
