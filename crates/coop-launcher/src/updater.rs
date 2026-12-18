@@ -1162,6 +1162,7 @@ mod tests {
         assert!(!is_newer("v2.0.0-beta.3.1", "2.0.0-beta.4"));
         assert!(is_newer("v2.0.0-beta.4.2", "2.0.0-beta.4"));
         assert!(!is_newer("v2.0.0-beta.4", "2.0.0-beta.4.2"));
+        assert!(is_newer("v2.0.0-beta.4.4", "2.0.0-beta.4.2"));
         assert!(is_newer("v2.0.0-beta.4.3", "2.0.0-beta.4.2"));
         assert!(!is_newer("v2.0.0-beta.4.2", "2.0.0-beta.4.3"));
         assert!(is_newer("v2.0.0-beta.5", "2.0.0-beta.4.3"));

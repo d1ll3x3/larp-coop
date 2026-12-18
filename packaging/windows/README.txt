@@ -1,4 +1,4 @@
-larp-coop v2.0.0-beta.4.3 (RC3) (Windows x86_64)
+larp-coop v2.0.0-beta.4.4 (RC4) (Windows x86_64)
 ================================================
 
 Independent, open-source (GPL-3.0-or-later) Client-Server co-op mod for build 1.0.2.1
@@ -10,7 +10,7 @@ What is included
 - coop-launcher.exe   Desktop GUI (Host Server + Play, Connect to Server, Dedicated Server,
                       1-click DLL install, live telemetry bar, Export Logs, Check Updates).
 - coop-server.exe     Authoritative dedicated co-op server (UDP, BLAKE3-sealed dual-channel).
-- coop-client.exe     Symmetric co-op client bridge (IPC v28 SPSC queues, protocol v29 <-> coop-server).
+- coop-client.exe     Symmetric co-op client bridge (IPC v28 SPSC queues, protocol v30 <-> coop-server).
 - mods\larp_coop.dll  Offline game-side mod DLL with VEH Crash Guard (larp-coop-crash.log)
                       and script-thread hang watchdog (larp-coop-hang.log): player sync (unique
                       Primary/Secondary roles + 3rd/4th Extra remote civilian NPC rendering while
