@@ -157,35 +157,47 @@ growing, the real fix belongs to the counter's release path and the guard stays 
 **Pending live:** a replay with `LARP_COOP_SYNC_S0=1` (and a second one adding the guard) on the same
 street, 120 s recovery, plus a solo control and a no-mod control.
 
-## Pending live runs: reproducible capture
+## Single QA recipe (one game + replay bot; nothing installed)
 
-Nothing here installs anything. The person running the test builds the DLL, places it in a **copy** of
-the RC5 test package (never the installed game) and refreshes that copy's checksum file.
+Runs on a **copy** of the RC5 test package (the folder with `prueba-continua.sh`), never on the
+installed game. One game instance, the replay bot as the other player.
 
 ```sh
-# 1. Build (from this tree)
-MSVC_SYSROOT=/mnt/JUEGOS/larp-deps/msvc CARGO_BUILD_JOBS=3 bash -c 'source ./env-msvc.sh && cargo build --offline --locked --release --target x86_64-pc-windows-msvc -p larp-coop-dll'
-#    -> target/x86_64-pc-windows-msvc/release/larp_coop.dll (version string stays 2.0.0-beta.4.5;
-#       the log line "sync_s0: enabled" identifies this build)
+# 0. From this tree: build the DLL and the Linux tools.
+MSVC_SYSROOT=/mnt/JUEGOS/larp-deps/msvc CARGO_BUILD_JOBS=3 bash -c 'source ./env-msvc.sh && cargo build --offline --locked --release --target x86_64-pc-windows-msvc -p larp-coop-dll && cargo build --offline --locked --release -p coop-client -p coop-server'
 
-# 2. In the package copy: put the DLL in mods/, update SHA256SUMS.txt, and in prueba-continua.sh
-#    change --drain-secs 25 to --drain-secs 120 (plan: >= 120 s recovery).
+# 1. In a COPY of the package folder (call it $PKG):
+#    - copy target/x86_64-pc-windows-msvc/release/larp_coop.dll into $PKG/mods/
+#    - copy target/release/coop-client and coop-server into $PKG/
+#    - regenerate $PKG/SHA256SUMS.txt for the replaced files
+#    - in $PKG/prueba-continua.sh change "--drain-secs 25" to "--drain-secs 120"
+#    The DLL still reports 2.0.0-beta.4.5; the log line "sync_s0: enabled" identifies this build.
 
-# 3a. Run A — census only (same street, stationary on the sidewalk):
-LARP_COOP_SYNC_S0=1 COOP_SYNC_S0=1 ./prueba-continua.sh
-# 3b. Run B — census + cascade guard, same place:
-LARP_COOP_SYNC_S0=1 COOP_SYNC_S0=1 LARP_COOP_SYNC_S1_CASCADE_GUARD=1 COOP_SYNC_S1_CASCADE_GUARD=1 ./prueba-continua.sh
-# 3c. Solo control: start the game with LARP_COOP_SYNC_S0=1 and no server/peer, stand 5 min in the
-#     same place (counts the counter's other consumers with our census).
+# 2. Run A (control + measurement): same street, standing on the sidewalk, one replay.
+cd "$PKG"
+LARP_COOP_SYNC_S0=1 COOP_SYNC_S0=1 LARP_COOP_REPLAY_TRACE_OUT="$PKG/trace-A.jsonl" ./prueba-continua.sh
+#    (press Enter when on foot; then type "fin")
 
-# 4. Report (per run folder):
-sed -n "$(grep -n 'loaded in pid' /mnt/JUEGOS/larp-test/logs/larp-coop.log | tail -1 | cut -d: -f1),\$p" /mnt/JUEGOS/larp-test/logs/larp-coop.log > <run>/dll.log
-python3 -I -B qa/rc5_report.py <run>/<id>.jsonl <run>/dll.log
-grep -E 'sync_s0|sync_s1' <run>/dll.log
+# 3. Run B (S1 + S3 guards), same place, same procedure:
+LARP_COOP_SYNC_S0=1 COOP_SYNC_S0=1 LARP_COOP_SYNC_S1_CASCADE_GUARD=1 COOP_SYNC_S1_CASCADE_GUARD=1 \
+LARP_COOP_SYNC_S3_OCCUPANT_GUARD=1 COOP_SYNC_S3_OCCUPANT_GUARD=1 \
+LARP_COOP_REPLAY_TRACE_OUT="$PKG/trace-B.jsonl" ./prueba-continua.sh
+
+# 4. Report, per run folder ($RUN = the continuo-XXXX folder the script printed; $ID = its file prefix):
+LOG=/mnt/JUEGOS/larp-test/logs/larp-coop.log
+sed -n "$(grep -n 'loaded in pid' "$LOG" | tail -1 | cut -d: -f1),\$p" "$LOG" > "$RUN/dll.log"
+python3 -I -B <tree>/qa/rc5_report.py "$RUN/$ID.jsonl" "$RUN/dll.log"      # S0 aggregates + recovery
+grep -E 'sync_s0 census|sync_s0 chain|sync_s1|sync_s3' "$RUN/dll.log"       # slot attribution, guards, peds
+(cd <tree> && cargo run --offline --locked -q -p coop-client -- sync-eval --trace "$PKG/trace-A.jsonl")   # S2 on the real street
 ```
 
-A no-mod control (counter without our DLL) cannot be measured by our census: it needs another
-read-only reader of the counter and is left open.
+Read the result with the S0 table (which hypothesis), the S1 kill criterion, the S3 `no_order` /
+`waiting_seat` / `parent_absent` counts, and the S2 table on the real trace. Also note, by time, any
+visual problem (collisions, clipping, wrong poses) to match against the log lines.
+
+Not covered by this recipe: the solo control (game with `LARP_COOP_SYNC_S0=1`, no server/peer, 5 min in
+the same place) and a no-mod control; both stay open. A human second player is still needed before
+attributing replay artefacts to real sessions (the recording cannot react to obstacles).
 
 ## S2 — movement comparison (offline harness; nothing enabled in game)
 
@@ -336,17 +348,43 @@ cache's sync requests going back on a reliable lane. Results from
 | loss 10 % (20 seeds) and 30 % (5 seeds), 400 peds + 500 vehicles | full id+generation parity in every seed; worst 1.2 s (10 %), 1.7 s (30 %) |
 | reconnection with 20 removals, an id reused with a new generation and 40 births while away | parity 0.2 s after reconnect; reused id carries generation 2; removed stays removed |
 | live removal + immediate reuse; the old-generation despawn is **held** and delivered after the new life (intermediate assertion: new life present, despawn still pending) | the late `(7, gen 1)` despawn does not delete `(7, gen 2)` |
-| owner reassignment of 60 vehicles + 30 peds without generation change, 10 % loss; parity checks `(generation, owner_id)` | converges, but only after **10.1 s** |
+| owner reassignment of 60 vehicles + 30 peds without generation change, 10 % loss; parity checks `(generation, owner_id)` | before the fix 10.1 s; after 0.46 s |
 | saturation: 1,500 vehicles to 3 km (ids anti-correlated with distance) + 800 peds, 5 % loss | parity 1.9 s; catch-up serves the nearest first (0 ms) and the farthest last (1.5 s); after moves: 0–200 m updated in 66 ms, 1 km in 3.7 s, 2.8 km in 4.6 s (no tier starves) |
+| identity re-send cost: 100-vehicle handover vs a quiet window, 3 s each | 12.8 KB vs 1.2 KB (bounded: test limit quiet + 14 KB) |
 
-Conclusion: loss, reconnection, id reuse and saturation priorities behave as the plan asks.
+### S4.3 Owner change fix (verified by tests; wire unchanged)
 
-**Finding (risk):** an owner change with no movement reaches the cache only at the entity's tier
-keepalive (about 10 s for mid-map entities): for that time the cache holds the old owner, so a client
-could mirror an entity it now owns, or skip one it should mirror. Proposed fix (not implemented,
-needs a decision): treat an `owner_id` change as a discrete edge sent at once (as Tier 0), like flags. Remaining S4 risk lives in the game side (materialization,
-S1/S3) and in real WAN behaviour, which these in-process tests do not model (no reordering of
-reliable frames, no bandwidth contention with other channels).
+Diagnosis (code + measurement). The delta path does include `owner_id` in `changed`, but an owner or
+generation change of a known id is first marked in `upsert_*` as an identity change and sent **once**
+as a live-birth page to every recipient (the new owner included). Recording it as sent also updates
+the per-recipient `SentState`, so:
+
+- if that single page is lost, the delta path no longer sees a change, totals do not change (no sync
+  request), and the observer only recovers at the tier keepalive (measured 20,064 ms);
+- the recipient that acquires the entity never recovers: deltas for entities it owns are filtered
+  out (`owner_id == recipient_id`), so it kept the old owner indefinitely (no convergence in 30 s).
+
+Neither the budget nor the delta loss was the cause; the single unreliable identity page was.
+
+Fix (`coop-server/src/global_pop.rs`): an identity change of a known id is re-sent as a live-birth
+page `IDENTITY_REPEATS = 2` more times, `IDENTITY_REPEAT_MS = 400` ms apart, from the steady byte
+budget and within the existing birth-page cap per tick; repeats stop if the entity disappears and are
+cleared by a full snapshot; at most `IDENTITY_REPEAT_CAP = 4096` pending per recipient. Same messages,
+no wire change. Protections kept: the generation-fenced despawns, the owner filter on pose deltas,
+the per-tick page caps and byte buckets.
+
+Convergence of 50 handed-over vehicles over 30 seeds (test
+`owner_edge_reaches_observer_and_new_owner_quickly_with_and_without_loss`):
+
+| case | before | after |
+|---|---|---|
+| observer, no loss | 33 ms | 33 ms |
+| new owner, no loss | 33 ms | 33 ms |
+| observer, 10 % loss (worst seed) | 20,064 ms | 429 ms |
+| new owner, 10 % loss (worst seed) | no convergence in 30 s | 429 ms |
+
+Not modelled here: reordering on the reliable lane and contention with the other channels on a real
+WAN; game-side materialization (S1/S3).
 
 ## Next
 

@@ -36,6 +36,14 @@ pub const GLOBAL_STEADY_BURST_BYTES: u32 = 12_000;
 pub const MAX_CATCHUP_PAGES_PER_TICK: usize = 3;
 /// Maximum `PopGlobalPage` live-birth datagrams emitted per single server tick per recipient.
 pub const MAX_BIRTH_PAGES_PER_TICK: usize = 3;
+/// Extra unreliable re-sends of an identity change (owner or generation or model of a known id).
+/// Such a change rides one live-birth page; when that page is lost nothing else repairs it (totals
+/// do not change and the delta path already records the new owner as sent), so it is re-sent this
+/// many more times, spaced by [`IDENTITY_REPEAT_MS`]. Bounded and paid from the steady budget.
+pub const IDENTITY_REPEATS: u8 = 2;
+pub const IDENTITY_REPEAT_MS: u64 = 400;
+/// Per-recipient cap on pending identity repeats (beyond it, repeats are not scheduled).
+pub const IDENTITY_REPEAT_CAP: usize = 4_096;
 /// Maximum `PopGlobalDelta` datagrams per kind emitted per single server tick per recipient.
 pub const MAX_GLOBAL_DELTA_DGRAMS_PER_TICK: usize = 2;
 /// Minimum cooldown between client-initiated `full_resync` requests (ms).
@@ -147,6 +155,8 @@ struct RecipientSync {
     /// Entities known to this recipient's global cache (`net_id -> SentState`).
     known_peds: BTreeMap<u16, SentState>,
     known_vehs: BTreeMap<u16, SentState>,
+    /// Pending identity re-sends: `(is_veh, net_id) -> (repeats left, next due ms)`.
+    identity_repeats: BTreeMap<(bool, u16), (u8, u64)>,
     catchup_bucket: ByteBucket,
     steady_bucket: ByteBucket,
     last_full_resync_ms: u64,
@@ -171,6 +181,7 @@ impl RecipientSync {
             pending_despawns: BTreeMap::new(),
             known_peds: BTreeMap::new(),
             known_vehs: BTreeMap::new(),
+            identity_repeats: BTreeMap::new(),
             catchup_bucket: ByteBucket::new(GLOBAL_CATCHUP_BYTES_PER_SEC, GLOBAL_CATCHUP_BURST_BYTES, now_ms),
             steady_bucket: ByteBucket::new(GLOBAL_STEADY_BYTES_PER_SEC, GLOBAL_STEADY_BURST_BYTES, now_ms),
             last_full_resync_ms: 0,
@@ -319,6 +330,7 @@ impl GlobalPopDirectory {
         rec.pending_birth_vehs.clear();
         rec.resend_ped_pages.clear();
         rec.resend_veh_pages.clear();
+        rec.identity_repeats.clear();
         rec.last_full_resync_ms = now_ms;
 
         // Sort nearest & critical entities first so Tier 0/1 arrive in the opening pages.
@@ -362,8 +374,12 @@ impl GlobalPopDirectory {
                 || p.entry.model_hash != entry.model_hash
         });
         if is_birth_or_identity_change {
+            let identity_change = prev.is_some();
             for rec in self.recipients.values_mut() {
                 rec.pending_birth_peds.insert(id);
+                if identity_change && rec.identity_repeats.len() < IDENTITY_REPEAT_CAP {
+                    rec.identity_repeats.insert((false, id), (IDENTITY_REPEATS, now_ms + IDENTITY_REPEAT_MS));
+                }
             }
         }
     }
@@ -381,8 +397,12 @@ impl GlobalPopDirectory {
                 || p.entry.model_hash != entry.model_hash
         });
         if is_birth_or_identity_change {
+            let identity_change = prev.is_some();
             for rec in self.recipients.values_mut() {
                 rec.pending_birth_vehs.insert(id);
+                if identity_change && rec.identity_repeats.len() < IDENTITY_REPEAT_CAP {
+                    rec.identity_repeats.insert((true, id), (IDENTITY_REPEATS, now_ms + IDENTITY_REPEAT_MS));
+                }
             }
         }
     }
@@ -609,6 +629,31 @@ impl GlobalPopDirectory {
             });
             out.est_bytes = out.est_bytes.saturating_add(cost);
             catchup_pages_emitted += 1;
+        }
+
+        // 2b. Bounded identity re-sends (owner / generation changes ride live-birth pages).
+        if !rec.identity_repeats.is_empty() {
+            let due: Vec<(bool, u16)> =
+                rec.identity_repeats.iter().filter(|(_, (_, next))| *next <= now_ms).map(|(&k, _)| k).collect();
+            for key in due {
+                let (is_veh, id) = key;
+                let exists = if is_veh { self.vehs.contains_key(&id) } else { self.peds.contains_key(&id) };
+                let entry = rec.identity_repeats.get_mut(&key).expect("due key");
+                if !exists || entry.0 == 0 {
+                    rec.identity_repeats.remove(&key);
+                    continue;
+                }
+                if is_veh {
+                    rec.pending_birth_vehs.insert(id);
+                } else {
+                    rec.pending_birth_peds.insert(id);
+                }
+                entry.0 -= 1;
+                entry.1 = now_ms + IDENTITY_REPEAT_MS;
+                if entry.0 == 0 {
+                    rec.identity_repeats.remove(&key);
+                }
+            }
         }
 
         // 3. Live incremental births (`snapshot_seq = 0`), vehicles first then peds, nearest first.

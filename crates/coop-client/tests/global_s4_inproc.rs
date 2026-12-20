@@ -394,3 +394,82 @@ fn saturation_serves_near_before_far_and_no_tier_starves() {
     assert!(first_update[&1_500] <= first_update[&100], "{first_update:?}");
     assert!(first_update[&1_500] <= 2_000, "near entity updated slowly: {first_update:?}");
 }
+
+/// Time (ms) until the cache shows `new_owner` for every handed-over vehicle, or `None` after 30 s.
+/// `n` vehicles spread over 0..1.2 km; every third one changes owner, generation unchanged.
+fn owner_convergence_ms(loss: f64, seed: u64, new_owner: u8) -> Option<u64> {
+    let mut dir = GlobalPopDirectory::new(1);
+    for i in 1..=150u16 {
+        dir.upsert_veh(veh(i, 1, 2, f32::from(i) * 8.0), 0.0, false, 1_000);
+    }
+    let mut cache = GlobalPopCache::default();
+    cache.on_connected(1_000);
+    dir.attach_recipient(1, [0.0; 3], 1_000);
+    let mut lossless = Link::new(seed, 0.0);
+    let t = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], 1_000, 20_000, &mut lossless)?;
+    let handed: Vec<u16> = (1..=150u16).step_by(3).collect();
+    for &i in &handed {
+        dir.upsert_veh(veh(i, 1, new_owner, f32::from(i) * 8.0), 0.0, false, t);
+    }
+    let mut link = Link::new(seed, loss);
+    let mut now = t;
+    while now <= t + 30_000 {
+        now += 33;
+        pump(&mut dir, &mut cache, 1, [0.0; 3], now, &mut link);
+        if handed.iter().all(|i| cache.vehs().get(i).is_some_and(|e| e.entry.owner_id == new_owner)) {
+            return Some(now - t);
+        }
+    }
+    None
+}
+
+#[test]
+fn owner_edge_reaches_observer_and_new_owner_quickly_with_and_without_loss() {
+    // Before the bounded identity re-sends (RC5 directory), 10 % loss gave 20,064 ms for an
+    // observer and no convergence within 30 s for a recipient acquiring the entity.
+    for (label, loss, owner, limit_ms) in [
+        ("observer, no loss", 0.0, 3u8, 100u64),
+        ("new owner, no loss", 0.0, 1, 100),
+        ("observer, 10 % loss", 0.10, 3, 1_500),
+        ("new owner, 10 % loss", 0.10, 1, 1_500),
+    ] {
+        let times: Vec<u64> = (1..=30u64)
+            .map(|s| owner_convergence_ms(loss, s * 31, owner).unwrap_or_else(|| panic!("[{label}] seed {s}: no convergence in 30 s")))
+            .collect();
+        let worst = *times.iter().max().expect("seeds");
+        eprintln!("s4 owner edge [{label}]: worst {worst} ms over 30 seeds");
+        assert!(worst <= limit_ms, "[{label}] worst {worst} ms > {limit_ms} ms");
+    }
+}
+
+#[test]
+fn identity_resends_are_bounded_in_bytes() {
+    let mut dir = GlobalPopDirectory::new(1);
+    for i in 1..=300u16 {
+        dir.upsert_veh(veh(i, 1, 2, f32::from(i) * 8.0), 0.0, false, 1_000);
+    }
+    let mut cache = GlobalPopCache::default();
+    cache.on_connected(1_000);
+    dir.attach_recipient(1, [0.0; 3], 1_000);
+    let mut link = Link::new(1, 0.0);
+    let t = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], 1_000, 20_000, &mut link).expect("parity");
+    // Quiet baseline over 3 s.
+    let b0 = dir.recipient_tx_bytes(1);
+    for k in 1..=90u64 {
+        pump(&mut dir, &mut cache, 1, [0.0; 3], t + k * 33, &mut link);
+    }
+    let quiet = dir.recipient_tx_bytes(1) - b0;
+    // Hand over 100 vehicles, then 3 s of ticks.
+    let t2 = t + 90 * 33;
+    for i in (1..=300u16).step_by(3) {
+        dir.upsert_veh(veh(i, 1, 3, f32::from(i) * 8.0), 0.0, false, t2);
+    }
+    let b1 = dir.recipient_tx_bytes(1);
+    for k in 1..=90u64 {
+        pump(&mut dir, &mut cache, 1, [0.0; 3], t2 + k * 33, &mut link);
+    }
+    let handover = dir.recipient_tx_bytes(1) - b1;
+    eprintln!("s4 identity resend bytes: quiet 3 s = {quiet} B, 100-vehicle handover 3 s = {handover} B");
+    // One birth page per 26 entities: 4 pages x 3 sends ~ 12 pages ~ 12 KB at most, plus the quiet traffic.
+    assert!(handover <= quiet + 14_000, "handover cost {handover} B (quiet {quiet} B)");
+}
