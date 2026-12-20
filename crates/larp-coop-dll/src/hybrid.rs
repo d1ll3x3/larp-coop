@@ -415,6 +415,23 @@ mod tests {
     }
 
     #[test]
+    fn a_body_behind_its_trajectory_closes_the_gap_without_a_snap() {
+        let mut h = HybridState::default();
+        // Body 10 m behind a slot moving at 10 m/s: per-tick move <= (10 + 6) m/s.
+        let mut here = [0.0, -10.0, 0.0];
+        let _ = h.step(ID, [0.0, 0.0, 0.0], [0.0, 10.0, 0.0], 0.0, 0.0, here, calm(), ground(), 0.0);
+        for k in 1..120 {
+            let t = f64::from(k) * 16.0;
+            let y = 10.0 * t as f32 / 1000.0;
+            if let (Plan::Place { pos, .. }, _) = h.step(ID, [0.0, y, 0.0], [0.0, 10.0, 0.0], 0.0, 0.0, here, calm(), ground(), t) {
+                assert!(far3(here, pos) <= 16.0 * 0.016 + 1e-3, "step {} at {t}", far3(here, pos));
+                here = pos;
+            }
+        }
+        assert!((here[1] - 10.0 * 1.904).abs() < 0.5, "caught up: {here:?}");
+    }
+
+    #[test]
     fn frame_rate_does_not_change_the_path() {
         for fps in [30.0f64, 60.0, 144.0] {
             let mut h = HybridState::default();
