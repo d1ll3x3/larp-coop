@@ -245,6 +245,39 @@ Readings (hypotheses for the live A/B, not conclusions):
 Next for S2: run `sync-eval --trace` on a captured street trace; then a game-side prototype of the
 chosen strategy behind a flag, first in observe mode (log its target next to RC5's, no commands).
 
+## S3 — peds and occupants
+
+### S3.1 Code reading (hypotheses, not verified live)
+
+- `try_seat_mirror` (`win/world.rs`) issues `TaskStandStill` to an occupant every check (500 ms)
+  while its seat is not confirmed, including when the seat holds another ped (it then never retries).
+- An occupant whose parent vehicle does not exist here returns from `drive_mirror_ped` with no task;
+  it stays where it was placed (the occupant position, i.e. on the road).
+- The headroom rotation protects only vehicles with **confirmed** seated mirror peds
+  (`has_seated_peds`). A vehicle whose occupants are still unseated can be demoted, leaving them in
+  that no-task state. With 75 demotions in RC5 this is a candidate for the reported wrong poses;
+  the RC5 logs carry no per-ped data to confirm it.
+
+### S3.2 Opt-in occupant telemetry (verified by tests; pending live)
+
+Under the same `LARP_COOP_SYNC_S0=1` flag, once per second (`crates/larp-coop-dll/src/s3_occupants.rs`,
+3 tests):
+
+```
+sync_s3 peds t=.. states=[on_foot=.. seated=.. parent_absent=.. unseated=.. seated_stale=.. dead=.. animal=..] wait_max=..s stuck>5s=.. seat=[already=.. busy=.. not_due=.. placed=.. place_failed=..] stand_still_unseated=..
+```
+
+- `states`: every materialized mirror ped in exactly one state, from the owner's slot and our seat
+  bookkeeping. `wait_max` / `stuck` follow each unseated or parent-absent occupant across snapshots.
+- `seat`: cumulative outcomes of every seat attempt (no behaviour change: same calls, same order).
+
+What the next replay should show if the hypothesis holds: `parent_absent` and `stuck` rising right
+after rotation demotions (`sync_s0 chain` `rotation=`), and the wrong poses seen at those times.
+
+Proposed S3 change (not implemented until that evidence): treat a vehicle with any expected occupant
+(seated or not) as occupied for demotion, and give a parent-absent occupant a defined state (hold it
+hidden, or release it to on-foot with a native task) instead of no task.
+
 ## Next
 
 - S2: real-trace run, then an observe-mode game prototype.

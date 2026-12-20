@@ -466,6 +466,7 @@ pub struct WorldPop {
     s0_clock: crate::s0_census::CensusClock,
     s0_chain_log_ms: f64,
     s1_halt_log_ms: f64,
+    s3_tally: crate::s3_occupants::OccupantTally,
 }
 
 /// Collects `c.local_pos` plus live positions of every stand-in / protected ped so nearby
@@ -3870,6 +3871,39 @@ impl WorldPop {
             });
         }
         log!("{} no_handle={no_handle}", census.line(&self.s0_ledger));
+        if let Some(remote) = c.remote_pop {
+            use crate::s3_occupants::PedFacts;
+            self.s3_tally.begin();
+            for (&nid, mp) in &self.mirror_peds {
+                if !matches!(mp.stage, MirrorPedStage::Here { .. }) {
+                    continue;
+                }
+                let Some(slot) = self.scratch_ped_map.get(&nid).and_then(|&i| remote.peds.get(i)).filter(|s| s.net_id == nid)
+                else {
+                    continue;
+                };
+                let wants_vehicle = slot.veh_net_id != 0;
+                let parent_here = wants_vehicle
+                    && if slot.flags & pop_pflag::PARENT_SHARED_VEH != 0 {
+                        c.shared_vehs.iter().any(|&(_, snid)| snid == slot.veh_net_id)
+                    } else {
+                        u16::try_from(slot.veh_net_id)
+                            .ok()
+                            .and_then(|v| self.mirror_vehs.get(&v))
+                            .is_some_and(|v| matches!(v.stage, MirrorVehStage::Here { .. }))
+                    };
+                let facts = PedFacts {
+                    human: mp.is_human,
+                    dead: slot.flags & pop_pflag::DEAD != 0,
+                    wants_vehicle,
+                    parent_here,
+                    seated: mp.seated_veh.is_some(),
+                };
+                self.s3_tally.add(nid, facts, c.now);
+            }
+            self.s3_tally.end();
+            log!("{}", self.s3_tally.line(c.now));
+        }
         if c.now - self.s0_chain_log_ms >= 5_000.0 || self.s0_chain_log_ms == 0.0 {
             self.s0_chain_log_ms = c.now;
             log!("{}", chain_line(c.now, &self.s0_ledger.counters));
@@ -4780,18 +4814,25 @@ unsafe fn prime_ped_pose(
 unsafe fn try_seat_mirror(pid: Entity, vid: Entity, seat: i8, now: f64, retry_at: f64) -> bool {
     unsafe {
         let args = || Args::new().entity(vid).int(i32::from(seat));
+        use crate::s3_occupants::{SeatOutcome, note_seat, note_stand_still_unseated};
         let current = call(Native::GetPedInVehicleSeat, args());
         if current.and_then(entity_of) == Some(pid) {
+            note_seat(SeatOutcome::AlreadySeated);
             return true;
         }
         call(Native::TaskStandStill, Args::new().entity(pid).int(-1));
+        note_stand_still_unseated();
         if let Some(raw) = current
             && crate::pool::seat_retry_due(entity_of(raw), now, retry_at)
         {
             call(Native::SetPedIntoVehicle, Args::new().entity(pid).entity(vid).int(i32::from(seat)));
             call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(pid).int(1));
-            return call(Native::GetPedInVehicleSeat, args()).and_then(entity_of) == Some(pid);
+            let ok = call(Native::GetPedInVehicleSeat, args()).and_then(entity_of) == Some(pid);
+            note_seat(if ok { SeatOutcome::Placed } else { SeatOutcome::PlaceFailed });
+            return ok;
         }
+        let busy = current.and_then(entity_of).is_some();
+        note_seat(if busy { SeatOutcome::Busy } else { SeatOutcome::NotDue });
         false
     }
 }

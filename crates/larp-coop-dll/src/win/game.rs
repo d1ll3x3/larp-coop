@@ -171,6 +171,7 @@ fn sync_s1_guard_on() -> bool {
 }
 
 pub fn set_sync_s0_on(on: bool) {
+    crate::s3_occupants::set_on(on);
     SYNC_S0_ON.store(u8::from(on), Ordering::Relaxed);
 }
 
