@@ -93,3 +93,39 @@ code; engine modelled: velocity has no effect beyond the given distance):
   notifications with a progress hint, a live terminal line and optional sound. Simulated
   scenarios (normal, abort, rejection, process killed) reach the right final state; the Hyprland
   call was accepted on this desktop; a screenshot could not be taken from this session.
+
+## 6. Red before green
+
+Mutations in a throw-away worktree **with its own target directory**:
+`stall_pacer_backs_off_failed_retries_and_probes_fast`, `stall_catch_up_stays_near_the_target_speed`,
+`seat_placement_never_carries_a_stand_still_into_the_seat` and `grounded_wheels_are_never_pulled_down_into_the_road`
+FAILED with their fix reverted. The integration test `smoothing_removes_the_periodic_visible_stops_of_a_dead_actuator`
+did not fail with the backoff and the step cap reverted (the 300 ms probe alone keeps it green) and
+FAILED with the probe disabled (10 stops instead of 1): it guards the probe, the unit tests guard
+the backoff and the cap.
+
+## 7. Regression and package
+
+| check | result |
+|---|---|
+| `cargo test --workspace` (Linux) | 910 passed, 0 failed |
+| clippy `-D warnings`, Linux and `x86_64-pc-windows-msvc`, workspace, all targets | 0 warnings |
+| `test-wine.sh` (isolated prefix): Windows tests + `load_dll`, Linux <-> Wine IPC/UDP loopback, package smoke | 581 passed, 0 failed; PASS |
+| release builds (Linux stripped as `build-all.sh`, Windows DLL) | OK; no local paths (the launcher keeps its public issues URL) |
+| package HUD: `--simular` (normal, abort, rejection, process killed), `--ensayo` (full flow with a fake game: FIN -> repeat -> waits for the game to close -> new folder -> FIN -> exit) | all reach the right final state, no stray processes |
+| ped convergence (same capture): 95 % at 25.9 s vs 26.5 s previous run | no regression |
+
+Candidate package (outside git): binaries of `8b20b39`, Direct launcher, hashes (binaries, capture
+and QA scripts), the previous candidate `9a2c89e` as control, the existing capture unchanged,
+one command with modes `combinado` (default) / `control` / `suavidad` / `pasajeros` / `suelo` /
+`sin-flags`, the HUD, the simulator, `--ensayo`, a Spanish guide and report. Preflight passed.
+
+## 8. Not demonstrated / resume point
+
+- In game: fewer visible cuts, passengers without T pose, no sunk-then-popping cars, HUD legible in
+  full screen (the Hyprland call is accepted here; no screenshot was possible from this session).
+- The cause of the non-responding colliders stays open; the next run's `stall` lines with
+  `driver=`/`engine_speed=` and the new `sync_cont pax` / `sync_cont sink` lines are the evidence.
+- Boats keep the warp rule (9 of the 10 remaining warps); not changed on purpose.
+- Resume: run the package (`combinado`, then `control` on another launch), read `INFORME.md` of
+  both folders; if smoothing wins, make it default; read `sync_cont pax` types for seated peds.
