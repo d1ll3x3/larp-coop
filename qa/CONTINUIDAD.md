@@ -164,4 +164,4 @@ one command with modes `combinado` (default) / `control` / `suavidad` / `pasajer
 The passenger fix called `CLEAR_PED_TASKS` with one cell. Every existing call in this build passes
 two cells, `(ped, false)` (`win/fight.rs`, `win/game.rs` revive path), and `qa/MOVEMENT_HANDOFF.md`
 records that this call breaks a `TaskStandStill(-1)` cleanly. The call now uses the same two-cell
-form. Package binaries were rebuilt from this commit.
+form. Package DLL rebuilt from this commit (previous DLL kept as `previo-8b20b39`). After it: Linux 912 passed / 0 failed, Wine 583 passed / 0 failed, PASS.
