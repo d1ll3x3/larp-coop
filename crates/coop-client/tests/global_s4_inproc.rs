@@ -664,3 +664,138 @@ fn s10_scale_2400_entities_four_recipients_parity_cost_and_no_far_starvation() {
     assert!(got_x - place(far_id) > 0.0, "far vehicle never updated: {got_x} vs {}", place(far_id));
     assert!((near_x - place(near_id) - truth_off).abs() <= 2.0, "near vehicle must be current");
 }
+
+/// Sync v3 / S11: soak. One recipient through phases of 0 %, 10 % and 30 % loss with jitter
+/// (reordering of unreliable messages up to `jitter_ms`), 5 s blackouts, a reconnection per cycle,
+/// and constant churn (births, deaths, id reuse with a new generation, owner changes). After every
+/// phase the cache must return to full `(id, generation, owner)` parity. Simulated minutes default
+/// to 6 (`S11_SOAK_MIN` to change); reports simulated vs real duration.
+#[test]
+fn s11_soak_loss_jitter_cuts_reconnect_and_churn() {
+    use std::collections::BTreeMap as Map;
+    use std::time::Instant;
+    let minutes: u64 = std::env::var("S11_SOAK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    let start_wall = Instant::now();
+    let mut dir = GlobalPopDirectory::new(1);
+    let mut truth: Truth = (Map::new(), Map::new());
+    let mut gens: Map<u16, u16> = Map::new();
+    for i in 1..=300u16 {
+        dir.upsert_veh(veh(i, 1, 2, f32::from(i) * 5.0), 8.0, false, 1_000);
+        truth.1.insert(i, (1, 2));
+        gens.insert(i, 1);
+    }
+    for i in 1..=200u16 {
+        dir.upsert_ped(ped(i, 1, 2, f32::from(i) * 5.0), 1.0, false, 1_000);
+        truth.0.insert(i, (1, 2));
+    }
+    let mut cache = GlobalPopCache::default();
+    cache.on_connected(1_000);
+    dir.attach_recipient(1, [0.0; 3], 1_000);
+    let mut link = Link::new(4242, 0.0);
+    let mut rng = Link::new(77, 0.0);
+    let mut queue: Vec<(u64, UnreliableMsg)> = Vec::new();
+    let phases: [(f64, u64); 3] = [(0.0, 20), (0.10, 60), (0.30, 120)]; // (loss, jitter ms)
+    let mut now = 1_000u64;
+    let mut recoveries: Vec<(String, u64)> = Vec::new();
+    let mut churn = 0u32;
+    let end = 1_000 + minutes * 60_000;
+    let mut phase_idx = 0usize;
+    while now < end {
+        let (loss, jitter) = phases[phase_idx % 3];
+        let phase_end = (now + 60_000).min(end);
+        link.set_loss(loss);
+        let blackout = (now + 20_000, now + 25_000);
+        let mut churn_tick = 0u64;
+        while now < phase_end {
+            // Churn every 500 ms: one death, one id reuse, one owner change, one birth.
+            if churn_tick.is_multiple_of(15) {
+                churn += 1;
+                let v = 1 + (churn % 300) as u16;
+                let g = gens[&v].wrapping_add(1).max(1);
+                gens.insert(v, g);
+                dir.upsert_veh(veh(v, g, 3, f32::from(v) * 5.0), 8.0, false, now);
+                truth.1.insert(v, (g, 3));
+                let o = 1 + ((churn * 7) % 300) as u16;
+                let (og, oo) = truth.1[&o];
+                let new_owner = if oo == 2 { 4 } else { 2 };
+                dir.upsert_veh(veh(o, og, new_owner, f32::from(o) * 5.0), 8.0, false, now);
+                truth.1.insert(o, (og, new_owner));
+                let p = 1 + ((churn * 13) % 200) as u16;
+                if truth.0.remove(&p).is_some() {
+                    dir.remove_ped(p, coop_proto::pop_despawn_reason::EXPLICIT_OWNER);
+                } else {
+                    dir.upsert_ped(ped(p, 1, 2, f32::from(p) * 5.0), 1.0, false, now);
+                    truth.0.insert(p, (1, 2));
+                }
+            }
+            churn_tick += 1;
+            let out = dir.plan_peer_tick(1, [0.0; 3], [0.0; 3], false, now);
+            let dark = now >= blackout.0 && now < blackout.1;
+            for m in out.reliable_despawns {
+                if let ReliableMsg::PopGlobalDespawn { sync_epoch, server_total_peds, server_total_vehs, peds, vehicles, .. } = m {
+                    cache.apply_despawn(sync_epoch, server_total_peds, server_total_vehs, &peds, &vehicles, now);
+                }
+            }
+            for m in out.unreliable {
+                if dark || link.drop_next() {
+                    continue;
+                }
+                rng.set_loss(0.0);
+                let _ = rng.drop_next();
+                let delay = rng.state % (jitter + 1);
+                queue.push((now + delay, m));
+            }
+            queue.sort_by_key(|(t, _)| *t);
+            while queue.first().is_some_and(|(t, _)| *t <= now) {
+                let (_, m) = queue.remove(0);
+                match m {
+                    UnreliableMsg::PopGlobalPage { sync_epoch, snapshot_seq, is_veh, page_idx, page_count, server_total_peds, server_total_vehs, entries } => {
+                        cache.apply_page(sync_epoch, snapshot_seq, is_veh, page_idx, page_count, server_total_peds, server_total_vehs, &entries, now);
+                    }
+                    UnreliableMsg::PopGlobalDelta { sync_epoch, is_veh, server_total_peds, server_total_vehs, deltas } => {
+                        cache.apply_delta(sync_epoch, is_veh, server_total_peds, server_total_vehs, &deltas, now);
+                    }
+                    _ => {}
+                }
+            }
+            if !dark
+                && let Some(ReliableMsg::PopGlobalSyncReq { sync_epoch, snapshot_seq, full_resync, missing_ped_pages, missing_veh_pages }) =
+                    cache.poll_sync_req(now)
+            {
+                dir.handle_sync_req(1, [0.0; 3], sync_epoch, snapshot_seq, full_resync, &missing_ped_pages, &missing_veh_pages, now);
+            }
+            now += 33;
+        }
+        // Reconnect at the end of every third phase.
+        if phase_idx % 3 == 2 {
+            cache.reset();
+            cache.on_connected(now);
+            dir.detach_recipient(1);
+            dir.attach_recipient(1, [0.0; 3], now);
+            queue.clear();
+        }
+        // Recovery window: churn stops, link at 10 % loss, until parity (or 60 s).
+        link.set_loss(0.10);
+        let t0 = now;
+        loop {
+            pump(&mut dir, &mut cache, 1, [0.0; 3], now, &mut link);
+            now += 33;
+            if parity_full(&dir, &cache, Some(&truth)).0 {
+                break;
+            }
+            assert!(now - t0 < 60_000, "phase {phase_idx} (loss {loss}, jitter {jitter} ms) never recovered: {:?}", parity_full(&dir, &cache, Some(&truth)));
+        }
+        recoveries.push((format!("loss {:.0}% jitter {jitter}ms{}", loss * 100.0, if phase_idx % 3 == 2 { " +reconnect" } else { "" }), now - t0));
+        phase_idx += 1;
+    }
+    let wall = start_wall.elapsed();
+    let worst = recoveries.iter().map(|r| r.1).max().unwrap_or(0);
+    eprintln!(
+        "s11 soak: simulated {:.1} min, real {:.2} s ({} build), {} phases, churn events {churn}, worst recovery {worst} ms; recoveries {recoveries:?}",
+        (now - 1_000) as f64 / 60_000.0,
+        wall.as_secs_f64(),
+        if cfg!(debug_assertions) { "debug" } else { "release" },
+        recoveries.len()
+    );
+    assert!(recoveries.len() >= 3);
+}
