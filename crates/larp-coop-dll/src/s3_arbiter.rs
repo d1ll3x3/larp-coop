@@ -20,7 +20,12 @@ pub struct LifeOrders {
     pub first: Option<(Order, f64)>,
     pub last: Option<(Order, f64)>,
     pub count: u32,
+    /// Same order family issued again within [`RESTART_MS`] of the previous one.
+    pub restarts: u32,
 }
+
+/// Re-issuing the same order family this soon counts as a restart.
+pub const RESTART_MS: f64 = 1_000.0;
 
 /// Live lives per ped handle (only while observing). A life starts at materialization
 /// ([`begin_life`]) and ends at release ([`end_life`]) or when the census no longer sees it.
@@ -40,7 +45,7 @@ pub fn begin_life(ped: Entity, now_ms: f64) {
         if m.len() >= LIVES_CAP && !m.contains_key(&ped) {
             return;
         }
-        m.insert(ped, LifeOrders { appeared_ms: now_ms, first: None, last: None, count: 0 });
+        m.insert(ped, LifeOrders { appeared_ms: now_ms, first: None, last: None, count: 0, restarts: 0 });
     });
 }
 
@@ -58,6 +63,9 @@ pub fn note_order(ped: Entity, o: Order, now_ms: f64) {
         if let Some(l) = m.get_mut(&ped) {
             if l.first.is_none() {
                 l.first = Some((o, now_ms));
+            }
+            if l.last.is_some_and(|(prev, at)| prev == o && now_ms - at < RESTART_MS) {
+                l.restarts = l.restarts.saturating_add(1);
             }
             l.last = Some((o, now_ms));
             l.count = l.count.saturating_add(1);
@@ -108,9 +116,13 @@ pub enum Intent {
     Idle = 4,
     /// Animal: locomotion only.
     Animal = 5,
+    /// Owner shows combat (or police in combat): the on-foot controller owns it.
+    Combat = 6,
+    /// Ragdoll / falling on the owner's side: physics owns it, no order should interrupt it.
+    Fall = 7,
 }
 
-pub const INTENTS: usize = 6;
+pub const INTENTS: usize = 8;
 
 impl Order {
     pub const fn tag(self) -> &'static str {
@@ -131,6 +143,8 @@ impl Intent {
             Self::Move => "move",
             Self::Idle => "idle",
             Self::Animal => "animal",
+            Self::Combat => "combat",
+            Self::Fall => "fall",
         }
     }
 
@@ -142,6 +156,9 @@ impl Intent {
             Self::HoldForParent => false,
             Self::Move | Self::Animal => matches!(o, Some(Order::Locomotion)),
             Self::Idle => matches!(o, Some(Order::Locomotion | Order::StandStill)),
+            Self::Combat => matches!(o, Some(Order::Locomotion)),
+            // Judged by `protected_violations` (an order while falling), not by the family.
+            Self::Fall => true,
         }
     }
 }
@@ -154,15 +171,21 @@ pub struct IntentFacts {
     pub wants_vehicle: bool,
     pub parent_here: bool,
     pub speed_mps: f32,
+    pub combat: bool,
+    pub ragdoll: bool,
 }
 
 pub fn intent(f: IntentFacts) -> Intent {
     if f.dead {
         Intent::Dead
+    } else if f.ragdoll {
+        Intent::Fall
     } else if !f.human {
         Intent::Animal
     } else if f.wants_vehicle {
         if f.parent_here { Intent::Seat } else { Intent::HoldForParent }
+    } else if f.combat {
+        Intent::Combat
     } else if f.speed_mps > 0.4 {
         Intent::Move
     } else {
@@ -172,6 +195,8 @@ pub fn intent(f: IntentFacts) -> Intent {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Life {
+    restarts_seen: u32,
+    last_obs_ms: f64,
     appeared_ms: f64,
     first_order_recorded: bool,
     seat_wanted_ms: Option<f64>,
@@ -194,6 +219,12 @@ pub struct LifeTracker {
     pub waiting_seat: u32,
     pub disagree: [[u32; ORDERS + 1]; INTENTS],
     pub agree: u32,
+    /// Orders given less than 1 s before a snapshot where the owner shows the ped falling.
+    pub protected_violations: u64,
+    /// Same-family re-issues within `RESTART_MS` (cumulative over observed lives).
+    pub restarts_total: u64,
+    /// Observed ped time (ms) for rates.
+    pub observed_ms: f64,
 }
 
 const KEEP: usize = 4096;
@@ -236,6 +267,8 @@ impl LifeTracker {
     pub fn observe(&mut self, key: (u16, u16), f: IntentFacts, seated: bool, orders: Option<LifeOrders>, now: f64) {
         let appeared = orders.map_or(now, |o| o.appeared_ms);
         let life = self.lives.entry(key).or_insert(Life {
+            restarts_seen: 0,
+            last_obs_ms: now,
             appeared_ms: appeared,
             first_order_recorded: false,
             seat_wanted_ms: None,
@@ -246,7 +279,7 @@ impl LifeTracker {
             && o.appeared_ms > life.appeared_ms
         {
             // Same key, newer life (handle reused under the same id/generation): start over.
-            *life = Life { appeared_ms: o.appeared_ms, first_order_recorded: false, seat_wanted_ms: None, seated_ms: None, last_intent: None };
+            *life = Life { restarts_seen: 0, last_obs_ms: now, appeared_ms: o.appeared_ms, first_order_recorded: false, seat_wanted_ms: None, seated_ms: None, last_intent: None };
         }
         if !life.first_order_recorded
             && let Some((_, at)) = orders.and_then(|o| o.first)
@@ -255,6 +288,12 @@ impl LifeTracker {
             push_bounded(&mut self.to_first_order, (at - life.appeared_ms).max(0.0));
         }
         let last_order = orders.and_then(|o| o.last);
+        if let Some(o) = orders {
+            self.restarts_total += u64::from(o.restarts.saturating_sub(life.restarts_seen));
+            life.restarts_seen = o.restarts;
+        }
+        self.observed_ms += (now - life.last_obs_ms).clamp(0.0, 5_000.0);
+        life.last_obs_ms = now;
         let it = intent(f);
         if life.last_intent.is_some_and(|p| p != it) {
             self.transitions += 1;
@@ -275,6 +314,9 @@ impl LifeTracker {
         if last_order.is_none() && now - life.appeared_ms >= NO_ORDER_MS && it != Intent::Dead {
             self.no_order += 1;
         }
+        if it == Intent::Fall && last_order.is_some_and(|(_, at)| now - at < 1_000.0) {
+            self.protected_violations += 1;
+        }
         let order = last_order.map(|(o, _)| o);
         if it.accepts(order) {
             self.agree += 1;
@@ -291,7 +333,7 @@ impl LifeTracker {
     pub fn line(&self, at_ms: f64) -> String {
         let ms = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |x| format!("{:.0}", x));
         let mut s = format!(
-            "sync_s3 life t={:.1} first_order_ms(med={} p95={} n={}) seat_ms(med={} p95={} n={}) no_order>{:.0}s={} waiting_seat={} transitions={} agree={} disagree=[",
+            "sync_s3 life t={:.1} first_order_ms(med={} p95={} n={}) seat_ms(med={} p95={} n={}) no_order>{:.0}s={} waiting_seat={} transitions={} restarts/ped-min={:.1} fall_orders={} agree={} disagree=[",
             at_ms / 1000.0,
             ms(median(&self.to_first_order)),
             ms(p95(&self.to_first_order)),
@@ -303,9 +345,11 @@ impl LifeTracker {
             self.no_order,
             self.waiting_seat,
             self.transitions,
+            if self.observed_ms > 0.0 { self.restarts_total as f64 / (self.observed_ms / 60_000.0) } else { 0.0 },
+            self.protected_violations,
             self.agree,
         );
-        let intents = [Intent::Dead, Intent::Seat, Intent::HoldForParent, Intent::Move, Intent::Idle, Intent::Animal];
+        let intents = [Intent::Dead, Intent::Seat, Intent::HoldForParent, Intent::Move, Intent::Idle, Intent::Animal, Intent::Combat, Intent::Fall];
         let orders = [Some(Order::StandStill), Some(Order::Seat), Some(Order::Locomotion), None];
         for it in intents {
             for (oi, o) in orders.iter().enumerate() {
@@ -325,11 +369,11 @@ mod tests {
     use super::*;
 
     fn facts(wants: bool, here: bool, speed: f32) -> IntentFacts {
-        IntentFacts { human: true, dead: false, wants_vehicle: wants, parent_here: here, speed_mps: speed }
+        IntentFacts { human: true, dead: false, wants_vehicle: wants, parent_here: here, speed_mps: speed, combat: false, ragdoll: false }
     }
 
     fn lo(appeared: f64, first: Option<(Order, f64)>, last: Option<(Order, f64)>) -> Option<LifeOrders> {
-        Some(LifeOrders { appeared_ms: appeared, first, last, count: u32::from(first.is_some()) })
+        Some(LifeOrders { appeared_ms: appeared, first, last, count: u32::from(first.is_some()), restarts: 0 })
     }
 
     #[test]
@@ -418,5 +462,41 @@ mod tests {
         t.begin();
         t.observe((5, 2), facts(false, false, 0.0), false, lo(2_000.0, None, None), 2_000.0);
         assert_eq!(t.no_order, 0, "the new life has just appeared");
+    }
+
+    #[test]
+    fn combat_and_fall_intents_and_protected_orders() {
+        assert_eq!(intent(IntentFacts { combat: true, ..facts(false, false, 3.0) }), Intent::Combat);
+        assert_eq!(intent(IntentFacts { ragdoll: true, combat: true, ..facts(true, true, 0.0) }), Intent::Fall);
+        assert_eq!(intent(IntentFacts { human: false, ragdoll: true, ..facts(false, false, 0.0) }), Intent::Fall);
+        let mut t = LifeTracker::default();
+        t.begin();
+        let falling = IntentFacts { ragdoll: true, ..facts(false, false, 0.0) };
+        t.observe((1, 1), falling, false, lo(0.0, Some((Order::Locomotion, 100.0)), Some((Order::Locomotion, 2_500.0))), 3_000.0);
+        t.observe((2, 1), falling, false, lo(0.0, Some((Order::Locomotion, 100.0)), Some((Order::Locomotion, 100.0))), 3_000.0);
+        assert_eq!(t.protected_violations, 1, "only the order 0.5 s before the fall snapshot counts");
+        assert!(t.line(3_000.0).contains("fall_orders=1"));
+    }
+
+    #[test]
+    fn restarts_count_same_family_reissues_within_a_second() {
+        let _g = crate::s3_occupants::TEST_SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::s3_occupants::set_on(true);
+        let ped = [0xbeef_0002, 9];
+        begin_life(ped, 0.0);
+        for k in 0..6 {
+            note_order(ped, Order::StandStill, f64::from(k) * 500.0); // every 500 ms: 5 restarts
+        }
+        note_order(ped, Order::Seat, 3_100.0);
+        note_order(ped, Order::StandStill, 5_000.0); // 1.9 s later, other family before: no restart
+        let l = life(ped).expect("life");
+        assert_eq!(l.restarts, 5);
+        let mut t = LifeTracker::default();
+        t.begin();
+        t.observe((3, 1), facts(true, true, 0.0), false, Some(l), 5_000.0);
+        t.observe((3, 1), facts(true, true, 0.0), false, Some(l), 6_000.0);
+        assert_eq!(t.restarts_total, 5, "counted once, not per snapshot");
+        end_life(ped);
+        crate::s3_occupants::set_on(false);
     }
 }

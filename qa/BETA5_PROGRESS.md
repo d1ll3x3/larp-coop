@@ -222,3 +222,33 @@ are never free.
 
 Pending live: overlap, multilevel ramp, parked, entry/exit in game (the `traffic warp` lines plus the
 S0/S5 lines are the evidence to collect).
+
+## Launcher integration (supervisor request)
+
+`fb86c5e` and `07ad2aa` from `launcher-direct` were cherry-picked onto `global-active` (`884f226`,
+`e2ccdc1`) without conflicts (common base `9d0b154`; they touch only `crates/coop-launcher` and
+`Cargo.lock`). Verified offline: `cargo test --offline --locked -p coop-launcher` -> 86 passed, 1
+ignored. No router was used or tested; the Direct package folder was not touched.
+
+## S8 — intent and native tasks (observation; no new orders)
+
+Extended the S3 observation arbiter (`s3_arbiter.rs`, 12 tests in `s3_`):
+
+- Intents now cover `combat` (owner flag COMBAT, police included) and `fall` (owner flag RAGDOLL:
+  physics owns the ped) besides dead, seat, hold-for-parent, move, idle, animal; one intent per ped,
+  in that priority (dead > fall > animal > vehicle > combat > move > idle).
+- `fall_orders`: an order of ours issued less than 1 s before a snapshot where the owner shows the
+  ped falling (a protected state an arbiter must not interrupt).
+- `restarts/ped-min`: the same order family re-issued within 1 s, counted once per life. The current
+  seat path re-issues stand-still every 500 ms to an unconfirmed occupant (S3.1), so a high value here is
+  expected and is the size of that churn.
+
+```
+sync_s3 life t=.. first_order_ms(..) seat_ms(..) no_order>2s=.. waiting_seat=.. transitions=.. restarts/ped-min=.. fall_orders=.. agree=.. disagree=[..]
+```
+
+Rules kept: a wait is not a T-pose (only `no_order` with the ped visible is a candidate); no bone
+manipulation; no retired approach is retried (DECISIONS.md dead ends). The arbiter stays observe-only
+until a live run shows which disagreements matter.
+
+Pending live: first-task, no-order, seat-confirmed, restart and fall-order rates in a real session.

@@ -3995,6 +3995,8 @@ impl WorldPop {
                     wants_vehicle,
                     parent_here,
                     speed_mps: slot.vel[0].hypot(slot.vel[1]),
+                    combat: slot.flags & pop_pflag::COMBAT != 0,
+                    ragdoll: slot.flags & pop_pflag::RAGDOLL != 0,
                 };
                 self.s3_life.observe(key, ifacts, facts.seated, crate::s3_arbiter::life(ped_id), c.now);
             }
