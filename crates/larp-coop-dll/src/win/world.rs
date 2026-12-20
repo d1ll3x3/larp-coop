@@ -290,6 +290,9 @@ struct MirrorVeh {
     /// Continuity: clearance above probed ground at the last physical rest, and when it was measured.
     rest_clearance: Option<f32>,
     rest_probe_ms: f64,
+    /// Hybrid: per-entity arbiter state and whether the hybrid path froze this body.
+    hyb: crate::hybrid::HybridState,
+    hyb_frozen: bool,
 }
 
 impl MirrorVeh {
@@ -3520,6 +3523,8 @@ impl WorldPop {
                             pacer: crate::pool::StallPacer::default(),
                             rest_clearance: None,
                             rest_probe_ms: 0.0,
+                            hyb: crate::hybrid::HybridState::default(),
+                            hyb_frozen: false,
                         },
                     );
                     self.dense_metrics.record_materialized(slot.net_id, spatial.dist_m, c.now);
@@ -3590,6 +3595,8 @@ impl WorldPop {
                             pacer: crate::pool::StallPacer::default(),
                             rest_clearance: None,
                             rest_probe_ms: 0.0,
+                            hyb: crate::hybrid::HybridState::default(),
+                            hyb_frozen: false,
                         },
                     );
                     self.dense_metrics.record_spawn_warmth(true);
@@ -3656,6 +3663,8 @@ impl WorldPop {
                             pacer: crate::pool::StallPacer::default(),
                             rest_clearance: None,
                             rest_probe_ms: 0.0,
+                            hyb: crate::hybrid::HybridState::default(),
+                            hyb_frozen: false,
                         },
                     );
                 }
@@ -4836,6 +4845,122 @@ unsafe fn note_seated_tasks(id: u16, seat: i8, when: &str, pid: Entity) {
     }
 }
 
+/// One hybrid tick. `Some(result)` = the hybrid path wrote (or deliberately held) the body this
+/// tick and the physics controller must not run; `None` = physics controller owns the tick.
+#[allow(clippy::too_many_arguments)]
+unsafe fn hybrid_tick(
+    vid: Entity,
+    mv: &mut MirrorVeh,
+    slot: &PopVehSlot,
+    me: Entity,
+    here: Vec3,
+    live_rec: Option<usize>,
+    now: f64,
+    occupied: &mut Vec<(Option<usize>, Vec3)>,
+) -> Option<(u32, u32, u32, u32)> {
+    use crate::hybrid::{Other, Plan, Triggers, interaction_risk};
+    // SAFETY: script thread; natives below are in the verified table.
+    unsafe {
+        let me_pos = coords(me);
+        let me_vel = world_velocity_of(me).unwrap_or([0.0; 3]);
+        let mut others: Vec<Other> = Vec::with_capacity(occupied.len() + 1);
+        if let Some(p) = me_pos {
+            others.push(Other { pos: p, vel: me_vel });
+        }
+        // Other bodies: positions only (their velocities are not known here); treated as still.
+        for &(id, p) in occupied.iter() {
+            if live_rec.is_some() && id == live_rec {
+                continue;
+            }
+            if (p[0] - here[0]).hypot(p[1] - here[1]) < crate::hybrid::RISK_NEAR_EXIT_M * 2.0 {
+                others.push(Other { pos: p, vel: [0.0; 3] });
+            }
+        }
+        let risk = interaction_risk(here, slot.vel, &others);
+        let using = call(Native::GetVehiclePedIsUsing, Args::new().entity(me).flag(false)).and_then(entity_of) == Some(vid);
+        let damaged = call(Native::HasEntityBeenDamagedByEntity, Args::new().entity(vid).entity(me).flag(true).flag(true))
+            .is_some_and(|r| r[0] as u8 != 0);
+        let trig = Triggers { player_inside_or_entering: using, damaged, ground_loaded: collision_loaded(vid) };
+        let heading = slot.rot[2].rem_euclid(std::f32::consts::TAU);
+        let (plan, reset) =
+            mv.hyb.step((slot.net_id, slot.entity_gen, 0), slot.pos, slot.vel, heading, f64::from(slot.age_ms), here, risk, trig, now);
+        if let Some(r) = reset {
+            note_hybrid(slot.net_id, match r {
+                crate::hybrid::Reset::Identity => "reset_identity",
+                crate::hybrid::Reset::Jump => "reset_jump",
+                crate::hybrid::Reset::Absence => "reset_absence",
+            }, &risk, here);
+        }
+        let freeze_once = |mv: &mut MirrorVeh| {
+            if !mv.hyb_frozen {
+                freeze(vid, true);
+                mv.hyb_frozen = true;
+                call(Native::SetEntityVelocity, Args::new().entity(vid).vector([0.0; 3]));
+            }
+        };
+        match plan {
+            Plan::Place { pos, heading, teleport } => {
+                freeze_once(mv);
+                let free = crate::pool::traffic_space_free(pos, live_rec, occupied)
+                    && (teleport || crate::pool::traffic_path_free(here, pos, live_rec, occupied));
+                if free {
+                    place(vid, pos, heading);
+                    occupied.push((live_rec, pos));
+                } else {
+                    occupied.push((live_rec, here));
+                }
+                Some((u32::from(teleport && free), 0, 0, 0))
+            }
+            Plan::Hold => {
+                freeze_once(mv);
+                occupied.push((live_rec, here));
+                Some((0, 0, 0, 0))
+            }
+            Plan::EnterPhysics { vel } => {
+                note_hybrid(slot.net_id, "to_physics", &risk, here);
+                if mv.hyb_frozen {
+                    freeze(vid, false);
+                    mv.hyb_frozen = false;
+                }
+                // Ground is loaded (arbiter precondition): the gate starts settled, no re-grounding snap.
+                mv.gate = CollisionGate::adopted_settled(vid);
+                mv.smoother.reset();
+                mv.progress.reset();
+                mv.stall_until = None;
+                mv.khold.reset();
+                call(Native::SetEntityVelocity, Args::new().entity(vid).vector(vel));
+                occupied.push((live_rec, here));
+                Some((0, 0, 0, 0))
+            }
+            Plan::Physics => None,
+            Plan::LeavePhysics => {
+                note_hybrid(slot.net_id, "to_kinematic", &risk, here);
+                mv.stall_until = None;
+                mv.khold.reset();
+                mv.progress.reset();
+                freeze_once(mv);
+                occupied.push((live_rec, here));
+                Some((0, 0, 0, 0))
+            }
+        }
+    }
+}
+
+/// Bounded hybrid transition log (first 600 events).
+fn note_hybrid(id: u16, what: &str, risk: &crate::hybrid::Risk, here: Vec3) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Relaxed) < 600 {
+        log!(
+            "sync_hybrid {what} id={id} min_dist={:.1}m ttc={} at=({:.0},{:.0})",
+            risk.min_dist,
+            if risk.ttc.is_finite() { format!("{:.2}s", risk.ttc) } else { "-".to_owned() },
+            here[0],
+            here[1]
+        );
+    }
+}
+
 /// `(pitch deg, roll deg, all wheels on ground, z)` of a vehicle (read-only natives).
 unsafe fn wheel_contact_state(vid: Entity) -> (f32, f32, bool, f32) {
     // SAFETY: script thread; read-only natives on a live vehicle handle.
@@ -4942,6 +5067,24 @@ unsafe fn steer_mirror_vehicle(
         let afloat = (mv.veh_kind == VehicleKind::Boat || caps.is_verified_boat())
             && call(Native::GetEntitySubmergedLevel, Args::new().entity(vid))
                 .map(float_of).is_some_and(|s| s > 0.01);
+        // Hybrid prototype: exclusive arbiter between kinematic playback and the physics controller.
+        let hybrid_eligible = super::game::sync_hybrid_on()
+            && slot.kind == coop_proto::PopVehKind::Ambient as u8
+            && verified_wheeled
+            && !afloat
+            && matches!(mv.veh_kind, VehicleKind::Ground | VehicleKind::Bike);
+        if hybrid_eligible {
+            if let Some(r) = hybrid_tick(vid, mv, slot, me, here, live_rec, now, occupied) {
+                return r;
+            }
+        } else if mv.hyb_frozen {
+            // Leaving the hybrid path (flag off, kind change): never leave a body frozen by it.
+            // The collision gate takes over and releases it once ground is loaded.
+            mv.hyb_frozen = false;
+            mv.hyb.reset();
+            mv.gate = CollisionGate::traffic_spawn(vid, true);
+            mv.smoother.reset();
+        }
         let gate = mv.gate.step_traffic(vid, collision_loaded(vid), !afloat, now);
         let col_hold = u32::from(gate.set_frozen == Some(true));
         let col_to = u32::from(gate.timed_out);

@@ -472,6 +472,12 @@ fn worker_main() {
     if on_ground {
         log!("sync_cont: ground clearance enabled (LARP_COOP_SYNC_GROUND=1, experimental)");
     }
+    let on_hybrid = env::var_any(env::SYNC_HYBRID, env::SYNC_HYBRID_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_sync_hybrid_on(on_hybrid);
+    if on_hybrid {
+        log!("sync_hybrid: kinematic playback with physics handover enabled (LARP_COOP_SYNC_HYBRID=1, experimental)");
+    }
     let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),

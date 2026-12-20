@@ -24,6 +24,7 @@ pub mod crash;
 pub mod full_pop;
 pub mod health;
 pub mod hud;
+pub mod hybrid;
 pub mod layout;
 pub mod loco;
 pub mod map;
@@ -131,6 +132,10 @@ pub mod env {
     /// `1`: coordinate placements keep the wheel clearance measured at the body's last physical rest when ground can be probed; sink depth is logged (Continuity; off by default).
     pub const SYNC_GROUND: &str = "LARP_COOP_SYNC_GROUND";
     pub const SYNC_GROUND_ALT: &str = "COOP_SYNC_GROUND";
+    /// `1`: remote ambient ground vehicles are played back kinematically on the owner's trajectory
+    /// and handed to physics ahead of any interaction (Hybrid prototype; off by default).
+    pub const SYNC_HYBRID: &str = "LARP_COOP_SYNC_HYBRID";
+    pub const SYNC_HYBRID_ALT: &str = "COOP_SYNC_HYBRID";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";
