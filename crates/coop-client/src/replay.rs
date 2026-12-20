@@ -322,6 +322,144 @@ pub fn capture_trace_text(frames: &[CapturedFrame]) -> String {
     s
 }
 
+/// Header of a saved full capture (every published slot field, nothing derived).
+pub const CAPTURE_FILE_HEADER: &str = "larp-replay-capture v1";
+
+/// Serializes captured frames field by field so a later playback can publish exactly the same
+/// slots (identities, models, looks, poses, seats) without inventing anything.
+pub fn capture_file_text(frames: &[CapturedFrame]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::from(CAPTURE_FILE_HEADER);
+    s.push('\n');
+    for f in frames {
+        let a = f.anchor_pos;
+        let _ = writeln!(
+            s,
+            "F {} {} {} {} {} {} {} {} {}",
+            f.offset_ms, f.pop_epoch, f.cell[0], f.cell[1], a[0], a[1], a[2], f.vehs.len(), f.peds.len()
+        );
+        for v in &f.vehs {
+            let _ = writeln!(
+                s,
+                "V {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                v.active, v.kind, v.veh_kind, v.steer_i8, v.net_id, v.entity_gen, v.flags, v.priority_tier, v.pop_type,
+                v.look_hash, v.model_hash, v.pos[0], v.pos[1], v.pos[2], v.vel[0], v.vel[1], v.vel[2], v.rot[0], v.rot[1],
+                v.rot[2], v.age_ms
+            );
+        }
+        for p in &f.peds {
+            let _ = writeln!(
+                s,
+                "P {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                p.active, p.kind, p.seat, p.priority_tier, p.net_id, p.entity_gen, p.flags, p.health, p.veh_net_id, p.weapon,
+                p.variation_hash, p.model_hash, p.pos[0], p.pos[1], p.pos[2], p.vel[0], p.vel[1], p.vel[2], p.heading, p.age_ms
+            );
+        }
+    }
+    s
+}
+
+/// Parses [`capture_file_text`] output. Any malformed, non-finite or truncated record is an error:
+/// a capture is replayed exactly or not at all.
+pub fn parse_capture_file(text: &str) -> Result<Vec<CapturedFrame>> {
+    fn f<T: std::str::FromStr>(it: &mut std::str::SplitWhitespace<'_>, line: usize) -> Result<T> {
+        it.next()
+            .and_then(|x| x.parse::<T>().ok())
+            .with_context(|| format!("capture line {line}: missing or malformed field"))
+    }
+    fn fin(v: [f32; 3], line: usize) -> Result<[f32; 3]> {
+        if v.iter().all(|c| c.is_finite()) { Ok(v) } else { bail!("capture line {line}: non-finite value") }
+    }
+    let mut lines = text.lines().enumerate();
+    match lines.next() {
+        Some((_, h)) if h.trim() == CAPTURE_FILE_HEADER => {}
+        _ => bail!("not a {CAPTURE_FILE_HEADER} file"),
+    }
+    let mut frames: Vec<CapturedFrame> = Vec::new();
+    let mut want = (0usize, 0usize);
+    for (i, raw) in lines {
+        let n = i + 1;
+        let mut it = raw.split_whitespace();
+        match it.next() {
+            None => continue,
+            Some("F") => {
+                if let Some(last) = frames.last()
+                    && (last.vehs.len(), last.peds.len()) != want
+                {
+                    bail!("capture line {n}: previous frame truncated");
+                }
+                let offset_ms: u32 = f(&mut it, n)?;
+                if frames.last().is_some_and(|l| l.offset_ms > offset_ms) {
+                    bail!("capture line {n}: offsets go backwards");
+                }
+                let pop_epoch = f(&mut it, n)?;
+                let cell = [f(&mut it, n)?, f(&mut it, n)?];
+                let anchor_pos = fin([f(&mut it, n)?, f(&mut it, n)?, f(&mut it, n)?], n)?;
+                want = (f(&mut it, n)?, f(&mut it, n)?);
+                frames.push(CapturedFrame { offset_ms, pop_epoch, cell, anchor_pos, peds: Vec::new(), vehs: Vec::new() });
+            }
+            Some("V") => {
+                let fr = frames.last_mut().with_context(|| format!("capture line {n}: vehicle before any frame"))?;
+                let mut v = PopVehSlot {
+                    active: f(&mut it, n)?,
+                    kind: f(&mut it, n)?,
+                    veh_kind: f(&mut it, n)?,
+                    steer_i8: f(&mut it, n)?,
+                    net_id: f(&mut it, n)?,
+                    entity_gen: f(&mut it, n)?,
+                    flags: f(&mut it, n)?,
+                    priority_tier: f(&mut it, n)?,
+                    pop_type: f(&mut it, n)?,
+                    look_hash: f(&mut it, n)?,
+                    model_hash: f(&mut it, n)?,
+                    ..PopVehSlot::default()
+                };
+                v.pos = fin([f(&mut it, n)?, f(&mut it, n)?, f(&mut it, n)?], n)?;
+                v.vel = fin([f(&mut it, n)?, f(&mut it, n)?, f(&mut it, n)?], n)?;
+                v.rot = fin([f(&mut it, n)?, f(&mut it, n)?, f(&mut it, n)?], n)?;
+                v.age_ms = f(&mut it, n)?;
+                fr.vehs.push(v);
+            }
+            Some("P") => {
+                let fr = frames.last_mut().with_context(|| format!("capture line {n}: ped before any frame"))?;
+                let mut p = PopPedSlot {
+                    active: f(&mut it, n)?,
+                    kind: f(&mut it, n)?,
+                    seat: f(&mut it, n)?,
+                    priority_tier: f(&mut it, n)?,
+                    net_id: f(&mut it, n)?,
+                    entity_gen: f(&mut it, n)?,
+                    flags: f(&mut it, n)?,
+                    health: f(&mut it, n)?,
+                    veh_net_id: f(&mut it, n)?,
+                    weapon: f(&mut it, n)?,
+                    variation_hash: f(&mut it, n)?,
+                    model_hash: f(&mut it, n)?,
+                    ..PopPedSlot::default()
+                };
+                p.pos = fin([f(&mut it, n)?, f(&mut it, n)?, f(&mut it, n)?], n)?;
+                p.vel = fin([f(&mut it, n)?, f(&mut it, n)?, f(&mut it, n)?], n)?;
+                p.heading = f(&mut it, n)?;
+                if !p.heading.is_finite() {
+                    bail!("capture line {n}: non-finite heading");
+                }
+                p.age_ms = f(&mut it, n)?;
+                fr.peds.push(p);
+            }
+            Some(tag) => bail!("capture line {n}: unknown record {tag:?}"),
+        }
+        if it.next().is_some() {
+            bail!("capture line {n}: extra fields");
+        }
+    }
+    if let Some(last) = frames.last()
+        && (last.vehs.len(), last.peds.len()) != want
+    {
+        bail!("capture: last frame truncated");
+    }
+    Ok(frames)
+}
+
 fn write_capture_trace(path: &Path, frames: &[CapturedFrame]) -> Result<usize> {
     std::fs::write(path, capture_trace_text(frames)).with_context(|| format!("writing {}", path.display()))?;
     Ok(frames.len())
@@ -667,6 +805,18 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
     let mut last_host_hb = host.header().game_heartbeat;
     let mut last_host_hb_t = Instant::now();
 
+    // Paired runs: play a saved capture instead of capturing live traffic. The bot still stands
+    // beside the host for the capture window (attach, heartbeat), but publishes nothing captured.
+    let loaded = match std::env::var_os("LARP_COOP_REPLAY_LOAD") {
+        Some(p) => {
+            let text = std::fs::read_to_string(&p).with_context(|| format!("reading capture {}", Path::new(&p).display()))?;
+            let f = parse_capture_file(&text)?;
+            eprintln!("replay: loaded {} captured frames from file (live capture skipped)", f.len());
+            Some(f)
+        }
+        None => None,
+    };
+    let cap_dur = if loaded.is_some() { Duration::from_secs(3) } else { cap_dur };
     while cap_start.elapsed() < cap_dur {
         if stop.load(Ordering::Relaxed) {
             bail!("interrupted by signal during capture (before sim_owner claim)");
@@ -708,7 +858,8 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
         }
 
         // Read host's genuine Owner LocalPopSnapshot (read-only!)
-        if let Ok(hr) = read_host_headroom(&host, &mut host_remote_buf)
+        if loaded.is_none()
+            && let Ok(hr) = read_host_headroom(&host, &mut host_remote_buf)
             && host.read_pop_local_into(&mut host_pop_buf)
             && host_pop_buf.pop_epoch != 0
             && (host_pop_buf.scan_seq != last_scan_seq || frames.is_empty())
@@ -730,6 +881,16 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
             cap_wire_max_vehs = cap_wire_max_vehs.max(usize::from(peer_remote_buf.zone.veh_count));
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let from_file = loaded.is_some();
+    if let Some(f) = loaded {
+        frames = f;
+    } else if let Some(path) = std::env::var_os("LARP_COOP_REPLAY_SAVE") {
+        match std::fs::write(&path, capture_file_text(&frames)) {
+            Ok(()) => eprintln!("replay: saved {} captured frames", frames.len()),
+            Err(e) => eprintln!("replay: capture not saved: {e}"),
+        }
     }
 
     // Sync v3 S2: optional trace of the captured owner vehicles for offline comparison.
@@ -1054,7 +1215,7 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
     let drained = conv.peak_script_veh_mirror.saturating_sub(post_exit_script_veh_last);
     let status = if abort_reason.is_none() { "PASS" } else { "ABORTED_BY_WATCHDOG" };
     println!(
-        "{{\"status\":\"{status}\",\"sim_owner_claimed\":true,\"abort_reason\":{},\"captured_frames\":{},\"cap_max_peds\":{cap_max_peds},\"cap_max_vehs\":{cap_max_vehs},\"cap_wire_max_peds\":{cap_wire_max_peds},\"cap_wire_max_vehs\":{cap_wire_max_vehs},\"host_mirror_saw_non_owner\":{host_mirror_saw_non_owner},\"host_mirror_max_remote_peds\":{host_mirror_max_remote_peds},\"host_mirror_max_remote_vehs\":{host_mirror_max_remote_vehs},\"matched_peds_exact_model_pos\":{matched_peds_spatial},\"matched_vehs_exact_model_pos\":{matched_vehs_spatial},\"max_matched_ped_err_mm\":{max_matched_ped_err_mm},\"max_matched_veh_err_mm\":{max_matched_veh_err_mm},\"host_max_mat_peds\":{},\"host_max_mat_vehs\":{},\"first_veh_s\":{},\"veh_95pct_s\":{},\"veh_100pct_s\":{},\"first_ped_s\":{},\"ped_95pct_s\":{},\"ped_100pct_s\":{},\"peak_unique_veh_ids\":{},\"peak_unique_ped_ids\":{},\"dup_veh_ids_max\":{},\"dup_ped_ids_max\":{},\"peak_moving_vehs\":{},\"peak_parked_vehs\":{},\"peak_police_vehs\":{},\"peak_police_peds\":{},\"sample_veh_ids\":{sample_veh_ids:?},\"sample_ped_ids\":{sample_ped_ids:?},\"baseline_script_veh_used\":{baseline_script_veh},\"peak_script_veh_mirror\":{},\"post_exit_script_veh_min\":{post_exit_script_veh_min},\"post_exit_script_veh_last\":{post_exit_script_veh_last},\"post_exit_script_veh_drained\":{drained},\"host_regained_owner\":{host_regained_owner},\"trace_span_ms\":{trace_span_ms},\"loop_trace\":{},\"loop_passes\":{},\"trace_end_ms\":{},\"seam_common_ids\":{seam_common},\"seam_jumps_gt40m\":{seam_far},\"seam_max_m\":{seam_max_m:.1},\"dropped_invalid_peds\":{},\"dropped_dup_peds\":{},\"dropped_overlap_peds\":{},\"stripped_combat_flags\":{},\"dropped_shared_veh_occupants\":{},\"dropped_invalid_vehs\":{},\"dropped_dup_vehs\":{},\"dropped_overlap_vehs\":{}}}",
+        "{{\"status\":\"{status}\",\"sim_owner_claimed\":true,\"abort_reason\":{},\"captured_frames\":{},\"cap_max_peds\":{cap_max_peds},\"cap_max_vehs\":{cap_max_vehs},\"cap_wire_max_peds\":{cap_wire_max_peds},\"cap_wire_max_vehs\":{cap_wire_max_vehs},\"host_mirror_saw_non_owner\":{host_mirror_saw_non_owner},\"host_mirror_max_remote_peds\":{host_mirror_max_remote_peds},\"host_mirror_max_remote_vehs\":{host_mirror_max_remote_vehs},\"matched_peds_exact_model_pos\":{matched_peds_spatial},\"matched_vehs_exact_model_pos\":{matched_vehs_spatial},\"max_matched_ped_err_mm\":{max_matched_ped_err_mm},\"max_matched_veh_err_mm\":{max_matched_veh_err_mm},\"host_max_mat_peds\":{},\"host_max_mat_vehs\":{},\"first_veh_s\":{},\"veh_95pct_s\":{},\"veh_100pct_s\":{},\"first_ped_s\":{},\"ped_95pct_s\":{},\"ped_100pct_s\":{},\"peak_unique_veh_ids\":{},\"peak_unique_ped_ids\":{},\"dup_veh_ids_max\":{},\"dup_ped_ids_max\":{},\"peak_moving_vehs\":{},\"peak_parked_vehs\":{},\"peak_police_vehs\":{},\"peak_police_peds\":{},\"sample_veh_ids\":{sample_veh_ids:?},\"sample_ped_ids\":{sample_ped_ids:?},\"baseline_script_veh_used\":{baseline_script_veh},\"peak_script_veh_mirror\":{},\"post_exit_script_veh_min\":{post_exit_script_veh_min},\"post_exit_script_veh_last\":{post_exit_script_veh_last},\"post_exit_script_veh_drained\":{drained},\"host_regained_owner\":{host_regained_owner},\"trace_span_ms\":{trace_span_ms},\"capture_from_file\":{from_file},\"loop_trace\":{},\"loop_passes\":{},\"trace_end_ms\":{},\"seam_common_ids\":{seam_common},\"seam_jumps_gt40m\":{seam_far},\"seam_max_m\":{seam_max_m:.1},\"dropped_invalid_peds\":{},\"dropped_dup_peds\":{},\"dropped_overlap_peds\":{},\"stripped_combat_flags\":{},\"dropped_shared_veh_occupants\":{},\"dropped_invalid_vehs\":{},\"dropped_dup_vehs\":{},\"dropped_overlap_vehs\":{}}}",
         abort_reason.as_ref().map_or("null".to_owned(), |r| json_escape(r)),
         frames.len(),
         conv.peak_mat_peds,
@@ -1203,6 +1364,50 @@ mod tests {
         let text = capture_trace_text(&frames);
         assert!(text.contains("\"me\":[1.000,2.000,3.000],\"v\":["), "{text}");
         assert!(coop_proto::sync_eval::parse_trace(&text).is_ok());
+    }
+
+    #[test]
+    fn saved_capture_round_trips_every_published_field() {
+        let mut frames = moving_frames(5, 100);
+        frames[2].peds.push(PopPedSlot {
+            active: 1,
+            kind: 2,
+            seat: -1,
+            net_id: 77,
+            entity_gen: 3,
+            veh_net_id: 1,
+            model_hash: u64::MAX - 5,
+            pos: [1.25, -2.5, 3.0e-3],
+            heading: 1.234_567_9,
+            age_ms: 12,
+            ..PopPedSlot::default()
+        });
+        frames[1].vehs[0].steer_i8 = -17;
+        frames[1].vehs[0].rot = [0.1, -0.2, 5.917_3];
+        frames[1].vehs[0].look_hash = 0xdead_beef;
+        let text = capture_file_text(&frames);
+        let back = parse_capture_file(&text).expect("parse");
+        assert_eq!(back.len(), frames.len());
+        for (a, b) in frames.iter().zip(&back) {
+            assert_eq!((a.offset_ms, a.pop_epoch, a.cell, a.anchor_pos), (b.offset_ms, b.pop_epoch, b.cell, b.anchor_pos));
+            assert_eq!(a.vehs, b.vehs);
+            assert_eq!(a.peds, b.peds);
+        }
+    }
+
+    #[test]
+    fn saved_capture_rejects_truncated_or_invented_records() {
+        let frames = moving_frames(3, 100);
+        let text = capture_file_text(&frames);
+        let cut: String = text.lines().take(text.lines().count() - 1).map(|l| format!("{l}\n")).collect();
+        assert!(parse_capture_file(&cut).is_err(), "truncated last frame");
+        assert!(parse_capture_file(&text.replacen("V 1 ", "V 1 9 ", 1)).is_err(), "extra field");
+        assert!(parse_capture_file(&text.replacen("F 0 ", "F 0 x ", 1)).is_err(), "malformed");
+        assert!(parse_capture_file("larp-sync-trace v1\n").is_err(), "wrong format");
+        let nan = text.replacen(" 0 0 0 2 0\n", " NaN 0 0 2 0\n", 1);
+        if nan != text {
+            assert!(parse_capture_file(&nan).is_err(), "non-finite");
+        }
     }
 
     #[test]

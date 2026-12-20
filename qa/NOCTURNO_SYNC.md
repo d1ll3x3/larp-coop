@@ -251,3 +251,27 @@ free of visual or streaming side effects in this build for dozens of vehicles (t
 path has used it during holds since alpha 7, which is evidence for one vehicle, not for traffic);
 the real collision radius and load time; the per-vehicle cause split, which the new `traffic warp`
 line (`cause=`) measures in the next run.
+
+## Block 4: paired runs from one saved capture
+
+The two captures could not be compared because each run captured different live traffic.
+The bot can now save the whole capture and play it again later:
+
+- `LARP_COOP_REPLAY_SAVE=<file>`: after a live capture, writes every published slot field
+  (`larp-replay-capture v1`: frames with offset, epoch, cell, capturing-player position; each
+  vehicle and ped slot field by field). Nothing derived, nothing added.
+- `LARP_COOP_REPLAY_LOAD=<file>`: skips the live capture (the bot still stands beside the host for
+  3 s to attach) and plays the saved frames. The same fail-closed gate runs, including the cell
+  and the 15 m anchor-drift check against the live host, so a saved case only plays where it was
+  captured. The capture-age limit keeps applying to `force_stale_ms` only; a file replay is old
+  by design and the result JSON says `capture_from_file:true`.
+- Parsing refuses truncated frames, extra or malformed fields, non-finite values, wrong headers
+  and offsets going backwards: a case is replayed exactly or not at all.
+
+Tests: `saved_capture_round_trips_every_published_field`,
+`saved_capture_rejects_truncated_or_invented_records`.
+
+With block 1 (no seam) a control run and a candidate run from the same file share traffic,
+identities and timing, so warps per vehicle-minute, coverage and ped convergence become
+comparable. The two existing captures cannot be replayed this way: their traces keep only id,
+generation, position and velocity, and models, looks, seats and peds are not invented.
