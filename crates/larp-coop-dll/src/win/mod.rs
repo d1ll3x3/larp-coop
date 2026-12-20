@@ -436,6 +436,12 @@ fn worker_main() {
     if oriented_on {
         log!("sync_pulido: oriented traffic clearance enabled (LARP_COOP_SYNC_ORIENTED_CLEARANCE=1, experimental)");
     }
+    let hold_on = env::var_any(env::SYNC_OCCUPANT_HOLD, env::SYNC_OCCUPANT_HOLD_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_sync_occupant_hold_on(hold_on);
+    if hold_on {
+        log!("sync_pulido: occupant hold enabled (LARP_COOP_SYNC_OCCUPANT_HOLD=1, experimental)");
+    }
     let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),

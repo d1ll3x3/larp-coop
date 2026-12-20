@@ -228,6 +228,8 @@ struct MirrorPed {
     mission_friendly: bool,
     /// Authoritative build `1.0.2.1` `IsPedHuman` result queried on spawn/adoption (`false` = animal).
     is_human: bool,
+    /// Pulido occupant hold state (`LARP_COOP_SYNC_OCCUPANT_HOLD=1`).
+    hold: crate::s3_occupants::HoldState,
 }
 
 impl MirrorPed {
@@ -307,6 +309,8 @@ pub struct WorldCtx<'a> {
     pub sync_s3_occupant_guard: bool,
     /// Pulido: oriented footprints for the traffic warp clearance check.
     pub sync_oriented_clearance: bool,
+    /// Pulido: hide parent-absent occupants and give one stand-still per seat wait.
+    pub sync_occupant_hold: bool,
     pub health: HealthGate,
     /// Verified live engine pool occupancy & ceilings (`VEHICLE_SCRIPT_COUNT`, `PENDING_VEH_SET`, etc.).
     pub pools: PhysicalPoolState,
@@ -4397,6 +4401,7 @@ impl WorldPop {
                             kind: slot.kind,
                             mission_friendly: slot.flags & pop_pflag::MISSION_FRIENDLY != 0,
                             is_human,
+                            hold: crate::s3_occupants::HoldState::default(),
                         },
                     );
                 } else if let Some(d) = self.pool.acquire_ped(slot.model_hash)
@@ -4455,6 +4460,7 @@ impl WorldPop {
                             kind: slot.kind,
                             mission_friendly: slot.flags & pop_pflag::MISSION_FRIENDLY != 0,
                             is_human,
+                            hold: crate::s3_occupants::HoldState::default(),
                         },
                     );
                 } else {
@@ -4503,6 +4509,7 @@ impl WorldPop {
                             kind: slot.kind,
                             mission_friendly: slot.flags & pop_pflag::MISSION_FRIENDLY != 0,
                             is_human: !slot_non_human_hint,
+                            hold: crate::s3_occupants::HoldState::default(),
                         },
                     );
                 }
@@ -4941,7 +4948,7 @@ unsafe fn prime_ped_pose(
     }
     unsafe {
         if let Some(vid) = parent {
-            if try_seat_mirror(pid, vid, slot.seat, now, 0.0) {
+            if try_seat_mirror(pid, vid, slot.seat, now, 0.0, true) {
                 return Some((shared, slot.veh_net_id));
             }
         } else {
@@ -4954,7 +4961,7 @@ unsafe fn prime_ped_pose(
 
 // Check the physical seat, including re-created parents with the same network ID.
 // A missing native result is not proof of an empty seat.
-unsafe fn try_seat_mirror(pid: Entity, vid: Entity, seat: i8, now: f64, retry_at: f64) -> bool {
+unsafe fn try_seat_mirror(pid: Entity, vid: Entity, seat: i8, now: f64, retry_at: f64, stand: bool) -> bool {
     unsafe {
         let args = || Args::new().entity(vid).int(i32::from(seat));
         use crate::s3_occupants::{SeatOutcome, note_seat, note_stand_still_unseated};
@@ -4963,9 +4970,11 @@ unsafe fn try_seat_mirror(pid: Entity, vid: Entity, seat: i8, now: f64, retry_at
             note_seat(SeatOutcome::AlreadySeated);
             return true;
         }
-        call(Native::TaskStandStill, Args::new().entity(pid).int(-1));
-        note_stand_still_unseated();
-        crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::StandStill, now);
+        if stand {
+            call(Native::TaskStandStill, Args::new().entity(pid).int(-1));
+            note_stand_still_unseated();
+            crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::StandStill, now);
+        }
         if let Some(raw) = current
             && crate::pool::seat_retry_due(entity_of(raw), now, retry_at)
         {
@@ -5036,9 +5045,16 @@ unsafe fn drive_mirror_ped(
         // A mirrored vehicle is steered from the cell owner's stream: its occupants stay strictly
         // passive (no local driving AI such as a chase task, which would fight the authoritative
         // steering until the error forces a warp). Combat tasks are only for peds on foot.
+        let hold_on = c.sync_occupant_hold && mp.is_human;
         if let Some(vid) = parent_veh.filter(|_| mp.is_human) {
-            if c.now >= mp.next_seat_check_ms {
-                let confirmed = try_seat_mirror(pid, vid, slot.seat, c.now, mp.next_seat_check_ms);
+            let seat_due = c.now >= mp.next_seat_check_ms;
+            let act = crate::s3_occupants::occupant_hold_step(hold_on, &mut mp.hold, true, true, seat_due);
+            if act.unhide {
+                freeze(pid, false);
+                rt::set_visible(pid, true);
+            }
+            if seat_due {
+                let confirmed = try_seat_mirror(pid, vid, slot.seat, c.now, mp.next_seat_check_ms, act.stand);
                 mp.next_seat_check_ms = c.now + 500.0;
                 mp.seated_veh = confirmed.then_some((is_shared_parent, slot.veh_net_id));
             }
@@ -5046,8 +5062,19 @@ unsafe fn drive_mirror_ped(
             return;
         }
         if slot.veh_net_id != 0 {
+            // The owner shows it in a vehicle that does not exist here.
+            let act = crate::s3_occupants::occupant_hold_step(hold_on, &mut mp.hold, true, false, false);
+            if act.hide {
+                rt::set_visible(pid, false);
+                freeze(pid, true);
+            }
             mp.smoother.reset_on_foot();
             return;
+        }
+        let act = crate::s3_occupants::occupant_hold_step(hold_on, &mut mp.hold, false, false, false);
+        if act.unhide {
+            freeze(pid, false);
+            rt::set_visible(pid, true);
         }
         mp.next_seat_check_ms = 0.0;
         crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::Locomotion, c.now);

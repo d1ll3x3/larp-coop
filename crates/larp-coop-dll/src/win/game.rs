@@ -119,6 +119,7 @@ static SYNC_S0_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_S1_GUARD_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_S3_OCC_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_ORIENTED_ON: AtomicU8 = AtomicU8::new(0);
+static SYNC_HOLD_ON: AtomicU8 = AtomicU8::new(0);
 /// How often the read-only local task-tree probe samples (ms).
 const TASK_PROBE_EVERY_MS: f64 = 50.0;
 /// At most this many explosions from other games are shown per tick.
@@ -162,6 +163,14 @@ pub fn set_task_probe_off(off: bool) {
 
 fn task_probe_on() -> bool {
     TASK_PROBE_OFF.load(Ordering::Relaxed) == 0
+}
+
+pub fn set_sync_occupant_hold_on(on: bool) {
+    SYNC_HOLD_ON.store(u8::from(on), Ordering::Relaxed);
+}
+
+fn sync_occupant_hold_on() -> bool {
+    SYNC_HOLD_ON.load(Ordering::Relaxed) != 0
 }
 
 pub fn set_sync_oriented_clearance_on(on: bool) {
@@ -6670,6 +6679,7 @@ unsafe fn tick_inner() {
             sync_s1_cascade_guard: sync_s1_guard_on(),
             sync_s3_occupant_guard: sync_s3_occupant_guard_on(),
             sync_oriented_clearance: sync_oriented_clearance_on(),
+            sync_occupant_hold: sync_occupant_hold_on(),
             health: g.health_gate,
             pools,
             protected_peds: &protected_peds,

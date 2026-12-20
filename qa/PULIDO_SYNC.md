@@ -144,3 +144,27 @@ The bounded cascade guard (S1, opt-in) has 1-hour tests without admissions and w
 counter (`full_pop::tests::cascade_guard_*`); the S5 model reproduces the RC5 signature and the guard's
 effect over 10 simulated minutes. No new evidence (no new live capture) justifies changing the
 rotation itself; coverage within 50 m and time to appear are logged by S5 (`sync_s5`, `cov50`).
+
+## 4. Occupants and tasks: opt-in occupant hold
+
+- Cause (code, `win/world.rs` `drive_mirror_ped` / `try_seat_mirror`): an occupant whose vehicle does
+  not exist here returned with no task and stayed visible where it was placed (on the road); an
+  unconfirmed occupant got `TaskStandStill` on every 500 ms seat retry (S3/S8 `restarts`). Observed
+  T-poses are **not** proven to come from this (no per-ped live data yet).
+- Change (`LARP_COOP_SYNC_OCCUPANT_HOLD=1`, DLL, off by default), one decision per ped and step
+  (`s3_occupants::occupant_hold_step`):
+  - vehicle absent here -> hide and freeze once (no order, no repeated hide);
+  - vehicle here -> show again, then **one** stand-still per seat-wait episode; seat retries keep their
+    500 ms schedule without re-issuing it;
+  - back on foot -> show again and clear; a flag turned off while hidden shows the ped.
+  The seat itself is unchanged: `SetPedIntoVehicle` only into an empty seat (never a local player's),
+  confirmation by `GetPedInVehicleSeat`. Animals, combat, police, falls, scenes and missions keep their
+  existing paths (the hold only applies to humans flagged in a vehicle by the owner).
+- Flag off = RC5: stand-still before every seat attempt, never hidden (test).
+- Tests: `s3_occupants::tests::occupant_hold_hides_while_parent_absent_stands_once_and_returns_on_foot`
+  (reordered ped-before-vehicle, parent reused/demoted, back on foot, flag switched off while hidden),
+  `occupant_hold_with_several_occupants_is_independent_per_ped`.
+- Metrics to read live (`LARP_COOP_SYNC_S0=1`): `sync_s3 peds` (`parent_absent`, `unseated`,
+  `stand_still_unseated`), `sync_s3 life` (`restarts/ped-min`, `no_order`, `first_order_ms`, `seat_ms`).
+- Risk (engine): hidden + frozen peds are invisible to the local player until the vehicle comes back or
+  the owner shows them on foot. Rollback: unset the flag.

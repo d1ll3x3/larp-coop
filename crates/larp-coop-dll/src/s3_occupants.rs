@@ -116,6 +116,63 @@ impl SeatOutcome {
 static ON: AtomicBool = AtomicBool::new(false);
 
 /// Serializes unit tests that flip the global observation switch.
+/// Pulido: per-step decision for a mirrored human occupant (opt-in `LARP_COOP_SYNC_OCCUPANT_HOLD`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HoldState {
+    /// Hidden and frozen while its vehicle is absent here.
+    pub hidden: bool,
+    /// A stand-still was already given in this seat-wait episode.
+    pub stood: bool,
+}
+
+/// What the step must do (at most one visibility change, at most one stand-still).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HoldActions {
+    pub hide: bool,
+    pub unhide: bool,
+    /// Give the stand-still before this seat attempt.
+    pub stand: bool,
+}
+
+/// `wants_vehicle`: the owner shows it in a vehicle; `parent_here`: that vehicle exists here;
+/// `seat_due`: a seat attempt happens this step. With the flag off the RC5 rule is kept: a
+/// stand-still before every attempt and no hiding.
+pub fn occupant_hold_step(flag: bool, st: &mut HoldState, wants_vehicle: bool, parent_here: bool, seat_due: bool) -> HoldActions {
+    let mut a = HoldActions::default();
+    if !flag {
+        a.stand = wants_vehicle && parent_here && seat_due;
+        a.unhide = st.hidden; // a flag turned off mid-session never leaves a ped hidden
+        *st = HoldState::default();
+        return a;
+    }
+    match (wants_vehicle, parent_here) {
+        (true, false) => {
+            if !st.hidden {
+                a.hide = true;
+                st.hidden = true;
+            }
+            st.stood = false;
+        }
+        (true, true) => {
+            if st.hidden {
+                a.unhide = true;
+                st.hidden = false;
+            }
+            if seat_due && !st.stood {
+                a.stand = true;
+                st.stood = true;
+            }
+        }
+        (false, _) => {
+            if st.hidden {
+                a.unhide = true;
+            }
+            *st = HoldState::default();
+        }
+    }
+    a
+}
+
 #[cfg(test)]
 pub static TEST_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SEAT: [AtomicU64; OUTCOMES] = [const { AtomicU64::new(0) }; OUTCOMES];
@@ -303,5 +360,44 @@ mod tests {
         note_seat(SeatOutcome::Busy);
         assert_eq!(SEAT[SeatOutcome::Busy as usize].load(Ordering::Relaxed), before + 1);
         set_on(false);
+    }
+
+    #[test]
+    fn occupant_hold_hides_while_parent_absent_stands_once_and_returns_on_foot() {
+        let mut st = HoldState::default();
+        // Flag off: RC5 behaviour (stand before every attempt, never hide).
+        for _ in 0..3 {
+            assert_eq!(occupant_hold_step(false, &mut st, true, true, true), HoldActions { stand: true, ..HoldActions::default() });
+        }
+        assert_eq!(occupant_hold_step(false, &mut st, true, false, true), HoldActions::default(), "no hide without the flag");
+        // Flag on, reordered arrival: the ped's slot arrives before its vehicle -> hidden once.
+        assert_eq!(occupant_hold_step(true, &mut st, true, false, false), HoldActions { hide: true, ..HoldActions::default() });
+        assert_eq!(occupant_hold_step(true, &mut st, true, false, true), HoldActions::default(), "no repeated hide, no order");
+        // The vehicle arrives: shown and stood once; later attempts do not repeat the stand-still.
+        assert_eq!(occupant_hold_step(true, &mut st, true, true, true), HoldActions { unhide: true, stand: true, ..HoldActions::default() });
+        for _ in 0..5 {
+            assert_eq!(occupant_hold_step(true, &mut st, true, true, true), HoldActions::default(), "one stand-still per wait");
+        }
+        // Parent reused / demoted away: hidden again, a new wait gets one new stand-still.
+        assert!(occupant_hold_step(true, &mut st, true, false, true).hide);
+        assert_eq!(occupant_hold_step(true, &mut st, true, true, true), HoldActions { unhide: true, stand: true, ..HoldActions::default() });
+        // Back on foot while hidden: shown, state cleared.
+        assert!(occupant_hold_step(true, &mut st, true, false, false).hide);
+        assert_eq!(occupant_hold_step(true, &mut st, false, false, false), HoldActions { unhide: true, ..HoldActions::default() });
+        assert_eq!(st, HoldState::default());
+        // Flag switched off while hidden: shown.
+        assert!(occupant_hold_step(true, &mut st, true, false, false).hide);
+        assert!(occupant_hold_step(false, &mut st, true, false, false).unhide);
+    }
+
+    #[test]
+    fn occupant_hold_with_several_occupants_is_independent_per_ped() {
+        let mut a = HoldState::default();
+        let mut b = HoldState::default();
+        // Driver's slot first (parent absent), passenger arrives with the vehicle already here.
+        assert!(occupant_hold_step(true, &mut a, true, false, false).hide);
+        assert!(occupant_hold_step(true, &mut b, true, true, true).stand);
+        assert!(occupant_hold_step(true, &mut a, true, true, true).unhide);
+        assert!(!occupant_hold_step(true, &mut b, true, true, true).stand);
     }
 }

@@ -109,6 +109,10 @@ pub mod env {
     /// `1` makes the traffic warp clearance check use oriented car footprints (Pulido; off by default).
     pub const SYNC_ORIENTED_CLEARANCE: &str = "LARP_COOP_SYNC_ORIENTED_CLEARANCE";
     pub const SYNC_ORIENTED_CLEARANCE_ALT: &str = "COOP_SYNC_ORIENTED_CLEARANCE";
+    /// `1` hides a mirrored occupant while its vehicle is absent here and gives one stand-still per
+    /// seat wait instead of one every 500 ms (Pulido; off by default).
+    pub const SYNC_OCCUPANT_HOLD: &str = "LARP_COOP_SYNC_OCCUPANT_HOLD";
+    pub const SYNC_OCCUPANT_HOLD_ALT: &str = "COOP_SYNC_OCCUPANT_HOLD";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";
