@@ -41,7 +41,9 @@ aborted while draining. The 40 vs 57 warp totals therefore prove nothing about t
    control 131.46-131.85, DLL clock). Clock alignment without equating zeros: the mirror phase
    starts at DLL 100.13 / 100.54 (first `full_pop (mirror)` line), the burst follows 30.9 s later,
    i.e. trace span 29.96 s + the 800 ms sustained-warp rule + delivery. Both 235 m warps belong to
-   these bursts (combined id 1329 at 131.179, control id 1773 at 131.627).
+   these bursts in time (combined id 1329 at 131.179, control id 1773 at 131.627). Timing alone is
+   not attribution; see the audit addendum at the end for the kinematic test that does or does not
+   exclude the other cause for each of them.
 6. Per-identity attribution of the 235 m warps is **not** possible from these logs: the DLL logs
    canonical ids, the trace has the owner's local ids, and nothing recorded the mapping. Gap and
    speed matching gives several equally plausible trace candidates, so no single vehicle is named.
@@ -296,8 +298,10 @@ was opened, nothing was installed or pushed.
 ## Summary
 
 - **What caused the jumps.** Two independent causes:
-  - *Test artifact:* the bot wrapped its 30 s trace, which teleported every car at the seam,
-    including both 235 m warps (10 of 40 and 10 of 57 warps).
+  - *Test artifact:* the bot wrapped its 30 s trace, which teleported every car at the seam
+    (bursts of 10 of 40 and 10 of 57 warps; stream-level proof: the bridge counted 32 jump cuts
+    only at the seam). Of the two 235 m warps, the combined one is attributed to the seam by
+    exclusion (a hold cannot produce it, see addendum); the control one is not attributed.
   - *Real controller failure:* a mirrored car frozen while its ground collision streams in stays
     where it is while the owner keeps driving, then warps. RC5 commit `36dfc7e` removed the
     coordinate glide that the binary research prescribed. This accounts for the rest: the stream
@@ -325,3 +329,52 @@ Next evidence comes from the candidate run (`cause=` split, learned `script_pop`
 ideally, the paired control from the same capture. If the kinematic hold wins in game, make it the
 default in the DLL and drop the flag; if it shows visual side effects, measure them with the same
 capture before touching anything else.
+
+## Audit addendum (answers to the review of this night)
+
+### Red before green, shown
+
+Each fix was reverted in a throw-away worktree (`git worktree add --detach`, removed afterwards)
+and its test run against the reverted code:
+
+| reverted fix | test | reverted | with fix |
+|---|---|---|---|
+| playback ends at trace end (back to `elapsed % span`) | `playback_ends_at_the_trace_end_instead_of_wrapping` | FAILED | ok |
+| learned script type (back to fixed 7) | `script_type_is_learned_from_own_mirrors_not_assumed` | FAILED | ok |
+| locomotion is not a restart (back to old rule) | `locomotion_refresh_is_not_a_restart` | FAILED | ok |
+| kinematic follow (back to "stay in place") | `kinematic_hold_follows_the_owner_without_inventing_a_future` | FAILED | ok |
+| same, integration | `kinematic_hold_removes_the_hold_then_warp_cycle_of_a_distant_car` | FAILED | ok |
+
+The warp-cause, seam-metric, id-map and saved-capture tests cover new diagnostics, which did
+not exist before (their "red" is absence).
+
+### The 235 m warps without timing arguments
+
+A hold produces a gap no larger than how far the owner drove since the body was last put on its
+target. Kinematic bound from the trace itself (`hold_bound.py`, any trace time allowed, end speed
+within 1.5 m/s of the logged slot speed):
+
+- combined id 1329: its previous warp (115.584) placed it on its target 15.6 s before the 235 m
+  warp. The largest owner displacement in 15.6 s ending at ~3.3 m/s is 214.6 m (< 225 m):
+  **a hold is excluded**. The only other mechanism that can produce a gap is a jump of the input
+  stream, which the bridge saw only at the seam.
+- control id 1773: no previous warp; within the 31 s since the mirror phase began, owner tracks
+  reach 252.6 m ending at ~4 m/s, so a hold is **not excluded**. This warp stays unattributed.
+
+Per-identity proof needs the canonical-id map, which the next run records (`pop_map`).
+
+### Release latency per life (combined capture, `sync_s5 life` windows during the mirror phase)
+
+Confirmed releases grow from 3 (105.2) to 60 (161.2); the per-window maximum latency from release
+request to absence from the pool is between 0.0 and 1.0 s in every window of the mirror phase;
+`release_pending` stays 0-1 except 15 (age max 0.5 s) at 130.7, right at the seam, and 71
+(age 1.0 s) at 161.2, which is the handover when the host re-adopts the mirrors. So releases we
+request are confirmed within about a second; the script counter staying near 80 is not a release
+latency problem in this capture. The control run had the census off, so it has no such lines.
+
+### Process note
+
+While checking that the package launcher is the Direct build, `coop-launcher --help` started the
+launcher window (it does not take `--help`). It was a process started by this session in the new
+package folder; it was stopped within two minutes through its own task id. No game, server,
+router, save or other process was touched, and nothing was installed.
