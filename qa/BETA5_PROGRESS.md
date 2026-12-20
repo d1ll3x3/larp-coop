@@ -264,7 +264,7 @@ Pending live: first-task, no-order, seat-confirmed, restart and fall-order rates
 | old owner disconnects with a passenger inside (another player is closer but outside) | ownership goes to the passenger |
 | absent pilot: owner on foot, passenger asks from its seat | granted; a repeated request is a no-op |
 | driving owner vs a late request / a conflicting driver-seat claim | owner keeps it; no ping-pong on migration |
-| **known limit**: a reordered request from a player now on foot, vehicle undriven | granted (ownership moves to someone no longer inside); the driver wins back as soon as someone drives |
+| a reordered request from a player now on foot, vehicle undriven (registry alone) | the registry grants it, **but the real server handler refuses it** (packet order vs the sender's newest PlayerState; corrected in `PULIDO_SYNC.md`) |
 | everyone leaves | despawned; re-registering the same tag yields one new id, no duplicate |
 | despawn by a non-owner / duplicated despawn | refused / no-op |
 
@@ -287,7 +287,7 @@ with and without loss, a 1.5 s blackout beyond the quick repeats (spaced refresh
 |---|---|---|
 | `PopVehBatch` has no sender time (`seq` is a server-wide counter) | world vehicles interpolate on arrival time (S6) | a per-batch sender timestamp: wire 31, both sides upgraded, older peers refused |
 | live-birth pages carry no order | a reordered old identity page can regress a cache until the next refresh (S4) | a per-entity identity revision |
-| control requests carry no occupancy proof or sequence | the known limit above | a request sequence per player, or the server checking occupancy freshness |
+| control requests carry no occupancy proof | mitigated by the server's packet-order check against the sender's newest PlayerState | — |
 
 Each would bump the wire version (30 -> 31) and needs a compatibility rejection test; none is done in
 this phase (plan: keep wire/IPC and compatibility).

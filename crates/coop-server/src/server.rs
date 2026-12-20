@@ -4525,6 +4525,81 @@ mod tests {
         seal_reliable(key, sender, run, pkt_num, &frame)
     }
 
+    /// Pulido: control requests through the real datagram handler, with packet-ordered seat states.
+    /// A request older than the requester's newest PlayerState that contradicts it is refused; a
+    /// request newer than it (a legitimate entry) is granted; duplicates and a driven vehicle refuse.
+    #[test]
+    fn pulido_control_requests_respect_newer_seat_state_entry_duplicates_and_driver_changes() {
+        let (mut server, key) = test_server(2);
+        let a1 = SocketAddr::from(([127, 0, 0, 1], 10011));
+        let a2 = SocketAddr::from(([127, 0, 0, 1], 10012));
+        server.handle_datagram(a1, &sealed_hello(&key, 10, 1, "Host", Protagonist::Primary));
+        server.handle_datagram(a2, &sealed_hello(&key, 20, 1, "Guest", Protagonist::Secondary));
+        let (id1, id2) = (server.addr_to_id[&a1], server.addr_to_id[&a2]);
+        server.handle_datagram(a1, &seal_unreliable(&key, id1, 10, 2, &UnreliableMsg::RelAck { ack: 16, ack_bits: u32::MAX }));
+        server.handle_datagram(a2, &seal_unreliable(&key, id2, 20, 2, &UnreliableMsg::RelAck { ack: 16, ack_bits: u32::MAX }));
+        server.handle_datagram(
+            a1,
+            &sealed_reliable_msg(
+                &key,
+                id1,
+                10,
+                3,
+                2,
+                16,
+                &ReliableMsg::VehicleRegister { tag: 78, model: 0xca5, kind: VehicleKind::Ground, pos: [50.0, 60.0, 3.0], heading: 0.0, promoted_pop_net_id: 0 },
+            ),
+        );
+        let veh = server.vehicles.iter().next().expect("shared vehicle").net_id;
+        let foot = |x: f32| PlayerState { model_key: 100, pos: [x, 60.0, 3.0], ..PlayerState::default() };
+        let seated = |seat: i8| PlayerState {
+            model_key: 100,
+            pos: [50.0, 60.0, 3.0],
+            flags: pflag::IN_VEHICLE,
+            vehicle_net_id: veh,
+            seat,
+            ..PlayerState::default()
+        };
+        let ask = |sender: u8, run: u32, pkt: u32, rel: u32, seat: i8| {
+            sealed_reliable_msg(&key, sender, run, pkt, rel, 16, &ReliableMsg::VehicleRequestControl { net_id: veh, seat })
+        };
+        let owner = |s: &Server<TestCapture>| s.vehicles.get(veh).map(|e| e.owner_id);
+        // Host steps out: driver seat empty, Host still owns it.
+        server.handle_datagram(a1, &seal_unreliable(&key, id1, 10, 90, &UnreliableMsg::PlayerState(foot(48.0))));
+        assert_eq!(owner(&server), Some(id1));
+
+        // 1. Stale: Guest sat as passenger (pkt 100), then got out (pkt 102); its request sent from
+        //    the seat (pkt 101) arrives last. It contradicts the newer on-foot state: refused.
+        server.handle_datagram(a2, &seal_unreliable(&key, id2, 20, 100, &UnreliableMsg::PlayerState(seated(0))));
+        server.handle_datagram(a2, &seal_unreliable(&key, id2, 20, 102, &UnreliableMsg::PlayerState(foot(55.0))));
+        server.handle_datagram(a2, &ask(id2, 20, 101, 2, 0));
+        assert_eq!(owner(&server), Some(id1), "a request older than a contradicting seat state must be refused");
+
+        // 2. Legitimate entry: a request newer than the on-foot state (Guest is getting in) is granted.
+        server.handle_datagram(a2, &ask(id2, 20, 103, 3, coop_proto::DRIVER_SEAT));
+        assert_eq!(owner(&server), Some(id2), "a fresh entry request must be granted");
+        server.handle_datagram(a2, &seal_unreliable(&key, id2, 20, 104, &UnreliableMsg::PlayerState(seated(coop_proto::DRIVER_SEAT))));
+        assert_eq!(server.vehicles.get(veh).and_then(|e| e.driver()), Some(id2));
+
+        // 3. Duplicate (reliable re-send of the same request): no change.
+        server.handle_datagram(a2, &ask(id2, 20, 103, 3, coop_proto::DRIVER_SEAT));
+        assert_eq!(owner(&server), Some(id2));
+
+        // 4. Simultaneous entry: Host asks for the wheel while Guest drives: refused.
+        server.handle_datagram(a1, &ask(id1, 10, 91, 3, coop_proto::DRIVER_SEAT));
+        assert_eq!(owner(&server), Some(id2), "a driving owner is never displaced");
+
+        // 5. Driver change: Guest gets out (pkt 105), Host asks again with a fresh request: granted.
+        server.handle_datagram(a2, &seal_unreliable(&key, id2, 20, 105, &UnreliableMsg::PlayerState(foot(56.0))));
+        server.handle_datagram(a1, &ask(id1, 10, 92, 4, coop_proto::DRIVER_SEAT));
+        assert_eq!(owner(&server), Some(id1));
+
+        // 6. A late request from Guest sent while it still drove (pkt 104.5 -> use 104) arrives after
+        //    its newer on-foot state (105): refused, Host keeps the vehicle.
+        server.handle_datagram(a2, &ask(id2, 20, 104, 5, coop_proto::DRIVER_SEAT));
+        assert_eq!(owner(&server), Some(id1), "late request contradicted by a newer on-foot state");
+    }
+
     #[test]
     fn out_of_order_player_state_preserves_bidirectional_seats_control_and_reconnect_snapshot() {
         let (mut server, key) = test_server(2);

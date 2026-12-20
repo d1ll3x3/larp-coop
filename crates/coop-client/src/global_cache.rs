@@ -80,6 +80,16 @@ pub struct CachedGlobalEntity {
     pub last_heard_ms: u64,
     seen_in_snapshot_seq: u16,
     touched_after_snapshot_start: bool,
+    /// `(server run, packet number)` of the datagram that last updated this entity, when known.
+    last_order: Option<(u32, u32)>,
+}
+
+/// Whether `incoming` (run, packet) is older than or equal to `applied` within the same run.
+fn is_stale_order(applied: Option<(u32, u32)>, incoming: Option<(u32, u32)>) -> bool {
+    match (applied, incoming) {
+        (Some((ar, ap)), Some((ir, ip))) => ar == ir && !coop_proto::reliable::seq_gt(ip, ap),
+        _ => false,
+    }
 }
 
 impl CachedGlobalEntity {
@@ -146,6 +156,8 @@ pub struct IpcProjection {
 /// Pure deterministic client-side Global Active Population Cache (`Option A`).
 #[derive(Debug, Clone, Default)]
 pub struct GlobalPopCache {
+    /// Entity updates skipped because a newer datagram of the same run already applied (Pulido).
+    stale_ordered_skips: u64,
     sync_epoch: u32,
     snapshot_seq: u16,
     ped_page_count: u16,
@@ -186,6 +198,10 @@ impl GlobalPopCache {
     pub fn on_connected(&mut self, now_ms: u64) {
         self.reset();
         self.connected_since_ms = Some(now_ms);
+    }
+
+    pub fn stale_ordered_skips(&self) -> u64 {
+        self.stale_ordered_skips
     }
 
     pub fn sync_epoch(&self) -> u32 {
@@ -294,6 +310,27 @@ impl GlobalPopCache {
         entries: &[GlobalPopEntry],
         now_ms: u64,
     ) {
+        self.apply_page_ordered(sync_epoch, snapshot_seq, is_veh, page_idx, page_count, server_total_peds, server_total_vehs, entries, None, now_ms);
+    }
+
+    /// [`Self::apply_page`] with the carrying datagram's `(server run, packet number)`: an entity
+    /// already updated by a newer datagram of the same run and generation is left untouched, so a
+    /// reordered old page cannot regress its owner, flags or pose (wire unchanged: the packet number
+    /// is the transport's own order).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_page_ordered(
+        &mut self,
+        sync_epoch: u32,
+        snapshot_seq: u16,
+        is_veh: bool,
+        page_idx: u16,
+        page_count: u16,
+        server_total_peds: u16,
+        server_total_vehs: u16,
+        entries: &[GlobalPopEntry],
+        order: Option<(u32, u32)>,
+        now_ms: u64,
+    ) {
         self.record_rx(now_ms, est_page_bytes(entries.len()));
         if sync_epoch == 0 {
             return;
@@ -364,6 +401,13 @@ impl GlobalPopCache {
                 // Ignore stale out-of-order live-birth page for an older entity generation.
                 continue;
             }
+            if let Some(cur) = map.get(&e.net_id)
+                && cur.entry.entity_gen == e.entity_gen
+                && is_stale_order(cur.last_order, order)
+            {
+                self.stale_ordered_skips = self.stale_ordered_skips.saturating_add(1);
+                continue;
+            }
             let prev_speed = map
                 .get(&e.net_id)
                 .filter(|c| c.entry.entity_gen == e.entity_gen)
@@ -381,6 +425,7 @@ impl GlobalPopCache {
                     last_heard_ms: now_ms,
                     seen_in_snapshot_seq: if snapshot_seq != 0 { active_snap } else { 0 },
                     touched_after_snapshot_start: snapshot_seq == 0,
+                    last_order: order,
                 },
             );
         }
@@ -416,6 +461,21 @@ impl GlobalPopCache {
         deltas: &[GlobalPopDelta],
         now_ms: u64,
     ) {
+        self.apply_delta_ordered(sync_epoch, is_veh, server_total_peds, server_total_vehs, deltas, None, now_ms);
+    }
+
+    /// [`Self::apply_delta`] with the carrying datagram's `(server run, packet number)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_delta_ordered(
+        &mut self,
+        sync_epoch: u32,
+        is_veh: bool,
+        server_total_peds: u16,
+        server_total_vehs: u16,
+        deltas: &[GlobalPopDelta],
+        order: Option<(u32, u32)>,
+        now_ms: u64,
+    ) {
         self.record_rx(now_ms, est_delta_bytes(deltas.len()));
         if sync_epoch == 0 {
             return;
@@ -436,7 +496,12 @@ impl GlobalPopCache {
                 continue;
             }
             if let Some(cur) = map.get_mut(&d.net_id) {
-                if cur.entry.entity_gen == d.entity_gen {
+                if cur.entry.entity_gen == d.entity_gen && is_stale_order(cur.last_order, order) {
+                    self.stale_ordered_skips = self.stale_ordered_skips.saturating_add(1);
+                } else if cur.entry.entity_gen == d.entity_gen {
+                    if order.is_some() {
+                        cur.last_order = order;
+                    }
                     cur.entry.owner_id = d.owner_id;
                     cur.entry.flags = d.flags;
                     cur.entry.pos = d.pos;
@@ -957,6 +1022,31 @@ mod tests {
             pos: [x, 0.0, 5.0],
             heading: 0.0,
         }
+    }
+
+    /// Pulido: an older datagram (lower packet number, same server run) carrying the previous owner
+    /// of the same id and generation must not overwrite a newer owner, whether it is a live-birth
+    /// page or a compact delta. Without packet order the cache regresses (S4 test `late_old_identity_page`).
+    #[test]
+    fn older_packet_cannot_regress_owner_of_the_same_generation() {
+        let mut cache = GlobalPopCache::default();
+        let old_owner = mk_entry(9, 1, 2, PopVehKind::Ambient as u8, 18.0);
+        let new_owner = mk_entry(9, 1, 1, PopVehKind::Ambient as u8, 18.0);
+        cache.apply_page_ordered(1, 0, true, 0, 1, 0, 1, &[new_owner], Some((7, 20)), 100);
+        cache.apply_page_ordered(1, 0, true, 0, 1, 0, 1, &[old_owner], Some((7, 10)), 110);
+        assert_eq!(cache.vehs[&9].entry.owner_id, 1, "older page must not regress the owner");
+        let stale = GlobalPopDelta { net_id: 9, entity_gen: 1, owner_id: 2, tier: 1, flags: 0, pos: [1.0, 0.0, 5.0], heading: 0.0, speed_q: 0 };
+        cache.apply_delta_ordered(1, true, 0, 1, &[stale], Some((7, 15)), 120);
+        assert_eq!(cache.vehs[&9].entry.owner_id, 1, "older delta must not regress the owner");
+        assert_eq!(cache.vehs[&9].entry.pos[0], 18.0, "nor its position");
+        // A newer packet applies; a new server run always applies; unordered input keeps old behaviour.
+        cache.apply_delta_ordered(1, true, 0, 1, &[GlobalPopDelta { owner_id: 3, ..stale }], Some((7, 21)), 130);
+        assert_eq!(cache.vehs[&9].entry.owner_id, 3);
+        cache.apply_page_ordered(1, 0, true, 0, 1, 0, 1, &[old_owner], Some((8, 1)), 140);
+        assert_eq!(cache.vehs[&9].entry.owner_id, 2, "a new server run is newer by definition");
+        cache.apply_page(1, 0, true, 0, 1, 0, 1, &[new_owner], 150);
+        assert_eq!(cache.vehs[&9].entry.owner_id, 1, "unordered callers keep the previous behaviour");
+        assert!(cache.stale_ordered_skips() >= 2);
     }
 
     #[test]

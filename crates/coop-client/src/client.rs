@@ -1894,7 +1894,9 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 if !self.connected {
                     return;
                 }
-                self.global_cache.apply_page(
+                // Order entity updates by the carrying datagram (server run, packet number).
+                let order = self.server_session.map(|(run, _)| (run, pkt_num));
+                self.global_cache.apply_page_ordered(
                     sync_epoch,
                     snapshot_seq,
                     is_veh,
@@ -1903,6 +1905,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                     server_total_peds,
                     server_total_vehs,
                     &entries,
+                    order,
                     now_ms,
                 );
                 self.pop_remote_dirty = true;
@@ -1917,12 +1920,14 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 if !self.connected {
                     return;
                 }
-                self.global_cache.apply_delta(
+                let order = self.server_session.map(|(run, _)| (run, pkt_num));
+                self.global_cache.apply_delta_ordered(
                     sync_epoch,
                     is_veh,
                     server_total_peds,
                     server_total_vehs,
                     &deltas,
+                    order,
                     now_ms,
                 );
                 self.pop_remote_dirty = true;

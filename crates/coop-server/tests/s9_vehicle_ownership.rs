@@ -51,11 +51,11 @@ fn a_driving_owner_is_never_displaced_by_a_late_or_conflicting_request() {
 }
 
 #[test]
-fn known_limit_reordered_request_from_a_player_now_on_foot_can_take_an_undriven_vehicle() {
-    // Player 2 sits as a passenger and owns the vehicle; player 1's older request (sent while it
-    // was still inside) arrives late. With no driver, the registry grants it: ownership moves to a
-    // player who is no longer in the vehicle. The next migration does not move it back while 1 is
-    // near and nobody drives. Requests carry no occupancy proof or sequence on the wire.
+fn registry_alone_grants_a_reordered_request_the_server_handler_refuses_it() {
+    // Registry level only: with no driver, `request_control` grants an old request from a player
+    // now on foot. The real server path refuses it first (`Server::is_stale_seat_grant` compares
+    // the request's packet number with the sender's newest PlayerState); see
+    // `server::tests::pulido_control_requests_respect_newer_seat_state_entry_duplicates_and_driver_changes`.
     let (mut r, id) = one_vehicle(2);
     r.set_occupancy(2, Some((id, 0)));
     assert_eq!(r.request_control(1, id, 0), Some(1));
