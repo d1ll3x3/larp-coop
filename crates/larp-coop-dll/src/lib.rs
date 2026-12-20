@@ -39,6 +39,7 @@ pub mod protagonist;
 pub mod sandbox;
 pub mod s0_census;
 pub mod s3_arbiter;
+pub mod s5_model;
 pub mod s3_occupants;
 pub mod scenario;
 pub mod shield;

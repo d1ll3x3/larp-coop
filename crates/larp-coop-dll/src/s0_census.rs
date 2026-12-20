@@ -152,6 +152,10 @@ pub struct RetireEvent {
     pub handle: Entity,
     pub number: Option<u32>,
     pub net_id: u16,
+    /// Owner-side generation of the mirrored life (0 = unknown).
+    pub generation: u16,
+    /// When the census first saw the vehicle gone after a releasing outcome (S5 confirmation).
+    pub confirmed_ms: Option<f64>,
     pub path: RetirePath,
     pub outcome: RetireOutcome,
     pub at_ms: f64,
@@ -202,6 +206,41 @@ impl RetireLedger {
         self.ring.len()
     }
 
+    /// S5: marks releasing events (destroy queued / release requested / queued for destroy) whose
+    /// exact vehicle is no longer in the pool as confirmed. `present` = `(handle, number)` of every
+    /// pool vehicle this census. Only the latest event per identity counts.
+    pub fn confirm_absent(&mut self, present: &std::collections::HashSet<(Entity, u32)>, now_ms: f64) -> ConfirmStats {
+        let mut st = ConfirmStats::default();
+        let mut seen: std::collections::HashSet<(Entity, u32)> = std::collections::HashSet::new();
+        for e in self.ring.iter_mut().rev() {
+            let Some(n) = e.number else { continue };
+            if !seen.insert((e.handle, n)) {
+                continue;
+            }
+            let releasing = matches!(
+                e.outcome,
+                RetireOutcome::DestroyQueued | RetireOutcome::ReleaseRequested | RetireOutcome::QueuedDestroy
+            );
+            if !releasing {
+                continue;
+            }
+            if e.confirmed_ms.is_some() {
+                st.confirmed_total += 1;
+                continue;
+            }
+            if present.contains(&(e.handle, n)) {
+                st.pending += 1;
+                st.pending_age_max_ms = st.pending_age_max_ms.max(now_ms - e.at_ms);
+            } else {
+                e.confirmed_ms = Some(now_ms);
+                st.confirmed_now += 1;
+                st.confirmed_total += 1;
+                st.latency_max_ms = st.latency_max_ms.max(now_ms - e.at_ms);
+            }
+        }
+        st
+    }
+
     pub fn is_empty(&self) -> bool {
         self.ring.is_empty()
     }
@@ -214,6 +253,17 @@ pub enum Match<'a> {
     /// Same handle seen, but an entity number was missing on one side.
     NoData,
     None,
+}
+
+/// Result of [`RetireLedger::confirm_absent`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ConfirmStats {
+    pub confirmed_now: u32,
+    pub confirmed_total: u32,
+    /// Releasing outcome recorded but the vehicle is still in the pool.
+    pub pending: u32,
+    pub pending_age_max_ms: f64,
+    pub latency_max_ms: f64,
 }
 
 /// Disjoint attribution group of one live type-7 vehicle (first match wins, in this order).
@@ -507,6 +557,8 @@ mod tests {
             handle,
             number,
             net_id: 1,
+            generation: 1,
+            confirmed_ms: None,
             path: RetirePath::Despawn,
             outcome,
             at_ms,
@@ -700,6 +752,8 @@ mod tests {
             handle: h(1),
             number: Some(1),
             net_id: 1,
+            generation: 1,
+            confirmed_ms: None,
             path: RetirePath::Rotation,
             outcome: RetireOutcome::QueuedDestroy,
             at_ms: 0.0,
@@ -709,5 +763,25 @@ mod tests {
             s,
             "sync_s0 chain t=3.0 path=[rotation=1 ] outcome=[queued=1 ]"
         );
+    }
+
+    #[test]
+    fn confirm_absent_counts_gone_vehicles_once_and_reports_pending() {
+        let mut l = RetireLedger::default();
+        l.record(ev(h(1), Some(10), RetireOutcome::DestroyQueued, 1_000.0));
+        l.record(ev(h(2), Some(20), RetireOutcome::ReleaseRequested, 1_500.0));
+        l.record(ev(h(3), Some(30), RetireOutcome::Parked, 1_500.0));
+        l.record(ev(h(4), None, RetireOutcome::DestroyQueued, 1_500.0));
+        let present: std::collections::HashSet<(Entity, u32)> = [(h(2), 20), (h(3), 30)].into_iter().collect();
+        let st = l.confirm_absent(&present, 3_000.0);
+        assert_eq!((st.confirmed_now, st.confirmed_total, st.pending), (1, 1, 1));
+        assert!((st.latency_max_ms - 2_000.0).abs() < 1e-9);
+        assert!((st.pending_age_max_ms - 1_500.0).abs() < 1e-9);
+        let again = l.confirm_absent(&present, 4_000.0);
+        assert_eq!((again.confirmed_now, again.confirmed_total), (0, 1), "confirmed once");
+        // A recycled handle with a new number in the pool does not hide the old vehicle's removal.
+        l.record(ev(h(5), Some(50), RetireOutcome::DestroyQueued, 4_000.0));
+        let recycled: std::collections::HashSet<(Entity, u32)> = [(h(2), 20), (h(3), 30), (h(5), 51)].into_iter().collect();
+        assert_eq!(l.confirm_absent(&recycled, 5_000.0).confirmed_now, 1);
     }
 }

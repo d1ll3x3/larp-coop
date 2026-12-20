@@ -470,6 +470,13 @@ pub struct WorldPop {
     s1_halt_log_ms: f64,
     s3_tally: crate::s3_occupants::OccupantTally,
     s3_life: crate::s3_arbiter::LifeTracker,
+    /// Sync v3 S5: lives by net id -> (generation, materialized at), births, orphan-ask counters.
+    s5_lives: HashMap<u16, (u16, f64)>,
+    s5_births: u64,
+    s5_orphan_pushed: u64,
+    s5_orphan_overflow: u64,
+    s5_orphan_expired: u64,
+    s5_orphan_reaped: u64,
 }
 
 /// Collects `c.local_pos` plus live positions of every stand-in / protected ped so nearby
@@ -629,8 +636,10 @@ impl WorldPop {
                             unsafe { hold.release() };
                             if self.orphaned_asks.len() >= 32 {
                                 self.orphaned_asks.remove(0);
+                                self.s5_orphan_overflow += 1;
                             }
                             self.orphaned_asks.push((*model, *at, now));
+                            self.s5_orphan_pushed += 1;
                         }
                         MirrorVehStage::Here { id, record, .. } => {
                             if self.s0_on {
@@ -762,8 +771,10 @@ impl WorldPop {
                         hold.release();
                         if self.orphaned_asks.len() >= 32 {
                             self.orphaned_asks.remove(0);
+                            self.s5_orphan_overflow += 1;
                         }
                         self.orphaned_asks.push((*model, *at, now));
+                        self.s5_orphan_pushed += 1;
                     }
                     MirrorVehStage::Here { record, id, .. } => {
                         if exists(*id) {
@@ -965,7 +976,9 @@ impl WorldPop {
     /// pending or non-destroyable entities are never re-marked or double-counted.
     unsafe fn sweep_ambient(&mut self, c: &WorldCtx) {
         let Some(center) = c.local_pos else { return };
+        let before = self.orphaned_asks.len();
         self.orphaned_asks.retain(|&(_, _, at_ms)| c.now - at_ms < ORPHAN_ASK_TTL_MS);
+        self.s5_orphan_expired += (before - self.orphaned_asks.len()) as u64;
         let mirror_vehs: Vec<Entity> = self
             .mirror_vehs
             .values()
@@ -1182,6 +1195,9 @@ impl WorldPop {
                         self.sweep_tracker.track_veh(veh_key, SweepTrackKind::Queued);
                         budget -= 1;
                         pass.record_queued(true, any_cop_occ, dist_m, veh_pop);
+                        if is_orphan_ask {
+                            self.s5_orphan_reaped += 1;
+                        }
                     }
                     DestroyOutcome::AlreadyPending => {
                         self.sweep_tracker.track_veh(veh_key, SweepTrackKind::AlreadyPending);
@@ -1411,8 +1427,10 @@ impl WorldPop {
                     unsafe { hold.release() };
                     if self.orphaned_asks.len() >= 32 {
                         self.orphaned_asks.remove(0);
+                        self.s5_orphan_overflow += 1;
                     }
                     self.orphaned_asks.push((*model, *at, c.now));
+                    self.s5_orphan_pushed += 1;
                 }
                 MirrorVehStage::Here { record, id, .. } => {
                     if unsafe { exists(*id) } && !self.hands_off.contains(id) {
@@ -1511,8 +1529,10 @@ impl WorldPop {
                     unsafe { hold.release() };
                     if self.orphaned_asks.len() >= 32 {
                         self.orphaned_asks.remove(0);
+                        self.s5_orphan_overflow += 1;
                     }
                     self.orphaned_asks.push((*model, *at, c.now));
+                    self.s5_orphan_pushed += 1;
                 }
                 MirrorVehStage::Here { record, id, .. } => {
                     if unsafe { exists(*id) } && !self.hands_off.contains(id) {
@@ -3650,6 +3670,10 @@ impl WorldPop {
                                         mv.veh_kind = lk;
                                     }
                                     mv.stage = MirrorVehStage::Here { record, id, model: target_model };
+                                    if self.s0_on {
+                                        self.s5_lives.insert(mv.net_id, (mv.entity_gen, c.now));
+                                        self.s5_births += 1;
+                                    }
                                     let frozen = !collision_loaded(id);
                                     if frozen {
                                         freeze(id, true);
@@ -3842,7 +3866,17 @@ impl WorldPop {
         now: f64,
     ) {
         let number = rec.filter(|&r| r >= 0x1_0000).and_then(rt::entity_number);
-        self.s0_ledger.record(crate::s0_census::RetireEvent { handle: id, number, net_id, path, outcome, at_ms: now });
+        let generation = self.s5_lives.get(&net_id).map_or(0, |&(g, _)| g);
+        self.s0_ledger.record(crate::s0_census::RetireEvent {
+            handle: id,
+            number,
+            net_id,
+            generation,
+            confirmed_ms: None,
+            path,
+            outcome,
+            at_ms: now,
+        });
     }
 
     /// Sync v3 S0: one read-only pass over the vehicle pool, attributing every
@@ -3860,6 +3894,7 @@ impl WorldPop {
             })
             .collect();
         let mut no_handle = 0u32;
+        let mut present: std::collections::HashSet<(Entity, u32)> = std::collections::HashSet::new();
         unsafe {
             rt::each_vehicle(|rec| {
                 let Some(id) = rt::script_id(rec) else {
@@ -3867,6 +3902,9 @@ impl WorldPop {
                     return;
                 };
                 let number = rt::entity_number(rec);
+                if let Some(n) = number {
+                    present.insert((id, n));
+                }
                 let pop = population_type(id);
                 let (dormant, evict_queue) = self.pool.veh_membership(id);
                 let m = Membership {
@@ -3885,6 +3923,37 @@ impl WorldPop {
             });
         }
         log!("{} no_handle={no_handle}", census.line(&self.s0_ledger));
+        // S5: releases confirmed by absence from the pool, coverage within 50 m, ask accounting.
+        let conf = self.s0_ledger.confirm_absent(&present, c.now);
+        let (mut reg50, mut mat50) = (0u32, 0u32);
+        if let (Some(remote), Some(me)) = (c.remote_pop, c.local_pos) {
+            for slot in remote.vehs.iter().filter(|v| v.active != 0 && v.net_id != 0) {
+                if far(slot.pos, me) <= 50.0 {
+                    reg50 += 1;
+                    let here = self.mirror_vehs.get(&slot.net_id).is_some_and(|v| {
+                        matches!(v.stage, MirrorVehStage::Here { .. })
+                            && (v.entity_gen == 0 || slot.entity_gen == 0 || v.entity_gen == slot.entity_gen)
+                    });
+                    if here {
+                        mat50 += 1;
+                    }
+                }
+            }
+        }
+        log!(
+            "sync_s5 life t={:.1} births={} released_confirmed={} (now {}, latency_max={:.1}s) release_pending={} (age_max={:.1}s) cov50={mat50}/{reg50} asks(orphaned={} overflow={} expired={} reaped={})",
+            c.now / 1000.0,
+            self.s5_births,
+            conf.confirmed_total,
+            conf.confirmed_now,
+            conf.latency_max_ms / 1000.0,
+            conf.pending,
+            conf.pending_age_max_ms / 1000.0,
+            self.s5_orphan_pushed,
+            self.s5_orphan_overflow,
+            self.s5_orphan_expired,
+            self.s5_orphan_reaped
+        );
         if let Some(remote) = c.remote_pop {
             use crate::s3_occupants::PedFacts;
             self.s3_tally.begin();
@@ -3976,8 +4045,10 @@ impl WorldPop {
                     hold.release();
                     if self.orphaned_asks.len() >= 32 {
                         self.orphaned_asks.remove(0);
+                        self.s5_orphan_overflow += 1;
                     }
                     self.orphaned_asks.push((*model, *at, now));
+                    self.s5_orphan_pushed += 1;
                 }
                 MirrorVehStage::Here { id, .. } if self.hands_off.contains(id) => {
                     // Promoted (shared, ridden or being entered): only forgotten, the
