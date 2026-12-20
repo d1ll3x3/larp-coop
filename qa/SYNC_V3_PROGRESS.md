@@ -126,8 +126,8 @@ replacement demoted 75 live mirrors while the counter never fell, so no waiting 
 `LARP_COOP_SYNC_S1_CASCADE_GUARD=1` wraps `HeadroomDemoteGate::evaluate` (`full_pop.rs`):
 
 - off: exactly the RC5 code path (`evaluate_inner`, unchanged).
-- on: success is a **real admission** — the vehicle the demotion was for materializes or goes in
-  flight within 5 s. Counter dips are not used: the counter oscillates (79–82 in RC5) for reasons
+- on: success is a **real admission** — the vehicle the demotion was for materializes (within 5 s,
+  extended to 15 s while its ask is in flight; an ask that expires unmaterialized is a failure). Counter dips are not used: the counter oscillates (79–82 in RC5) for reasons
   this phase has not attributed, and a dip would re-arm the guard falsely.
   - While a demotion awaits its admission, no second demotion is stacked.
   - After a demotion that admitted nobody, the next one waits 15 s, then 30, 60, 120 s (cap). If the
@@ -141,7 +141,8 @@ replacement demoted 75 live mirrors while the counter never fell, so no waiting 
 - Tests (`full_pop::tests`): `cascade_guard_off_is_rc5_behaviour` (10/10 demotions),
   `cascade_guard_ignores_counter_oscillation_without_admission` (81/80/81 for 80 s: 3 demotions, 0
   admissions), `cascade_guard_bounds_losses_over_an_hour_without_admissions` (20–35 per simulated
-  hour), `cascade_guard_urgent_waiting_probes_sooner_and_admission_resets`.
+  hour), `cascade_guard_urgent_waiting_probes_sooner_and_admission_resets`,
+  `cascade_guard_in_flight_then_expiry_is_a_failure`.
 
 Risks: (1) a slow spawn (> 5 s) is counted as no admission and slows replacements; (2) when the
 cascade is caused by our own release path, the guard only limits the damage and the waiting
@@ -155,6 +156,36 @@ growing, the real fix belongs to the counter's release path and the guard stays 
 
 **Pending live:** a replay with `LARP_COOP_SYNC_S0=1` (and a second one adding the guard) on the same
 street, 120 s recovery, plus a solo control and a no-mod control.
+
+## Pending live runs: reproducible capture
+
+Nothing here installs anything. The person running the test builds the DLL, places it in a **copy** of
+the RC5 test package (never the installed game) and refreshes that copy's checksum file.
+
+```sh
+# 1. Build (from this tree)
+MSVC_SYSROOT=/mnt/JUEGOS/larp-deps/msvc CARGO_BUILD_JOBS=3 bash -c 'source ./env-msvc.sh && cargo build --offline --locked --release --target x86_64-pc-windows-msvc -p larp-coop-dll'
+#    -> target/x86_64-pc-windows-msvc/release/larp_coop.dll (version string stays 2.0.0-beta.4.5;
+#       the log line "sync_s0: enabled" identifies this build)
+
+# 2. In the package copy: put the DLL in mods/, update SHA256SUMS.txt, and in prueba-continua.sh
+#    change --drain-secs 25 to --drain-secs 120 (plan: >= 120 s recovery).
+
+# 3a. Run A — census only (same street, stationary on the sidewalk):
+LARP_COOP_SYNC_S0=1 COOP_SYNC_S0=1 ./prueba-continua.sh
+# 3b. Run B — census + cascade guard, same place:
+LARP_COOP_SYNC_S0=1 COOP_SYNC_S0=1 LARP_COOP_SYNC_S1_CASCADE_GUARD=1 COOP_SYNC_S1_CASCADE_GUARD=1 ./prueba-continua.sh
+# 3c. Solo control: start the game with LARP_COOP_SYNC_S0=1 and no server/peer, stand 5 min in the
+#     same place (counts the counter's other consumers with our census).
+
+# 4. Report (per run folder):
+sed -n "$(grep -n 'loaded in pid' /mnt/JUEGOS/larp-test/logs/larp-coop.log | tail -1 | cut -d: -f1),\$p" /mnt/JUEGOS/larp-test/logs/larp-coop.log > <run>/dll.log
+python3 -I -B qa/rc5_report.py <run>/<id>.jsonl <run>/dll.log
+grep -E 'sync_s0|sync_s1' <run>/dll.log
+```
+
+A no-mod control (counter without our DLL) cannot be measured by our census: it needs another
+read-only reader of the counter and is left open.
 
 ## Next
 

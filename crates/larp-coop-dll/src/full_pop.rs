@@ -1314,8 +1314,11 @@ pub enum HeadroomReplaceOutcome {
     HaltedNoSlotFreed,
 }
 
-/// Time (ms) the admitted vehicle has to materialize or go in flight after its demotion.
+/// Time (ms) the admitted vehicle has to materialize (or at least go in flight) after its demotion.
 pub const CASCADE_ADMIT_WINDOW_MS: f64 = 5_000.0;
+/// Longest wait (ms) while the admitted vehicle is in flight; an ask that expires without
+/// materializing is a failure, never a success.
+pub const CASCADE_INFLIGHT_MAX_MS: f64 = 15_000.0;
 /// First probe interval (ms) after a demotion that admitted nobody; doubles per failure.
 pub const CASCADE_PROBE_BASE_MS: f64 = 15_000.0;
 /// Probe interval cap (ms) for ordinary waiting vehicles (worst case 30 unadmitted demotions/h).
@@ -1335,8 +1338,9 @@ pub struct HeadroomDemoteGate {
     cascade_guard: bool,
     /// `(admitted net id, demotion time)` awaiting confirmation.
     pending_admit: Option<(u16, f64)>,
-    /// Consecutive demotions that admitted nobody.
+    /// Consecutive demotions that admitted nobody, and when the last one was settled.
     failures: u8,
+    last_fail_ms: Option<f64>,
     /// Evaluations refused by the guard (cumulative, for telemetry).
     pub halted_total: u64,
     /// Demotions confirmed by a real admission / that admitted nobody (cumulative).
@@ -1349,6 +1353,7 @@ impl HeadroomDemoteGate {
         self.last_demote_ms = None;
         self.pending_admit = None;
         self.failures = 0;
+        self.last_fail_ms = None;
     }
 
     pub fn set_cascade_guard(&mut self, on: bool) {
@@ -1356,6 +1361,7 @@ impl HeadroomDemoteGate {
             self.cascade_guard = on;
             self.pending_admit = None;
             self.failures = 0;
+            self.last_fail_ms = None;
         }
     }
 
@@ -1383,17 +1389,21 @@ impl HeadroomDemoteGate {
         if !self.cascade_guard {
             return self.evaluate_inner(candidates, pools, pending_veh_evictions, now_ms);
         }
-        // Settle the last demotion: a real admission is the waiting vehicle materializing or
-        // going in flight. Counter dips are not used (they oscillate for unrelated reasons).
+        // Settle the last demotion: a real admission is the waiting vehicle materializing.
+        // In flight only extends the wait (an ask can expire). Counter dips are not used.
         if let Some((admit, at)) = self.pending_admit {
-            let admitted = candidates.iter().any(|c| c.net_id == admit && (c.materialized || c.in_flight));
-            if admitted {
+            let state = candidates.iter().find(|c| c.net_id == admit);
+            let materialized = state.is_some_and(|c| c.materialized);
+            let in_flight = state.is_some_and(|c| c.in_flight);
+            let window = if in_flight { CASCADE_INFLIGHT_MAX_MS } else { CASCADE_ADMIT_WINDOW_MS };
+            if materialized {
                 self.pending_admit = None;
                 self.failures = 0;
                 self.admitted_total += 1;
-            } else if now_ms < at || now_ms - at >= CASCADE_ADMIT_WINDOW_MS {
+            } else if now_ms < at || now_ms - at >= window {
                 self.pending_admit = None;
                 self.failures = self.failures.saturating_add(1);
+                self.last_fail_ms = Some(now_ms);
                 self.unadmitted_total += 1;
             } else {
                 // Still inside the admission window: never stack a second demotion on top.
@@ -1410,7 +1420,8 @@ impl HeadroomDemoteGate {
                 .filter(|c| !c.materialized && !c.in_flight && !c.promoted && !c.face_pop_blocked)
                 .any(Self::urgent);
             let wait = Self::probe_interval_ms(self.failures, urgent);
-            let due = self.last_demote_ms.is_none_or(|t| now_ms < t || now_ms - t >= wait);
+            // The backoff runs from when the failure was settled, not from the demotion.
+            let due = self.last_fail_ms.is_none_or(|t| now_ms < t || now_ms - t >= wait);
             if !due {
                 if pools.script_veh_headroom() == 0 {
                     self.halted_total += 1;
@@ -2098,6 +2109,10 @@ mod tests {
     use super::*;
 
     fn guard_cands(admit_state: Option<(u16, bool)>) -> Vec<SmartRegVehCandidate> {
+        guard_cands_with(admit_state, false)
+    }
+
+    fn guard_cands_with(admit_state: Option<(u16, bool)>, admit_in_flight: bool) -> Vec<SmartRegVehCandidate> {
         let driving = ViewerMotion { pos: [0.0, 0.0, 0.0], vel: [25.0, 0.0, 0.0], heading_rad: 0.0 };
         let cand = |net_id, band, pos: Vec3, mat| SmartRegVehCandidate {
             net_id,
@@ -2119,8 +2134,36 @@ mod tests {
             && let Some(c) = v.iter_mut().find(|c| c.net_id == id)
         {
             c.materialized = mat;
+            c.in_flight = admit_in_flight && !mat;
         }
         v
+    }
+
+    #[test]
+    fn cascade_guard_in_flight_then_expiry_is_a_failure() {
+        let mut pools = healthy_pools();
+        pools.script_veh_used = 80;
+        let mut gate = HeadroomDemoteGate::default();
+        gate.set_cascade_guard(true);
+        let first = gate.evaluate(&guard_cands(None), pools, 0, 10_000.0);
+        let HeadroomReplaceOutcome::Replace(d) = first else { panic!("{first:?}") };
+        // In flight past the plain 5 s window: still waiting, not a success.
+        let flying = guard_cands_with(Some((d.admit_net_id, false)), true);
+        assert_eq!(gate.evaluate(&flying, pools, 0, 16_000.0), HeadroomReplaceOutcome::WaitingForEvictionOrCooldown);
+        assert_eq!(gate.admitted_total, 0);
+        // The ask expires (back to waiting, never materialized) after the in-flight cap: failure.
+        let expired = guard_cands(None);
+        let out = gate.evaluate(&expired, pools, 0, 10_000.0 + CASCADE_INFLIGHT_MAX_MS);
+        assert_eq!(gate.admitted_total, 0);
+        assert_eq!(gate.unadmitted_total, 1);
+        assert_eq!(out, HeadroomReplaceOutcome::HaltedNoSlotFreed, "no re-arm after an expired ask");
+        // An in-flight state that never lands is also a failure at the cap.
+        let mut g2 = HeadroomDemoteGate::default();
+        g2.set_cascade_guard(true);
+        let HeadroomReplaceOutcome::Replace(d2) = g2.evaluate(&guard_cands(None), pools, 0, 0.0) else { panic!() };
+        let fly2 = guard_cands_with(Some((d2.admit_net_id, false)), true);
+        assert_eq!(g2.evaluate(&fly2, pools, 0, CASCADE_INFLIGHT_MAX_MS), HeadroomReplaceOutcome::HaltedNoSlotFreed);
+        assert_eq!((g2.admitted_total, g2.unadmitted_total), (0, 1));
     }
 
     /// Sync v3 S1: the opt-in cascade guard is keyed on real admissions, not counter dips.
