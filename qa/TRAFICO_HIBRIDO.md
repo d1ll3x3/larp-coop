@@ -1,3 +1,5 @@
+> Historical prototype notes. RC7 enables hybrid playback by default. See [current defaults, results and rollback](RC7_SYNC.md).
+
 # Hybrid remote traffic prototype
 
 Branch `traffic-hybrid` (worktree `.traffic-hybrid`, created at `0e64db7`). Local commits only.

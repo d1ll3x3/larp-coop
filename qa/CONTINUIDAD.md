@@ -135,13 +135,13 @@ one command with modes `combinado` (default) / `control` / `suavidad` / `pasajer
 - **Loss and jitter.** `traj_eval` got seeded loss and jitter. With 5 % loss and 0-80 ms jitter, the slot error p95 rises from 2.6-4.2 m to 3.4-5.5 m.
   DLL stage on those slots:
 
-| actuator model | variant | warps | err p95 (m) | visible stops <50/50-120/>120 | rush frames 
-| ideal | control | 11 | 16.03 | 0/0/0 | 91046 
-| ideal | trajectory | 4 | 9.61 | 0/0/0 | 78751 
-| ideal | trajectory + smooth | 4 | 9.63 | 0/0/0 | 78705 
-| no effect beyond 100 m | control | 804 | 56.76 | 0/89/1691 | 8880 
-| no effect beyond 100 m | trajectory | 35 | 17.84 | 0/33/608 | 66794 
-| no effect beyond 100 m | trajectory + smooth | 0 | 26.65 | 0/21/157 | 61431 
+| actuator model | variant | warps | err p95 (m) | visible stops <50/50-120/>120 | rush frames
+| ideal | control | 11 | 16.03 | 0/0/0 | 91046
+| ideal | trajectory | 4 | 9.61 | 0/0/0 | 78751
+| ideal | trajectory + smooth | 4 | 9.63 | 0/0/0 | 78705
+| no effect beyond 100 m | control | 804 | 56.76 | 0/89/1691 | 8880
+| no effect beyond 100 m | trajectory | 35 | 17.84 | 0/33/608 | 66794
+| no effect beyond 100 m | trajectory + smooth | 0 | 26.65 | 0/21/157 | 61431
 
   Smoothing keeps 0 warps. Visible stops beyond 120 m drop from 608 to 157.
 - **Braking and queueing at a crossing.** `braking_and_queueing_at_a_crossing_is_never_a_stall`: cruise, brake to 0, a 6 s queue and pull-away with a working actuator give 0 stalls and 0 warps, with and without smoothing. Blocked corridors return before the progress check, so a queued body is never followed through the car in front.

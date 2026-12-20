@@ -443,13 +443,13 @@ fn worker_main() {
         log!("sync_pulido: occupant hold enabled (LARP_COOP_SYNC_OCCUPANT_HOLD=1, experimental)");
     }
     let kin_on = env::var_any(env::SYNC_KINEMATIC_HOLD, env::SYNC_KINEMATIC_HOLD_ALT)
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+        .is_none_or(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     game::set_sync_kinematic_hold_on(kin_on);
     if kin_on {
         log!("sync_night: kinematic collision hold enabled (LARP_COOP_SYNC_KINEMATIC_HOLD=1, experimental)");
     }
     let traj_on = env::var_any(env::SYNC_TRAJECTORY, env::SYNC_TRAJECTORY_ALT)
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+        .is_none_or(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     game::set_sync_trajectory_on(traj_on);
     if traj_on {
         log!("sync_traj: fresh spawn + progress follow enabled (LARP_COOP_SYNC_TRAJECTORY=1, experimental)");
@@ -473,7 +473,9 @@ fn worker_main() {
         log!("sync_cont: ground clearance enabled (LARP_COOP_SYNC_GROUND=1, experimental)");
     }
     let on_hybrid = env::var_any(env::SYNC_HYBRID, env::SYNC_HYBRID_ALT)
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+        .is_none_or(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        && kin_on
+        && traj_on;
     game::set_sync_hybrid_on(on_hybrid);
     if on_hybrid {
         log!("sync_hybrid: kinematic playback with physics handover enabled (LARP_COOP_SYNC_HYBRID=1, experimental)");

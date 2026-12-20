@@ -9,7 +9,11 @@ Two-player co-op for the title's story mode, for **build 1.0.2.1** of the target
 `unshare -rnm`)** and **native Windows**, tuned for transatlantic links (~130 ms RTT). One player plays the
 *primary* protagonist (the host by default), the other the *secondary* one.
 
-## Beta 4 RC5 · 2.0.0-beta.4.5 · Experimental
+## Beta 4 RC7 · 2.0.0-beta.4.7 · Experimental
+
+Hybrid playback is enabled by default for eligible ambient road traffic. Update the server, launchers and game DLLs together. Wheel clipping and occasional T-poses remain under investigation. See the [paired replay results and multiplayer test plan (Spanish)](qa/RC7_SYNC.md).
+
+### Previous release · Beta 4 RC5 · 2.0.0-beta.4.5
 
 This build changes traffic placement and collision loading, reduces corrective acceleration and checks whether mirrored passengers actually occupy their seats. The first live replay showed substantial traffic loss. Real peer testing is pending. See [traffic test notes](qa/RC5_TRAFFIC.md).
 
