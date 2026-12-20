@@ -25,7 +25,15 @@ struct Link {
 
 impl Link {
     fn new(seed: u64, loss: f64) -> Self {
-        Self { state: seed | 1, loss, sent: 0, dropped: 0 }
+        // splitmix64 of the seed: distinct seeds give distinct, non-zero streams.
+        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        Self { state: if z == 0 { 1 } else { z }, loss, sent: 0, dropped: 0 }
+    }
+    fn set_loss(&mut self, loss: f64) {
+        self.loss = loss;
     }
     fn drop_next(&mut self) -> bool {
         let mut x = self.state;
@@ -472,4 +480,101 @@ fn identity_resends_are_bounded_in_bytes() {
     eprintln!("s4 identity resend bytes: quiet 3 s = {quiet} B, 100-vehicle handover 3 s = {handover} B");
     // One birth page per 26 entities: 4 pages x 3 sends ~ 12 pages ~ 12 KB at most, plus the quiet traffic.
     assert!(handover <= quiet + 14_000, "handover cost {handover} B (quiet {quiet} B)");
+}
+
+/// Hands `ids` over to `new_owner` and returns the ms until the cache shows it for all of them.
+/// `drop_ms` = a total blackout of unreliable messages right after the handover.
+fn handover_ms(seed: u64, new_owner: u8, ids: &[u16], total: u16, drop_ms: u64, loss_after: f64, max_ms: u64) -> Option<u64> {
+    let mut dir = GlobalPopDirectory::new(1);
+    for i in 1..=total {
+        dir.upsert_veh(veh(i, 1, 2, f32::from(i) * 2.0), 0.0, false, 1_000);
+    }
+    let mut cache = GlobalPopCache::default();
+    cache.on_connected(1_000);
+    dir.attach_recipient(1, [0.0; 3], 1_000);
+    let mut link = Link::new(seed, 0.0);
+    let t = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], 1_000, 30_000, &mut link)?;
+    for &i in ids {
+        dir.upsert_veh(veh(i, 1, new_owner, f32::from(i) * 2.0), 0.0, false, t);
+    }
+    let mut now = t;
+    link.set_loss(1.0);
+    while now <= t + max_ms {
+        now += 33;
+        if now >= t + drop_ms {
+            link.set_loss(loss_after);
+        }
+        pump(&mut dir, &mut cache, 1, [0.0; 3], now, &mut link);
+        if ids.iter().all(|i| cache.vehs().get(i).is_some_and(|e| e.entry.owner_id == new_owner)) {
+            return Some(now - t);
+        }
+    }
+    None
+}
+
+#[test]
+fn new_owner_recovers_after_a_blackout_longer_than_the_quick_repeats() {
+    // A 1.5 s blackout swallows the first page and both quick repeats (at +400 and +800 ms).
+    let ids: Vec<u16> = (1..=60u16).collect();
+    for seed in 1..=20u64 {
+        let new_owner = handover_ms(seed, 1, &ids, 120, 1_500, 0.10, 90_000)
+            .unwrap_or_else(|| panic!("seed {seed}: new owner never learned after a 1.5 s blackout"));
+        let observer = handover_ms(seed, 3, &ids, 120, 1_500, 0.10, 90_000);
+        eprintln!("s4 blackout 1.5 s seed {seed}: new owner {new_owner} ms, observer {observer:?} ms");
+        // Refreshes at +2, +7, +17 s after the handover: under 10 % loss the first three cover it.
+        assert!(new_owner <= 18_000, "new owner should recover within the first three spaced refreshes, got {new_owner} ms");
+    }
+}
+
+#[test]
+fn saturated_budget_does_not_merge_or_lose_identity_repeats() {
+    // 1,200 simultaneous handovers to this recipient: far more birth pages than one tick or the
+    // steady budget allows, under 10 % loss. Every id must converge.
+    let ids: Vec<u16> = (1..=1_200u16).collect();
+    let ms = handover_ms(7, 1, &ids, 1_200, 0, 0.10, 120_000).expect("all 1,200 handovers must converge");
+    eprintln!("s4 saturated identity changes: 1,200 ids converged in {ms} ms");
+}
+
+#[test]
+fn late_old_identity_page_is_repaired_by_the_owner_refresh() {
+    let mut dir = GlobalPopDirectory::new(1);
+    for i in 1..=30u16 {
+        dir.upsert_veh(veh(i, 1, 2, f32::from(i) * 2.0), 0.0, false, 1_000);
+    }
+    let mut cache = GlobalPopCache::default();
+    cache.on_connected(1_000);
+    dir.attach_recipient(1, [0.0; 3], 1_000);
+    let mut link = Link::new(5, 0.0);
+    let t = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], 1_000, 10_000, &mut link).expect("parity");
+    // An old identity page (owner 2) is captured, then ownership moves to this recipient.
+    let old_page = UnreliableMsg::PopGlobalPage {
+        sync_epoch: dir.sync_epoch(),
+        snapshot_seq: 0,
+        is_veh: true,
+        page_idx: 0,
+        page_count: 1,
+        server_total_peds: 0,
+        server_total_vehs: 30,
+        entries: vec![veh(9, 1, 2, 18.0)],
+    };
+    dir.upsert_veh(veh(9, 1, 1, 18.0), 0.0, false, t);
+    let mut now = t;
+    while cache.vehs().get(&9).map(|e| e.entry.owner_id) != Some(1) {
+        now += 33;
+        pump(&mut dir, &mut cache, 1, [0.0; 3], now, &mut link);
+        assert!(now < t + 2_000, "new owner page not applied");
+    }
+    // The reordered old page arrives late and regresses the cache (no wire-level order for births).
+    if let UnreliableMsg::PopGlobalPage { sync_epoch, snapshot_seq, is_veh, page_idx, page_count, server_total_peds, server_total_vehs, entries } = old_page {
+        cache.apply_page(sync_epoch, snapshot_seq, is_veh, page_idx, page_count, server_total_peds, server_total_vehs, &entries, now);
+    }
+    let regressed = cache.vehs().get(&9).map(|e| e.entry.owner_id) == Some(2);
+    // The spaced owner refresh must repair it.
+    let t_old = now;
+    while cache.vehs().get(&9).map(|e| e.entry.owner_id) != Some(1) {
+        now += 33;
+        pump(&mut dir, &mut cache, 1, [0.0; 3], now, &mut link);
+        assert!(now < t_old + 45_000, "late old page never repaired");
+    }
+    eprintln!("s4 late old page: regressed={regressed}, repaired {} ms later", now - t_old);
 }

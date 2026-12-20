@@ -44,6 +44,10 @@ pub const IDENTITY_REPEATS: u8 = 2;
 pub const IDENTITY_REPEAT_MS: u64 = 400;
 /// Per-recipient cap on pending identity repeats (beyond it, repeats are not scheduled).
 pub const IDENTITY_REPEAT_CAP: usize = 4_096;
+/// Spaced identity refreshes (ms after the previous one) sent to the recipient that **became the
+/// owner**: pose deltas skip owned entities, so without them a lost identity page would leave its
+/// cache stale indefinitely. Bounded (five pages over ~77 s), steady budget, identity pages only.
+pub const OWNER_REFRESH_STEPS_MS: [u64; 5] = [2_000, 5_000, 10_000, 20_000, 40_000];
 /// Maximum `PopGlobalDelta` datagrams per kind emitted per single server tick per recipient.
 pub const MAX_GLOBAL_DELTA_DGRAMS_PER_TICK: usize = 2;
 /// Minimum cooldown between client-initiated `full_resync` requests (ms).
@@ -157,6 +161,8 @@ struct RecipientSync {
     known_vehs: BTreeMap<u16, SentState>,
     /// Pending identity re-sends: `(is_veh, net_id) -> (repeats left, next due ms)`.
     identity_repeats: BTreeMap<(bool, u16), (u8, u64)>,
+    /// Spaced identity refreshes for entities this recipient now owns: `-> (step index, next due ms)`.
+    owner_refresh: BTreeMap<(bool, u16), (u8, u64)>,
     catchup_bucket: ByteBucket,
     steady_bucket: ByteBucket,
     last_full_resync_ms: u64,
@@ -182,6 +188,7 @@ impl RecipientSync {
             known_peds: BTreeMap::new(),
             known_vehs: BTreeMap::new(),
             identity_repeats: BTreeMap::new(),
+            owner_refresh: BTreeMap::new(),
             catchup_bucket: ByteBucket::new(GLOBAL_CATCHUP_BYTES_PER_SEC, GLOBAL_CATCHUP_BURST_BYTES, now_ms),
             steady_bucket: ByteBucket::new(GLOBAL_STEADY_BYTES_PER_SEC, GLOBAL_STEADY_BURST_BYTES, now_ms),
             last_full_resync_ms: 0,
@@ -331,6 +338,7 @@ impl GlobalPopDirectory {
         rec.resend_ped_pages.clear();
         rec.resend_veh_pages.clear();
         rec.identity_repeats.clear();
+        rec.owner_refresh.clear();
         rec.last_full_resync_ms = now_ms;
 
         // Sort nearest & critical entities first so Tier 0/1 arrive in the opening pages.
@@ -375,10 +383,13 @@ impl GlobalPopDirectory {
         });
         if is_birth_or_identity_change {
             let identity_change = prev.is_some();
-            for rec in self.recipients.values_mut() {
+            for (&pid, rec) in self.recipients.iter_mut() {
                 rec.pending_birth_peds.insert(id);
                 if identity_change && rec.identity_repeats.len() < IDENTITY_REPEAT_CAP {
                     rec.identity_repeats.insert((false, id), (IDENTITY_REPEATS, now_ms + IDENTITY_REPEAT_MS));
+                }
+                if identity_change && entry.owner_id == pid && rec.owner_refresh.len() < IDENTITY_REPEAT_CAP {
+                    rec.owner_refresh.insert((false, id), (0, now_ms + OWNER_REFRESH_STEPS_MS[0]));
                 }
             }
         }
@@ -398,10 +409,13 @@ impl GlobalPopDirectory {
         });
         if is_birth_or_identity_change {
             let identity_change = prev.is_some();
-            for rec in self.recipients.values_mut() {
+            for (&pid, rec) in self.recipients.iter_mut() {
                 rec.pending_birth_vehs.insert(id);
                 if identity_change && rec.identity_repeats.len() < IDENTITY_REPEAT_CAP {
                     rec.identity_repeats.insert((true, id), (IDENTITY_REPEATS, now_ms + IDENTITY_REPEAT_MS));
+                }
+                if identity_change && entry.owner_id == pid && rec.owner_refresh.len() < IDENTITY_REPEAT_CAP {
+                    rec.owner_refresh.insert((true, id), (0, now_ms + OWNER_REFRESH_STEPS_MS[0]));
                 }
             }
         }
@@ -632,26 +646,56 @@ impl GlobalPopDirectory {
         }
 
         // 2b. Bounded identity re-sends (owner / generation changes ride live-birth pages).
+        //     A repeat only counts once its page is queued anew: while the previous send of the same id
+        //     is still pending (budget or page cap), the repeat waits instead of merging into it.
         if !rec.identity_repeats.is_empty() {
             let due: Vec<(bool, u16)> =
                 rec.identity_repeats.iter().filter(|(_, (_, next))| *next <= now_ms).map(|(&k, _)| k).collect();
             for key in due {
                 let (is_veh, id) = key;
                 let exists = if is_veh { self.vehs.contains_key(&id) } else { self.peds.contains_key(&id) };
+                let pending = if is_veh { &mut rec.pending_birth_vehs } else { &mut rec.pending_birth_peds };
                 let entry = rec.identity_repeats.get_mut(&key).expect("due key");
                 if !exists || entry.0 == 0 {
                     rec.identity_repeats.remove(&key);
                     continue;
                 }
-                if is_veh {
-                    rec.pending_birth_vehs.insert(id);
-                } else {
-                    rec.pending_birth_peds.insert(id);
+                if !pending.insert(id) {
+                    entry.1 = now_ms + IDENTITY_REPEAT_MS;
+                    continue;
                 }
                 entry.0 -= 1;
                 entry.1 = now_ms + IDENTITY_REPEAT_MS;
                 if entry.0 == 0 {
                     rec.identity_repeats.remove(&key);
+                }
+            }
+        }
+        // 2c. Spaced identity refreshes for entities this recipient now owns (no pose deltas reach
+        //     an owner, so this is its only repair path). Stops when ownership moves away.
+        if !rec.owner_refresh.is_empty() {
+            let due: Vec<(bool, u16)> =
+                rec.owner_refresh.iter().filter(|(_, (_, next))| *next <= now_ms).map(|(&k, _)| k).collect();
+            for key in due {
+                let (is_veh, id) = key;
+                let still_owner = if is_veh { self.vehs.get(&id) } else { self.peds.get(&id) }
+                    .is_some_and(|r| r.entry.owner_id == recipient_id);
+                let pending = if is_veh { &mut rec.pending_birth_vehs } else { &mut rec.pending_birth_peds };
+                let entry = rec.owner_refresh.get_mut(&key).expect("due key");
+                if !still_owner {
+                    rec.owner_refresh.remove(&key);
+                    continue;
+                }
+                if !pending.insert(id) {
+                    entry.1 = now_ms + IDENTITY_REPEAT_MS;
+                    continue;
+                }
+                let step = usize::from(entry.0) + 1;
+                match OWNER_REFRESH_STEPS_MS.get(step) {
+                    Some(&gap) => *entry = (step as u8, now_ms + gap),
+                    None => {
+                        rec.owner_refresh.remove(&key);
+                    }
                 }
             }
         }
