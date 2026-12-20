@@ -1895,10 +1895,10 @@ impl LauncherApp {
                         format!("Firewall check   /   If friends cannot join, allow inbound {protocols} {port} for coop-server."),
                     );
                     #[cfg(windows)]
-                    if ui.button("Open Windows Firewall").clicked() {
-                        if std::process::Command::new("control.exe").arg("firewall.cpl").spawn().is_err() {
-                            self.set_toast("Open Windows Firewall in Control Panel.", ACCENT_AMBER);
-                        }
+                    if ui.button("Open Windows Firewall").clicked()
+                        && std::process::Command::new("control.exe").arg("firewall.cpl").spawn().is_err()
+                    {
+                        self.set_toast("Open Windows Firewall in Control Panel.", ACCENT_AMBER);
                     }
                     #[cfg(target_os = "linux")]
                     ui.collapsing("Linux firewall help", |ui| {

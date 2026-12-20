@@ -9,13 +9,15 @@ second person). Nothing here is validated in game.
 
 | criterion (plan "Aceptación") | status | evidence |
 |---|---|---|
-| zero duplicate ids | verified offline (S4/S10 tests); pending live | `coop-client/tests/global_s4_inproc.rs` |
-| no unjustified teleports | pending live | S6/S7 metrics defined, not measured in game |
-| no spurious explosions | pending | S9 |
-| no persistent T-pose | pending live | S3/S8 observation (`no_order`) |
-| no crashes / sustained degradation | pending live | S11 soak is offline only |
-| global parity after recovery | verified offline | S4/S10 tests |
+| zero duplicate ids | verified offline; pending live | S4/S10/S11 in-process tests (`global_s4_inproc.rs`), S9 registry tests |
+| no unjustified teleports | pending live | S6/S7 metrics and audit; `traffic warp` and `sync_s6` lines to collect |
+| no spurious explosions | verified offline (existing `veh_damage` tests); pending live | S9 |
+| no persistent T-pose | pending live | S3/S8 observation (`no_order`, `fall_orders`, restarts) |
+| no crashes / sustained degradation | offline soak only (60 simulated min, S11); pending live | S11 |
+| global parity after recovery | verified offline | S4, S10 (2,400 entities), S11 (every phase) |
 | one real hour in the city + second human | pending human | — |
+
+Result: **experimental candidate** (RC6, `2.0.0-beta.4.6`), not validated. See "Pending tests".
 
 ## RC6 local test package (step 1)
 
@@ -313,3 +315,39 @@ A first version of this test moved no vehicle (`now % 99` never matched the 33 m
 far-update check trivially; fixed before recording the numbers above.
 
 Pending: a live session at this scale (bytes, CPU and memory on real hardware and a real WAN).
+
+## S11 — regressions, soak, package
+
+### Soak (verified offline)
+
+`global_s4_inproc.rs` `s11_soak_loss_jitter_cuts_reconnect_and_churn` (`S11_SOAK_MIN` minutes, default
+6): one recipient through repeating 60 s phases of 0 % / 10 % / 30 % loss with 20 / 60 / 120 ms jitter
+(unreliable messages reordered), a 5 s blackout in every phase, a reconnection every third phase, and
+churn every 500 ms (an id reused with a new generation, an owner change, a ped birth or death). After
+each phase the cache must reach full `(id, generation, owner)` parity.
+
+```sh
+S11_SOAK_MIN=60 cargo test --offline --locked --release -p coop-client --test global_s4_inproc s11_ -- --nocapture
+```
+
+Result: 60 simulated minutes in 0.93 s real (release), 60 phases, 7,291 churn events, every phase
+recovered; worst recovery 1,056 ms (10 % phase), reconnect phases 165–924 ms. The default 6-minute
+run takes 0.75 s in debug. Simulated time is not real time: this covers the directory/cache protocol
+only, not the game, the bridge threads or a real network stack.
+
+### Final regression (commit `6322d5f`)
+
+- `cargo test --offline --locked --workspace`: 871 passed, 0 failed.
+- `cargo clippy --workspace --all-targets` (Linux): 0 warnings. MSVC: 1 warning in the cherry-picked
+  launcher code (collapsible `if`, Windows-only branch), fixed in the next commit.
+- Release builds: DLL (MSVC) and Linux `coop-client` / `coop-server` / `coop-launcher`: OK.
+- Windows unit tests under Wine, isolated prefix `target/wineprefix`: 558 passed, 0 failed.
+- Not run: `test-wine.sh` network/packaging part.
+
+## Pending tests (cannot be done here)
+
+1. RC6 cases in game (`prueba-rc6.sh control --quick`, `control`, `s0`, `s1`, `s3`), each a separate
+   launch; send the run folders.
+2. A real captured street trace through `sync-eval --trace` (S6 winner).
+3. One real hour in the city and a session with a second human (acceptance).
+4. Binary verification of `GET_MODEL_DIMENSIONS` before any size-aware clearance (S7).
