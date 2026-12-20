@@ -122,12 +122,27 @@ fn pump(dir: &mut GlobalPopDirectory, cache: &mut GlobalPopCache, pid: u8, pos: 
     }
 }
 
-fn parity(dir: &GlobalPopDirectory, cache: &GlobalPopCache) -> (bool, usize, usize) {
+/// Server-side truth `(generation, owner)` per id, kept by the test next to the directory.
+type Truth = (BTreeMap<u16, (u16, u8)>, BTreeMap<u16, (u16, u8)>);
+
+/// Parity of ids and generations with the directory, and of `(generation, owner)` with the
+/// test's own truth when given.
+fn parity_full(dir: &GlobalPopDirectory, cache: &GlobalPopCache, truth: Option<&Truth>) -> (bool, usize, usize) {
     let want_p = dir.ped_ids_and_gens();
     let want_v = dir.veh_ids_and_gens();
     let got_p: BTreeMap<u16, u16> = cache.peds().iter().map(|(&k, e)| (k, e.entry.entity_gen)).collect();
     let got_v: BTreeMap<u16, u16> = cache.vehs().iter().map(|(&k, e)| (k, e.entry.entity_gen)).collect();
-    (want_p == got_p && want_v == got_v, got_p.len(), got_v.len())
+    let mut ok = want_p == got_p && want_v == got_v;
+    if let Some((tp, tv)) = truth {
+        let own_p: BTreeMap<u16, (u16, u8)> = cache.peds().iter().map(|(&k, e)| (k, (e.entry.entity_gen, e.entry.owner_id))).collect();
+        let own_v: BTreeMap<u16, (u16, u8)> = cache.vehs().iter().map(|(&k, e)| (k, (e.entry.entity_gen, e.entry.owner_id))).collect();
+        ok = ok && &own_p == tp && &own_v == tv;
+    }
+    (ok, got_p.len(), got_v.len())
+}
+
+fn parity(dir: &GlobalPopDirectory, cache: &GlobalPopCache) -> (bool, usize, usize) {
+    parity_full(dir, cache, None)
 }
 
 fn populate(dir: &mut GlobalPopDirectory, peds: u16, vehs: u16, now: u64) {
@@ -215,8 +230,35 @@ fn reconnection_resets_and_reaches_parity_again_including_changes_while_away() {
     assert!(cache.peds().contains_key(&640), "born while away is present");
 }
 
+/// Delivers one planned tick, but HOLDS the reliable despawns instead of applying them.
+fn pump_holding_despawns(
+    dir: &mut GlobalPopDirectory,
+    cache: &mut GlobalPopCache,
+    pid: u8,
+    now: u64,
+    held: &mut Vec<ReliableMsg>,
+) {
+    let out = dir.plan_peer_tick(pid, [0.0; 3], [0.0; 3], false, now);
+    held.extend(out.reliable_despawns);
+    for m in out.unreliable {
+        if let UnreliableMsg::PopGlobalPage {
+            sync_epoch,
+            snapshot_seq,
+            is_veh,
+            page_idx,
+            page_count,
+            server_total_peds,
+            server_total_vehs,
+            entries,
+        } = m
+        {
+            cache.apply_page(sync_epoch, snapshot_seq, is_veh, page_idx, page_count, server_total_peds, server_total_vehs, &entries, now);
+        }
+    }
+}
+
 #[test]
-fn live_removal_is_generation_fenced_and_a_reused_id_is_not_deleted() {
+fn late_despawn_of_the_old_life_after_the_new_life_arrived_is_ignored() {
     let mut dir = GlobalPopDirectory::new(1);
     populate(&mut dir, 10, 30, 1_000);
     let mut cache = GlobalPopCache::default();
@@ -224,13 +266,72 @@ fn live_removal_is_generation_fenced_and_a_reused_id_is_not_deleted() {
     dir.attach_recipient(1, [0.0; 3], 1_000);
     let mut link = Link::new(11, 0.0);
     let t = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], 1_000, 10_000, &mut link).expect("parity");
-    // Remove id 7 and immediately reuse it with generation 2 before the despawn is delivered.
+    assert_eq!(cache.vehs().get(&7).map(|e| e.entry.entity_gen), Some(1));
+
+    // Remove id 7 (generation 1) and reuse it at once (generation 2). The despawn of the old life
+    // is held back; the birth of the new life is delivered first.
     assert!(dir.remove_veh(7, pop_despawn_reason::EXPLICIT_OWNER));
     dir.upsert_veh(veh(7, 2, 2, 12.0), 8.0, false, t + 10);
-    let t2 = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], t + 33, 10_000, &mut link)
-        .unwrap_or_else(|| panic!("no parity: {:?}", parity(&dir, &cache)));
-    assert!(t2 > t);
-    assert_eq!(cache.vehs().get(&7).map(|e| e.entry.entity_gen), Some(2), "the old-generation despawn must not remove the new life");
+    let mut held = Vec::new();
+    let mut now = t + 33;
+    while now < t + 5_000 && cache.vehs().get(&7).map(|e| e.entry.entity_gen) != Some(2) {
+        pump_holding_despawns(&mut dir, &mut cache, 1, now, &mut held);
+        now += 33;
+    }
+    // Intermediate assertion: the new life is in the cache and the old despawn is still pending.
+    assert_eq!(cache.vehs().get(&7).map(|e| e.entry.entity_gen), Some(2), "new life delivered first");
+    let held_old = held.iter().any(|m| matches!(m, ReliableMsg::PopGlobalDespawn { vehicles, .. } if vehicles.contains(&(7, 1))));
+    assert!(held_old, "the old-generation despawn must be among the held frames: {held:?}");
+
+    // Now deliver the late despawn explicitly.
+    for m in held {
+        if let ReliableMsg::PopGlobalDespawn { sync_epoch, server_total_peds, server_total_vehs, peds, vehicles, .. } = m {
+            cache.apply_despawn(sync_epoch, server_total_peds, server_total_vehs, &peds, &vehicles, now);
+        }
+    }
+    assert_eq!(cache.vehs().get(&7).map(|e| e.entry.entity_gen), Some(2), "late (7, gen 1) despawn must not delete the new life");
+    assert!(run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], now + 33, 5_000, &mut link).is_some());
+}
+
+#[test]
+fn owner_reassignment_without_generation_change_converges_under_loss() {
+    let mut dir = GlobalPopDirectory::new(1);
+    let mut truth: Truth = (BTreeMap::new(), BTreeMap::new());
+    for i in 1..=200u16 {
+        dir.upsert_veh(veh(i, 1, 2, f32::from(i) * 4.0), 8.0, false, 1_000);
+        truth.1.insert(i, (1, 2));
+    }
+    for i in 1..=100u16 {
+        dir.upsert_ped(ped(i, 1, 2, f32::from(i) * 4.0), 1.0, false, 1_000);
+        truth.0.insert(i, (1, 2));
+    }
+    let mut cache = GlobalPopCache::default();
+    cache.on_connected(1_000);
+    dir.attach_recipient(1, [0.0; 3], 1_000);
+    let mut link = Link::new(17, 0.10);
+    let mut now = 1_000;
+    while !parity_full(&dir, &cache, Some(&truth)).0 {
+        pump(&mut dir, &mut cache, 1, [0.0; 3], now, &mut link);
+        now += 33;
+        assert!(now < 31_000, "no initial parity: {:?}", parity_full(&dir, &cache, Some(&truth)));
+    }
+    // Hand 60 vehicles (near and far) and 30 peds to owner 3, same generation.
+    let start = now;
+    for i in (1..=200u16).step_by(3).take(60) {
+        dir.upsert_veh(veh(i, 1, 3, f32::from(i) * 4.0), 8.0, false, now);
+        truth.1.insert(i, (1, 3));
+    }
+    for i in (1..=100u16).step_by(3).take(30) {
+        dir.upsert_ped(ped(i, 1, 3, f32::from(i) * 4.0), 1.0, false, now);
+        truth.0.insert(i, (1, 3));
+    }
+    assert!(!parity_full(&dir, &cache, Some(&truth)).0, "the cache must not know the new owners yet");
+    while !parity_full(&dir, &cache, Some(&truth)).0 {
+        now += 33;
+        pump(&mut dir, &mut cache, 1, [0.0; 3], now, &mut link);
+        assert!(now < start + 60_000, "owners did not converge in 60 s: {:?}", parity_full(&dir, &cache, Some(&truth)));
+    }
+    eprintln!("s4 owner reassignment: converged {} ms after the handover (10 % loss)", now - start);
 }
 
 #[test]

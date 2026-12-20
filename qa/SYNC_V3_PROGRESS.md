@@ -335,11 +335,16 @@ cache's sync requests going back on a reliable lane. Results from
 |---|---|
 | loss 10 % (20 seeds) and 30 % (5 seeds), 400 peds + 500 vehicles | full id+generation parity in every seed; worst 1.2 s (10 %), 1.7 s (30 %) |
 | reconnection with 20 removals, an id reused with a new generation and 40 births while away | parity 0.2 s after reconnect; reused id carries generation 2; removed stays removed |
-| live removal + immediate reuse of the id before the despawn arrives | the old-generation despawn does not delete the new life |
+| live removal + immediate reuse; the old-generation despawn is **held** and delivered after the new life (intermediate assertion: new life present, despawn still pending) | the late `(7, gen 1)` despawn does not delete `(7, gen 2)` |
+| owner reassignment of 60 vehicles + 30 peds without generation change, 10 % loss; parity checks `(generation, owner_id)` | converges, but only after **10.1 s** |
 | saturation: 1,500 vehicles to 3 km (ids anti-correlated with distance) + 800 peds, 5 % loss | parity 1.9 s; catch-up serves the nearest first (0 ms) and the farthest last (1.5 s); after moves: 0–200 m updated in 66 ms, 1 km in 3.7 s, 2.8 km in 4.6 s (no tier starves) |
 
-Conclusion: the directory/cache layer already behaves as the plan asks under these conditions; no
-S4 code change is justified by evidence yet. Remaining S4 risk lives in the game side (materialization,
+Conclusion: loss, reconnection, id reuse and saturation priorities behave as the plan asks.
+
+**Finding (risk):** an owner change with no movement reaches the cache only at the entity's tier
+keepalive (about 10 s for mid-map entities): for that time the cache holds the old owner, so a client
+could mirror an entity it now owns, or skip one it should mirror. Proposed fix (not implemented,
+needs a decision): treat an `owner_id` change as a discrete edge sent at once (as Tier 0), like flags. Remaining S4 risk lives in the game side (materialization,
 S1/S3) and in real WAN behaviour, which these in-process tests do not model (no reordering of
 reliable frames, no bandwidth contention with other channels).
 
