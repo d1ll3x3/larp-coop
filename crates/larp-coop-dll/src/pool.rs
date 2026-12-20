@@ -1297,6 +1297,80 @@ impl WarpTrail {
     }
 }
 
+/// Window (ms) over which a driven mirror's achieved progress is compared with its target's.
+pub const PROGRESS_WINDOW_MS: f64 = 1_000.0;
+/// Target displacement (m) within one window below which progress is not judged (slow or parked).
+pub const PROGRESS_MIN_TARGET_M: f32 = 3.0;
+/// Share of the target's displacement the body must achieve to count as following.
+pub const PROGRESS_MIN_SHARE: f32 = 0.25;
+/// Gap (m) under which a slow body is still considered on track.
+pub const PROGRESS_MIN_GAP_M: f32 = 6.0;
+/// How long (ms) a stalled body is followed by coordinates before physics is tried again.
+pub const PROGRESS_RETRY_MS: f64 = 3_000.0;
+
+/// Measures whether the physics actuator is actually moving a driven mirror. Velocity writes that
+/// the engine does not apply (frozen, inactive or blocked body) leave the body behind until the
+/// warp rule fires; this turns that silent failure into an explicit state.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProgressWatch {
+    start: Option<(f64, Vec3, Vec3)>,
+    /// `(body moved, target moved)` over the last complete window (m).
+    pub last: (f32, f32),
+}
+
+impl ProgressWatch {
+    /// Feed one driven tick; returns `true` when the last complete window shows a stalled body.
+    pub fn step(&mut self, here: Vec3, target: Vec3, now_ms: f64) -> bool {
+        let Some((t0, h0, g0)) = self.start else {
+            self.start = Some((now_ms, here, target));
+            return false;
+        };
+        if now_ms - t0 < PROGRESS_WINDOW_MS {
+            return false;
+        }
+        let body = (here[0] - h0[0]).hypot(here[1] - h0[1]);
+        let goal = (target[0] - g0[0]).hypot(target[1] - g0[1]);
+        let gap = (target[0] - here[0]).hypot(target[1] - here[1]);
+        self.last = (body, goal);
+        self.start = Some((now_ms, here, target));
+        goal >= PROGRESS_MIN_TARGET_M && body < PROGRESS_MIN_SHARE * goal && gap > PROGRESS_MIN_GAP_M
+    }
+
+    pub fn reset(&mut self) {
+        self.start = None;
+    }
+}
+
+/// Swept clearance: the straight path from `from` to `to` (sampled every metre) never enters
+/// another body's footprint on the same level. Destination-only checks let a moving body slide
+/// through a car that sits between where it is and where it goes.
+pub fn traffic_path_free(from: Vec3, to: Vec3, own: Option<usize>, occupied: &[(Option<usize>, Vec3)]) -> bool {
+    let d = (to[0] - from[0]).hypot(to[1] - from[1]);
+    if !d.is_finite() {
+        return false;
+    }
+    let steps = (d.ceil() as usize).clamp(1, 64);
+    (1..=steps).all(|k| {
+        let f = k as f32 / steps as f32;
+        let p = [from[0] + (to[0] - from[0]) * f, from[1] + (to[1] - from[1]) * f, from[2] + (to[2] - from[2]) * f];
+        traffic_space_free(p, own, occupied)
+    })
+}
+
+/// Where a vehicle that the engine just created for an asynchronous request should start: the
+/// owner's current pose when it has moved since the request and that place is free, otherwise the
+/// requested pose (`None`: keep it where it was created).
+pub fn fresh_spawn_target(requested: Vec3, slot_pos: Vec3, slot_place_free: bool) -> Option<Vec3> {
+    let moved = (slot_pos[0] - requested[0]).hypot(slot_pos[1] - requested[1]);
+    (moved > 1.5 && slot_place_free && slot_pos.iter().all(|c| c.is_finite())).then_some(slot_pos)
+}
+
+/// In-place adoption by identity must also be in place: an owner-local id can collide with a
+/// canonical id of another vehicle of the same model elsewhere.
+pub fn id_adoption_in_place(local_pos: Option<Vec3>, slot_pos: Vec3) -> bool {
+    local_pos.is_some_and(|p| crate::full_pop::matches_spatial_adoption(1, p, 1, slot_pos))
+}
+
 /// Longest forward extrapolation (ms) of the owner's last slot while a held mirror follows it by
 /// coordinates. Past this the body waits at the extrapolated point instead of inventing a future.
 pub const KINEMATIC_HOLD_LEAD_MS: f64 = 250.0;
@@ -1327,9 +1401,45 @@ impl KinematicHold {
         Some(vehicle::glide_pos(here, want))
     }
 
+    /// Like [`KinematicHold::step`] but never moves more than `max_step_m` in one tick (no snap):
+    /// a body that fell behind closes the gap continuously instead of teleporting.
+    pub fn step_bounded(&mut self, slot_pos: Vec3, slot_vel: Vec3, here: Vec3, now_ms: f64, max_step_m: f32) -> Option<Vec3> {
+        let want = self.step(slot_pos, slot_vel, here, now_ms)?;
+        if !here.iter().all(|c| c.is_finite()) {
+            return Some(want);
+        }
+        let d = far3(here, want);
+        if d <= max_step_m || d <= 1e-6 {
+            return Some(want);
+        }
+        let f = max_step_m / d;
+        Some([here[0] + (want[0] - here[0]) * f, here[1] + (want[1] - here[1]) * f, here[2] + (want[2] - here[2]) * f])
+    }
+
     pub fn reset(&mut self) {
         *self = KinematicHold::default();
     }
+}
+
+/// Height (m) beyond which a probed ground is taken to be another level (deck, ramp, bridge).
+pub const STALL_GROUND_LEVEL_M: f32 = 2.5;
+
+/// `z` for a stalled body followed by coordinates while its ground is loaded: the ground under the
+/// new place plus the clearance this same body had when it last rested on its wheels (measured,
+/// not a fixed offset). Falls back to the owner's `z` when either is unknown or when the probe
+/// lands on another level (stacked roads, ramps, bridges).
+pub fn stall_follow_z(owner_z: f32, ground_z: Option<f32>, clearance: Option<f32>) -> f32 {
+    match (ground_z, clearance) {
+        (Some(g), Some(c)) if g.is_finite() && c.is_finite() && (g + c - owner_z).abs() <= STALL_GROUND_LEVEL_M => g + c,
+        _ => owner_z,
+    }
+}
+
+/// Largest per-tick move (m) of a stalled body followed by coordinates (about 36 m/s at 60 fps).
+pub const STALL_FOLLOW_MAX_STEP_M: f32 = 0.6;
+
+fn far3(a: Vec3, b: Vec3) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 /// Pure per-vehicle smoother driving mirrored traffic vehicles at 60–100 Hz without hard snaps.
@@ -1914,6 +2024,74 @@ impl PopPedSmoother {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stall_follow_keeps_the_measured_wheel_clearance_and_never_jumps_levels() {
+        // Body rested 0.42 m above our ground; owner origin is 0.1 m lower than that (wheels would sink).
+        assert!((stall_follow_z(10.32, Some(9.95), Some(0.42)) - 10.37).abs() < 1e-4);
+        // Probe hit a deck 6 m above: keep the owner's height.
+        assert_eq!(stall_follow_z(10.3, Some(16.0), Some(0.42)), 10.3);
+        assert_eq!(stall_follow_z(10.3, None, Some(0.42)), 10.3);
+        assert_eq!(stall_follow_z(10.3, Some(9.9), None), 10.3);
+    }
+
+    #[test]
+    fn bounded_follow_never_teleports() {
+        let mut k = KinematicHold::default();
+        let p = k.step_bounded([30.0, 0.0, 0.0], [0.0; 3], [0.0; 3], 0.0, STALL_FOLLOW_MAX_STEP_M).expect("p");
+        assert!((p[0] - STALL_FOLLOW_MAX_STEP_M).abs() < 1e-4, "{p:?}");
+        let mut q = p;
+        for t in 1..200 {
+            let n = k.step_bounded([30.0, 0.0, 0.0], [0.0; 3], q, f64::from(t) * 16.0, STALL_FOLLOW_MAX_STEP_M).expect("p");
+            assert!(far3(n, q) <= STALL_FOLLOW_MAX_STEP_M + 1e-4);
+            q = n;
+        }
+        assert!((q[0] - 30.0).abs() < 0.5, "{q:?}");
+    }
+
+    #[test]
+    fn progress_watch_flags_a_body_that_does_not_follow() {
+        let mut w = ProgressWatch::default();
+        // Target drives 10 m/s; body stays still: stalled after one window.
+        let mut stalled = false;
+        for k in 0..=70 {
+            let t = f64::from(k) * 16.0;
+            stalled |= w.step([0.0; 3], [0.0, 10.0 * t as f32 / 1000.0, 0.0], t);
+        }
+        assert!(stalled, "{:?}", w.last);
+        // Body follows at the same speed: never stalled.
+        let mut w = ProgressWatch::default();
+        for k in 0..=200 {
+            let t = f64::from(k) * 16.0;
+            let y = 10.0 * t as f32 / 1000.0;
+            assert!(!w.step([0.0, y - 1.0, 0.0], [0.0, y, 0.0], t));
+        }
+        // A parked target never judges the body.
+        let mut w = ProgressWatch::default();
+        for k in 0..=200 {
+            assert!(!w.step([0.0; 3], [20.0, 0.0, 0.0], f64::from(k) * 16.0));
+        }
+    }
+
+    #[test]
+    fn swept_clearance_blocks_a_path_through_a_car_that_the_destination_check_misses() {
+        let car = [(Some(9usize), [5.0, 0.0, 0.0])];
+        assert!(traffic_space_free([10.0, 0.0, 0.0], Some(1), &car), "destination alone is free");
+        assert!(!traffic_path_free([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], Some(1), &car));
+        assert!(traffic_path_free([0.0, 4.0, 0.0], [10.0, 4.0, 0.0], Some(1), &car), "adjacent lane");
+        assert!(traffic_path_free([0.0, 0.0, 6.0], [10.0, 0.0, 6.0], Some(1), &car), "deck above");
+    }
+
+    #[test]
+    fn fresh_spawn_and_identity_adoption_use_the_current_place() {
+        assert_eq!(fresh_spawn_target([0.0; 3], [12.0, 0.0, 0.0], true), Some([12.0, 0.0, 0.0]));
+        assert_eq!(fresh_spawn_target([0.0; 3], [12.0, 0.0, 0.0], false), None);
+        assert_eq!(fresh_spawn_target([0.0; 3], [1.0, 0.0, 0.0], true), None);
+        // The captured case: same model, same number, 119 m apart.
+        assert!(!id_adoption_in_place(Some([-318.0, 1640.6, 2.0]), [-344.6, 1308.5, 2.2]));
+        assert!(id_adoption_in_place(Some([1.0, 2.0, 0.0]), [3.0, 2.0, 0.0]));
+        assert!(!id_adoption_in_place(None, [0.0; 3]));
+    }
 
     #[test]
     fn kinematic_hold_follows_the_owner_without_inventing_a_future() {

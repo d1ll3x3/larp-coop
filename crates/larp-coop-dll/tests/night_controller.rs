@@ -345,3 +345,219 @@ fn captured_traces_control_vs_kinematic_hold() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Trajectory stage: slots reproduced by the real owner scheduler and receiver interpolator
+// (`coop-client` `traj_eval`, file `larp-slot-trace v1`) drive the real DLL smoother.
+// Modelled engine (stated, not measured): collision always loaded, first-order velocity lag,
+// the velocity actuator has no effect on bodies farther than `dead_beyond_m` from the player
+// (hypothesis under test for the sustained lag), the engine creates an asked vehicle
+// `ask_latency_ms` after the request at the requested pose.
+
+use larp_coop::pool::{ProgressWatch, PROGRESS_RETRY_MS, fresh_spawn_target};
+
+#[derive(Debug, Clone, Copy)]
+struct SlotModel {
+    dead_beyond_m: f32,
+    ask_latency_ms: u64,
+    trajectory: bool,
+}
+
+struct SlotRow {
+    t: u64,
+    id: u16,
+    pos: Vec3,
+    vel: Vec3,
+    heading: f32,
+    truth: Vec3,
+    dist: f32,
+}
+
+fn parse_slots(text: &str) -> Vec<SlotRow> {
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let p: Vec<f32> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            (p.len() == 14).then(|| SlotRow {
+                t: p[0] as u64,
+                id: p[1] as u16,
+                pos: [p[2], p[3], p[4]],
+                vel: [p[5], p[6], p[7]],
+                heading: p[8],
+                truth: [p[10], p[11], p[12]],
+                dist: p[13],
+            })
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct SlotScore {
+    warps: u32,
+    veh_s: f64,
+    err: Vec<f32>,
+    err_near: Vec<f32>,
+    birth_err: Vec<f32>,
+    stalls: u32,
+    max_step: f32,
+}
+
+fn run_slots(rows: &[SlotRow], m: SlotModel) -> SlotScore {
+    struct B {
+        pos: Vec3,
+        vel: Vec3,
+        heading: f32,
+        sm: PopVehSmoother,
+        prog: ProgressWatch,
+        hold: KinematicHold,
+        stall_until: Option<f64>,
+        born: bool,
+        asked_at: u64,
+        asked_pos: Vec3,
+    }
+    let mut by_t: std::collections::BTreeMap<u64, Vec<&SlotRow>> = std::collections::BTreeMap::new();
+    for r in rows {
+        by_t.entry(r.t).or_default().push(r);
+    }
+    let mut bodies: HashMap<u16, B> = HashMap::new();
+    let mut sc = SlotScore::default();
+    let dt = 0.016f32;
+    for (&t, frame) in &by_t {
+        let now = t as f64;
+        for r in frame {
+            let b = bodies.entry(r.id).or_insert(B {
+                pos: r.pos,
+                vel: [0.0; 3],
+                heading: r.heading,
+                sm: PopVehSmoother::default(),
+                prog: ProgressWatch::default(),
+                hold: KinematicHold::default(),
+                stall_until: None,
+                born: false,
+                asked_at: t,
+                asked_pos: r.pos,
+            });
+            if !b.born {
+                if t < b.asked_at + m.ask_latency_ms {
+                    continue;
+                }
+                b.born = true;
+                b.pos = b.asked_pos;
+                if m.trajectory
+                    && let Some(p) = fresh_spawn_target(b.asked_pos, r.pos, true)
+                {
+                    b.pos = p;
+                }
+                sc.birth_err.push(dist2(b.pos, r.truth));
+            }
+            let before = b.pos;
+            let actuator_ok = r.dist <= m.dead_beyond_m;
+            if let Some(until) = b.stall_until {
+                if now < until {
+                    if let Some(p) = b.hold.step_bounded(r.pos, r.vel, b.pos, now, larp_coop::pool::STALL_FOLLOW_MAX_STEP_M) {
+                        b.pos = p;
+                    }
+                } else {
+                    b.stall_until = None;
+                    b.sm.reset();
+                    b.prog.reset();
+                    b.vel = r.vel;
+                }
+            }
+            if b.stall_until.is_none() {
+                b.hold.reset();
+                match b.sm.step(PopVehInput {
+                    kind: VehicleKind::Ground,
+                    slot_pos: r.pos,
+                    slot_vel: r.vel,
+                    slot_rot: [0.0, 0.0, r.heading],
+                    slot_steer_i8: 0,
+                    here: b.pos,
+                    cur_vel: b.vel,
+                    cur_rot: [0.0, 0.0, b.heading],
+                    on_ground: true,
+                    now_ms: now,
+                }) {
+                    PopVehPlan::Warp { pos, heading, vel } => {
+                        sc.warps += 1;
+                        b.pos = pos;
+                        b.heading = heading;
+                        b.vel = vel;
+                        b.prog.reset();
+                    }
+                    PopVehPlan::Drive { velocity, .. } => {
+                        if m.trajectory && b.prog.step(b.pos, r.pos, now) {
+                            sc.stalls += 1;
+                            b.stall_until = Some(now + PROGRESS_RETRY_MS);
+                        } else if actuator_ok {
+                            let a = 1.0 - (-dt / 0.25f32).exp();
+                            for (bv, cv) in b.vel.iter_mut().zip(velocity).take(2) {
+                                *bv += (cv - *bv) * a;
+                            }
+                            b.pos[0] += b.vel[0] * dt;
+                            b.pos[1] += b.vel[1] * dt;
+                        }
+                        b.pos[2] = r.pos[2];
+                    }
+                }
+            }
+            let step = dist2(before, b.pos);
+            if step < 30.0 {
+                sc.max_step = sc.max_step.max(step);
+            }
+            let e = dist2(b.pos, r.truth);
+            sc.err.push(e);
+            if r.dist <= 50.0 {
+                sc.err_near.push(e);
+            }
+            sc.veh_s += f64::from(dt);
+        }
+    }
+    sc
+}
+
+#[test]
+#[ignore = "needs a slot trace in LARP_COOP_NIGHT_SLOTS"]
+fn reproduced_slots_control_vs_trajectory() {
+    let Ok(path) = std::env::var("LARP_COOP_NIGHT_SLOTS") else { return };
+    let rows = parse_slots(&std::fs::read_to_string(path).expect("read"));
+    println!("| actuator model | variant | warps | warps/veh-min | stalls | err p50 (m) | err p95 (m) | err p95 <50 m (m) | birth err p50 (m) | birth err p95 (m) | max step (m) |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for (name, dead) in [("ideal", f32::INFINITY), ("no effect beyond 100 m", 100.0), ("no effect beyond 60 m", 60.0)] {
+        for traj in [false, true] {
+            let mut s = run_slots(&rows, SlotModel { dead_beyond_m: dead, ask_latency_ms: 1_500, trajectory: traj });
+            let pm = f64::from(s.warps) / (s.veh_s / 60.0);
+            let r = |v: &mut Vec<f32>, p: f64| Score::pct(v, p);
+            println!(
+                "| {name} | {} | {} | {pm:.2} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1} |",
+                if traj { "trajectory" } else { "control" },
+                s.warps,
+                s.stalls,
+                r(&mut s.err, 0.5),
+                r(&mut s.err, 0.95),
+                r(&mut s.err_near, 0.95),
+                r(&mut s.birth_err, 0.5),
+                r(&mut s.birth_err, 0.95),
+                s.max_step
+            );
+        }
+    }
+}
+
+/// Always-on: a body whose velocity writes have no effect stalls, is followed by coordinates and
+/// never warps under the trajectory variant; the control variant warps periodically.
+#[test]
+fn stalled_actuator_is_followed_instead_of_warped() {
+    let rows: Vec<SlotRow> = (0..1_000u64)
+        .map(|k| {
+            let y = 12.0 * (k * 16) as f32 / 1000.0;
+            SlotRow { t: k * 16, id: 1, pos: [150.0, y, 0.0], vel: [0.0, 12.0, 0.0], heading: 0.0, truth: [150.0, y, 0.0], dist: 150.0 }
+        })
+        .collect();
+    let mut c = run_slots(&rows, SlotModel { dead_beyond_m: 100.0, ask_latency_ms: 0, trajectory: false });
+    let mut t = run_slots(&rows, SlotModel { dead_beyond_m: 100.0, ask_latency_ms: 0, trajectory: true });
+    assert!(c.warps >= 2, "control warps {}", c.warps);
+    assert_eq!(t.warps, 0);
+    assert!(t.stalls >= 1);
+    assert!(Score::pct(&mut t.err, 0.95) * 4.0 < Score::pct(&mut c.err, 0.95));
+}

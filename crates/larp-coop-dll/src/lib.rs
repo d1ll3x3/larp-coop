@@ -117,6 +117,11 @@ pub mod env {
     /// by coordinates instead of waiting in place and warping later (Night; off by default).
     pub const SYNC_KINEMATIC_HOLD: &str = "LARP_COOP_SYNC_KINEMATIC_HOLD";
     pub const SYNC_KINEMATIC_HOLD_ALT: &str = "COOP_SYNC_KINEMATIC_HOLD";
+    /// `1`: a mirrored vehicle created for an asynchronous request starts at the owner's current pose
+    /// when free, and a driven mirror whose body does not follow its velocity is followed by
+    /// coordinates (swept path checked) and retried on physics every 3 s (Trajectory; off by default).
+    pub const SYNC_TRAJECTORY: &str = "LARP_COOP_SYNC_TRAJECTORY";
+    pub const SYNC_TRAJECTORY_ALT: &str = "COOP_SYNC_TRAJECTORY";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";

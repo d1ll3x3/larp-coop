@@ -120,6 +120,7 @@ static SYNC_S1_GUARD_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_S3_OCC_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_ORIENTED_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_KINEMATIC_HOLD_ON: AtomicU8 = AtomicU8::new(0);
+static SYNC_TRAJECTORY_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_HOLD_ON: AtomicU8 = AtomicU8::new(0);
 /// How often the read-only local task-tree probe samples (ms).
 const TASK_PROBE_EVERY_MS: f64 = 50.0;
@@ -172,6 +173,14 @@ pub fn set_sync_occupant_hold_on(on: bool) {
 
 fn sync_occupant_hold_on() -> bool {
     SYNC_HOLD_ON.load(Ordering::Relaxed) != 0
+}
+
+pub fn set_sync_trajectory_on(on: bool) {
+    SYNC_TRAJECTORY_ON.store(u8::from(on), Ordering::Relaxed);
+}
+
+pub(super) fn sync_trajectory_on() -> bool {
+    SYNC_TRAJECTORY_ON.load(Ordering::Relaxed) != 0
 }
 
 pub fn set_sync_kinematic_hold_on(on: bool) {

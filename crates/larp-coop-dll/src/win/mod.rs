@@ -448,6 +448,12 @@ fn worker_main() {
     if kin_on {
         log!("sync_night: kinematic collision hold enabled (LARP_COOP_SYNC_KINEMATIC_HOLD=1, experimental)");
     }
+    let traj_on = env::var_any(env::SYNC_TRAJECTORY, env::SYNC_TRAJECTORY_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_sync_trajectory_on(traj_on);
+    if traj_on {
+        log!("sync_traj: fresh spawn + progress follow enabled (LARP_COOP_SYNC_TRAJECTORY=1, experimental)");
+    }
     let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),

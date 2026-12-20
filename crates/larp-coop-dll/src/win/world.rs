@@ -275,6 +275,14 @@ struct MirrorVeh {
     trail: crate::pool::WarpTrail,
     /// Opt-in kinematic follow while frozen for ground collision.
     khold: crate::pool::KinematicHold,
+    /// Achieved vs commanded progress while driven (Trajectory).
+    progress: crate::pool::ProgressWatch,
+    /// Body found not following: followed by coordinates until this time, then physics retried.
+    stall_until: Option<f64>,
+    /// `z` just before the engine grounded the body after a hold (contact measurement).
+    ground_probe: Option<f32>,
+    /// Height above our ground when the body stalled while resting on its wheels.
+    stall_clearance: Option<f32>,
 }
 
 impl MirrorVeh {
@@ -3441,6 +3449,7 @@ impl WorldPop {
                     && vehicle::record_matches_entity(prev_rec, unsafe { rt::script_id(prev_rec) }, prev_id)
                     && unsafe { !rt::is_entity_being_destroyed(prev_rec) && rt::destroy_readiness(prev_rec) == DestroyReadiness::Ready }
                     && rt::model_key(prev_rec) == Some(slot.model_hash)
+                    && crate::pool::id_adoption_in_place(rt::entity_pos(prev_rec), slot.pos)
                 {
                     adopted = Some((prev_rec, prev_id));
                     if let Some(pos_idx) = self.scratch_adopt_vehs.iter().position(|&(_, eid, _, _, _)| eid == prev_id) {
@@ -3497,6 +3506,10 @@ impl WorldPop {
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
                             trail: crate::pool::WarpTrail::default(),
                             khold: crate::pool::KinematicHold::default(),
+                            progress: crate::pool::ProgressWatch::default(),
+                            stall_until: None,
+                            ground_probe: None,
+                            stall_clearance: None,
                         },
                     );
                     self.dense_metrics.record_materialized(slot.net_id, spatial.dist_m, c.now);
@@ -3560,6 +3573,10 @@ impl WorldPop {
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
                             trail: crate::pool::WarpTrail::default(),
                             khold: crate::pool::KinematicHold::default(),
+                            progress: crate::pool::ProgressWatch::default(),
+                            stall_until: None,
+                            ground_probe: None,
+                            stall_clearance: None,
                         },
                     );
                     self.dense_metrics.record_spawn_warmth(true);
@@ -3619,6 +3636,10 @@ impl WorldPop {
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
                             trail: crate::pool::WarpTrail::default(),
                             khold: crate::pool::KinematicHold::default(),
+                            progress: crate::pool::ProgressWatch::default(),
+                            stall_until: None,
+                            ground_probe: None,
+                            stall_clearance: None,
                         },
                     );
                 }
@@ -3710,6 +3731,20 @@ impl WorldPop {
                                         self.s5_lives.insert(mv.net_id, (mv.entity_gen, c.now));
                                         self.s5_births += 1;
                                     }
+                                    let mut birth_pos = want_at;
+                                    if super::game::sync_trajectory_on()
+                                        && let Some(p) = crate::pool::fresh_spawn_target(
+                                            want_at,
+                                            slot.pos,
+                                            crate::pool::traffic_space_free(slot.pos, Some(record), &self.traffic_positions),
+                                        )
+                                    {
+                                        place(id, p, slot.rot[2].rem_euclid(std::f32::consts::TAU));
+                                        call(Native::SetEntityVelocity, Args::new().entity(id).vector([0.0; 3]));
+                                        self.traffic_positions.push((Some(record), p));
+                                        birth_pos = p;
+                                    }
+                                    note_birth(slot.net_id, "ask", far(birth_pos, slot.pos), far(want_at, slot.pos), c.local_pos.map(|lp| far(birth_pos, lp)));
                                     let frozen = !collision_loaded(id);
                                     if frozen {
                                         freeze(id, true);
@@ -4750,6 +4785,44 @@ fn note_warp_cause(cause: crate::pool::WarpCause) -> String {
     format!("stream:{}/hold:{}/blocked:{}/lag:{}", n[0], n[1], n[2], n[3])
 }
 
+/// Bounded per-life birth record: origin, error at birth, request staleness, distance to player.
+fn note_birth(id: u16, origin: &str, err0: f32, req_stale: f32, me: Option<f32>) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Relaxed) < 400 {
+        log!("sync_traj birth id={id} origin={origin} err0={err0:.1}m request_stale={req_stale:.1}m me={:.0}m", me.unwrap_or(-1.0));
+    }
+}
+
+/// Bounded stall record (body did not follow its velocity for one window).
+fn note_stall(id: u16, moved: f32, want: f32, gap: f32, me: f32) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Relaxed) + 1;
+    if n <= 400 {
+        log!("sync_traj stall id={id} moved_1s={moved:.1}m want_1s={want:.1}m gap={gap:.1}m me={me:.0}m n={n}");
+    }
+}
+
+/// Vertical correction applied by the engine when grounding a body after a hold, summarised
+/// every 25 samples (`p50` / `max` of `|dz|`, signed mean).
+fn note_ground_correction(dz: f32) {
+    use std::sync::Mutex;
+    static S: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+    if !dz.is_finite() {
+        return;
+    }
+    let Ok(mut v) = S.lock() else { return };
+    v.push(dz);
+    if v.len() >= 25 {
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        let mut a: Vec<f32> = v.iter().map(|x| x.abs()).collect();
+        a.sort_by(f32::total_cmp);
+        log!("sync_traj ground n={} abs_dz_p50={:.3}m abs_dz_max={:.3}m mean_dz={:.3}m", a.len(), a[a.len() / 2], a[a.len() - 1], mean);
+        v.clear();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn steer_mirror_vehicle(
     vid: Entity,
@@ -4819,13 +4892,44 @@ unsafe fn steer_mirror_vehicle(
                         }
                         None => crate::pool::traffic_space_free(p, live_rec, occupied),
                     };
-                    if free {
+                    // Never slide a frozen body through another one on its way to a free spot.
+                    if free && crate::pool::traffic_path_free(here, p, live_rec, occupied) {
                         place(vid, p, h);
                         occupied.push((live_rec, p));
                     }
                 }
             }
             return (0, col_hold, col_to, 0);
+        }
+        // Contact measurement: how far the engine moved the body when grounding it after a hold.
+        if let Some(z0) = mv.ground_probe.take() {
+            note_ground_correction(here[2] - z0);
+        }
+        if gate.ground_now {
+            mv.ground_probe = Some(here[2]);
+        }
+        if let Some(until) = mv.stall_until {
+            if now < until {
+                // The physics actuator was not moving this body: follow by coordinates (single
+                // writer, frozen), never through another body; physics is retried at `until`.
+                if let Some(mut p) = mv.khold.step_bounded(slot.pos, slot.vel, here, now, crate::pool::STALL_FOLLOW_MAX_STEP_M) {
+                    let ground = super::vehicles::probe_ground_z([p[0], p[1], p[2] + 2.0]);
+                    p[2] = crate::pool::stall_follow_z(p[2], ground, mv.stall_clearance);
+                    let h = slot.rot[2].rem_euclid(std::f32::consts::TAU);
+                    if crate::pool::traffic_space_free(p, live_rec, occupied)
+                        && crate::pool::traffic_path_free(here, p, live_rec, occupied)
+                    {
+                        place(vid, p, h);
+                        occupied.push((live_rec, p));
+                    }
+                }
+                return (0, col_hold, col_to, 0);
+            }
+            mv.stall_until = None;
+            freeze(vid, false);
+            mv.smoother.reset();
+            mv.progress.reset();
+            call(Native::SetEntityVelocity, Args::new().entity(vid).vector(slot.vel));
         }
         mv.khold.reset();
 
@@ -4928,9 +5032,10 @@ unsafe fn steer_mirror_vehicle(
                 let (held_ms, blocked_ms) = mv.trail.last_ms(now);
                 let me_m = coords(me).map_or(-1.0, |p| far(here, p));
                 let n_cause = note_warp_cause(cause);
-                log!("traffic warp id={} gap={:.2}m speed={:.2}m/s dz={:.2}m cause={} stream_jump={:.1}m hold_last={:.0}ms blocked_last={:.0}ms slot_age={:.0}ms me={:.0}m n_cause={}",
+                log!("traffic warp id={} gap={:.2}m speed={:.2}m/s dz={:.2}m cause={} stream_jump={:.1}m hold_last={:.0}ms blocked_last={:.0}ms slot_age={:.0}ms sample_age={}ms moved_1s={:.1}m want_1s={:.1}m me={:.0}m n_cause={}",
                     slot.net_id, far(here, pos), speed, pos[2] - here[2], cause.tag(), mv.smoother.stream_jump_m(),
-                    held_ms, blocked_ms, mv.smoother.slot_age_ms(now), me_m, n_cause);
+                    held_ms, blocked_ms, mv.smoother.slot_age_ms(now), slot.age_ms, mv.progress.last.0, mv.progress.last.1, me_m, n_cause);
+                mv.progress.reset();
                 mv.smoother.clear_stream_jump();
                 occupied.push((live_rec, pos));
                 // Preserve the authoritative vehicle origin on slopes and stacked roads.
@@ -4963,6 +5068,17 @@ unsafe fn steer_mirror_vehicle(
                     return (0, col_hold, col_to, vis_applied);
                 }
                 mv.trail.note(false, false, now);
+                if super::game::sync_trajectory_on() && verified_wheeled && !afloat && mv.progress.step(here, slot.pos, now) {
+                    let (moved, want) = mv.progress.last;
+                    note_stall(slot.net_id, moved, want, far(here, slot.pos), coords(me).map_or(-1.0, |p| far(here, p)));
+                    mv.stall_until = Some(now + crate::pool::PROGRESS_RETRY_MS);
+                    mv.stall_clearance = (on_ground && verified_wheeled)
+                        .then(|| super::vehicles::probe_ground_z([here[0], here[1], here[2] + 2.0]).map(|g| here[2] - g))
+                        .flatten()
+                        .filter(|c| (0.0..=crate::pool::STALL_GROUND_LEVEL_M).contains(c));
+                    freeze(vid, true);
+                    return (0, col_hold, col_to, vis_applied);
+                }
                 let want_hb = handbrake || (!want_engine && (slot.flags & vflag::HANDBRAKE != 0) && speed < 0.5);
                 let cur_h = if cur_rot[2].is_finite() { cur_rot[2].rem_euclid(std::f32::consts::TAU) } else { slot.rot[2] };
                 let drive = vehicle::proxy_drive_controls(mv.veh_kind, slot.flags, slot.vel, cur_vel, velocity, cur_h, on_ground, want_hb);
