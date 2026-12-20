@@ -994,3 +994,81 @@ fn new_owner_recovers_after_a_blackout_longer_than_all_spaced_refreshes() {
     eprintln!("pulido owner blackout 90 s: recovered after {ms:?} ms");
     assert!(ms.is_some_and(|t| t <= 90_000 + 61_000), "new owner stale after a 90 s blackout: {ms:?}");
 }
+
+/// Pulido (extra): 20 simulated minutes of heavy churn (births, deaths, id reuse, owner changes) with
+/// one recipient connected and one that left at the start and comes back at the end. Memory stays
+/// bounded (the connected cache holds exactly the live set, no dead ids accumulate) and the late
+/// reconnection reaches full id + generation + owner parity.
+#[test]
+fn pulido_late_reconnect_after_20_min_churn_and_bounded_cache() {
+    use std::collections::BTreeMap as Map;
+    let mut dir = GlobalPopDirectory::new(1);
+    let mut truth: Truth = (Map::new(), Map::new());
+    for i in 1..=400u16 {
+        dir.upsert_veh(veh(i, 1, 2, f32::from(i) * 4.0), 8.0, false, 1_000);
+        truth.1.insert(i, (1, 2));
+    }
+    let mut on = GlobalPopCache::default();
+    on.on_connected(1_000);
+    dir.attach_recipient(1, [0.0; 3], 1_000);
+    let mut late = GlobalPopCache::default();
+    late.on_connected(1_000);
+    dir.attach_recipient(2, [0.0; 3], 1_000);
+    let mut l1 = Link::new(61, 0.05);
+    let mut l2 = Link::new(62, 0.05);
+    let mut now = 1_000u64;
+    // Both sync once, then recipient 2 leaves.
+    while !(parity(&dir, &on).0 && parity(&dir, &late).0) {
+        pump(&mut dir, &mut on, 1, [0.0; 3], now, &mut l1);
+        pump(&mut dir, &mut late, 2, [0.0; 3], now, &mut l2);
+        now += 33;
+    }
+    dir.detach_recipient(2);
+    let mut next_id = 401u16;
+    let mut max_cached = 0usize;
+    let mut k = 0u32;
+    let end = now + 20 * 60_000;
+    while now < end {
+        if k.is_multiple_of(15) {
+            // Death of the oldest id, a birth with a fresh id, an id reuse and an owner change.
+            if let Some((&dead, _)) = truth.1.iter().next() {
+                dir.remove_veh(dead, coop_proto::pop_despawn_reason::EXPLICIT_OWNER);
+                truth.1.remove(&dead);
+            }
+            dir.upsert_veh(veh(next_id, 1, 2, f32::from(next_id % 400) * 4.0), 8.0, false, now);
+            truth.1.insert(next_id, (1, 2));
+            next_id = if next_id >= 60_000 { 401 } else { next_id + 1 };
+            let r = *truth.1.keys().nth((k as usize / 15) % truth.1.len()).expect("ids");
+            let (g, o) = truth.1[&r];
+            let (ng, no) = (g.wrapping_add(1).max(1), if o == 2 { 3 } else { 2 });
+            dir.upsert_veh(veh(r, ng, no, f32::from(r % 400) * 4.0), 8.0, false, now);
+            truth.1.insert(r, (ng, no));
+        }
+        k += 1;
+        pump(&mut dir, &mut on, 1, [0.0; 3], now, &mut l1);
+        max_cached = max_cached.max(on.vehs().len());
+        now += 33;
+    }
+    // Late return: fresh cache, re-attach.
+    late.reset();
+    late.on_connected(now);
+    dir.attach_recipient(2, [0.0; 3], now);
+    let t0 = now;
+    loop {
+        pump(&mut dir, &mut on, 1, [0.0; 3], now, &mut l1);
+        pump(&mut dir, &mut late, 2, [0.0; 3], now, &mut l2);
+        now += 33;
+        if parity_full(&dir, &late, Some(&truth)).0 && parity_full(&dir, &on, Some(&truth)).0 {
+            break;
+        }
+        assert!(now - t0 < 60_000, "late reconnect never converged");
+    }
+    eprintln!(
+        "pulido late reconnect: live set {} vehicles after 20 min churn ({} ids born), connected cache peak {} entries, late parity after {} ms",
+        truth.1.len(),
+        next_id - 401,
+        max_cached,
+        now - t0
+    );
+    assert!(max_cached <= truth.1.len() + 8, "dead ids must not accumulate in the cache: peak {max_cached} vs live {}", truth.1.len());
+}

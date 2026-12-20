@@ -294,3 +294,14 @@ release builds OK. Candidate refreshed to `f4809ae` (previous binaries kept in `
 
 Still pending (needs the game / a person): the candidate's modes in game, one real hour in the city and
 a session with a second human. Nothing here is validated in game.
+
+### Extra: late reconnection and bounded cache memory (sim)
+
+`pulido_late_reconnect_after_20_min_churn_and_bounded_cache`: 400 live vehicles, 20 simulated minutes
+of churn (2,425 ids born, deaths, id reuse with new generations, owner changes), 5 % loss. The connected
+cache peaked at 401 entries for a live set of 400 (no dead ids accumulate); a recipient that left at the
+start and returned at the end reached full id + generation + owner parity in 660 ms. Logs stay bounded by
+design: `sync_s0/s3/s5` once per second, `sync_s6` every 10 s, `sync_s1` at most every 10 s.
+
+Not done offline (needs the game): zone crossings with real cell owners, animation regressions, physics
+reproduction between processes with real bodies.
