@@ -275,3 +275,53 @@ With block 1 (no seam) a control run and a candidate run from the same file shar
 identities and timing, so warps per vehicle-minute, coverage and ped convergence become
 comparable. The two existing captures cannot be replayed this way: their traces keep only id,
 generation, position and velocity, and models, looks, seats and peds are not invented.
+
+## Block 5: regression and local candidate
+
+Regression on `4c5c67c` (binaries in the candidate):
+
+| check | result |
+|---|---|
+| `cargo test --offline --locked --workspace` (Linux) | 897 passed, 0 failed (882 before the night) |
+| `cargo clippy --workspace --all-targets -D warnings`, Linux and `x86_64-pc-windows-msvc` | 0 warnings, 0 errors |
+| `test-wine.sh` (isolated prefix `target/wineprefix`): Windows unit tests + `load_dll`, IPC/UDP loopback Linux <-> Wine, package `.bat` smoke | 570 passed, 0 failed; loopback PASS; smoke PASS |
+| release builds (Linux binaries stripped as in `build-all.sh`, Windows DLL) | OK, no local path strings |
+
+Candidate package (outside git): new folder with the four binaries (launcher Direct included),
+hashes, build commit, the previous Pulido control binaries untouched in a subfolder, one test
+command (candidate: one game instance + host bot, no loop, capture saved, automatic report) and
+an optional paired control command from the saved capture. Preflight `--check` passed. No game
+was opened, nothing was installed or pushed.
+
+## Summary
+
+- **What caused the jumps.** Two independent causes:
+  - *Test artifact:* the bot wrapped its 30 s trace, which teleported every car at the seam,
+    including both 235 m warps (10 of 40 and 10 of 57 warps).
+  - *Real controller failure:* a mirrored car frozen while its ground collision streams in stays
+    where it is while the owner keeps driving, then warps. RC5 commit `36dfc7e` removed the
+    coordinate glide that the binary research prescribed. This accounts for the rest: the stream
+    is clean outside the seam, the repeated ~5 s / 55-65 m pattern matches, and the offline
+    controller model reproduces the order of magnitude.
+- **Architecture decision.** Keep the physics controller where the ground is loaded. For held
+  bodies, replace "wait in place" with a kinematic follow (single writer, extrapolation capped at
+  250 ms, clearance checked). It is opt-in until an in-game run confirms it.
+- **Also fixed.**
+  - The census assumed script type 7; this build uses 8, now learned from our own mirrors.
+  - The ped "restarts" metric counted frames, not orders.
+  - Runs can now be paired from one saved capture.
+  - The next run records the id map and a cause for every warp.
+- **Not demonstrated.**
+  - Anything in game.
+  - The real collision radius and load time.
+  - Side effects of per-frame placement for dozens of frozen vehicles.
+  - The control run's drain abort (`game_detached_or_frozen`: game heartbeat stalled > 4.5 s
+    while the host re-adopted 74 vehicles; no FPS data to attribute it).
+  - The ped 95 % difference (runs not paired).
+
+## Resume point
+
+Next evidence comes from the candidate run (`cause=` split, learned `script_pop`, `pop_map`) and,
+ideally, the paired control from the same capture. If the kinematic hold wins in game, make it the
+default in the DLL and drop the flag; if it shows visual side effects, measure them with the same
+capture before touching anything else.
