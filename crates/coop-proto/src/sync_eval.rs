@@ -76,10 +76,76 @@ impl Default for NetModel {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Strategy {
+    /// RC5 pipeline model with samples stamped by **sender** time (idealized).
     Rc5Model,
     InterpA { delay_ms: f64 },
     BlendB { delay_ms: f64, max_extra_ms: f64, tau_ms: f64, snap_m: f32 },
     DelayedC { delay_ms: f64 },
+    /// RC5 pipeline as shipped for world vehicles: samples stamped with their **arrival** time
+    /// (the bridge has no sender time for them; wire unchanged).
+    Rc5Arrival,
+    /// A on a smoothed arrival timeline (no sender time needed).
+    ArrivalA { delay_ms: f64 },
+    /// B on a smoothed arrival timeline.
+    ArrivalB { delay_ms: f64, max_extra_ms: f64, tau_ms: f64, snap_m: f32 },
+}
+
+/// Which clock stamps the samples a strategy interpolates on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timeline {
+    Sender,
+    Arrival,
+    SmoothedArrival,
+}
+
+impl Strategy {
+    pub fn timeline(&self) -> Timeline {
+        match self {
+            Self::Rc5Arrival => Timeline::Arrival,
+            Self::ArrivalA { .. } | Self::ArrivalB { .. } => Timeline::SmoothedArrival,
+            _ => Timeline::Sender,
+        }
+    }
+
+    /// The display rule, independent of the timeline.
+    fn rule(self) -> Strategy {
+        match self {
+            Self::Rc5Arrival => Self::Rc5Model,
+            Self::ArrivalA { delay_ms } => Self::InterpA { delay_ms },
+            Self::ArrivalB { delay_ms, max_extra_ms, tau_ms, snap_m } => Self::BlendB { delay_ms, max_extra_ms, tau_ms, snap_m },
+            other => other,
+        }
+    }
+}
+
+/// Smooths arrival times into a near-uniform timeline: predicts the next stamp from the median
+/// recent spacing (counting lost samples by how many spacings fit), moves 10 % toward the actual
+/// arrival, never later than the arrival and always increasing.
+pub fn smooth_arrivals(arrivals: &[f64]) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::with_capacity(arrivals.len());
+    let mut gaps: Vec<f64> = Vec::new();
+    for (k, &a) in arrivals.iter().enumerate() {
+        if k == 0 {
+            out.push(a);
+            continue;
+        }
+        let gap = a - arrivals[k - 1];
+        if gap > 0.0 {
+            gaps.push(gap);
+            if gaps.len() > 16 {
+                gaps.remove(0);
+            }
+        }
+        let mut sorted = gaps.clone();
+        sorted.sort_by(f64::total_cmp);
+        let m = sorted.get(sorted.len() / 2).copied().unwrap_or(gap).max(1.0);
+        let prev = out[k - 1];
+        let n = ((a - prev) / m).round().max(1.0);
+        let predicted = prev + n * m;
+        let t = (predicted + 0.1 * (a - predicted)).min(a).max(prev + 1.0);
+        out.push(t);
+    }
+    out
 }
 
 impl Strategy {
@@ -91,6 +157,11 @@ impl Strategy {
                 format!("B blend {delay_ms:.0} ms, extra<={max_extra_ms:.0}, tau {tau_ms:.0}")
             }
             Self::DelayedC { delay_ms } => format!("C delayed {delay_ms:.0} ms"),
+            Self::Rc5Arrival => "RC5 model, arrival stamps".to_owned(),
+            Self::ArrivalA { delay_ms } => format!("A' smoothed arrival {delay_ms:.0} ms"),
+            Self::ArrivalB { delay_ms, max_extra_ms, tau_ms, .. } => {
+                format!("B' smoothed arrival {delay_ms:.0} ms, extra<={max_extra_ms:.0}, tau {tau_ms:.0}")
+            }
         }
     }
 
@@ -103,6 +174,9 @@ impl Strategy {
             Self::BlendB { delay_ms: 20.0, max_extra_ms: 200.0, tau_ms: 150.0, snap_m: 8.0 },
             Self::BlendB { delay_ms: 60.0, max_extra_ms: 200.0, tau_ms: 300.0, snap_m: 8.0 },
             Self::DelayedC { delay_ms: 200.0 },
+            Self::Rc5Arrival,
+            Self::ArrivalA { delay_ms: 100.0 },
+            Self::ArrivalB { delay_ms: 20.0, max_extra_ms: 200.0, tau_ms: 150.0, snap_m: 8.0 },
         ]
     }
 }
@@ -214,7 +288,7 @@ pub fn deliver(track: &Track, net: NetModel) -> Vec<(f64, Sample)> {
 // ---------------------------------------------------------------- strategies
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     // RC5 model
     next_write_ms: f64,
     ipc: Option<(f64, [f32; 3], [f32; 3])>,
@@ -232,8 +306,8 @@ fn newest_vel(buf: &[Sample]) -> [f32; 3] {
     buf.last().map_or([0.0; 3], |s| s.vel)
 }
 
-fn display(strategy: Strategy, st: &mut State, buf: &[Sample], t: f64) -> Option<[f32; 3]> {
-    match strategy {
+pub(crate) fn display(strategy: Strategy, st: &mut State, buf: &[Sample], t: f64) -> Option<[f32; 3]> {
+    match strategy.rule() {
         Strategy::InterpA { delay_ms } => sample_at(buf, t - delay_ms, 250.0),
         Strategy::DelayedC { delay_ms } => sample_at(buf, t - delay_ms, 250.0),
         Strategy::Rc5Model => {
@@ -275,6 +349,7 @@ fn display(strategy: Strategy, st: &mut State, buf: &[Sample], t: f64) -> Option
             st.shown = Some(shown);
             Some(shown)
         }
+        Strategy::Rc5Arrival | Strategy::ArrivalA { .. } | Strategy::ArrivalB { .. } => unreachable!("rule() maps timeline variants"),
     }
 }
 
@@ -296,7 +371,22 @@ pub fn evaluate(trace: &Trace, strategy: Strategy, net: NetModel, fps: f64) -> S
         if !(first.t_ms.is_finite() && last.t_ms.is_finite()) || (last.t_ms - first.t_ms) / frame_ms > MAX_FRAMES_PER_TRACK {
             continue;
         }
-        let arrivals = deliver(track, net);
+        let mut arrivals = deliver(track, net);
+        // Re-stamp samples with the clock this strategy interpolates on (truth stays sender time).
+        match strategy.timeline() {
+            Timeline::Sender => {}
+            Timeline::Arrival => {
+                for (a, smp) in &mut arrivals {
+                    smp.t_ms = *a;
+                }
+            }
+            Timeline::SmoothedArrival => {
+                let stamps = smooth_arrivals(&arrivals.iter().map(|(a, _)| *a).collect::<Vec<_>>());
+                for ((_, smp), st) in arrivals.iter_mut().zip(stamps) {
+                    smp.t_ms = st;
+                }
+            }
+        }
         let mut buf: Vec<Sample> = Vec::new();
         let mut next = 0usize;
         let mut st = State::default();
@@ -472,6 +562,85 @@ pub fn parse_trace(text: &str) -> Result<Trace, String> {
 }
 
 // ---------------------------------------------------------------- synthetic traces
+
+/// Named single-track scenarios: braking to a stop and restarting, a tight curve, a ramp
+/// (25 % up to a 12 m deck and down), and an overpass (up 8 m over 60 m, along the deck, down again).
+pub fn scenarios(step_ms: f64, secs: f64) -> Vec<(&'static str, Trace)> {
+    let base = synthetic(step_ms, secs);
+    let n = (secs * 1000.0 / step_ms) as usize;
+    let profile = |z_of: &dyn Fn(f32) -> (f32, f32)| -> Track {
+        // 12 m/s along x (continuous, no teleport); the z profile repeats every 300 m of travel.
+        let samples = (0..=n)
+            .map(|k| {
+                let t = k as f64 * step_ms;
+                let x = (12.0 * t / 1000.0) as f32;
+                let (z, dzdx) = z_of(x % 300.0);
+                Sample { t_ms: t, pos: [x, 20.0, z], vel: [12.0, 0.0, 12.0 * dzdx] }
+            })
+            .collect();
+        Track { id: 10, generation: 1, segment: 0, samples }
+    };
+    // Steep 25 % ramps up to a 12 m deck and back down (continuous profile).
+    let ramp = profile(&|x: f32| {
+        if x < 40.0 {
+            (0.0, 0.0)
+        } else if x < 88.0 {
+            ((x - 40.0) * 0.25, 0.25)
+        } else if x < 200.0 {
+            (12.0, 0.0)
+        } else if x < 248.0 {
+            (12.0 - (x - 200.0) * 0.25, -0.25)
+        } else {
+            (0.0, 0.0)
+        }
+    });
+    let bridge = profile(&|x: f32| {
+        if x < 100.0 {
+            (0.0, 0.0)
+        } else if x < 160.0 {
+            ((x - 100.0) * (8.0 / 60.0), 8.0 / 60.0)
+        } else if x < 200.0 {
+            (8.0, 0.0)
+        } else if x < 260.0 {
+            (8.0 - (x - 200.0) * (8.0 / 60.0), -8.0 / 60.0)
+        } else {
+            (0.0, 0.0)
+        }
+    });
+    vec![
+        ("braking", Trace { tracks: vec![base.tracks[2].clone()] }),
+        ("curve", Trace { tracks: vec![base.tracks[1].clone()] }),
+        ("ramp", Trace { tracks: vec![ramp] }),
+        ("bridge", Trace { tracks: vec![bridge] }),
+    ]
+}
+
+/// Markdown report per scenario and frame rate for one strategy set.
+pub fn scenario_report(strategies: &[Strategy], net: NetModel, fps_list: &[f64]) -> String {
+    let mut s = format!(
+        "net: one-way {:.0} ms, jitter {:.0} ms, loss {:.1} %, seed {}\n\n| scenario | fps | strategy | error median (m) | error p95 (m) | frames |a|>40 m/s2 per veh-min | warps |\n|---|---:|---|---:|---:|---:|---:|\n",
+        net.one_way_ms,
+        net.jitter_ms,
+        net.loss * 100.0,
+        net.seed
+    );
+    for (name, tr) in scenarios(66.0, 60.0) {
+        for &fps in fps_list {
+            for st in strategies {
+                let r = evaluate(&tr, *st, net, fps);
+                s.push_str(&format!(
+                    "| {name} | {fps:.0} | {} | {:.3} | {:.3} | {:.1} | {} |\n",
+                    st.name(),
+                    r.err_median_m,
+                    r.err_p95_m,
+                    r.accel_frames_per_veh_min,
+                    r.warps
+                ));
+            }
+        }
+    }
+    s
+}
 
 /// Synthetic set (straight, curve, brake-stop-go), sampled every `step_ms` for `secs`.
 pub fn synthetic(step_ms: f64, secs: f64) -> Trace {
@@ -675,5 +844,41 @@ mod tests {
             }],
         };
         assert_eq!(evaluate(&tr, Strategy::InterpA { delay_ms: 0.0 }, perfect(), 60.0).frames, 0);
+    }
+
+    #[test]
+    fn smoothed_arrivals_are_monotone_never_late_and_flatten_jitter() {
+        let send: Vec<f64> = (0..200).map(|k| f64::from(k) * 66.0).collect();
+        let mut x = 7u64;
+        let arr: Vec<f64> = send
+            .iter()
+            .map(|t| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                t + 60.0 + (x % 18) as f64
+            })
+            .collect();
+        let sm = smooth_arrivals(&arr);
+        assert!(sm.windows(2).all(|w| w[1] > w[0]));
+        assert!(sm.iter().zip(&arr).all(|(s, a)| s <= a));
+        let spread = |v: &[f64]| {
+            let g: Vec<f64> = v.windows(2).map(|w| w[1] - w[0]).collect();
+            g.iter().cloned().fold(f64::MIN, f64::max) - g.iter().cloned().fold(f64::MAX, f64::min)
+        };
+        assert!(spread(&sm[20..]) < spread(&arr[20..]) / 2.0, "smoothed spacing must vary far less than arrival spacing");
+    }
+
+    #[test]
+    fn arrival_stamps_add_error_on_jittery_links_and_scenarios_run() {
+        let tr = Trace { tracks: vec![synthetic(66.0, 30.0).tracks[1].clone()] };
+        let net = NetModel { one_way_ms: 60.0, jitter_ms: 40.0, loss: 0.02, send_ms: 0.0, seed: 3 };
+        let sender = evaluate(&tr, Strategy::Rc5Model, net, 60.0);
+        let arrival = evaluate(&tr, Strategy::Rc5Arrival, net, 60.0);
+        assert!(arrival.err_median_m > sender.err_median_m, "arrival stamping adds the one-way delay and jitter: {sender:?} vs {arrival:?}");
+        let rep = scenario_report(&[Strategy::Rc5Arrival, Strategy::ArrivalA { delay_ms: 100.0 }], NetModel::default(), &[30.0]);
+        for name in ["braking", "curve", "ramp", "bridge"] {
+            assert!(rep.contains(&format!("| {name} | 30 |")), "{rep}");
+        }
     }
 }

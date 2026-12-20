@@ -116,3 +116,62 @@ keeps vehicles (hypothesis 1); `released_confirmed` rising while the counter sta
 the counter is not lowered (hypothesis 2); neither -> other consumers (hypothesis 3).
 
 Pending live: all of S5.2; empty / occupied / two identical / prolonged saturation in game.
+
+## S6 — movement: A / B next to RC5
+
+### Finding (code): world vehicles are interpolated on **arrival** time
+
+`coop-client/src/client.rs` `PopVehInterp::push/sample`: each received world-vehicle state is stamped
+with the bridge's receive time and rendered `POP_INTERP_DELAY_MS` (100 ms) behind it. `PopVehBatch`
+carries no sender time; its `seq` is a server-wide counter per send, not a clock
+(`coop-server/src/server.rs`, `pop_batch_seq`). So network jitter enters the displayed path directly,
+and a sender-timeline interpolation is impossible without a wire change (out of scope; noted for S9).
+
+### S6.1 Offline model (`coop-proto/src/sync_eval.rs`, 10 tests)
+
+New strategies: `RC5 model, arrival stamps` (the shipped rule on arrival time), `A'` and `B'` on a
+smoothed arrival timeline (`smooth_arrivals`: median recent spacing, counts lost samples, moves 10 %
+toward each arrival, never later than it, strictly increasing). Scenarios: braking to a stop, curve
+r=30 m, 25 % ramp to a 12 m deck, 8 m overpass; at 30 / 60 / 144 fps. Link: 60 ms one-way, 18 ms
+jitter, 2 % loss.
+
+```sh
+cargo run --offline --locked -q -p coop-client -- sync-eval --scenarios
+cargo run --offline --locked -q -p coop-client -- sync-eval
+```
+
+60 fps, error median / p95 (m), frames with |a| > 40 m/s² per vehicle-minute (a numeric proxy, not
+perceived stutter); warps 0 everywhere:
+
+| scenario | RC5 arrival | A' 100 ms | B' 20 ms |
+|---|---|---|---|
+| braking | 1.38 / 3.43, 1014 | 1.35 / 3.31, 346 | 0.70 / 1.70, 142 |
+| curve | 2.03 / 2.12, 1487 | 1.97 / 2.05, 343 | 1.01 / 1.06, 147 |
+| ramp | 2.04 / 2.15, 1500 | 1.99 / 2.09, 384 | 1.02 / 1.09, 133 |
+| overpass | 2.03 / 2.12, 1482 | 1.98 / 2.06, 369 | 1.02 / 1.07, 131 |
+
+Synthetic set (straight + curve + brake-stop-go): RC5 on sender time 1.20 / 1.96, 16; RC5 on arrival
+time 2.10 / 3.24, 1429. At 144 fps every rule on 16 ms bridge writes shows many high-acceleration
+frames (RC5 arrival 6825–8638).
+
+Reading (model only, synthetic paths, exact velocities, no physics): stamping by arrival roughly
+doubles the error and multiplies high-acceleration frames ~90x versus sender stamps; smoothing the
+arrival timeline recovers part of it; B' is best among the rules that fit the current wire. **No
+winner is chosen**: the plan requires a real trace (`sync-eval --trace` on a captured street).
+
+### S6.2 In-bridge observation (`coop-proto/src/sync_observe.rs`, 3 tests)
+
+`LARP_COOP_SYNC_S6_OBSERVE=1` (guest `coop-client`): per world-vehicle life (net id + generation), the
+same arrival history feeds RC5 (the value the bridge writes), A' and B'. Nothing is written to the
+game. Cuts on generation change, gap > 1 s, jump > 25 m, and on whole-population clears (cession).
+One line every 10 s:
+
+```
+sync_s6 observe t=.. lives=.. steps=.. lead_ms p50/p95 rc5=../.. a=../.. b=../.. jumps/veh-min rc5=.. a=.. b=.. div_m p50/p95 a=../.. b=../.. cuts(gen=.. gap=.. jump=.. cession=..)
+```
+
+There is no truth in a live session, so it reports lag behind the newest arrival, frame jumps above
+5 m and divergence from RC5. Collision cuts need game-side data (not available in the bridge): S7.
+
+Pending: a real trace for S6.1; a live run with the flag for S6.2 (the RC6 script must start the guest
+client with the flag — updated at the S11 package refresh).

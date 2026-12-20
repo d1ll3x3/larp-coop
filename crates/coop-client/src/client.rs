@@ -1025,6 +1025,9 @@ pub struct Client<D = UdpSocket> {
     story_cmd_seq: u32,
     pop_peds: BTreeMap<u16, PopPedInterp>,
     pop_vehs: BTreeMap<u16, PopVehInterp>,
+    /// Sync v3 S6 observation of A'/B' next to RC5 (`LARP_COOP_SYNC_S6_OBSERVE=1`, log only).
+    s6_observer: Option<coop_proto::sync_observe::Observer>,
+    s6_last_log_ms: u64,
     /// Wire v30 unbounded Global Active Population Cache (`Option A`: active for Owners, Mirrors & Solo).
     global_cache: GlobalPopCache,
     last_global_sidecar_ms: u64,
@@ -1216,6 +1219,12 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             story_cmd_seq: 0,
             pop_peds: BTreeMap::new(),
             pop_vehs: BTreeMap::new(),
+            s6_observer: std::env::var("LARP_COOP_SYNC_S6_OBSERVE")
+                .or_else(|_| std::env::var("COOP_SYNC_S6_OBSERVE"))
+                .ok()
+                .filter(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+                .map(|_| coop_proto::sync_observe::Observer::default()),
+            s6_last_log_ms: 0,
             global_cache: GlobalPopCache::default(),
             last_global_sidecar_ms: 0,
             last_global_sidecar_ver: 0,
@@ -1505,6 +1514,11 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             self.push_pop_despawn_event_to_game(true, id, pop_despawn_reason::SESSION_RESET);
         }
         self.pop_peds.clear();
+        if let Some(o) = self.s6_observer.as_mut() {
+            for &id in self.pop_vehs.keys() {
+                o.cede(id);
+            }
+        }
         self.pop_vehs.clear();
         self.global_cache.reset();
         self.last_global_sidecar_ms = 0;
@@ -1836,10 +1850,16 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                         }
                         if v.model_hash != 0 {
                             prev.push(v, now_ms);
+                            if let Some(o) = self.s6_observer.as_mut() {
+                                o.push(v.net_id, v.entity_gen, v.pos, v.vel, now_ms as f64);
+                            }
                         }
                     } else if v.model_hash != 0 {
                         let mut tr = PopVehInterp::new(v, now_ms);
                         tr.last_pkt = Some(pkt_num);
+                        if let Some(o) = self.s6_observer.as_mut() {
+                            o.push(v.net_id, v.entity_gen, v.pos, v.vel, now_ms as f64);
+                        }
                         self.pop_vehs.insert(v.net_id, tr);
                         self.pop_diag.record_arrival(true, now_ms);
                         self.pop_remote_dirty = true;
@@ -2290,6 +2310,11 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                         }
                     }
                     self.pop_peds.clear();
+                    if let Some(o) = self.s6_observer.as_mut() {
+                        for &id in self.pop_vehs.keys() {
+                            o.cede(id);
+                        }
+                    }
                     self.pop_vehs.clear();
                     self.veh_look_asm.retain(|&(is_pop, _), _| !is_pop);
                     if self.pop_clear_pkt.is_none_or(|prev| coop_proto::reliable::seq_gt(pkt_num, prev)) {
@@ -3418,8 +3443,21 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
         let pop_write_due = self.pop_remote_dirty
             || now_ms.saturating_sub(self.last_pop_ipc_write_ms) >= POP_IPC_WRITE_MS;
         if pop_write_due {
+            let frame_ms = now_ms.saturating_sub(self.last_pop_ipc_write_ms).clamp(1, 1_000) as f64;
             self.last_pop_ipc_write_ms = now_ms;
             self.pop_remote_dirty = false;
+            if let Some(o) = self.s6_observer.as_mut() {
+                let ids: std::collections::BTreeSet<u16> = self.pop_vehs.keys().copied().collect();
+                o.retain(|id| ids.contains(&id));
+                for (&id, tr) in &self.pop_vehs {
+                    o.observe(id, tr.sample(now_ms).pos, now_ms as f64, frame_ms);
+                }
+                if now_ms.saturating_sub(self.s6_last_log_ms) >= 10_000 {
+                    self.s6_last_log_ms = now_ms;
+                    let line = o.line(now_ms as f64);
+                    self.logger.log(&line);
+                }
+            }
 
             // Under `PopProfile::Full`, hold mirrored entities until explicit `PopDespawn`,
             // `ZoneAssignment` clear, or dead-link `POP_CLIENT_ORPHAN_LEASE_MS` (`25 s`) so

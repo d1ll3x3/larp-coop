@@ -109,6 +109,9 @@ enum Cmd {
         fps: f64,
         #[arg(long, default_value_t = 1)]
         seed: u64,
+        /// Per-scenario table (braking, curve, ramp, bridge) at 30, 60 and 144 fps instead.
+        #[arg(long)]
+        scenarios: bool,
     },
     /// Send live automation/QA commands to a running game over `coop-ipc`.
     Bridge {
@@ -198,8 +201,13 @@ fn main() -> Result<()> {
             let path = ipc.unwrap_or_else(coop_ipc::default_path);
             return inspect::inspect_with_global_options(&path, once, json, entities, global_pop);
         }
-        Some(Cmd::SyncEval { trace, one_way_ms, jitter_ms, loss, send_ms, fps, seed }) => {
-            use coop_proto::sync_eval::{NetModel, Strategy, parse_trace, report, synthetic};
+        Some(Cmd::SyncEval { trace, one_way_ms, jitter_ms, loss, send_ms, fps, seed, scenarios }) => {
+            use coop_proto::sync_eval::{NetModel, Strategy, parse_trace, report, scenario_report, synthetic};
+            if scenarios {
+                let net = NetModel { one_way_ms, jitter_ms, loss, send_ms, seed };
+                print!("{}", scenario_report(&Strategy::standard_set(), net, &[30.0, 60.0, 144.0]));
+                return Ok(());
+            }
             let tr = match &trace {
                 Some(p) => {
                     let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
