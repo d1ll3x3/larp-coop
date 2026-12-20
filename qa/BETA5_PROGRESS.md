@@ -88,6 +88,8 @@ spawn pacing 350 ms with 400 ms latency, destroy pump 250 ms, ceiling 80, baseli
 | not lowered, every 2nd vehicle occupied | 46 (occupied ones never demoted) | — | — | — |
 | 1 vehicle / 2 vehicles | 1 / 2, no duplicate, 0 demotions | — | baseline + 1 | — |
 
+**Superseded (Pulido 6):** the model now admits in the gate's order and has census churn; the guard rows above came from the earlier model. See `PULIDO_SYNC.md` block 6.
+
 Model reading: only a counter that does not fall after the demoted mirror goes (or vehicles kept
 alive) reproduces the RC5 signature (live -70 % or more, counter at the ceiling, empty destroy queue).
 With a healthy counter the same rotation keeps live at the ceiling. The minimal reversible correction

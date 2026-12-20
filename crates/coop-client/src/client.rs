@@ -3942,6 +3942,33 @@ mod tests {
         assert_eq!(other, rc5);
     }
 
+    /// Pulido: switching B' on and then off again returns the written output to RC5 at once
+    /// (no residual offset or state leaks into the control path).
+    #[test]
+    fn pulido_b_vehicles_return_to_control_is_immediate() {
+        let mk = |x: f32| PopVehState { net_id: 6, entity_gen: 1, model_hash: 0xAB, pos: [x, 0.0, 0.0], vel: [12.0, 0.0, 0.0], ..PopVehState::default() };
+        let mut tr = PopVehInterp::new(mk(0.0), 1_000);
+        let mut obs = coop_proto::sync_observe::Observer::default();
+        obs.push(6, 1, [0.0; 3], [12.0, 0.0, 0.0], 1_000.0);
+        let mut t = 1_000u64;
+        let mut diverged = false;
+        for k in 1..120u32 {
+            t += if k % 4 == 0 { 101 } else { 55 };
+            let x = 0.8 * k as f32;
+            tr.push(mk(x), t);
+            obs.push(6, 1, [x, 0.0, 0.0], [12.0, 0.0, 0.0], t as f64);
+            let rc5 = tr.sample(t + 5);
+            let apply = (40..80).contains(&k); // on for the middle third only
+            let out = shape_pop_veh(Some(&mut obs), apply, 6, rc5, t + 5);
+            if apply {
+                diverged |= out.pos != rc5.pos;
+            } else {
+                assert_eq!(out, rc5, "step {k}: flag off must write exactly the RC5 sample");
+            }
+        }
+        assert!(diverged, "the flag must have changed the output while on");
+    }
+
     fn mk_veh(x: f32, vx: f32, yaw: f32, steer: i8) -> PopVehState {
         PopVehState {
             net_id: 42,

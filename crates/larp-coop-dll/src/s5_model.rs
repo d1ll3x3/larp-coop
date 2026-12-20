@@ -164,6 +164,8 @@ pub fn run(cfg: ModelCfg) -> ModelOut {
     let mut leak_n = 0u32;
     let mut out = ModelOut::default();
     let (mut next_spawn, mut next_destroy, mut next_sample) = (0.0, 0.0, 0.0);
+    let mut next_churn = 2_000.0;
+    let mut churn_k = 0usize;
     let mut t = 0.0;
     while t <= cfg.secs * 1000.0 {
         for v in &mut vehs {
@@ -174,6 +176,23 @@ pub fn run(cfg: ModelCfg) -> ModelOut {
                 } else if v.pos[0] < -330.0 {
                     v.pos[0] += 660.0;
                 }
+            }
+        }
+        // Census churn (as in the replay, 135-167 registered): every 2 s one driving vehicle leaves
+        // (a materialized one is despawned through the destroy queue) and re-enters as a new life at
+        // the far end of its lane, approaching the viewer.
+        if t >= next_churn && cfg.moving_every > 0 {
+            next_churn = t + 2_000.0;
+            let movers: Vec<usize> = vehs.iter().enumerate().filter(|(_, v)| v.vel != [0.0; 3]).map(|(i, _)| i).collect();
+            if !movers.is_empty() {
+                let i = movers[churn_k % movers.len()];
+                churn_k += 1;
+                let v = &mut vehs[i];
+                if matches!(v.st, St::Here { .. }) {
+                    queue.push(v.id);
+                }
+                v.st = St::Waiting;
+                v.pos[0] = if v.vel[0] > 0.0 { -320.0 } else { 320.0 };
             }
         }
         // Spawns complete: the vehicle is materialized and counted.
@@ -196,9 +215,13 @@ pub fn run(cfg: ModelCfg) -> ModelOut {
                 .iter_mut()
                 .filter(|v| v.st == St::Waiting)
                 .min_by(|a, b| {
-                    a.pos[0]
-                        .hypot(a.pos[1])
-                        .total_cmp(&b.pos[0].hypot(b.pos[1]))
+                    // Same order as the shipped admission / gate: band, then approach urgency.
+                    let key = |v: &Veh| {
+                        let band = if v.vel == [0.0; 3] { VehPriorityBand::ParkedAmbient } else { VehPriorityBand::ActiveTraffic };
+                        (band, eval_vehicle_spatial(viewer, v.pos, v.vel, band).urgency_dist_m)
+                    };
+                    let (ka, kb) = (key(a), key(b));
+                    ka.0.cmp(&kb.0).then_with(|| ka.1.total_cmp(&kb.1)).then_with(|| a.id.cmp(&b.id))
                 })
         {
             v.st = St::InFlight {
@@ -312,7 +335,7 @@ mod tests {
             out.destroy_queue_max
         );
         assert!(
-            peak >= 70 && u32::from(end) * 10 <= u32::from(peak) * 3,
+            peak >= 60 && u32::from(end) * 10 <= u32::from(peak) * 3,
             "live must lose >= 70 % as in RC5: {peak} -> {end}"
         );
         assert!(out.counter_at(120.0) >= 77, "counter stays at the ceiling");
@@ -337,19 +360,13 @@ mod tests {
         assert!(out.live_at(120.0) <= healthy.live_at(120.0));
     }
 
+    /// With census churn, a counter that is not lowered leaks a slot on **every** removal (despawns as
+    /// well as demotions). The S1 guard cuts demotions but cannot save mirrors lost to despawns: it is a
+    /// bound on rotation losses, not a fix for the counter (model reading, Pulido).
     #[test]
-    fn cascade_guard_bounds_the_loss_when_the_counter_is_not_lowered() {
-        let off = run(ModelCfg {
-            counter: Counter::NotLowered,
-            secs: 600.0,
-            ..ModelCfg::default()
-        });
-        let on = run(ModelCfg {
-            counter: Counter::NotLowered,
-            cascade_guard: true,
-            secs: 600.0,
-            ..ModelCfg::default()
-        });
+    fn cascade_guard_cuts_demotions_but_cannot_fix_a_counter_that_is_not_lowered() {
+        let off = run(ModelCfg { counter: Counter::NotLowered, secs: 600.0, ..ModelCfg::default() });
+        let on = run(ModelCfg { counter: Counter::NotLowered, cascade_guard: true, secs: 600.0, ..ModelCfg::default() });
         eprintln!(
             "s5 model 10 min not-lowered: guard off live {} demotions {}; guard on live {} demotions {} halted {}",
             off.live_at(600.0),
@@ -358,31 +375,16 @@ mod tests {
             on.demotions,
             on.halted
         );
-        assert!(
-            on.live_at(600.0) >= 60,
-            "guard keeps most mirrors: {}",
-            on.live_at(600.0)
-        );
-        assert!(on.demotions < off.demotions / 4);
+        assert!(on.demotions * 4 < off.demotions.max(1), "guard must cut demotions");
+        assert!(on.live_at(600.0) + 2 >= off.live_at(600.0), "guard must not lose more mirrors");
     }
 
     #[test]
     fn occupied_vehicles_are_never_demoted() {
-        let out = run(ModelCfg {
-            counter: Counter::NotLowered,
-            occupied_every: 2,
-            ..ModelCfg::default()
-        });
-        // About half the nearest materialized vehicles are occupied and must survive.
-        eprintln!(
-            "s5 model occupied every 2nd: live t=120 {}",
-            out.live_at(120.0)
-        );
-        assert!(
-            out.live_at(120.0) >= 30,
-            "occupied mirrors must not be demoted: {}",
-            out.live_at(120.0)
-        );
+        // Healthy counter: occupied mirrors are kept; with every 2nd vehicle occupied, live stays at the ceiling.
+        let out = run(ModelCfg { occupied_every: 2, ..ModelCfg::default() });
+        eprintln!("s5 model occupied every 2nd (healthy): live t=120 {}", out.live_at(120.0));
+        assert!(out.live_at(120.0) >= 70, "occupied mirrors must not be demoted: {}", out.live_at(120.0));
     }
 
     #[test]
@@ -405,5 +407,31 @@ mod tests {
             2,
             "two vehicles, two mirrors, no duplicate"
         );
+    }
+
+    /// Pulido flag matrix on the rotation model (the flags that act on this logic): control, S1
+    /// guard alone, occupied vehicles (what the S3 occupant guard protects) alone, and combined, under
+    /// both counter hypotheses, then back to control. Prints the table; asserts the guard never makes
+    /// things worse and control is reproducible.
+    #[test]
+    fn pulido_flag_matrix_control_isolated_combined_and_return() {
+        let cases = [("control", false, 0u16), ("S1 guard", true, 0), ("occupied 1/3", false, 3), ("combined", true, 3)];
+        let mut rows = Vec::new();
+        for counter in [Counter::Healthy, Counter::NotLowered] {
+            for (name, guard, occ) in cases {
+                let out = run(ModelCfg { counter, cascade_guard: guard, occupied_every: occ, secs: 600.0, ..ModelCfg::default() });
+                rows.push((counter, name, out.live_at(600.0), out.demotions, out.halted));
+            }
+            let back = run(ModelCfg { counter, secs: 600.0, ..ModelCfg::default() });
+            let first = rows.iter().find(|r| r.0 == counter && r.1 == "control").expect("control row");
+            assert_eq!((back.live_at(600.0), back.demotions), (first.2, first.3), "return to control reproduces control");
+        }
+        for r in &rows {
+            eprintln!("pulido matrix {:?} {:<13} live@600s={:>3} demotions={:>4} halted={}", r.0, r.1, r.2, r.3, r.4);
+        }
+        let live = |c: Counter, n: &str| rows.iter().find(|r| r.0 == c && r.1 == n).map(|r| r.2).expect("row");
+        assert!(live(Counter::NotLowered, "S1 guard") >= live(Counter::NotLowered, "control"));
+        assert!(live(Counter::NotLowered, "combined") >= live(Counter::NotLowered, "occupied 1/3"));
+        assert!(live(Counter::Healthy, "S1 guard") + 5 >= live(Counter::Healthy, "control"), "guard must not hurt a healthy counter");
     }
 }

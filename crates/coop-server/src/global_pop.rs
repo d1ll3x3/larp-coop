@@ -46,8 +46,12 @@ pub const IDENTITY_REPEAT_MS: u64 = 400;
 pub const IDENTITY_REPEAT_CAP: usize = 4_096;
 /// Spaced identity refreshes (ms after the previous one) sent to the recipient that **became the
 /// owner**: pose deltas skip owned entities, so without them a lost identity page would leave its
-/// cache stale indefinitely. Bounded (five pages over ~77 s), steady budget, identity pages only.
+/// cache stale indefinitely. Five pages over ~77 s, then one every [`OWNER_REFRESH_TAIL_MS`] while
+/// it still owns the entity; steady budget, identity pages only.
 pub const OWNER_REFRESH_STEPS_MS: [u64; 5] = [2_000, 5_000, 10_000, 20_000, 40_000];
+/// After the spaced steps, the owner keeps getting one identity page this often while it still owns
+/// the entity (eventual recovery after any blackout; one entry per owned entity, steady budget).
+pub const OWNER_REFRESH_TAIL_MS: u64 = 60_000;
 /// Maximum `PopGlobalDelta` datagrams per kind emitted per single server tick per recipient.
 pub const MAX_GLOBAL_DELTA_DGRAMS_PER_TICK: usize = 2;
 /// Minimum cooldown between client-initiated `full_resync` requests (ms).
@@ -691,12 +695,8 @@ impl GlobalPopDirectory {
                     continue;
                 }
                 let step = usize::from(entry.0) + 1;
-                match OWNER_REFRESH_STEPS_MS.get(step) {
-                    Some(&gap) => *entry = (step as u8, now_ms + gap),
-                    None => {
-                        rec.owner_refresh.remove(&key);
-                    }
-                }
+                let gap = OWNER_REFRESH_STEPS_MS.get(step).copied().unwrap_or(OWNER_REFRESH_TAIL_MS);
+                *entry = (step.min(usize::from(u8::MAX)) as u8, now_ms + gap);
             }
         }
 

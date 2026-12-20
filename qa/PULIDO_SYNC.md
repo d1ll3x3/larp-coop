@@ -240,3 +240,48 @@ Next steps need the game or a person: run `GUIA-PRUEBA.md` in the candidate fold
 then compare `control` with each flag using the per-run `flags.txt`, `sync-lines.log`, `s6-observe.log`
 and `report.md`. Remaining offline ideas (not started): owner loss beyond 77 s for new owners, zone
 crossings, late reconnection, memory stability over long runs.
+
+## 6. Flag matrix, return to control, owner loss beyond 77 s
+
+### 6a. Flag matrix on the rotation model (sim)
+
+`s5_model::tests::pulido_flag_matrix_control_isolated_combined_and_return` — the model now admits in the
+shipped gate's order (band, then approach urgency) and has census churn (one driving vehicle leaves and
+re-enters every 2 s, as the replay's 135–167 registered vehicles did). 10 simulated minutes:
+
+| counter hypothesis | control | S1 guard | occupied 1/3 (what S3 protects) | combined |
+|---|---|---|---|---|
+| healthy | live 77, 0 demotions | 77, 0 | 77, 0 | 77, 0 |
+| not lowered | live 16, 35 demotions | 16, 3 | 17, 34 | 17, 3 |
+
+Return to control reproduces control exactly (asserted).
+
+**Correction of the earlier model reading (S5.1, Beta 5):** with admission in the gate's order and churn,
+a counter that is not lowered loses mirrors on **every removal** (normal despawns too), not only on
+demotions. The S1 guard cuts demotions ~10x but does not keep the mirrors (16 vs 16): it bounds rotation
+losses, it is not a fix. The earlier "guard keeps 67 of 77" came from a model whose admission order
+differed from the gate and had no churn; superseded. A healthy counter shows no loss at all, so the live
+census (S0/S5: `gap`, `released_confirmed`, `release_pending`) remains the deciding evidence.
+Tests updated accordingly (`cascade_guard_cuts_demotions_but_cannot_fix_a_counter_that_is_not_lowered`,
+`occupied_vehicles_are_never_demoted` now under a healthy counter).
+
+Flags without an offline model: `oriented` (warp clearance) and `hold` (occupants) act on engine state;
+their decisions are unit-tested (`pulido_oriented_clearance_*`, `occupant_hold_*`) and the candidate's
+`oriented` / `hold` / `combined` modes exercise them in game. `b` is compared on the same traces in
+block 2 (control vs B'); combined = B' + the default ordered cache (the cache does not change those traces).
+
+### 6b. Return to control (bridge)
+
+`client::tests::pulido_b_vehicles_return_to_control_is_immediate`: B' on for the middle third of a
+jittered stream, then off — every step with the flag off writes exactly the RC5 sample (no residual
+offset), and the output did change while on.
+
+### 6c. New owner stale after more than 77 s — fixed
+
+- Red: `new_owner_recovers_after_a_blackout_longer_than_all_spaced_refreshes` (90 s blackout right after
+  the handover, then a clean link) never converged: the five spaced refreshes end at +77 s.
+- Fix (`coop-server/src/global_pop.rs`): after the spaced steps the new owner keeps one identity refresh
+  every `OWNER_REFRESH_TAIL_MS` (60 s) while it still owns the entity (stops when ownership moves away;
+  per-recipient cap 4,096; steady budget, 26 entities per page). Green: recovered at 137 s (77 + 60).
+- Cost: about one identity page per 26 owned entities per minute per owner.
+- Rollback: restore the removal after the last step.

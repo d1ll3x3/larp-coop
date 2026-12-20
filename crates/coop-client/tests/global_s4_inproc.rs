@@ -984,3 +984,13 @@ fn pulido_soak_four_clients_2400_entities_control_vs_ordered_cache() {
         assert!(ordered.1[b] <= control.1[b] + 0.01, "band {b}: ordered {:?} vs control {:?}", ordered.1, control.1);
     }
 }
+
+/// Pulido (beyond 77 s): a new owner whose every identity page is lost for 90 s (past the five spaced
+/// refreshes at +2/+7/+17/+37/+77 s) must still learn it owns the entity once the link returns.
+#[test]
+fn new_owner_recovers_after_a_blackout_longer_than_all_spaced_refreshes() {
+    let ids: Vec<u16> = (1..=20u16).collect();
+    let ms = handover_ms(17, 1, &ids, 40, 90_000, 0.0, 240_000);
+    eprintln!("pulido owner blackout 90 s: recovered after {ms:?} ms");
+    assert!(ms.is_some_and(|t| t <= 90_000 + 61_000), "new owner stale after a 90 s blackout: {ms:?}");
+}
