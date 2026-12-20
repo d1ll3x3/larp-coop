@@ -274,7 +274,7 @@ fn filter_log_lines(raw: &str, needle: &str) -> String {
 
 /// Human-readable release candidate suffix shown in the launcher title/header
 /// so RC5 local builds cannot be confused with RC1 (`2.0.0-beta.4`) or RC2 (`2.0.0-beta.4.2`).
-const RELEASE_CANDIDATE_TAG: &str = "RC5";
+const RELEASE_CANDIDATE_TAG: &str = "RC6";
 
 fn launcher_version_label() -> String {
     format!("v{} ({RELEASE_CANDIDATE_TAG})", env!("CARGO_PKG_VERSION"))
@@ -5096,8 +5096,8 @@ mod tests {
 
     #[test]
     fn launcher_version_label_displays_beta4_rc3() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.0-beta.4.5");
-        assert_eq!(crate::updater::CURRENT_VERSION, "2.0.0-beta.4.5");
-        assert_eq!(launcher_version_label(), "v2.0.0-beta.4.5 (RC5)");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.0-beta.4.6");
+        assert_eq!(crate::updater::CURRENT_VERSION, "2.0.0-beta.4.6");
+        assert_eq!(launcher_version_label(), "v2.0.0-beta.4.6 (RC6)");
     }
 }
