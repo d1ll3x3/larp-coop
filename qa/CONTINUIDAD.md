@@ -165,3 +165,12 @@ The passenger fix called `CLEAR_PED_TASKS` with one cell. Every existing call in
 two cells, `(ped, false)` (`win/fight.rs`, `win/game.rs` revive path), and `qa/MOVEMENT_HANDOFF.md`
 records that this call breaks a `TaskStandStill(-1)` cleanly. The call now uses the same two-cell
 form. Package DLL rebuilt from this commit (previous DLL kept as `previo-8b20b39`). After it: Linux 912 passed / 0 failed, Wine 583 passed / 0 failed, PASS.
+
+## 11. Wheel contact at the physics transition
+
+With `LARP_COOP_SYNC_GROUND`, each hold -> physics transition logs (first 200)
+`sync_cont contact before(pitch= roll= wheels=) after(pitch= roll= wheels=) dz=`. It reads
+`GET_ENTITY_ROTATION`, `IS_VEHICLE_ON_ALL_WHEELS` and the position on either side of
+`SET_VEHICLE_ON_GROUND_PROPERLY`, all read-only and in the verified table. It tells a tilted chassis
+(pitch/roll change) apart from sunk wheels (dz with wheels already down). Telemetry only, no
+behaviour change.

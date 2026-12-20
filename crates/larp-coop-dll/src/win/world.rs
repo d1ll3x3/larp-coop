@@ -4836,6 +4836,30 @@ unsafe fn note_seated_tasks(id: u16, seat: i8, when: &str, pid: Entity) {
     }
 }
 
+/// `(pitch deg, roll deg, all wheels on ground, z)` of a vehicle (read-only natives).
+unsafe fn wheel_contact_state(vid: Entity) -> (f32, f32, bool, f32) {
+    // SAFETY: script thread; read-only natives on a live vehicle handle.
+    unsafe {
+        let rot = call(Native::GetEntityRotation, Args::new().entity(vid).int(2)).map_or([f32::NAN; 3], vector_of);
+        let wheels = call(Native::IsVehicleOnAllWheels, Args::new().entity(vid)).is_some_and(|r| r[0] as u8 != 0);
+        let z = coords(vid).map_or(f32::NAN, |p| p[2]);
+        (rot[0], rot[1], wheels, z)
+    }
+}
+
+/// Contact at a hold -> physics transition, before and after the engine grounds the body
+/// (bounded: first 200 transitions). Tells a tilted chassis from sunk wheels.
+fn note_transition_contact(b: (f32, f32, bool, f32), a: (f32, f32, bool, f32)) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Relaxed) < 200 {
+        log!(
+            "sync_cont contact before(pitch={:.1} roll={:.1} wheels={}) after(pitch={:.1} roll={:.1} wheels={}) dz={:.3}m",
+            b.0, b.1, u8::from(b.2), a.0, a.1, u8::from(a.2), a.3 - b.3
+        );
+    }
+}
+
 /// How far below its measured rest height a body would have been placed at the owner's height
 /// (positive = sunk), summarised every 50 samples.
 fn note_sink(depth: f32) {
@@ -4931,7 +4955,11 @@ unsafe fn steer_mirror_vehicle(
             freeze(vid, f);
         }
         if gate.ground_now && verified_wheeled && slot.flags & vflag::ON_WHEELS != 0 {
+            let before = super::game::sync_ground_on().then(|| wheel_contact_state(vid));
             call(Native::SetVehicleOnGroundProperly, Args::new().entity(vid).flag(false).int(0).flag(false));
+            if let Some(b) = before {
+                note_transition_contact(b, wheel_contact_state(vid));
+            }
         }
         if matches!(gate.mode, CollisionMode::SpawnHold | CollisionMode::RuntimeHold) {
             // Keep the body at the requested collision location until the road is ready.
