@@ -189,6 +189,7 @@ pub fn run(ipc_path: &Path, action: BridgeAction, stop: &AtomicBool) -> Result<(
                 playback_secs,
                 drain_secs,
                 force_stale_ms,
+                loop_trace: matches!(std::env::var("LARP_COOP_REPLAY_LOOP").as_deref(), Ok("1")),
             },
             stop,
         );

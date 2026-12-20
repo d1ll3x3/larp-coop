@@ -39,6 +39,71 @@ pub struct ReplayArgs {
     pub playback_secs: u64,
     pub drain_secs: u64,
     pub force_stale_ms: u64,
+    /// Opt-in only (`LARP_COOP_REPLAY_LOOP=1`): replay the trace again after its end. Every new
+    /// pass publishes a new entity generation, so a loop is an explicit despawn + birth and never
+    /// a silent teleport of the same identity. Off by default: playback stops at the trace end.
+    pub loop_trace: bool,
+}
+
+/// Which captured frame the playback publishes at a given playback time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayCursor {
+    /// Publish `frames[idx]`; `pass` is 0 for the first run through the trace.
+    Frame { idx: usize, pass: u32 },
+    /// The trace is over and looping is off: stop publishing.
+    End,
+}
+
+/// Selects the newest captured frame whose offset is not after the playback time (never a future
+/// frame). Without `loop_trace` the cursor ends after the last frame instead of wrapping to the
+/// first one, which would teleport every moving identity back to where the capture began.
+pub fn select_play_frame(frames: &[CapturedFrame], elapsed_ms: u32, loop_trace: bool) -> PlayCursor {
+    let Some(last) = frames.last() else { return PlayCursor::End };
+    let first_off = frames[0].offset_ms;
+    let span = last.offset_ms.saturating_sub(first_off);
+    // One frame period after the last frame keeps the last pose on screen for a natural duration.
+    let period = if frames.len() > 1 { (span / (frames.len() as u32 - 1)).max(1) } else { 1 };
+    let cycle = span.saturating_add(period);
+    let (pass, rel) = if elapsed_ms < cycle {
+        (0, elapsed_ms)
+    } else if loop_trace {
+        (elapsed_ms / cycle, elapsed_ms % cycle)
+    } else {
+        return PlayCursor::End;
+    };
+    let target = first_off.saturating_add(rel);
+    let idx = frames.partition_point(|f| f.offset_ms <= target).saturating_sub(1);
+    PlayCursor::Frame { idx, pass }
+}
+
+/// Generation published for a captured identity in loop pass `pass` (pass 0 keeps the captured
+/// generation; later passes are distinct non-zero generations).
+pub fn pass_generation(captured: u16, pass: u32) -> u16 {
+    if pass == 0 {
+        return captured;
+    }
+    let g = captured.wrapping_add((pass as u16).wrapping_mul(0x2000)).wrapping_add(pass as u16);
+    if g == 0 || g == captured { captured.wrapping_add(1).max(1) } else { g }
+}
+
+/// Seam metrics of a captured trace: identities present in both the first and the last frame and
+/// how many of them are more than `min_m` apart between the two (what a wrap would inject).
+pub fn trace_seam(frames: &[CapturedFrame], min_m: f32) -> (usize, usize, f32) {
+    let (Some(first), Some(last)) = (frames.first(), frames.last()) else { return (0, 0, 0.0) };
+    let mut common = 0;
+    let mut far = 0;
+    let mut max_m = 0.0f32;
+    for a in last.vehs.iter().filter(|v| v.active != 0 && v.net_id != 0) {
+        if let Some(b) = first.vehs.iter().find(|b| b.active != 0 && b.net_id == a.net_id && b.entity_gen == a.entity_gen) {
+            common += 1;
+            let d = dist3(a.pos, b.pos);
+            max_m = max_m.max(d);
+            if d > min_m {
+                far += 1;
+            }
+        }
+    }
+    (common, far, max_m)
 }
 
 /// Pure validation limits for deferred Full-Pop capture -> playback.
@@ -246,7 +311,12 @@ pub fn capture_trace_text(frames: &[CapturedFrame]) -> String {
             .filter(|v| v.active != 0 && v.net_id != 0)
             .map(|v| (u32::from(v.net_id), u32::from(v.entity_gen), v.pos, v.vel))
             .collect();
-        s.push_str(&coop_proto::sync_eval::trace_line(f64::from(f.offset_ms), &rows));
+        let line = coop_proto::sync_eval::trace_line(f64::from(f.offset_ms), &rows);
+        // The capturing player's position (where the mirror stands during playback), for
+        // offline distance-dependent analysis. Placed before `v` so v1 parsers ignore it.
+        let a = f.anchor_pos;
+        let me = format!(",\"me\":[{:.3},{:.3},{:.3}],\"v\":[", a[0], a[1], a[2]);
+        s.push_str(&line.replacen(",\"v\":[", &me, 1));
         s.push('\n');
     }
     s
@@ -713,6 +783,9 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
     let play_start = Instant::now();
     let play_dur = Duration::from_secs(args.playback_secs);
     let trace_span_ms = frames.last().map_or(1, |f| f.offset_ms.max(1));
+    let (seam_common, seam_far, seam_max_m) = trace_seam(&frames, 40.0);
+    let mut trace_end_ms: Option<u32> = None;
+    let mut max_pass: u32 = 0;
     let mut scan_seq: u32 = 0;
     let mut host_mirror_saw_non_owner = false;
     let mut host_mirror_max_remote_peds: usize = 0;
@@ -774,13 +847,29 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
             break;
         }
 
-        // Select real-time frame (1:1 cadence, clean wrap)
-        let target_off = elapsed_ms % trace_span_ms;
-        let idx = frames.partition_point(|f| f.offset_ms <= target_off).saturating_sub(1);
+        // Select real-time frame (1:1 cadence, never a future frame, no implicit wrap)
+        let (idx, pass) = match select_play_frame(&frames, elapsed_ms, args.loop_trace) {
+            PlayCursor::Frame { idx, pass } => (idx, pass),
+            PlayCursor::End => {
+                trace_end_ms = Some(elapsed_ms);
+                break;
+            }
+        };
+        max_pass = max_pass.max(pass);
         let frame = &frames[idx];
 
         scan_seq = scan_seq.wrapping_add(1).max(1);
         populate_replay_snapshot(&mut replay_pop_buf, frame, live_play_epoch, scan_seq);
+        if pass > 0 {
+            let vc = usize::from(replay_pop_buf.veh_count).min(MAX_POP_VEHS);
+            for v in &mut replay_pop_buf.vehs[..vc] {
+                v.entity_gen = pass_generation(v.entity_gen, pass);
+            }
+            let pc = usize::from(replay_pop_buf.ped_count).min(MAX_POP_PEDS);
+            for p in &mut replay_pop_buf.peds[..pc] {
+                p.entity_gen = pass_generation(p.entity_gen, pass);
+            }
+        }
         peer.write_pop_local(&replay_pop_buf);
 
         let local = LocalSnapshot {
@@ -965,7 +1054,7 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
     let drained = conv.peak_script_veh_mirror.saturating_sub(post_exit_script_veh_last);
     let status = if abort_reason.is_none() { "PASS" } else { "ABORTED_BY_WATCHDOG" };
     println!(
-        "{{\"status\":\"{status}\",\"sim_owner_claimed\":true,\"abort_reason\":{},\"captured_frames\":{},\"cap_max_peds\":{cap_max_peds},\"cap_max_vehs\":{cap_max_vehs},\"cap_wire_max_peds\":{cap_wire_max_peds},\"cap_wire_max_vehs\":{cap_wire_max_vehs},\"host_mirror_saw_non_owner\":{host_mirror_saw_non_owner},\"host_mirror_max_remote_peds\":{host_mirror_max_remote_peds},\"host_mirror_max_remote_vehs\":{host_mirror_max_remote_vehs},\"matched_peds_exact_model_pos\":{matched_peds_spatial},\"matched_vehs_exact_model_pos\":{matched_vehs_spatial},\"max_matched_ped_err_mm\":{max_matched_ped_err_mm},\"max_matched_veh_err_mm\":{max_matched_veh_err_mm},\"host_max_mat_peds\":{},\"host_max_mat_vehs\":{},\"first_veh_s\":{},\"veh_95pct_s\":{},\"veh_100pct_s\":{},\"first_ped_s\":{},\"ped_95pct_s\":{},\"ped_100pct_s\":{},\"peak_unique_veh_ids\":{},\"peak_unique_ped_ids\":{},\"dup_veh_ids_max\":{},\"dup_ped_ids_max\":{},\"peak_moving_vehs\":{},\"peak_parked_vehs\":{},\"peak_police_vehs\":{},\"peak_police_peds\":{},\"sample_veh_ids\":{sample_veh_ids:?},\"sample_ped_ids\":{sample_ped_ids:?},\"baseline_script_veh_used\":{baseline_script_veh},\"peak_script_veh_mirror\":{},\"post_exit_script_veh_min\":{post_exit_script_veh_min},\"post_exit_script_veh_last\":{post_exit_script_veh_last},\"post_exit_script_veh_drained\":{drained},\"host_regained_owner\":{host_regained_owner},\"dropped_invalid_peds\":{},\"dropped_dup_peds\":{},\"dropped_overlap_peds\":{},\"stripped_combat_flags\":{},\"dropped_shared_veh_occupants\":{},\"dropped_invalid_vehs\":{},\"dropped_dup_vehs\":{},\"dropped_overlap_vehs\":{}}}",
+        "{{\"status\":\"{status}\",\"sim_owner_claimed\":true,\"abort_reason\":{},\"captured_frames\":{},\"cap_max_peds\":{cap_max_peds},\"cap_max_vehs\":{cap_max_vehs},\"cap_wire_max_peds\":{cap_wire_max_peds},\"cap_wire_max_vehs\":{cap_wire_max_vehs},\"host_mirror_saw_non_owner\":{host_mirror_saw_non_owner},\"host_mirror_max_remote_peds\":{host_mirror_max_remote_peds},\"host_mirror_max_remote_vehs\":{host_mirror_max_remote_vehs},\"matched_peds_exact_model_pos\":{matched_peds_spatial},\"matched_vehs_exact_model_pos\":{matched_vehs_spatial},\"max_matched_ped_err_mm\":{max_matched_ped_err_mm},\"max_matched_veh_err_mm\":{max_matched_veh_err_mm},\"host_max_mat_peds\":{},\"host_max_mat_vehs\":{},\"first_veh_s\":{},\"veh_95pct_s\":{},\"veh_100pct_s\":{},\"first_ped_s\":{},\"ped_95pct_s\":{},\"ped_100pct_s\":{},\"peak_unique_veh_ids\":{},\"peak_unique_ped_ids\":{},\"dup_veh_ids_max\":{},\"dup_ped_ids_max\":{},\"peak_moving_vehs\":{},\"peak_parked_vehs\":{},\"peak_police_vehs\":{},\"peak_police_peds\":{},\"sample_veh_ids\":{sample_veh_ids:?},\"sample_ped_ids\":{sample_ped_ids:?},\"baseline_script_veh_used\":{baseline_script_veh},\"peak_script_veh_mirror\":{},\"post_exit_script_veh_min\":{post_exit_script_veh_min},\"post_exit_script_veh_last\":{post_exit_script_veh_last},\"post_exit_script_veh_drained\":{drained},\"host_regained_owner\":{host_regained_owner},\"trace_span_ms\":{trace_span_ms},\"loop_trace\":{},\"loop_passes\":{},\"trace_end_ms\":{},\"seam_common_ids\":{seam_common},\"seam_jumps_gt40m\":{seam_far},\"seam_max_m\":{seam_max_m:.1},\"dropped_invalid_peds\":{},\"dropped_dup_peds\":{},\"dropped_overlap_peds\":{},\"stripped_combat_flags\":{},\"dropped_shared_veh_occupants\":{},\"dropped_invalid_vehs\":{},\"dropped_dup_vehs\":{},\"dropped_overlap_vehs\":{}}}",
         abort_reason.as_ref().map_or("null".to_owned(), |r| json_escape(r)),
         frames.len(),
         conv.peak_mat_peds,
@@ -985,6 +1074,9 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
         conv.peak_police_vehs,
         conv.peak_police_peds,
         conv.peak_script_veh_mirror,
+        args.loop_trace,
+        max_pass,
+        trace_end_ms.map_or("null".to_owned(), |t| t.to_string()),
         sanitize_stats.dropped_invalid_peds,
         sanitize_stats.dropped_dup_peds,
         sanitize_stats.dropped_overlap_peds,
@@ -1046,6 +1138,71 @@ mod tests {
         raw.ped_count = n_peds;
         let mut st = SanitizeStats::default();
         sanitize_frame(&raw, off, cell, pos, 0.75, &mut st)
+    }
+
+    fn moving_frames(n: u32, period: u32) -> Vec<CapturedFrame> {
+        (0..n)
+            .map(|k| {
+                let mut f = make_frame(k * period, 3, [0.0; 3], [0, 0], 0, 2);
+                for v in &mut f.vehs {
+                    v.pos[1] += 10.0 * (k * period) as f32 / 1000.0; // 10 m/s
+                }
+                f
+            })
+            .collect()
+    }
+
+    #[test]
+    fn playback_ends_at_the_trace_end_instead_of_wrapping() {
+        let frames = moving_frames(301, 100); // 30 s trace
+        assert_eq!(select_play_frame(&frames, 0, false), PlayCursor::Frame { idx: 0, pass: 0 });
+        assert_eq!(select_play_frame(&frames, 29_999, false), PlayCursor::Frame { idx: 299, pass: 0 });
+        assert_eq!(select_play_frame(&frames, 30_050, false), PlayCursor::Frame { idx: 300, pass: 0 });
+        // Old behaviour (`elapsed % span`) published frame 0 here: a 300 m jump for every car.
+        assert_eq!(select_play_frame(&frames, 30_100, false), PlayCursor::End);
+        assert_eq!(select_play_frame(&frames, 60_000, false), PlayCursor::End);
+    }
+
+    #[test]
+    fn playback_never_publishes_a_future_frame() {
+        let frames = moving_frames(11, 100);
+        for t in 0..1_100u32 {
+            if let PlayCursor::Frame { idx, .. } = select_play_frame(&frames, t, false) {
+                assert!(frames[idx].offset_ms <= t, "t={t} idx={idx}");
+                assert!(idx + 1 == frames.len() || frames[idx + 1].offset_ms > t);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_loop_publishes_a_new_generation_each_pass() {
+        let frames = moving_frames(301, 100);
+        let PlayCursor::Frame { idx, pass } = select_play_frame(&frames, 31_000, true) else { panic!() };
+        assert_eq!((idx, pass), (9, 1));
+        for g in [1u16, 7, 0xffff] {
+            let g1 = pass_generation(g, 1);
+            let g2 = pass_generation(g, 2);
+            assert!(g1 != 0 && g2 != 0 && g1 != g && g2 != g1, "g={g} g1={g1} g2={g2}");
+        }
+        assert_eq!(pass_generation(5, 0), 5);
+    }
+
+    #[test]
+    fn trace_seam_counts_what_a_wrap_would_teleport() {
+        let frames = moving_frames(301, 100);
+        let (common, far, max_m) = trace_seam(&frames, 40.0);
+        assert_eq!((common, far), (2, 2));
+        assert!((max_m - 300.0).abs() < 0.5, "{max_m}");
+        let short = moving_frames(31, 100); // 3 s, 30 m
+        assert_eq!(trace_seam(&short, 40.0).1, 0);
+    }
+
+    #[test]
+    fn capture_trace_carries_the_capturing_player_position() {
+        let frames = vec![make_frame(0, 3, [1.0, 2.0, 3.0], [0, 0], 0, 3)];
+        let text = capture_trace_text(&frames);
+        assert!(text.contains("\"me\":[1.000,2.000,3.000],\"v\":["), "{text}");
+        assert!(coop_proto::sync_eval::parse_trace(&text).is_ok());
     }
 
     #[test]

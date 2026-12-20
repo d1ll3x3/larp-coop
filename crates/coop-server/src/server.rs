@@ -754,6 +754,9 @@ impl Logger {
     }
 }
 
+/// Upper bound of QA `pop_map` lines per server run.
+const QA_ID_MAP_LINES: u32 = 4_096;
+
 /// Diagnostic counters tracking server-side identity, parent-link, and authority hygiene.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ServerDiag {
@@ -791,6 +794,9 @@ pub struct Server<D = UdpSocket> {
     peers: HashMap<u8, Peer>,
     addr_to_id: HashMap<SocketAddr, u8>,
     logger: Logger,
+    /// QA only (`LARP_COOP_QA_ID_MAP=1`): remaining `pop_map` lines that record which owner-local
+    /// identity became which canonical id, so a capture can follow one life end to end. Bounded.
+    qa_id_map_left: u32,
     vehicles: VehicleRegistry,
     impacts: ImpactGate,
     /// Whether player-to-player damage impacts are forwarded (`true` by default; toggleable via `AdminWorld`).
@@ -930,6 +936,7 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
             peers: HashMap::new(),
             addr_to_id: HashMap::new(),
             logger,
+            qa_id_map_left: if matches!(std::env::var("LARP_COOP_QA_ID_MAP").as_deref(), Ok("1")) { QA_ID_MAP_LINES } else { 0 },
             vehicles: VehicleRegistry::new(),
             impacts: ImpactGate::default(),
             friendly_fire: true,
@@ -2958,6 +2965,15 @@ impl<D: coop_proto::transport::Datagram> Server<D> {
                     self.canon_is_veh.insert(id);
                     newly_registered = Some(id);
                 });
+            }
+            if let Some(canon_id) = newly_registered
+                && self.qa_id_map_left > 0
+            {
+                self.qa_id_map_left -= 1;
+                self.logger.log(&format!(
+                    "pop_map veh owner={owner_id} local={} gen={} canon={canon_id} model={:#x} t_ms={now_ms} pos=({:.1},{:.1},{:.1})",
+                    v.net_id, v.entity_gen, v.model_hash, v.pos[0], v.pos[1], v.pos[2]
+                ));
             }
             if let Some(canon_id) = newly_registered
                 && let Some(cache) = self.pop_veh_looks_pending.remove(&(owner_id, v.net_id))

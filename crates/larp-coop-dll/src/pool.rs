@@ -1214,6 +1214,89 @@ pub enum PopVehPlan {
     },
 }
 
+/// Stream jump (m) between two consecutive slots above which a warp is attributed to the input
+/// stream itself (a teleport of the same identity upstream), not to the local controller.
+pub const STREAM_JUMP_M: f32 = 25.0;
+/// A hold or a blocked corridor that ended at most this long before a warp is its likely cause.
+pub const WARP_CAUSE_WINDOW_MS: f64 = 2_000.0;
+
+/// Why a mirrored vehicle needed a hard warp (diagnosis only; never changes behaviour).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarpCause {
+    /// The owner's stream itself jumped (same identity reappeared far away).
+    StreamJump,
+    /// The body was frozen waiting for ground collision while the owner kept driving.
+    CollisionHold,
+    /// The body was braked because another body sat in its corridor.
+    Blocked,
+    /// None of the above: the physical body could not follow the commanded velocity.
+    Lag,
+}
+
+impl WarpCause {
+    pub fn tag(self) -> &'static str {
+        match self {
+            WarpCause::StreamJump => "stream_jump",
+            WarpCause::CollisionHold => "hold",
+            WarpCause::Blocked => "blocked",
+            WarpCause::Lag => "lag",
+        }
+    }
+}
+
+/// Per-mirror record of the recent holds and blocked corridors, for warp diagnosis.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WarpTrail {
+    hold_since: Option<f64>,
+    last_hold_ms: f64,
+    hold_ended_at: Option<f64>,
+    blocked_since: Option<f64>,
+    last_blocked_ms: f64,
+    blocked_ended_at: Option<f64>,
+}
+
+impl WarpTrail {
+    /// Record this tick's state: `held` (collision gate hold) and `blocked` (corridor brake).
+    pub fn note(&mut self, held: bool, blocked: bool, now: f64) {
+        fn edge(on: bool, since: &mut Option<f64>, last: &mut f64, ended: &mut Option<f64>, now: f64) {
+            match (on, *since) {
+                (true, None) => *since = Some(now),
+                (false, Some(t0)) => {
+                    *last = now - t0;
+                    *ended = Some(now);
+                    *since = None;
+                }
+                _ => {}
+            }
+        }
+        edge(held, &mut self.hold_since, &mut self.last_hold_ms, &mut self.hold_ended_at, now);
+        edge(blocked, &mut self.blocked_since, &mut self.last_blocked_ms, &mut self.blocked_ended_at, now);
+    }
+
+    /// Duration (ms) of the latest hold and blocked episodes (ongoing ones count up to `now`).
+    pub fn last_ms(&self, now: f64) -> (f64, f64) {
+        (
+            self.hold_since.map_or(self.last_hold_ms, |t0| now - t0),
+            self.blocked_since.map_or(self.last_blocked_ms, |t0| now - t0),
+        )
+    }
+
+    pub fn cause(&self, stream_jump_m: f32, now: f64) -> WarpCause {
+        let recent = |since: Option<f64>, ended: Option<f64>| {
+            since.is_some() || ended.is_some_and(|t| now - t <= WARP_CAUSE_WINDOW_MS)
+        };
+        if stream_jump_m > STREAM_JUMP_M {
+            WarpCause::StreamJump
+        } else if recent(self.hold_since, self.hold_ended_at) {
+            WarpCause::CollisionHold
+        } else if recent(self.blocked_since, self.blocked_ended_at) {
+            WarpCause::Blocked
+        } else {
+            WarpCause::Lag
+        }
+    }
+}
+
 /// Pure per-vehicle smoother driving mirrored traffic vehicles at 60–100 Hz without hard snaps.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PopVehSmoother {
@@ -1222,11 +1305,34 @@ pub struct PopVehSmoother {
     last_tick_ms: Option<f64>,
     warp_over_since_ms: Option<f64>,
     smoothed_steer: f32,
+    /// Largest stream jump (m) seen since the last warp: the distance between where the previous
+    /// slot predicted the vehicle would be and where the next slot put it.
+    stream_jump_m: f32,
 }
 
 impl PopVehSmoother {
     pub fn reset(&mut self) {
         *self = PopVehSmoother::default();
+    }
+
+    /// Age (ms) of the newest slot change at `now`.
+    pub fn slot_age_ms(&self, now: f64) -> f64 {
+        if self.last_slot.is_some() { (now - self.last_slot_change_ms).max(0.0) } else { 0.0 }
+    }
+
+    /// Largest stream jump (m) since the last warp.
+    pub fn stream_jump_m(&self) -> f32 {
+        self.stream_jump_m
+    }
+
+    /// Restore a stream jump measured before a steering reset (collision hold).
+    pub fn carry_stream_jump(&mut self, m: f32) {
+        self.stream_jump_m = self.stream_jump_m.max(m);
+    }
+
+    /// Forget the stream jump once a warp consumed it.
+    pub fn clear_stream_jump(&mut self) {
+        self.stream_jump_m = 0.0;
     }
 
     pub fn step(&mut self, inp: PopVehInput) -> PopVehPlan {
@@ -1246,6 +1352,14 @@ impl PopVehSmoother {
             None => true,
         };
         if changed {
+            if let Some((p, v, _)) = self.last_slot {
+                let dt = ((inp.now_ms - self.last_slot_change_ms).max(0.0) / 1000.0) as f32;
+                let pred = [p[0] + v[0] * dt, p[1] + v[1] * dt];
+                let jump = (inp.slot_pos[0] - pred[0]).hypot(inp.slot_pos[1] - pred[1]);
+                if jump.is_finite() {
+                    self.stream_jump_m = self.stream_jump_m.max(jump);
+                }
+            }
             self.last_slot = Some((inp.slot_pos, inp.slot_vel, inp.slot_rot));
             self.last_slot_change_ms = inp.now_ms;
         }
@@ -1765,6 +1879,53 @@ impl PopPedSmoother {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn veh_in(pos: Vec3, vel: Vec3, here: Vec3, now: f64) -> PopVehInput {
+        PopVehInput {
+            kind: VehicleKind::Ground,
+            slot_pos: pos,
+            slot_vel: vel,
+            slot_rot: [0.0; 3],
+            slot_steer_i8: 0,
+            here,
+            cur_vel: [0.0; 3],
+            cur_rot: [0.0; 3],
+            on_ground: true,
+            now_ms: now,
+        }
+    }
+
+    #[test]
+    fn warp_after_a_stream_teleport_is_attributed_to_the_stream() {
+        let mut sm = PopVehSmoother::default();
+        let trail = WarpTrail::default();
+        // 10 m/s along +Y, slots every 100 ms, the body follows exactly.
+        for k in 0..20 {
+            let y = k as f32;
+            let _ = sm.step(veh_in([0.0, y, 0.0], [0.0, 10.0, 0.0], [0.0, y, 0.0], f64::from(k) * 100.0));
+        }
+        assert!(sm.stream_jump_m() < 1.0, "{}", sm.stream_jump_m());
+        // The same identity reappears 235 m away (a replay wrap): the stream itself jumped.
+        let _ = sm.step(veh_in([0.0, -215.0, 0.0], [0.0, 10.0, 0.0], [0.0, 20.0, 0.0], 2_000.0));
+        assert!(sm.stream_jump_m() > 200.0);
+        assert_eq!(trail.cause(sm.stream_jump_m(), 2_000.0), WarpCause::StreamJump);
+    }
+
+    #[test]
+    fn warp_after_a_collision_hold_or_a_blocked_corridor_is_attributed_to_it() {
+        let mut t = WarpTrail::default();
+        assert_eq!(t.cause(0.0, 0.0), WarpCause::Lag);
+        t.note(true, false, 1_000.0);
+        assert_eq!(t.cause(0.0, 3_000.0), WarpCause::CollisionHold); // ongoing
+        t.note(false, false, 6_000.0);
+        assert_eq!(t.last_ms(6_000.0), (5_000.0, 0.0));
+        assert_eq!(t.cause(0.0, 7_500.0), WarpCause::CollisionHold); // ended 1.5 s ago
+        assert_eq!(t.cause(0.0, 8_500.0), WarpCause::Lag); // ended 2.5 s ago
+        t.note(false, true, 9_000.0);
+        t.note(false, false, 9_400.0);
+        assert_eq!(t.cause(0.0, 9_500.0), WarpCause::Blocked);
+        assert_eq!(t.cause(30.0, 9_500.0), WarpCause::StreamJump);
+    }
 
     fn ent(tag: u64, model_hash: u64, parked_at_ms: f64) -> DormantEntity {
         DormantEntity {

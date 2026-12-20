@@ -271,6 +271,8 @@ struct MirrorVeh {
     materialized_at_ms: f64,
     /// Last applied `(pos, vel, flags)` signature used to wake settled parked mirrors immediately.
     last_slot_sig: ([f32; 3], [f32; 3], u16),
+    /// Recent collision holds / blocked corridors, for warp diagnosis only.
+    trail: crate::pool::WarpTrail,
 }
 
 impl MirrorVeh {
@@ -3489,6 +3491,7 @@ impl WorldPop {
                             last_steer_ms: 0.0,
                             materialized_at_ms: c.now,
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
+                            trail: crate::pool::WarpTrail::default(),
                         },
                     );
                     self.dense_metrics.record_materialized(slot.net_id, spatial.dist_m, c.now);
@@ -3550,6 +3553,7 @@ impl WorldPop {
                             last_steer_ms: 0.0,
                             materialized_at_ms: c.now,
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
+                            trail: crate::pool::WarpTrail::default(),
                         },
                     );
                     self.dense_metrics.record_spawn_warmth(true);
@@ -3607,6 +3611,7 @@ impl WorldPop {
                             last_steer_ms: 0.0,
                             materialized_at_ms: 0.0,
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
+                            trail: crate::pool::WarpTrail::default(),
                         },
                     );
                 }
@@ -4718,6 +4723,23 @@ unsafe fn calm_ambient_mirror(id: Entity, is_human: bool) {
     }
 }
 
+/// Cumulative warp counts by diagnosed cause (stream jump, hold, blocked, lag).
+static WARP_CAUSES: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
+/// Count one warp and return the running totals as `stream:a/hold:b/blocked:c/lag:d`.
+fn note_warp_cause(cause: crate::pool::WarpCause) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let i = match cause {
+        crate::pool::WarpCause::StreamJump => 0,
+        crate::pool::WarpCause::CollisionHold => 1,
+        crate::pool::WarpCause::Blocked => 2,
+        crate::pool::WarpCause::Lag => 3,
+    };
+    WARP_CAUSES[i].fetch_add(1, Relaxed);
+    let n: Vec<u32> = WARP_CAUSES.iter().map(|a| a.load(Relaxed)).collect();
+    format!("stream:{}/hold:{}/blocked:{}/lag:{}", n[0], n[1], n[2], n[3])
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn steer_mirror_vehicle(
     vid: Entity,
@@ -4765,7 +4787,13 @@ unsafe fn steer_mirror_vehicle(
         }
         if matches!(gate.mode, CollisionMode::SpawnHold | CollisionMode::RuntimeHold) {
             // Keep the body at the requested collision location until the road is ready.
+            let jump = mv.smoother.stream_jump_m();
             mv.smoother.reset();
+            if jump > 0.0 {
+                // Keep the diagnosis across the hold (reset only clears steering state).
+                mv.smoother.carry_stream_jump(jump);
+            }
+            mv.trail.note(true, false, now);
             return (0, col_hold, col_to, 0);
         }
 
@@ -4864,8 +4892,14 @@ unsafe fn steer_mirror_vehicle(
                     return (0, col_hold, col_to, vis_applied);
                 }
                 warps = 1;
-                log!("traffic warp id={} gap={:.2}m speed={:.2}m/s dz={:.2}m",
-                    slot.net_id, far(here, pos), speed, pos[2] - here[2]);
+                let cause = mv.trail.cause(mv.smoother.stream_jump_m(), now);
+                let (held_ms, blocked_ms) = mv.trail.last_ms(now);
+                let me_m = coords(me).map_or(-1.0, |p| far(here, p));
+                let n_cause = note_warp_cause(cause);
+                log!("traffic warp id={} gap={:.2}m speed={:.2}m/s dz={:.2}m cause={} stream_jump={:.1}m hold_last={:.0}ms blocked_last={:.0}ms slot_age={:.0}ms me={:.0}m n_cause={}",
+                    slot.net_id, far(here, pos), speed, pos[2] - here[2], cause.tag(), mv.smoother.stream_jump_m(),
+                    held_ms, blocked_ms, mv.smoother.slot_age_ms(now), me_m, n_cause);
+                mv.smoother.clear_stream_jump();
                 occupied.push((live_rec, pos));
                 // Preserve the authoritative vehicle origin on slopes and stacked roads.
                 // Recheck the new location before applying speed or grounding the car.
@@ -4893,8 +4927,10 @@ unsafe fn steer_mirror_vehicle(
                     if let Some(rec) = live_rec {
                         let _ = rt::set_vehicle_controls(rec, steer_bias, 0.0, 1.0, 0.0);
                     }
+                    mv.trail.note(false, true, now);
                     return (0, col_hold, col_to, vis_applied);
                 }
+                mv.trail.note(false, false, now);
                 let want_hb = handbrake || (!want_engine && (slot.flags & vflag::HANDBRAKE != 0) && speed < 0.5);
                 let cur_h = if cur_rot[2].is_finite() { cur_rot[2].rem_euclid(std::f32::consts::TAU) } else { slot.rot[2] };
                 let drive = vehicle::proxy_drive_controls(mv.veh_kind, slot.flags, slot.vel, cur_vel, velocity, cur_h, on_ground, want_hb);
