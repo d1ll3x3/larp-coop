@@ -1,0 +1,347 @@
+//! Offline comparison of the mirrored-traffic controller on captured owner traces.
+//!
+//! The controller code is the real one (`PopVehSmoother`, `CollisionGate::step_traffic`,
+//! `CollisionRequestScheduler`, `KinematicHold`). The engine is a stated model, not the engine:
+//!
+//! - ground collision is loaded within `load_radius_m` of the mirror player, or in a 64 m cell after
+//!   `load_ms` of focused `REQUEST_COLLISION_AT_COORD` time (one request slot per tick, the real
+//!   scheduler decides which vehicle gets it);
+//! - a driven body tracks the commanded velocity with a first-order lag `tau_s`; a frozen body does
+//!   not move unless the controller puts it somewhere;
+//! - owner samples reach the mirror `delay_ms` after they were captured, every sample, no loss;
+//! - no other bodies (no blocked corridors), no ped occupants.
+//!
+//! So these numbers compare controllers under one shared model; they are not in-game measurements
+//! and must never be reported as such.
+//!
+//! Real traces: `LARP_COOP_NIGHT_TRACES=<a.jsonl>:<b.jsonl>` and
+//! `cargo test -p larp-coop-dll --test night_controller -- --ignored --nocapture`.
+
+use std::collections::HashMap;
+
+use coop_proto::VehicleKind;
+use coop_proto::sync_eval::{Sample, Track, parse_trace};
+use larp_coop::pool::{KinematicHold, PopVehInput, PopVehPlan, PopVehSmoother};
+use larp_coop::vehicle::{CollisionGate, CollisionMode, CollisionRequestScheduler};
+
+type Vec3 = [f32; 3];
+
+#[derive(Debug, Clone, Copy)]
+struct Model {
+    load_radius_m: f32,
+    load_ms: f64,
+    tau_s: f32,
+    delay_ms: f64,
+    kinematic_hold: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Score {
+    veh_s: f64,
+    warps: u32,
+    err: Vec<f32>,
+    err_near: Vec<f32>,
+    held_moving_frames: u64,
+    moving_frames: u64,
+    near_frames: u64,
+    near_good: u64,
+    max_step_m: f32,
+}
+
+impl Score {
+    fn pct(v: &mut [f32], q: f64) -> f32 {
+        if v.is_empty() {
+            return 0.0;
+        }
+        v.sort_by(f32::total_cmp);
+        v[((v.len() - 1) as f64 * q).round() as usize]
+    }
+    fn row(&mut self, name: &str) -> String {
+        let per_min = if self.veh_s > 0.0 { f64::from(self.warps) / (self.veh_s / 60.0) } else { 0.0 };
+        let mut e = self.err.clone();
+        let mut en = self.err_near.clone();
+        format!(
+            "| {name} | {} | {per_min:.2} | {:.2} | {:.2} | {:.1} | {:.2} | {:.1} % | {:.1} % | {:.1} |",
+            self.warps,
+            Self::pct(&mut e, 0.5),
+            Self::pct(&mut e, 0.95),
+            Self::pct(&mut e, 1.0),
+            Self::pct(&mut en, 0.95),
+            100.0 * self.held_moving_frames as f64 / self.moving_frames.max(1) as f64,
+            100.0 * self.near_good as f64 / self.near_frames.max(1) as f64,
+            self.max_step_m,
+        )
+    }
+}
+
+fn dist2(a: Vec3, b: Vec3) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn heading_of(v: Vec3, fallback: f32) -> f32 {
+    if v[0].hypot(v[1]) < 0.3 { fallback } else { (-v[0]).atan2(v[1]).rem_euclid(std::f32::consts::TAU) }
+}
+
+fn truth_at(s: &[Sample], t: f64) -> Sample {
+    let i = s.partition_point(|x| x.t_ms <= t);
+    if i == 0 {
+        return s[0];
+    }
+    if i >= s.len() {
+        return s[s.len() - 1];
+    }
+    let (a, b) = (s[i - 1], s[i]);
+    let f = ((t - a.t_ms) / (b.t_ms - a.t_ms).max(1e-6)) as f32;
+    let lerp = |x: Vec3, y: Vec3| [x[0] + (y[0] - x[0]) * f, x[1] + (y[1] - x[1]) * f, x[2] + (y[2] - x[2]) * f];
+    Sample { t_ms: t, pos: lerp(a.pos, b.pos), vel: lerp(a.vel, b.vel) }
+}
+
+struct Body {
+    pos: Vec3,
+    vel: Vec3,
+    heading: f32,
+    frozen: bool,
+    gate: CollisionGate,
+    smoother: PopVehSmoother,
+    hold: KinematicHold,
+}
+
+/// Runs every track of a trace through the controller under `m`, all vehicles in one world so the
+/// single collision request slot is shared the way the real scheduler shares it.
+fn run(tracks: &[Track], me: Vec3, m: Model) -> Score {
+    const DT_MS: f64 = 1000.0 / 60.0;
+    const CELL_M: f32 = 64.0;
+    let cell = |p: Vec3| ((p[0] / CELL_M).floor() as i32, (p[1] / CELL_M).floor() as i32);
+    let mut focus: HashMap<(i32, i32), f64> = HashMap::new();
+    let loaded = |p: Vec3, focus: &HashMap<(i32, i32), f64>| {
+        dist2(p, me) <= m.load_radius_m || focus.get(&cell(p)).is_some_and(|&ms| ms >= m.load_ms)
+    };
+    let t0 = tracks.iter().map(|t| t.samples[0].t_ms).fold(f64::INFINITY, f64::min);
+    let t1 = tracks.iter().map(|t| t.samples[t.samples.len() - 1].t_ms).fold(0.0, f64::max) + m.delay_ms;
+    let mut bodies: Vec<Option<Body>> = tracks.iter().map(|_| None).collect();
+    let mut sched = CollisionRequestScheduler::default();
+    let mut sc = Score::default();
+    let mut now = t0;
+    while now <= t1 {
+        sched.begin_tick(Some(me), now);
+        for (k, tr) in tracks.iter().enumerate() {
+            let s = &tr.samples;
+            // Newest sample that has arrived.
+            let n = s.partition_point(|x| x.t_ms + m.delay_ms <= now);
+            if n == 0 || now > s[s.len() - 1].t_ms + m.delay_ms + 1_000.0 {
+                continue;
+            }
+            let slot = s[n - 1];
+            let vid = [k as u64 + 1, 0];
+            let body = bodies[k].get_or_insert_with(|| Body {
+                pos: slot.pos,
+                vel: [0.0; 3],
+                heading: heading_of(slot.vel, 0.0),
+                frozen: true,
+                gate: CollisionGate::traffic_spawn(vid, true),
+                smoother: PopVehSmoother::default(),
+                hold: KinematicHold::default(),
+            });
+            let before = body.pos;
+            let is_loaded = loaded(body.pos, &focus);
+            let gate = body.gate.step_traffic(vid, is_loaded, true, now);
+            if let Some(f) = gate.set_frozen {
+                body.frozen = f;
+            }
+            if gate.request_collision {
+                sched.consider(k as u64, body.pos);
+            }
+            let truth_now = truth_at(s, now - m.delay_ms);
+            let owner_moving = truth_now.vel[0].hypot(truth_now.vel[1]) > 0.4;
+            let slot_heading = heading_of(slot.vel, body.heading);
+            if matches!(gate.mode, CollisionMode::SpawnHold | CollisionMode::RuntimeHold) {
+                body.smoother.reset();
+                if m.kinematic_hold
+                    && let Some(p) = body.hold.step(slot.pos, slot.vel, body.pos, now)
+                {
+                    body.pos = p;
+                    body.heading = slot_heading;
+                }
+                body.vel = [0.0; 3];
+                if owner_moving {
+                    sc.held_moving_frames += 1;
+                }
+            } else {
+                body.hold.reset();
+                let plan = body.smoother.step(PopVehInput {
+                    kind: VehicleKind::Ground,
+                    slot_pos: slot.pos,
+                    slot_vel: slot.vel,
+                    slot_rot: [0.0, 0.0, slot_heading],
+                    slot_steer_i8: 0,
+                    here: body.pos,
+                    cur_vel: body.vel,
+                    cur_rot: [0.0, 0.0, body.heading],
+                    on_ground: true,
+                    now_ms: now,
+                });
+                match plan {
+                    PopVehPlan::Warp { pos, heading, vel } => {
+                        sc.warps += 1;
+                        body.pos = pos;
+                        body.heading = heading;
+                        if loaded(pos, &focus) {
+                            body.vel = vel;
+                        } else {
+                            body.frozen = true;
+                            body.vel = [0.0; 3];
+                            body.gate = CollisionGate::traffic_spawn(vid, true);
+                            body.smoother.reset();
+                        }
+                    }
+                    PopVehPlan::Drive { velocity, rotation, .. } => {
+                        let a = 1.0 - (-(DT_MS as f32 / 1000.0) / m.tau_s).exp();
+                        for (bv, cv) in body.vel.iter_mut().zip(velocity).take(2) {
+                            *bv += (cv - *bv) * a;
+                        }
+                        body.vel[2] = 0.0;
+                        body.pos[0] += body.vel[0] * (DT_MS as f32 / 1000.0);
+                        body.pos[1] += body.vel[1] * (DT_MS as f32 / 1000.0);
+                        body.pos[2] = slot.pos[2];
+                        if let larp_coop::vehicle::RotationPlan::Heading(h) = rotation {
+                            body.heading = h;
+                        }
+                    }
+                }
+            }
+            // Score against the owner's real position at the same instant, shown `delay_ms` late
+            // (the mirror can never be ahead of the network).
+            let e = dist2(body.pos, truth_now.pos);
+            sc.err.push(e);
+            sc.veh_s += DT_MS / 1000.0;
+            if owner_moving {
+                sc.moving_frames += 1;
+            }
+            let step = dist2(before, body.pos);
+            if !matches!(gate.mode, CollisionMode::Drive) || step < 30.0 {
+                sc.max_step_m = sc.max_step_m.max(step);
+            }
+            if dist2(truth_now.pos, me) <= 50.0 {
+                sc.near_frames += 1;
+                sc.err_near.push(e);
+                if e < 3.0 {
+                    sc.near_good += 1;
+                }
+            }
+        }
+        if let Some(p) = sched.finish_tick() {
+            *focus.entry(cell(p)).or_insert(0.0) += DT_MS;
+        }
+        now += DT_MS;
+    }
+    sc
+}
+
+const HEADER: &str = "| variant | warps | warps/veh-min | err p50 (m) | err p95 (m) | err max (m) | err p95 <50 m (m) | owner moving, body held | <50 m within 3 m | max step (m) |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|";
+
+fn me_of(text: &str, tracks: &[Track]) -> (Vec3, &'static str) {
+    if let Some(i) = text.find("\"me\":[") {
+        let nums: Vec<f32> = text[i + 6..].split(']').next().unwrap_or("").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if nums.len() == 3 {
+            return ([nums[0], nums[1], nums[2]], "recorded");
+        }
+    }
+    // Older traces: the population is centred on the player that produced it.
+    let t0 = tracks.iter().map(|t| t.samples[0].t_ms).fold(f64::INFINITY, f64::min);
+    let mut xs: Vec<f32> = Vec::new();
+    let mut ys: Vec<f32> = Vec::new();
+    for t in tracks.iter().filter(|t| t.samples[0].t_ms == t0) {
+        xs.push(t.samples[0].pos[0]);
+        ys.push(t.samples[0].pos[1]);
+    }
+    xs.sort_by(f32::total_cmp);
+    ys.sort_by(f32::total_cmp);
+    ([xs[xs.len() / 2], ys[ys.len() / 2], 0.0], "estimated (median of the first frame)")
+}
+
+fn base(kinematic_hold: bool) -> Model {
+    Model { load_radius_m: 80.0, load_ms: 1_000.0, tau_s: 0.25, delay_ms: 80.0, kinematic_hold }
+}
+
+/// Synthetic always-on check: one car driving at 12 m/s, 150 m from the player, ground loaded
+/// only around the player. The control controller holds it frozen and warps it; the kinematic
+/// hold keeps it on the owner's path with no warp.
+#[test]
+fn kinematic_hold_removes_the_hold_then_warp_cycle_of_a_distant_car() {
+    let samples: Vec<Sample> = (0..300)
+        .map(|k| {
+            let t = f64::from(k) * 100.0;
+            Sample { t_ms: t, pos: [150.0, -180.0 + 1.2 * k as f32, 0.0], vel: [0.0, 12.0, 0.0] }
+        })
+        .collect();
+    let tracks = vec![Track { id: 1, generation: 1, segment: 0, samples }];
+    // A requested tile loads after 3 s of focus: the car waits, the owner drives on.
+    let mut m = Model { load_ms: 3_000.0, ..base(false) };
+    let mut control = run(&tracks, [0.0; 3], m);
+    m.kinematic_hold = true;
+    let mut cand = run(&tracks, [0.0; 3], m);
+    // Never loading: control leaves a parked car on the road for the whole life.
+    let mut never = Model { load_ms: 1.0e12, ..base(false) };
+    let mut control_never = run(&tracks, [0.0; 3], never);
+    never.kinematic_hold = true;
+    let mut cand_never = run(&tracks, [0.0; 3], never);
+    eprintln!(
+        "{HEADER}\n{}\n{}\n{}\n{}",
+        control.row("control, tile loads after 3 s"),
+        cand.row("kinematic hold, tile loads after 3 s"),
+        control_never.row("control, tile never loads"),
+        cand_never.row("kinematic hold, tile never loads")
+    );
+    assert!(control.warps >= 1, "control should show the hold-then-warp cycle");
+    assert_eq!(cand.warps, 0);
+    // The residual is the restart from zero speed when the hold ends (modelled lag), not a jump.
+    let (c95, k95) = (Score::pct(&mut control.err, 0.95), Score::pct(&mut cand.err, 0.95));
+    assert!(k95 * 5.0 < c95, "control p95 {c95} vs kinematic {k95}");
+    assert!(cand.max_step_m < 2.0);
+    assert!(Score::pct(&mut control_never.err, 0.95) > 100.0);
+    assert!(Score::pct(&mut cand_never.err, 0.95) < 3.0);
+}
+
+/// A genuine teleport of the same identity upstream still warps with the candidate: the kinematic
+/// hold must never hide a real discontinuity by sliding the car across the map.
+#[test]
+fn kinematic_hold_still_snaps_on_a_real_teleport() {
+    let samples: Vec<Sample> = (0..100)
+        .map(|k| {
+            let t = f64::from(k) * 100.0;
+            let x = if k < 50 { 10.0 } else { 300.0 };
+            Sample { t_ms: t, pos: [x, 1.2 * k as f32, 0.0], vel: [0.0, 12.0, 0.0] }
+        })
+        .collect();
+    let tracks = vec![Track { id: 1, generation: 1, segment: 0, samples }];
+    let mut cand = run(&tracks, [0.0; 3], Model { load_radius_m: 1_000.0, ..base(true) });
+    assert!(cand.warps >= 1, "a 290 m upstream jump is a real discontinuity");
+    assert!(Score::pct(&mut cand.err, 0.5) < 2.0);
+}
+
+#[test]
+#[ignore = "needs captured traces in LARP_COOP_NIGHT_TRACES"]
+fn captured_traces_control_vs_kinematic_hold() {
+    let Ok(list) = std::env::var("LARP_COOP_NIGHT_TRACES") else {
+        eprintln!("LARP_COOP_NIGHT_TRACES not set");
+        return;
+    };
+    for path in list.split(':').filter(|p| !p.is_empty()) {
+        let text = std::fs::read_to_string(path).expect("trace");
+        let tr = parse_trace(&text).expect("parse");
+        let tracks: Vec<Track> = tr.tracks.into_iter().filter(|t| t.samples.len() >= 2).collect();
+        let (me, how) = me_of(&text, &tracks);
+        let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("?");
+        println!("\n### {name}: {} tracks, mirror player {how}\n", tracks.len());
+        for (radius, load_ms) in [(80.0, 1_000.0), (60.0, 2_000.0), (120.0, 500.0)] {
+            println!("model: collision radius {radius} m, requested tile loads after {load_ms} ms of focus, tau 0.25 s, delay 80 ms\n");
+            println!("{HEADER}");
+            for kin in [false, true] {
+                let m = Model { load_radius_m: radius, load_ms, ..base(kin) };
+                let mut s = run(&tracks, me, m);
+                println!("{}", s.row(if kin { "kinematic hold" } else { "control (RC5 hold)" }));
+            }
+            println!();
+        }
+    }
+}

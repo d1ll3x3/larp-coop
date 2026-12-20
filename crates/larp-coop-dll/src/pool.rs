@@ -1297,6 +1297,41 @@ impl WarpTrail {
     }
 }
 
+/// Longest forward extrapolation (ms) of the owner's last slot while a held mirror follows it by
+/// coordinates. Past this the body waits at the extrapolated point instead of inventing a future.
+pub const KINEMATIC_HOLD_LEAD_MS: f64 = 250.0;
+
+/// Kinematic follow for a mirrored vehicle that is frozen while its ground collision streams in
+/// (opt-in `LARP_COOP_SYNC_KINEMATIC_HOLD`). The body has no physics while frozen, so it is the only
+/// writer of its position: each tick it glides towards the owner's slot extrapolated by at most
+/// [`KINEMATIC_HOLD_LEAD_MS`]. When the ground loads the physics controller takes over from a body
+/// that is already where the owner is, instead of from where the hold began.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct KinematicHold {
+    last_slot: Option<(Vec3, Vec3)>,
+    changed_at_ms: f64,
+}
+
+impl KinematicHold {
+    /// Position to put the frozen body at this tick (`None`: nothing valid to follow).
+    pub fn step(&mut self, slot_pos: Vec3, slot_vel: Vec3, here: Vec3, now_ms: f64) -> Option<Vec3> {
+        if !slot_pos.iter().chain(&slot_vel).all(|c| c.is_finite()) {
+            return None;
+        }
+        if self.last_slot.is_none_or(|(p, v)| vec3_changed(p, slot_pos) || vec3_changed(v, slot_vel)) {
+            self.last_slot = Some((slot_pos, slot_vel));
+            self.changed_at_ms = now_ms;
+        }
+        let lead = ((now_ms - self.changed_at_ms).clamp(0.0, KINEMATIC_HOLD_LEAD_MS) / 1000.0) as f32;
+        let want = [slot_pos[0] + slot_vel[0] * lead, slot_pos[1] + slot_vel[1] * lead, slot_pos[2] + slot_vel[2] * lead];
+        Some(vehicle::glide_pos(here, want))
+    }
+
+    pub fn reset(&mut self) {
+        *self = KinematicHold::default();
+    }
+}
+
 /// Pure per-vehicle smoother driving mirrored traffic vehicles at 60–100 Hz without hard snaps.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PopVehSmoother {
@@ -1879,6 +1914,23 @@ impl PopPedSmoother {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kinematic_hold_follows_the_owner_without_inventing_a_future() {
+        let mut k = KinematicHold::default();
+        // Body frozen 30 m behind a car driving at 10 m/s: one snap (beyond the glide snap), then glide.
+        let p = k.step([30.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0; 3], 0.0).expect("pos");
+        assert_eq!(p, [30.0, 0.0, 0.0]);
+        let p = k.step([30.0, 0.0, 0.0], [10.0, 0.0, 0.0], p, 100.0).expect("pos");
+        assert!((p[0] - 30.35).abs() < 1e-3, "{p:?}"); // 35 % of the 1 m lead
+        // The slot never updates again: extrapolation stops at 250 ms (32.5 m), no further.
+        let mut q = p;
+        for t in 1..200 {
+            q = k.step([30.0, 0.0, 0.0], [10.0, 0.0, 0.0], q, 100.0 + f64::from(t) * 16.0).expect("pos");
+        }
+        assert!((q[0] - 32.5).abs() < 0.01, "{q:?}");
+        assert!(k.step([f32::NAN, 0.0, 0.0], [0.0; 3], q, 5_000.0).is_none());
+    }
 
     fn veh_in(pos: Vec3, vel: Vec3, here: Vec3, now: f64) -> PopVehInput {
         PopVehInput {

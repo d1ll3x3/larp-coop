@@ -123,3 +123,131 @@ What differs and is visible: the occupant guard defers passengers whose parent v
 materialized (`defer_parent` median 2 -> 4.5 combined vs 0 -> 1 control), and the hold keeps such
 passengers hidden, so they reach the live count later. A paired run from the same saved capture
 (block 1 now allows it without the seam) is needed before calling it a regression or a cost.
+
+## Block 3: the warps outside the seam come from the collision hold, not from the stream
+
+### First divergence per life, step by step
+
+| step | what the captures show | diverges? |
+|---|---|---|
+| capture (bot trace) | no zeros, no non-finite values, no generation change, no gap > 300 ms, no velocity-inconsistent step (two at t=0 in control) | no |
+| server | same `(owner, local id, gen)` keeps its canonical id; passes the seam jump through unchanged | only at the seam |
+| bridge (`sync_s6 observe`) | `cuts jump=0` for the whole first pass, `jump=32` exactly at the seam, 0 new jumps afterwards | only at the seam |
+| IPC -> DLL | `full_pop (mirror-qual)`: 68 of 86 (combined, t=115) and 83 of 105 (control) materialized mirrors are more than 100 m from the player; `mat_age` average 2.3-7.6 s | - |
+| DLL controller | `health`: `col_hold=195 (timeouts 213)` combined, `col_hold=639 (timeouts 160)` control within ~45 s of mirror phase | **yes** |
+| physics | a held body is frozen; it does not move while the owner keeps driving | consequence |
+
+The repeated warps of single ids every ~5 s with 55-65 m gaps at 9-13 m/s (combined 1318 at
+107.7/113.9/120.1; control 1895 at 117.8/122.2/127.2 and 146.3/151.7/156.3) are what a body
+frozen for 4.5-5 s behind a car at ~12 m/s produces: the sustained 800 ms error above
+`34 m + 0.9 * speed` fires as soon as the hold ends, and if the new place has no ground either
+the body is frozen again (`world.rs` warp branch re-arms `CollisionGate::traffic_spawn`).
+
+### Why the hold leaves the car behind
+
+- `RESEARCH_NATIVE_NET_AND_ONESYNC.md` (lines 43-55): this build only guarantees high-detail
+  static collision around the local player (about 60-80 m); for a remote vehicle without ground
+  it prescribes *freeze + `REQUEST_COLLISION_AT_COORD` + `SET_ENTITY_COORDS_NO_OFFSET(want.pos)`*,
+  i.e. "freeze and interpolate position until the tile loads".
+- `vehicle.rs` still documents `CollisionMode::RuntimeHold` as "frozen and glided by coordinates"
+  and keeps `glide_pos`, which the shared-vehicle path (`win/vehicles.rs`) uses.
+- RC5 commit `36dfc7e` (2026-12-18) removed the glide from the mirrored-traffic hold:
+  `- put(vid, vehicle::glide_pos(here, slot.pos));` replaced by "Keep the body at the requested
+  collision location until the road is ready". No document records why. Since then a held
+  mirror stands still while its owner drives on, and `RequestCollisionAtCoord` has one global
+  slot (150 ms slices, `CollisionRequestScheduler`), so with dozens of distant mirrors each one
+  waits seconds for its turn.
+
+### Precedents (what they really do, not what they claim)
+
+| project (revision) | remote traffic | ground not loaded |
+|---|---|---|
+| ref-rdr2-coop `7d9f619`, `src/Mod/MirrorWorld.cs` (`UpdateVehicle`, `Glide`) | copies of the owner's vehicles near players (ClearRadius 200 m), glide by velocity, snap at 15 m or after 1 s more than 5 m off | not solved: the source notes "a copy where our ground hasn't loaded fell and snapped every frame (122 in 10 s)" and only rate-limits snaps to one per second |
+| ref-gta6-coop `207e8f7`, `crates/victory-online-game/src/world.rs` | none: module doc says each player's own traffic is not carried over; only player stand-ins and their vehicles | n/a |
+| ref-sixm `325e2f6`, `crates/larp-net/src/proto.rs` | ambient traffic is switched off on every client | n/a |
+| NextGenM | not available locally; not assessed | - |
+
+None of them synchronizes mass traffic at this scale, so none is evidence that a different
+controller works for it. The only engine-specific guidance is this project's own binary research.
+
+### Options compared
+
+1. **Keep the current path** (hold in place, warp later): reproduces the warp pattern; fails.
+2. **Correct the time origin** (the stream): needed for the seam (block 1) but the stream is
+   clean outside it, so it cannot remove the hold warps.
+3. **Replace the controller for held bodies**: while frozen for collision the body has no
+   physics, so a kinematic follow is the single writer; when the ground loads the existing
+   physics controller takes over from a body that is already where the owner is. Near vehicles
+   (ground loaded) keep the current physics controller: they are not where the failure is.
+
+Decision: option 3, opt-in `LARP_COOP_SYNC_KINEMATIC_HOLD=1` until an in-game run confirms it.
+It is a restoration of the prescribed design with two guards the removed code lacked:
+extrapolation capped at 250 ms (no invented future) and the traffic clearance check before every
+placement (never into another body; oriented footprints when that flag is on). It does not
+freeze anything that was not already frozen, does not touch collisions, seats, damage or water
+(boats afloat are excluded), and a real upstream teleport still warps (glide snaps beyond 15 m).
+
+### Offline comparison (controller code real, engine modelled)
+
+`crates/larp-coop-dll/tests/night_controller.rs`: real `PopVehSmoother`, `CollisionGate::step_traffic`,
+`CollisionRequestScheduler` and `KinematicHold`; modelled engine: collision within a radius of the
+mirror player or in a 64 m cell after focused request time, first-order velocity lag, 80 ms
+delivery, no loss, no other bodies. The old traces have no player position, so it is estimated
+as the median of the first frame. Same traces, same model, same lives for both variants. These
+are not in-game numbers.
+
+Command: `LARP_COOP_NIGHT_TRACES=<combined trace>:<control trace> cargo test --release -p larp-coop-dll --test night_controller -- --include-ignored --nocapture`
+
+### trace-052255.jsonl: 357 tracks, mirror player estimated (median of the first frame)
+model: collision radius 80 m, requested tile loads after 1000 ms of focus, tau 0.25 s, delay 80 ms
+| variant | warps | warps/veh-min | err p50 (m) | err p95 (m) | err max (m) | err p95 <50 m (m) | owner moving, body held | <50 m within 3 m | max step (m) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| control (RC5 hold) | 36 | 0.35 | 9.27 | 596.87 | 3292.8 | 2.97 | 92.7 % | 95.0 % | 0.5 |
+| kinematic hold | 0 | 0.00 | 0.14 | 2.51 | 9.7 | 2.12 | 86.3 % | 97.1 % | 3.7 |
+model: collision radius 60 m, requested tile loads after 2000 ms of focus, tau 0.25 s, delay 80 ms
+| variant | warps | warps/veh-min | err p50 (m) | err p95 (m) | err max (m) | err p95 <50 m (m) | owner moving, body held | <50 m within 3 m | max step (m) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| control (RC5 hold) | 18 | 0.18 | 22.10 | 596.87 | 3292.8 | 116.05 | 98.3 % | 88.1 % | 0.4 |
+| kinematic hold | 0 | 0.00 | 0.13 | 2.16 | 9.7 | 2.97 | 93.0 % | 95.1 % | 3.7 |
+model: collision radius 120 m, requested tile loads after 500 ms of focus, tau 0.25 s, delay 80 ms
+| variant | warps | warps/veh-min | err p50 (m) | err p95 (m) | err max (m) | err p95 <50 m (m) | owner moving, body held | <50 m within 3 m | max step (m) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| control (RC5 hold) | 51 | 0.50 | 0.96 | 594.27 | 3292.8 | 2.04 | 67.8 % | 97.4 % | 0.7 |
+| kinematic hold | 0 | 0.00 | 0.19 | 3.17 | 15.7 | 2.17 | 63.9 % | 97.6 % | 3.7 |
+### trace-052645.jsonl: 464 tracks, mirror player estimated (median of the first frame)
+model: collision radius 80 m, requested tile loads after 1000 ms of focus, tau 0.25 s, delay 80 ms
+| variant | warps | warps/veh-min | err p50 (m) | err p95 (m) | err max (m) | err p95 <50 m (m) | owner moving, body held | <50 m within 3 m | max step (m) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| control (RC5 hold) | 40 | 0.38 | 5.43 | 361.27 | 3315.1 | 3.00 | 89.0 % | 95.0 % | 0.5 |
+| kinematic hold | 0 | 0.00 | 0.13 | 2.58 | 19.6 | 2.62 | 81.5 % | 97.0 % | 23.5 |
+model: collision radius 60 m, requested tile loads after 2000 ms of focus, tau 0.25 s, delay 80 ms
+| variant | warps | warps/veh-min | err p50 (m) | err p95 (m) | err max (m) | err p95 <50 m (m) | owner moving, body held | <50 m within 3 m | max step (m) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| control (RC5 hold) | 23 | 0.22 | 17.90 | 361.27 | 3315.1 | 159.69 | 97.2 % | 85.6 % | 0.5 |
+| kinematic hold | 0 | 0.00 | 0.08 | 1.80 | 19.6 | 2.68 | 91.8 % | 96.5 % | 23.5 |
+model: collision radius 120 m, requested tile loads after 500 ms of focus, tau 0.25 s, delay 80 ms
+| variant | warps | warps/veh-min | err p50 (m) | err p95 (m) | err max (m) | err p95 <50 m (m) | owner moving, body held | <50 m within 3 m | max step (m) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| control (RC5 hold) | 49 | 0.47 | 0.91 | 361.27 | 3315.1 | 2.58 | 57.7 % | 97.0 % | 0.8 |
+| kinematic hold | 0 | 0.00 | 0.18 | 3.19 | 19.6 | 2.58 | 54.4 % | 97.1 % | 23.5 |
+
+Reading:
+- the control variant reproduces the order of magnitude of the real non-seam warps (36 and 40
+  under the 80 m model vs 30 and 47 in the captures) without any stream jump, which supports the
+  hold as the cause; the kinematic hold has 0 warps under all three models;
+- control error p95 of hundreds of metres comes from fast vehicles held for most of their life
+  (the 3 km travellers); the kinematic hold keeps p95 at 1.8-3.2 m;
+- "owner moving, body held" stays high with the kinematic hold (54-93 %): those bodies are
+  frozen by design while their ground is absent, they just follow; wheels do not turn there;
+- max step 23.5 m in the control trace is the upstream discontinuity at t=0 of track 1548 (the
+  trace audit found it): it is a real jump and it is still shown as one;
+- synthetic always-on tests: `kinematic_hold_removes_the_hold_then_warp_cycle_of_a_distant_car`
+  (control 2 warps, p95 51.7 m, and a car frozen for its whole life when the tile never loads;
+  kinematic 0 warps, p95 5.45 m from the restart at zero speed when the hold ends) and
+  `kinematic_hold_still_snaps_on_a_real_teleport`.
+
+Not demonstrated: that `SET_ENTITY_COORDS_NO_OFFSET` on a frozen mirrored vehicle every frame is
+free of visual or streaming side effects in this build for dozens of vehicles (the shared-vehicle
+path has used it during holds since alpha 7, which is evidence for one vehicle, not for traffic);
+the real collision radius and load time; the per-vehicle cause split, which the new `traffic warp`
+line (`cause=`) measures in the next run.

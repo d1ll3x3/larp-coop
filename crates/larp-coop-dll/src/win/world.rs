@@ -273,6 +273,8 @@ struct MirrorVeh {
     last_slot_sig: ([f32; 3], [f32; 3], u16),
     /// Recent collision holds / blocked corridors, for warp diagnosis only.
     trail: crate::pool::WarpTrail,
+    /// Opt-in kinematic follow while frozen for ground collision.
+    khold: crate::pool::KinematicHold,
 }
 
 impl MirrorVeh {
@@ -3494,6 +3496,7 @@ impl WorldPop {
                             materialized_at_ms: c.now,
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
                             trail: crate::pool::WarpTrail::default(),
+                            khold: crate::pool::KinematicHold::default(),
                         },
                     );
                     self.dense_metrics.record_materialized(slot.net_id, spatial.dist_m, c.now);
@@ -3556,6 +3559,7 @@ impl WorldPop {
                             materialized_at_ms: c.now,
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
                             trail: crate::pool::WarpTrail::default(),
+                            khold: crate::pool::KinematicHold::default(),
                         },
                     );
                     self.dense_metrics.record_spawn_warmth(true);
@@ -3614,6 +3618,7 @@ impl WorldPop {
                             materialized_at_ms: 0.0,
                             last_slot_sig: (slot.pos, slot.vel, slot.flags),
                             trail: crate::pool::WarpTrail::default(),
+                            khold: crate::pool::KinematicHold::default(),
                         },
                     );
                 }
@@ -4799,8 +4804,30 @@ unsafe fn steer_mirror_vehicle(
                 mv.smoother.carry_stream_jump(jump);
             }
             mv.trail.note(true, false, now);
+            if super::game::sync_kinematic_hold_on() && !afloat {
+                // Frozen bodies have no physics: follow the owner by coordinates (single writer),
+                // never into another body. The gate keeps requesting collision where it now is.
+                if let Some(p) = mv.khold.step(slot.pos, slot.vel, here, now) {
+                    let h = slot.rot[2].rem_euclid(std::f32::consts::TAU);
+                    let free = match headings {
+                        Some(hm) => {
+                            let bodies: Vec<crate::pool::Body> = occupied
+                                .iter()
+                                .map(|&(id, q)| crate::pool::Body { id, pos: q, heading: id.and_then(|r| hm.get(&r).copied()) })
+                                .collect();
+                            crate::pool::traffic_space_free_oriented(p, h, live_rec, &bodies)
+                        }
+                        None => crate::pool::traffic_space_free(p, live_rec, occupied),
+                    };
+                    if free {
+                        place(vid, p, h);
+                        occupied.push((live_rec, p));
+                    }
+                }
+            }
             return (0, col_hold, col_to, 0);
         }
+        mv.khold.reset();
 
         // Report local player hits on mirrored vehicles back to the owner.
         let by_me = call(Native::HasEntityBeenDamagedByEntity, Args::new().entity(vid).entity(me).flag(true).flag(true))

@@ -113,6 +113,10 @@ pub mod env {
     /// seat wait instead of one every 500 ms (Pulido; off by default).
     pub const SYNC_OCCUPANT_HOLD: &str = "LARP_COOP_SYNC_OCCUPANT_HOLD";
     pub const SYNC_OCCUPANT_HOLD_ALT: &str = "COOP_SYNC_OCCUPANT_HOLD";
+    /// `1` makes a mirrored vehicle frozen while its ground collision streams in follow the owner
+    /// by coordinates instead of waiting in place and warping later (Night; off by default).
+    pub const SYNC_KINEMATIC_HOLD: &str = "LARP_COOP_SYNC_KINEMATIC_HOLD";
+    pub const SYNC_KINEMATIC_HOLD_ALT: &str = "COOP_SYNC_KINEMATIC_HOLD";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";
