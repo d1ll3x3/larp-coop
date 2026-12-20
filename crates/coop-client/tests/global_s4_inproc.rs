@@ -799,3 +799,188 @@ fn s11_soak_loss_jitter_cuts_reconnect_and_churn() {
     );
     assert!(recoveries.len() >= 3);
 }
+
+/// Pulido soak: four recipients, 2,400 entities, churn (owner changes, id reuse, births/deaths,
+/// motion), phases of 0/10/30 % loss with 20/60/120 ms reordering jitter, a 600 ms burst per phase and
+/// a reconnection of recipient 4 per cycle. Run twice on identical traffic: `ordered = false` (control:
+/// cache ignores packet order) and `ordered = true` (the client's packet-ordered cache). Reports parity
+/// recovery, position error and age p95 by distance band, bytes and CPU.
+fn pulido_soak(ordered: bool, minutes: u64) -> (Vec<u64>, [f64; 3], [f64; 3], f64, u128, u64) {
+    use std::collections::BTreeMap as Map;
+    use std::time::Instant;
+    let mut dir = GlobalPopDirectory::new(1);
+    let place = |i: u16| -> f32 { f32::from(i % 400) * 10.0 };
+    let mut truth_v: Map<u16, (u16, u8)> = Map::new();
+    for i in 1..=1_200u16 {
+        dir.upsert_ped(ped(i, 1, 2, place(i)), 1.0, false, 1_000);
+        dir.upsert_veh(veh(i, 1, 2, place(i)), 8.0, false, 1_000);
+        truth_v.insert(i, (1, 2));
+    }
+    let rec: [(u8, [f32; 3]); 4] = [(1, [0.0; 3]), (5, [1_300.0, 0.0, 0.0]), (6, [2_600.0, 0.0, 0.0]), (7, [3_900.0, 0.0, 0.0])];
+    let mut caches: Vec<GlobalPopCache> = (0..4).map(|_| GlobalPopCache::default()).collect();
+    let mut links: Vec<Link> = (0..4).map(|k| Link::new(900 + k, 0.0)).collect();
+    let mut jit = Link::new(31, 0.0);
+    let mut queues: Vec<Vec<(u64, u32, UnreliableMsg)>> = vec![Vec::new(); 4];
+    let mut pkt: [u32; 4] = [0; 4];
+    for (k, (pid, pos)) in rec.iter().enumerate() {
+        caches[k].on_connected(1_000);
+        dir.attach_recipient(*pid, *pos, 1_000);
+    }
+    let phases: [(f64, u64); 3] = [(0.0, 20), (0.10, 60), (0.30, 120)];
+    let mut now = 1_000u64;
+    let mut recov: Vec<u64> = Vec::new();
+    let mut cpu: Vec<u128> = Vec::new();
+    let mut tick = 0u64;
+    let mut churn = 0u32;
+    let end = 1_000 + minutes * 60_000;
+    let mut phase = 0usize;
+    let mut err_band: [Vec<f64>; 3] = Default::default();
+    let mut age_band: [Vec<f64>; 3] = Default::default();
+    while now < end {
+        let (loss, jitter) = phases[phase % 3];
+        let phase_end = (now + 30_000).min(end);
+        for l in &mut links {
+            l.set_loss(loss);
+        }
+        let burst = (now + 10_000, now + 10_600);
+        while now < phase_end {
+            if tick.is_multiple_of(15) {
+                churn += 1;
+                let o = 1 + (churn * 7 % 1_200) as u16;
+                let (g, own) = truth_v[&o];
+                let n_own = if own == 2 { 3 } else { 2 };
+                dir.upsert_veh(veh(o, g, n_own, place(o)), 8.0, false, now);
+                truth_v.insert(o, (g, n_own));
+                let r = 1 + (churn * 13 % 1_200) as u16;
+                let (g2, own2) = truth_v[&r];
+                dir.upsert_veh(veh(r, g2.wrapping_add(1).max(1), own2, place(r)), 8.0, false, now);
+                truth_v.insert(r, (g2.wrapping_add(1).max(1), own2));
+            }
+            if tick.is_multiple_of(3) {
+                for i in (1..=1_200u16).step_by(10) {
+                    let (g, own) = truth_v[&i];
+                    dir.upsert_veh(veh(i, g, own, place(i) + (tick / 3 % 40) as f32 * 0.5), 8.0, false, now);
+                }
+            }
+            tick += 1;
+            let t0 = Instant::now();
+            let dark = now >= burst.0 && now < burst.1;
+            for (k, (pid, pos)) in rec.iter().enumerate() {
+                let out = dir.plan_peer_tick(*pid, *pos, [0.0; 3], false, now);
+                for m in out.reliable_despawns {
+                    if let ReliableMsg::PopGlobalDespawn { sync_epoch, server_total_peds, server_total_vehs, peds, vehicles, .. } = m {
+                        caches[k].apply_despawn(sync_epoch, server_total_peds, server_total_vehs, &peds, &vehicles, now);
+                    }
+                }
+                for m in out.unreliable {
+                    pkt[k] = pkt[k].wrapping_add(1);
+                    if dark || links[k].drop_next() {
+                        continue;
+                    }
+                    let _ = jit.drop_next();
+                    queues[k].push((now + jit.state % (jitter + 1), pkt[k], m));
+                }
+                queues[k].sort_by_key(|(t, _, _)| *t);
+                while queues[k].first().is_some_and(|(t, _, _)| *t <= now) {
+                    let (_, p, m) = queues[k].remove(0);
+                    let order = ordered.then_some((1u32, p));
+                    match m {
+                        UnreliableMsg::PopGlobalPage { sync_epoch, snapshot_seq, is_veh, page_idx, page_count, server_total_peds, server_total_vehs, entries } => {
+                            caches[k].apply_page_ordered(sync_epoch, snapshot_seq, is_veh, page_idx, page_count, server_total_peds, server_total_vehs, &entries, order, now);
+                        }
+                        UnreliableMsg::PopGlobalDelta { sync_epoch, is_veh, server_total_peds, server_total_vehs, deltas } => {
+                            caches[k].apply_delta_ordered(sync_epoch, is_veh, server_total_peds, server_total_vehs, &deltas, order, now);
+                        }
+                        _ => {}
+                    }
+                }
+                if !dark
+                    && let Some(ReliableMsg::PopGlobalSyncReq { sync_epoch, snapshot_seq, full_resync, missing_ped_pages, missing_veh_pages }) =
+                        caches[k].poll_sync_req(now)
+                {
+                    dir.handle_sync_req(*pid, *pos, sync_epoch, snapshot_seq, full_resync, &missing_ped_pages, &missing_veh_pages, now);
+                }
+            }
+            cpu.push(t0.elapsed().as_micros());
+            // Sample error/age by distance from recipient 1 once per second.
+            if tick.is_multiple_of(30) {
+                let want = dir.veh_ids_and_gens();
+                for (&id, &g) in &want {
+                    if let Some(e) = caches[0].vehs().get(&id).filter(|e| e.entry.entity_gen == g) {
+                        let truth_x = place(id) + if id % 10 == 1 { (tick / 3 % 40) as f32 * 0.5 } else { 0.0 };
+                        let d = place(id);
+                        let band = if d < 60.0 { 0 } else if d < 800.0 { 1 } else { 2 };
+                        err_band[band].push(f64::from((e.entry.pos[0] - truth_x).abs()));
+                        age_band[band].push(now.saturating_sub(e.last_heard_ms) as f64);
+                    }
+                }
+            }
+            now += 33;
+        }
+        if phase % 3 == 2 {
+            caches[3].reset();
+            caches[3].on_connected(now);
+            dir.detach_recipient(7);
+            dir.attach_recipient(7, rec[3].1, now);
+            queues[3].clear();
+        }
+        // Recovery at 10 % loss without reordering until all four reach id/generation/owner parity.
+        for l in &mut links {
+            l.set_loss(0.10);
+        }
+        let t0 = now;
+        loop {
+            for (k, (pid, pos)) in rec.iter().enumerate() {
+                pump(&mut dir, &mut caches[k], *pid, *pos, now, &mut links[k]);
+            }
+            now += 33;
+            let owners_ok = caches.iter().all(|c| {
+                truth_v.iter().all(|(id, (g, o))| c.vehs().get(id).is_some_and(|e| e.entry.entity_gen == *g && e.entry.owner_id == *o))
+            });
+            if owners_ok && caches.iter().all(|c| parity(&dir, c).0) {
+                break;
+            }
+            assert!(now - t0 < 90_000, "phase {phase} never recovered (ordered={ordered})");
+        }
+        recov.push(now - t0);
+        phase += 1;
+    }
+    let p95 = |v: &mut Vec<f64>| {
+        if v.is_empty() {
+            return 0.0;
+        }
+        v.sort_by(f64::total_cmp);
+        v[(v.len() - 1) * 95 / 100]
+    };
+    let err = [p95(&mut err_band[0]), p95(&mut err_band[1]), p95(&mut err_band[2])];
+    let age = [p95(&mut age_band[0]), p95(&mut age_band[1]), p95(&mut age_band[2])];
+    cpu.sort_unstable();
+    let kbps = rec.iter().map(|(p, _)| dir.recipient_tx_bytes(*p)).sum::<u64>() as f64 / 4.0 / ((now - 1_000) as f64 / 1000.0) / 1024.0;
+    (recov, err, age, kbps, cpu[cpu.len() * 95 / 100], u64::from(churn))
+}
+
+#[test]
+fn pulido_soak_four_clients_2400_entities_control_vs_ordered_cache() {
+    let minutes: u64 = std::env::var("PULIDO_SOAK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let wall = std::time::Instant::now();
+    let control = pulido_soak(false, minutes);
+    let ordered = pulido_soak(true, minutes);
+    eprintln!(
+        "pulido soak {minutes} min x2 ({} build, {:.1} s real): control recov max {} ms err p95 <60/<800/>800 m = {:.2?} age p95 ms = {:.0?} | ordered recov max {} ms err p95 = {:.2?} age p95 ms = {:.0?} | {:.1} KB/s per recipient, cpu p95 {} us/tick (4 recipients), churn {}",
+        if cfg!(debug_assertions) { "debug" } else { "release" },
+        wall.elapsed().as_secs_f64(),
+        control.0.iter().max().unwrap_or(&0),
+        control.1,
+        control.2,
+        ordered.0.iter().max().unwrap_or(&0),
+        ordered.1,
+        ordered.2,
+        ordered.3,
+        ordered.4,
+        ordered.5
+    );
+    // Both recover every phase (asserted inside); the ordered cache must never be worse at p95.
+    for b in 0..3 {
+        assert!(ordered.1[b] <= control.1[b] + 0.01, "band {b}: ordered {:?} vs control {:?}", ordered.1, control.1);
+    }
+}
