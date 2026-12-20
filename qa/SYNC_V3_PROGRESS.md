@@ -187,7 +187,59 @@ grep -E 'sync_s0|sync_s1' <run>/dll.log
 A no-mod control (counter without our DLL) cannot be measured by our census: it needs another
 read-only reader of the counter and is left open.
 
+## S2 — movement comparison (offline harness; nothing enabled in game)
+
+### S2.1 Same-trace evaluator (verified by tests)
+
+`crates/coop-proto/src/sync_eval.rs` (6 tests) + `coop-client sync-eval`:
+
+- Every strategy sees the same samples, the same seeded arrivals (one-way delay + uniform jitter +
+  loss, reordering allowed) and the same render frames. Error is measured against the truth **at
+  render time**, so lag is error. Jerk = frame-to-frame acceleration above 40 m/s^2 per vehicle-minute;
+  warps = frame jumps above 5 m.
+- Strategies: `RC5 model` (a model of the shipped pipeline: interpolation 100 ms behind, written
+  every 16 ms in whole ms, held by the game with at most 25 ms extrapolation, game work at most
+  every 10 ms — a model, not the code), `A` (session-timeline interpolation every frame), `B`
+  (A + bounded extrapolation + a correction offset decaying from what the old estimate shows at the
+  same instant), `C` (fixed 200 ms delay).
+- Trace capture for real data: `LARP_COOP_REPLAY_TRACE_OUT=<file>` makes the replay bot write the
+  captured owner vehicles as a `larp-sync-trace` v1 file (positions and velocities only); test
+  `replay::tests::capture_trace_round_trips_through_the_evaluator_parser`.
+
+```sh
+CARGO_BUILD_JOBS=3 cargo run --offline --locked -q -p coop-client -- sync-eval                 # synthetic set
+CARGO_BUILD_JOBS=3 cargo run --offline --locked -q -p coop-client -- sync-eval --one-way-ms=125
+CARGO_BUILD_JOBS=3 cargo run --offline --locked -q -p coop-client -- sync-eval --loss=0.10
+CARGO_BUILD_JOBS=3 cargo run --offline --locked -q -p coop-client -- sync-eval --fps=144
+CARGO_BUILD_JOBS=3 cargo run --offline --locked -q -p coop-client -- sync-eval --trace <run>/trace.jsonl
+```
+
+### S2.2 First synthetic results (model only — not validation)
+
+Synthetic set: straight 15 m/s, circle r=30 m at 12 m/s, brake-stop-go, owner samples every 66 ms,
+60 s. Error median / p95 in m, jerk per vehicle-minute:
+
+| link | RC5 model | A 100 ms | A 60 ms | B 20 ms tau 150 | B 60 ms tau 300 | C 200 ms |
+|---|---|---|---|---|---|---|
+| 60 ms one-way, 18 jitter, 2 % loss, 60 fps | 1.20/1.96, 23 | 1.20/1.96, 23 | 0.72/1.18, 568 | 0.26/0.40, 14 | 0.74/1.20, 8 | 2.40/3.92, 0 |
+| 125 ms one-way | 1.20/1.97, 936 | 1.20/1.97, 937 | 0.72/1.19, 980 | 0.31/0.64, 129 | 0.80/1.20, 49 | 2.40/3.92, 7 |
+| 10 % loss | 1.20/1.96, 84 | 1.20/1.96, 83 | 0.72/1.18, 556 | 0.27/0.43, 72 | 0.75/1.20, 48 | 2.40/3.92, 7 |
+| 144 fps | 1.28/2.00, 8041 | 1.20/1.96, 689 | 0.72/1.18, 980 | 0.26/0.40, 491 | 0.74/1.20, 380 | 2.40/3.92, 0 |
+
+Readings (hypotheses for the live A/B, not conclusions):
+
+- At 60 fps the RC5 model and A-100 are the same: the 6/16 ms sampling is not what limits them;
+  the 100 ms delay is (lag ~ speed x delay). At 144 fps the model's hold/pacing adds jerk.
+- Shortening the delay alone (A 60) extrapolates more often and jerks; B keeps the short delay
+  but hides corrections, and wins on error and jerk in every profile here.
+- C is smooth but trails by ~2.4 m: only for far, non-interactive entities.
+- Limits: synthetic paths with exact velocities; no physics, collisions, suspension or engine
+  steering; the jerk metric grows with fps. A real trace (capture above) is needed before choosing.
+
+Next for S2: run `sync-eval --trace` on a captured street trace; then a game-side prototype of the
+chosen strategy behind a flag, first in observe mode (log its target next to RC5's, no commands).
+
 ## Next
 
-- S2: offline A/B/C comparison on one recorded trace (needs a trace capture: none is stored today;
-  the replay keeps its capture in memory only).
+- S2: real-trace run, then an observe-mode game prototype.
+- S3: peds/occupants audit; S4: global directory and priorities audit.

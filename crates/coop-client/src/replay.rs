@@ -234,6 +234,24 @@ impl ConvergenceTracker {
     }
 }
 
+/// Formats captured frames as a `larp-sync-trace` v1 text (vehicles only: id, position, velocity).
+pub fn capture_trace_text(frames: &[CapturedFrame]) -> String {
+    let mut s = String::from(coop_proto::sync_eval::TRACE_HEADER);
+    s.push('\n');
+    for f in frames {
+        let rows: Vec<(u32, [f32; 3], [f32; 3])> =
+            f.vehs.iter().filter(|v| v.active != 0 && v.net_id != 0).map(|v| (u32::from(v.net_id), v.pos, v.vel)).collect();
+        s.push_str(&coop_proto::sync_eval::trace_line(f64::from(f.offset_ms), &rows));
+        s.push('\n');
+    }
+    s
+}
+
+fn write_capture_trace(path: &Path, frames: &[CapturedFrame]) -> Result<usize> {
+    std::fs::write(path, capture_trace_text(frames)).with_context(|| format!("writing {}", path.display()))?;
+    Ok(frames.len())
+}
+
 fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
@@ -639,6 +657,14 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    // Sync v3 S2: optional trace of the captured owner vehicles for offline comparison.
+    if let Some(path) = std::env::var_os("LARP_COOP_REPLAY_TRACE_OUT") {
+        match write_capture_trace(Path::new(&path), &frames) {
+            Ok(n) => eprintln!("replay: wrote {n} trace frames"),
+            Err(e) => eprintln!("replay: trace not written: {e:#}"),
+        }
+    }
+
     // ---- FAIL-CLOSED VALIDATION GATE (BEFORE EVER CLAIMING sim_owner!) ----
     let capture_age_ms = args.force_stale_ms;
     let pre_claim_host = read_host_headroom(&host, &mut host_remote_buf)?;
@@ -1015,6 +1041,16 @@ mod tests {
         raw.ped_count = n_peds;
         let mut st = SanitizeStats::default();
         sanitize_frame(&raw, off, cell, pos, 0.75, &mut st)
+    }
+
+    #[test]
+    fn capture_trace_round_trips_through_the_evaluator_parser() {
+        let frames = vec![make_frame(0, 3, [0.0; 3], [0, 0], 0, 3), make_frame(100, 3, [0.0; 3], [0, 0], 0, 3)];
+        let text = capture_trace_text(&frames);
+        let tr = coop_proto::sync_eval::parse_trace(&text).expect("parse");
+        let active = frames[0].vehs.iter().filter(|v| v.active != 0 && v.net_id != 0).count();
+        assert_eq!(tr.tracks.len(), active);
+        assert!(tr.tracks.iter().all(|t| t.samples.len() == 2));
     }
 
     #[test]

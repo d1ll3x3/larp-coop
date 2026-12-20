@@ -28,6 +28,7 @@ pub mod reliable;
 pub mod save_sync;
 pub mod seal;
 pub mod story;
+pub mod sync_eval;
 pub mod transport;
 
 use std::fmt;

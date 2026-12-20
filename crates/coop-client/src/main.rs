@@ -90,6 +90,26 @@ enum Cmd {
         #[arg(long)]
         global_pop: bool,
     },
+    /// Sync v3 S2: compare remote-vehicle display strategies offline on one trace
+    /// (a `larp-sync-trace` v1 file, or the built-in synthetic set when omitted).
+    SyncEval {
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        #[arg(long, default_value_t = 60.0)]
+        one_way_ms: f64,
+        #[arg(long, default_value_t = 18.0)]
+        jitter_ms: f64,
+        /// Loss probability (0..1).
+        #[arg(long, default_value_t = 0.02)]
+        loss: f64,
+        /// Minimum spacing between sent samples in ms (0 = every trace sample).
+        #[arg(long, default_value_t = 0.0)]
+        send_ms: f64,
+        #[arg(long, default_value_t = 60.0)]
+        fps: f64,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+    },
     /// Send live automation/QA commands to a running game over `coop-ipc`.
     Bridge {
         #[arg(long)]
@@ -177,6 +197,20 @@ fn main() -> Result<()> {
         Some(Cmd::Inspect { ipc, once, json, entities, global_pop }) => {
             let path = ipc.unwrap_or_else(coop_ipc::default_path);
             return inspect::inspect_with_global_options(&path, once, json, entities, global_pop);
+        }
+        Some(Cmd::SyncEval { trace, one_way_ms, jitter_ms, loss, send_ms, fps, seed }) => {
+            use coop_proto::sync_eval::{NetModel, Strategy, parse_trace, report, synthetic};
+            let tr = match &trace {
+                Some(p) => {
+                    let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+                    parse_trace(&text).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?
+                }
+                None => synthetic(66.0, 60.0),
+            };
+            let net = NetModel { one_way_ms, jitter_ms, loss, send_ms, seed };
+            println!("trace: {}", trace.as_ref().map_or_else(|| "synthetic (straight, curve, brake-stop-go; 66 ms samples)".to_owned(), |p| p.display().to_string()));
+            print!("{}", report(&tr, &Strategy::standard_set(), net, fps));
+            return Ok(());
         }
         Some(Cmd::Bridge { ipc, action }) => {
             install_signal_handler();

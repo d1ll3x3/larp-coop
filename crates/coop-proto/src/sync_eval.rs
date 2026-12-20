@@ -1,0 +1,570 @@
+//! Sync v3 / S2: offline comparison of remote-vehicle display strategies on one trace.
+//!
+//! Pure and deterministic (seeded network model). Every candidate sees exactly the same
+//! samples, arrival times and render frames, so differences come from the strategy alone.
+//!
+//! - Truth: the owner's own samples (position + velocity), cubic Hermite between them.
+//!   This is the best ground truth a recorded trace has; it is an approximation of the
+//!   real path between samples.
+//! - Network: each sample sent at its own time (optionally decimated to `send_ms`), lost with
+//!   probability `loss`, delivered after `one_way_ms + U(0, jitter_ms)` (so reordering happens).
+//! - Render: frames at `fps`; each candidate returns the displayed position per frame.
+//! - Metrics: error against the truth **at the render time** (so lag counts as error),
+//!   median / p95, non-physical jerk events per vehicle-minute (|a| above
+//!   [`JERK_LIMIT_MPS2`]) and frame jumps above [`WARP_M`].
+//!
+//! Candidates:
+//! - [`Strategy::Rc5Model`]: a model of the RC5 pipeline (interpolation 100 ms behind,
+//!   sampled every 16 ms in whole ms by the bridge, held by the game and extrapolated at most
+//!   25 ms, game work at most every 10 ms). A model, not the shipped code.
+//! - [`Strategy::InterpA`]: interpolation on one session timeline, evaluated every frame.
+//! - [`Strategy::BlendB`]: A plus bounded extrapolation and a decaying correction offset.
+//! - [`Strategy::DelayedC`]: long fixed-delay interpolation.
+
+/// One owner sample.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sample {
+    pub t_ms: f64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+}
+
+/// One entity's samples, sorted by time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Track {
+    pub id: u32,
+    pub samples: Vec<Sample>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Trace {
+    pub tracks: Vec<Track>,
+}
+
+/// Acceleration above this (m/s^2) between consecutive frames counts as a jerk event.
+pub const JERK_LIMIT_MPS2: f32 = 40.0;
+/// A frame-to-frame jump above this (m) counts as a warp.
+pub const WARP_M: f32 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NetModel {
+    pub one_way_ms: f64,
+    pub jitter_ms: f64,
+    pub loss: f64,
+    /// Minimum spacing between sent samples (0 = every sample).
+    pub send_ms: f64,
+    pub seed: u64,
+}
+
+impl Default for NetModel {
+    fn default() -> Self {
+        Self { one_way_ms: 60.0, jitter_ms: 18.0, loss: 0.02, send_ms: 0.0, seed: 1 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Strategy {
+    Rc5Model,
+    InterpA { delay_ms: f64 },
+    BlendB { delay_ms: f64, max_extra_ms: f64, tau_ms: f64, snap_m: f32 },
+    DelayedC { delay_ms: f64 },
+}
+
+impl Strategy {
+    pub fn name(&self) -> String {
+        match *self {
+            Self::Rc5Model => "RC5 model".to_owned(),
+            Self::InterpA { delay_ms } => format!("A interp {delay_ms:.0} ms"),
+            Self::BlendB { delay_ms, max_extra_ms, tau_ms, .. } => {
+                format!("B blend {delay_ms:.0} ms, extra<={max_extra_ms:.0}, tau {tau_ms:.0}")
+            }
+            Self::DelayedC { delay_ms } => format!("C delayed {delay_ms:.0} ms"),
+        }
+    }
+
+    /// The default comparison set.
+    pub fn standard_set() -> Vec<Self> {
+        vec![
+            Self::Rc5Model,
+            Self::InterpA { delay_ms: 100.0 },
+            Self::InterpA { delay_ms: 60.0 },
+            Self::BlendB { delay_ms: 20.0, max_extra_ms: 200.0, tau_ms: 150.0, snap_m: 8.0 },
+            Self::BlendB { delay_ms: 60.0, max_extra_ms: 200.0, tau_ms: 300.0, snap_m: 8.0 },
+            Self::DelayedC { delay_ms: 200.0 },
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Score {
+    pub frames: usize,
+    pub err_median_m: f32,
+    pub err_p95_m: f32,
+    pub jerk_per_veh_min: f32,
+    pub warps: usize,
+}
+
+// ---------------------------------------------------------------- math
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn scale(a: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+fn len(a: [f32; 3]) -> f32 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// Cubic Hermite position between two samples at time `t_ms` (clamped inside).
+pub fn hermite(a: &Sample, b: &Sample, t_ms: f64) -> [f32; 3] {
+    let span = ((b.t_ms - a.t_ms) / 1000.0) as f32;
+    if span <= 1e-6 {
+        return b.pos;
+    }
+    let u = (((t_ms - a.t_ms) / (b.t_ms - a.t_ms)) as f32).clamp(0.0, 1.0);
+    let (u2, u3) = (u * u, u * u * u);
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+    add(
+        add(scale(a.pos, h00), scale(a.vel, h10 * span)),
+        add(scale(b.pos, h01), scale(b.vel, h11 * span)),
+    )
+}
+
+/// Position from samples sorted by time: Hermite inside, velocity extrapolation past the
+/// newest for at most `max_extra_ms` (then held), `None` before the oldest.
+fn sample_at(buf: &[Sample], t_ms: f64, max_extra_ms: f64) -> Option<[f32; 3]> {
+    let first = buf.first()?;
+    if t_ms < first.t_ms {
+        return None;
+    }
+    let last = buf.last()?;
+    if t_ms >= last.t_ms {
+        let dt = ((t_ms - last.t_ms).min(max_extra_ms) / 1000.0) as f32;
+        return Some(add(last.pos, scale(last.vel, dt)));
+    }
+    let i = buf.partition_point(|s| s.t_ms <= t_ms);
+    Some(hermite(&buf[i - 1], &buf[i], t_ms))
+}
+
+/// Truth at `t_ms` (no extrapolation outside the trace).
+pub fn truth_at(track: &Track, t_ms: f64) -> Option<[f32; 3]> {
+    let last = track.samples.last()?;
+    if t_ms > last.t_ms {
+        return None;
+    }
+    sample_at(&track.samples, t_ms, 0.0)
+}
+
+// ---------------------------------------------------------------- network
+
+struct Rng(u64);
+impl Rng {
+    fn next_f64(&mut self) -> f64 {
+        // xorshift64*
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// `(arrival time, sample)` sorted by arrival.
+pub fn deliver(track: &Track, net: NetModel) -> Vec<(f64, Sample)> {
+    let mut rng = Rng(net.seed ^ (u64::from(track.id).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1);
+    let mut out = Vec::with_capacity(track.samples.len());
+    let mut last_sent = f64::NEG_INFINITY;
+    for s in &track.samples {
+        if s.t_ms - last_sent < net.send_ms - 1e-6 {
+            continue;
+        }
+        last_sent = s.t_ms;
+        let lost = rng.next_f64() < net.loss;
+        let jitter = rng.next_f64() * net.jitter_ms;
+        if !lost {
+            out.push((s.t_ms + net.one_way_ms + jitter, *s));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+// ---------------------------------------------------------------- strategies
+
+#[derive(Default)]
+struct State {
+    // RC5 model
+    next_write_ms: f64,
+    ipc: Option<(f64, [f32; 3], [f32; 3])>,
+    last_dll_ms: f64,
+    shown: Option<[f32; 3]>,
+    // Blend B
+    newest_t: f64,
+    offset: [f32; 3],
+    offset_at: f64,
+    /// Last few samples as of the previous frame, to evaluate the old estimate at the same time.
+    prev_tail: Vec<Sample>,
+}
+
+fn newest_vel(buf: &[Sample]) -> [f32; 3] {
+    buf.last().map_or([0.0; 3], |s| s.vel)
+}
+
+fn display(strategy: Strategy, st: &mut State, buf: &[Sample], t: f64) -> Option<[f32; 3]> {
+    match strategy {
+        Strategy::InterpA { delay_ms } => sample_at(buf, t - delay_ms, 250.0),
+        Strategy::DelayedC { delay_ms } => sample_at(buf, t - delay_ms, 250.0),
+        Strategy::Rc5Model => {
+            const BRIDGE_TICK_MS: f64 = 16.0;
+            const DELAY_MS: f64 = 100.0;
+            const INTRA_MAX_MS: f64 = 25.0;
+            const DLL_PACE_MS: f64 = 10.0;
+            if t >= st.next_write_ms {
+                let tw = t.floor();
+                if let Some(p) = sample_at(buf, tw - DELAY_MS, 240.0) {
+                    st.ipc = Some((tw, p, newest_vel(buf)));
+                }
+                st.next_write_ms = t + BRIDGE_TICK_MS;
+            }
+            if st.shown.is_none() || t - st.last_dll_ms >= DLL_PACE_MS {
+                st.last_dll_ms = t;
+                st.shown = st.ipc.map(|(at, p, v)| add(p, scale(v, ((t - at).min(INTRA_MAX_MS) / 1000.0) as f32)));
+            }
+            st.shown
+        }
+        Strategy::BlendB { delay_ms, max_extra_ms, tau_ms, snap_m } => {
+            let est = sample_at(buf, t - delay_ms, max_extra_ms)?;
+            let newest = buf.last()?.t_ms;
+            if newest != st.newest_t {
+                // New information: what the old estimate would show *now* stays on screen and the
+                // difference to the new estimate decays (continuity at the same instant).
+                let old_shown = sample_at(&st.prev_tail, t - delay_ms, max_extra_ms)
+                    .map(|old| add(old, scale(st.offset, decay(t - st.offset_at, tau_ms))));
+                st.offset = match old_shown {
+                    Some(o) if len(sub(o, est)) < snap_m => sub(o, est),
+                    _ => [0.0; 3],
+                };
+                st.offset_at = t;
+                st.newest_t = newest;
+            }
+            st.prev_tail.clear();
+            st.prev_tail.extend_from_slice(&buf[buf.len().saturating_sub(4)..]);
+            let shown = add(est, scale(st.offset, decay(t - st.offset_at, tau_ms)));
+            st.shown = Some(shown);
+            Some(shown)
+        }
+    }
+}
+
+fn decay(dt_ms: f64, tau_ms: f64) -> f32 {
+    if tau_ms <= 0.0 { 0.0 } else { (-(dt_ms.max(0.0)) / tau_ms).exp() as f32 }
+}
+
+// ---------------------------------------------------------------- run
+
+/// Scores one strategy over the whole trace.
+pub fn evaluate(trace: &Trace, strategy: Strategy, net: NetModel, fps: f64) -> Score {
+    let frame_ms = 1000.0 / fps.max(1.0);
+    let mut errs: Vec<f32> = Vec::new();
+    let mut jerks = 0usize;
+    let mut warps = 0usize;
+    let mut veh_ms = 0.0f64;
+    for track in &trace.tracks {
+        let (Some(first), Some(last)) = (track.samples.first(), track.samples.last()) else { continue };
+        let arrivals = deliver(track, net);
+        let mut buf: Vec<Sample> = Vec::new();
+        let mut next = 0usize;
+        let mut st = State::default();
+        let mut prev: Option<[f32; 3]> = None;
+        let mut prev_v: Option<[f32; 3]> = None;
+        let mut t = first.t_ms;
+        while t <= last.t_ms {
+            while next < arrivals.len() && arrivals[next].0 <= t {
+                let s = arrivals[next].1;
+                let at = buf.partition_point(|x| x.t_ms < s.t_ms);
+                if buf.get(at).is_none_or(|x| x.t_ms != s.t_ms) {
+                    buf.insert(at, s);
+                }
+                next += 1;
+            }
+            if let (Some(shown), Some(truth)) = (display(strategy, &mut st, &buf, t), truth_at(track, t)) {
+                errs.push(len(sub(shown, truth)));
+                veh_ms += frame_ms;
+                if let Some(p) = prev {
+                    let step = len(sub(shown, p));
+                    if step > WARP_M {
+                        warps += 1;
+                    }
+                    let v = scale(sub(shown, p), (1000.0 / frame_ms) as f32);
+                    if let Some(pv) = prev_v
+                        && len(sub(v, pv)) * (1000.0 / frame_ms) as f32 > JERK_LIMIT_MPS2
+                    {
+                        jerks += 1;
+                    }
+                    prev_v = Some(v);
+                }
+                prev = Some(shown);
+            } else {
+                prev = None;
+                prev_v = None;
+            }
+            t += frame_ms;
+        }
+    }
+    errs.sort_by(f32::total_cmp);
+    let pct = |p: f64| errs.get(((errs.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(0.0);
+    Score {
+        frames: errs.len(),
+        err_median_m: pct(0.5),
+        err_p95_m: pct(0.95),
+        jerk_per_veh_min: if veh_ms > 0.0 { (jerks as f64 / (veh_ms / 60_000.0)) as f32 } else { 0.0 },
+        warps,
+    }
+}
+
+/// Markdown table for a strategy set.
+pub fn report(trace: &Trace, strategies: &[Strategy], net: NetModel, fps: f64) -> String {
+    let mut s = format!(
+        "net: one-way {:.0} ms, jitter {:.0} ms, loss {:.1} %, send >= {:.0} ms, seed {}; {fps:.0} fps; {} tracks\n\n",
+        net.one_way_ms,
+        net.jitter_ms,
+        net.loss * 100.0,
+        net.send_ms,
+        net.seed,
+        trace.tracks.len()
+    );
+    s.push_str("| strategy | frames | error median (m) | error p95 (m) | jerk / veh-min | warps |\n|---|---:|---:|---:|---:|---:|\n");
+    for st in strategies {
+        let r = evaluate(trace, *st, net, fps);
+        s.push_str(&format!(
+            "| {} | {} | {:.3} | {:.3} | {:.1} | {} |\n",
+            st.name(),
+            r.frames,
+            r.err_median_m,
+            r.err_p95_m,
+            r.jerk_per_veh_min,
+            r.warps
+        ));
+    }
+    s
+}
+
+// ---------------------------------------------------------------- trace I/O
+
+/// Trace header line written first in every trace file.
+pub const TRACE_HEADER: &str = "{\"format\":\"larp-sync-trace\",\"version\":1}";
+
+/// One trace line: `{"t_ms":T,"v":[[id,x,y,z,vx,vy,vz],...]}`.
+pub fn trace_line(t_ms: f64, rows: &[(u32, [f32; 3], [f32; 3])]) -> String {
+    let mut s = format!("{{\"t_ms\":{t_ms:.1},\"v\":[");
+    for (i, (id, p, v)) in rows.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "[{id},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}]",
+            p[0], p[1], p[2], v[0], v[1], v[2]
+        ));
+    }
+    s.push_str("]}");
+    s
+}
+
+fn number_after(line: &str, key: &str) -> Option<f64> {
+    let i = line.find(key)? + key.len();
+    let rest = &line[i..];
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+'))).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// Parses a trace written with [`TRACE_HEADER`] + [`trace_line`].
+pub fn parse_trace(text: &str) -> Result<Trace, String> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    match lines.next() {
+        Some(h) if h.trim() == TRACE_HEADER => {}
+        _ => return Err("missing larp-sync-trace v1 header".to_owned()),
+    }
+    let mut by_id: std::collections::BTreeMap<u32, Vec<Sample>> = std::collections::BTreeMap::new();
+    for (n, line) in lines.enumerate() {
+        let t = number_after(line, "\"t_ms\":").ok_or_else(|| format!("line {}: no t_ms", n + 2))?;
+        let Some(vi) = line.find("\"v\":[") else { return Err(format!("line {}: no v", n + 2)) };
+        let body = &line[vi + 5..];
+        for row in body.split('[').skip(1) {
+            let row = row.split(']').next().unwrap_or("");
+            let nums: Vec<f64> = row.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if nums.len() != 7 {
+                return Err(format!("line {}: row with {} numbers", n + 2, nums.len()));
+            }
+            let f = |i: usize| nums[i] as f32;
+            by_id.entry(nums[0] as u32).or_default().push(Sample {
+                t_ms: t,
+                pos: [f(1), f(2), f(3)],
+                vel: [f(4), f(5), f(6)],
+            });
+        }
+    }
+    let mut tracks = Vec::new();
+    for (id, mut samples) in by_id {
+        samples.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms));
+        samples.dedup_by(|a, b| a.t_ms == b.t_ms);
+        if samples.len() >= 2 {
+            tracks.push(Track { id, samples });
+        }
+    }
+    Ok(Trace { tracks })
+}
+
+// ---------------------------------------------------------------- synthetic traces
+
+/// Synthetic set (straight, curve, brake-stop-go), sampled every `step_ms` for `secs`.
+pub fn synthetic(step_ms: f64, secs: f64) -> Trace {
+    let mut tracks = Vec::new();
+    let n = (secs * 1000.0 / step_ms) as usize;
+    // Straight 15 m/s.
+    tracks.push(Track {
+        id: 1,
+        samples: (0..=n)
+            .map(|k| {
+                let t = k as f64 * step_ms;
+                let x = (15.0 * t / 1000.0) as f32;
+                Sample { t_ms: t, pos: [x, 0.0, 0.0], vel: [15.0, 0.0, 0.0] }
+            })
+            .collect(),
+    });
+    // Circle radius 30 m at 12 m/s.
+    tracks.push(Track {
+        id: 2,
+        samples: (0..=n)
+            .map(|k| {
+                let t = k as f64 * step_ms;
+                let w = 12.0 / 30.0;
+                let a = (w * t / 1000.0) as f32;
+                Sample {
+                    t_ms: t,
+                    pos: [30.0 * a.cos(), 30.0 * a.sin(), 0.0],
+                    vel: [-12.0 * a.sin(), 12.0 * a.cos(), 0.0],
+                }
+            })
+            .collect(),
+    });
+    // 20 m/s, brake at 5 m/s^2 to a stop, wait 3 s, accelerate at 3 m/s^2, repeating.
+    let mut samples = Vec::new();
+    let (mut x, mut v, mut phase_t, mut phase) = (0.0f64, 20.0f64, 0.0f64, 0u8);
+    for k in 0..=n {
+        let t = k as f64 * step_ms;
+        samples.push(Sample { t_ms: t, pos: [x as f32, 10.0, 0.0], vel: [v as f32, 0.0, 0.0] });
+        let dt = step_ms / 1000.0;
+        phase_t += dt;
+        let acc = match phase {
+            0 if phase_t > 2.0 => {
+                phase = 1;
+                phase_t = 0.0;
+                0.0
+            }
+            1 => -5.0,
+            2 if phase_t > 3.0 => {
+                phase = 3;
+                phase_t = 0.0;
+                0.0
+            }
+            3 => 3.0,
+            _ => 0.0,
+        };
+        let nv = (v + acc * dt).max(0.0);
+        if phase == 1 && nv == 0.0 {
+            phase = 2;
+            phase_t = 0.0;
+        }
+        if phase == 3 && nv >= 20.0 {
+            phase = 0;
+            phase_t = 0.0;
+        }
+        x += (v + nv.min(20.0)) * 0.5 * dt;
+        v = nv.min(20.0);
+    }
+    tracks.push(Track { id: 3, samples });
+    Trace { tracks }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn perfect() -> NetModel {
+        NetModel { one_way_ms: 0.0, jitter_ms: 0.0, loss: 0.0, send_ms: 0.0, seed: 1 }
+    }
+
+    #[test]
+    fn hermite_matches_endpoints_and_straight_motion() {
+        let a = Sample { t_ms: 0.0, pos: [0.0; 3], vel: [10.0, 0.0, 0.0] };
+        let b = Sample { t_ms: 1000.0, pos: [10.0, 0.0, 0.0], vel: [10.0, 0.0, 0.0] };
+        assert_eq!(hermite(&a, &b, 0.0), a.pos);
+        assert_eq!(hermite(&a, &b, 1000.0), b.pos);
+        assert!((hermite(&a, &b, 500.0)[0] - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn delivery_is_deterministic_and_drops_by_loss() {
+        let tr = synthetic(66.0, 10.0);
+        let net = NetModel { loss: 0.5, ..NetModel::default() };
+        let a = deliver(&tr.tracks[0], net);
+        let b = deliver(&tr.tracks[0], net);
+        assert_eq!(a, b);
+        let ratio = a.len() as f64 / tr.tracks[0].samples.len() as f64;
+        assert!((0.35..0.65).contains(&ratio), "{ratio}");
+        assert!(a.windows(2).all(|w| w[0].0 <= w[1].0), "sorted by arrival");
+    }
+
+    #[test]
+    fn zero_delay_interp_on_perfect_network_tracks_truth() {
+        let tr = synthetic(66.0, 10.0);
+        let r = evaluate(&tr, Strategy::InterpA { delay_ms: 0.0 }, perfect(), 60.0);
+        assert!(r.frames > 1000);
+        assert!(r.err_median_m < 0.05, "{r:?}");
+        assert_eq!(r.warps, 0);
+    }
+
+    #[test]
+    fn delay_shows_up_as_lag_error() {
+        let tr = Trace { tracks: vec![synthetic(66.0, 10.0).tracks[0].clone()] }; // straight 15 m/s
+        let r = evaluate(&tr, Strategy::DelayedC { delay_ms: 200.0 }, perfect(), 60.0);
+        assert!((r.err_median_m - 3.0).abs() < 0.1, "15 m/s x 200 ms = 3 m, got {r:?}");
+    }
+
+    #[test]
+    fn standard_set_runs_on_a_lossy_link_without_warps_on_smooth_paths() {
+        let tr = synthetic(66.0, 30.0);
+        let net = NetModel::default();
+        for st in Strategy::standard_set() {
+            let r = evaluate(&tr, st, net, 60.0);
+            assert!(r.frames > 4000, "{} {r:?}", st.name());
+            assert_eq!(r.warps, 0, "{} {r:?}", st.name());
+        }
+        let rep = report(&tr, &Strategy::standard_set(), net, 60.0);
+        assert!(rep.contains("RC5 model") && rep.contains("B blend"));
+    }
+
+    #[test]
+    fn trace_round_trip() {
+        let mut text = String::from(TRACE_HEADER);
+        text.push('\n');
+        text.push_str(&trace_line(0.0, &[(7, [1.0, 2.0, 3.0], [0.5, 0.0, 0.0]), (8, [0.0; 3], [0.0; 3])]));
+        text.push('\n');
+        text.push_str(&trace_line(100.0, &[(7, [1.05, 2.0, 3.0], [0.5, 0.0, 0.0])]));
+        text.push('\n');
+        let tr = parse_trace(&text).expect("parse");
+        assert_eq!(tr.tracks.len(), 1, "single-sample tracks are dropped");
+        assert_eq!(tr.tracks[0].id, 7);
+        assert_eq!(tr.tracks[0].samples.len(), 2);
+        assert!((tr.tracks[0].samples[1].pos[0] - 1.05).abs() < 1e-6);
+        assert!(parse_trace("{}\n").is_err());
+    }
+}
