@@ -1,5 +1,7 @@
 # RC7 sync plan: progress log (P0-P4)
 
+> RC8 update: The four experimental switches described below now default to enabled. Set each to `0` to restore the RC7 control. The results below refer to the development build.
+
 Branch `traffic-hybrid`, base RC7 `0fe2f58` (kept as reference and rollback: `git checkout 0fe2f58`,
 or set every new switch below to its default). Wire 30 and IPC 28 unchanged. Local commits only.
 
