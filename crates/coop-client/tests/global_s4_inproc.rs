@@ -1,0 +1,295 @@
+//! Sync v3 / S4: in-process end-to-end tests of the global active directory (server) and the
+//! client cache, through a seeded lossy link. Deterministic and fast (no sockets, no game):
+//! - loss of unreliable pages/deltas with recovery through the cache's sync requests;
+//! - reconnection (cache reset + directory re-attach) back to full parity;
+//! - generation-fenced removals and id reuse;
+//! - priorities under saturation (near entities reach the cache before far ones, every tier
+//!   keeps being updated).
+//!
+//! The reliable lane (despawns, sync requests) is modelled as lossless-but-delayed by one
+//! tick, as the real reliable channel retransmits.
+
+use std::collections::BTreeMap;
+
+use coop_client::global_cache::GlobalPopCache;
+use coop_proto::global_pop::GlobalPopEntry;
+use coop_proto::{PopPedKind, PopVehKind, ReliableMsg, UnreliableMsg, VehicleKind, pop_despawn_reason, vflag};
+use coop_server::global_pop::GlobalPopDirectory;
+
+struct Link {
+    state: u64,
+    loss: f64,
+    sent: u64,
+    dropped: u64,
+}
+
+impl Link {
+    fn new(seed: u64, loss: f64) -> Self {
+        Self { state: seed | 1, loss, sent: 0, dropped: 0 }
+    }
+    fn drop_next(&mut self) -> bool {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        let r = (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64;
+        self.sent += 1;
+        let d = r < self.loss;
+        if d {
+            self.dropped += 1;
+        }
+        d
+    }
+}
+
+fn veh(id: u16, generation: u16, owner: u8, x: f32) -> GlobalPopEntry {
+    GlobalPopEntry {
+        net_id: id,
+        entity_gen: generation,
+        owner_id: owner,
+        kind: PopVehKind::Ambient as u8,
+        sub_kind: VehicleKind::Ground as u8,
+        pop_type: 2,
+        flags: vflag::ENGINE_ON,
+        model_hash: 0xbeef_0000 + u64::from(id),
+        veh_net_id: 0,
+        pos: [x, 0.0, 5.0],
+        heading: 0.0,
+    }
+}
+
+fn ped(id: u16, generation: u16, owner: u8, x: f32) -> GlobalPopEntry {
+    GlobalPopEntry {
+        net_id: id,
+        entity_gen: generation,
+        owner_id: owner,
+        kind: PopPedKind::Ambient as u8,
+        sub_kind: 0,
+        pop_type: 0,
+        flags: 0,
+        model_hash: 0xcafe_0000 + u64::from(id),
+        veh_net_id: 0,
+        pos: [x, 5.0, 5.0],
+        heading: 0.0,
+    }
+}
+
+/// One tick: server plans for `pid`, the link drops some unreliable messages, the cache applies
+/// the rest; the cache's sync request (if any) reaches the server on the reliable lane.
+fn pump(dir: &mut GlobalPopDirectory, cache: &mut GlobalPopCache, pid: u8, pos: [f32; 3], now: u64, link: &mut Link) {
+    let out = dir.plan_peer_tick(pid, pos, [0.0; 3], false, now);
+    for m in out.reliable_despawns {
+        if let ReliableMsg::PopGlobalDespawn { sync_epoch, server_total_peds, server_total_vehs, peds, vehicles, .. } = m {
+            cache.apply_despawn(sync_epoch, server_total_peds, server_total_vehs, &peds, &vehicles, now);
+        }
+    }
+    for m in out.unreliable {
+        if link.drop_next() {
+            continue;
+        }
+        match m {
+            UnreliableMsg::PopGlobalPage {
+                sync_epoch,
+                snapshot_seq,
+                is_veh,
+                page_idx,
+                page_count,
+                server_total_peds,
+                server_total_vehs,
+                entries,
+            } => cache.apply_page(
+                sync_epoch,
+                snapshot_seq,
+                is_veh,
+                page_idx,
+                page_count,
+                server_total_peds,
+                server_total_vehs,
+                &entries,
+                now,
+            ),
+            UnreliableMsg::PopGlobalDelta { sync_epoch, is_veh, server_total_peds, server_total_vehs, deltas } => {
+                cache.apply_delta(sync_epoch, is_veh, server_total_peds, server_total_vehs, &deltas, now);
+            }
+            _ => {}
+        }
+    }
+    if let Some(ReliableMsg::PopGlobalSyncReq { sync_epoch, snapshot_seq, full_resync, missing_ped_pages, missing_veh_pages }) =
+        cache.poll_sync_req(now)
+    {
+        dir.handle_sync_req(pid, pos, sync_epoch, snapshot_seq, full_resync, &missing_ped_pages, &missing_veh_pages, now);
+    }
+}
+
+fn parity(dir: &GlobalPopDirectory, cache: &GlobalPopCache) -> (bool, usize, usize) {
+    let want_p = dir.ped_ids_and_gens();
+    let want_v = dir.veh_ids_and_gens();
+    let got_p: BTreeMap<u16, u16> = cache.peds().iter().map(|(&k, e)| (k, e.entry.entity_gen)).collect();
+    let got_v: BTreeMap<u16, u16> = cache.vehs().iter().map(|(&k, e)| (k, e.entry.entity_gen)).collect();
+    (want_p == got_p && want_v == got_v, got_p.len(), got_v.len())
+}
+
+fn populate(dir: &mut GlobalPopDirectory, peds: u16, vehs: u16, now: u64) {
+    for i in 0..peds {
+        dir.upsert_ped(ped(i + 1, 1, 2, f32::from(i) * 3.0), 1.0, false, now);
+    }
+    for i in 0..vehs {
+        dir.upsert_veh(veh(i + 1, 1, 2, f32::from(i) * 3.0), 8.0, false, now);
+    }
+}
+
+/// Ticks until parity or `max_ms`; returns the time parity was reached.
+fn run_until_parity(
+    dir: &mut GlobalPopDirectory,
+    cache: &mut GlobalPopCache,
+    pid: u8,
+    pos: [f32; 3],
+    start: u64,
+    max_ms: u64,
+    link: &mut Link,
+) -> Option<u64> {
+    let mut now = start;
+    while now <= start + max_ms {
+        pump(dir, cache, pid, pos, now, link);
+        if parity(dir, cache).0 {
+            return Some(now);
+        }
+        now += 33;
+    }
+    None
+}
+
+#[test]
+fn loss_recovers_full_parity_through_sync_requests_across_seeds() {
+    for (loss, seeds, max_ms) in [(0.10, 20u64, 30_000u64), (0.30, 5, 60_000)] {
+        let mut worst = 0u64;
+        let mut dropped = 0u64;
+        for seed in 1..=seeds {
+            let mut dir = GlobalPopDirectory::new(1);
+            populate(&mut dir, 400, 500, 1_000);
+            let mut cache = GlobalPopCache::default();
+            cache.on_connected(1_000);
+            dir.attach_recipient(1, [0.0; 3], 1_000);
+            let mut link = Link::new(seed * 7919, loss);
+            let t = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], 1_000, max_ms, &mut link)
+                .unwrap_or_else(|| panic!("loss {loss} seed {seed}: no parity in {max_ms} ms: {:?}", parity(&dir, &cache)));
+            worst = worst.max(t - 1_000);
+            dropped += link.dropped;
+        }
+        eprintln!("s4 loss {:.0} %: {seeds} seeds, all reached parity, worst {worst} ms, {dropped} datagrams dropped", loss * 100.0);
+        assert!(dropped > 0);
+    }
+}
+
+#[test]
+fn reconnection_resets_and_reaches_parity_again_including_changes_while_away() {
+    let mut dir = GlobalPopDirectory::new(1);
+    populate(&mut dir, 200, 300, 1_000);
+    let mut cache = GlobalPopCache::default();
+    cache.on_connected(1_000);
+    dir.attach_recipient(1, [0.0; 3], 1_000);
+    let mut link = Link::new(3, 0.02);
+    let t1 = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], 1_000, 20_000, &mut link).expect("first parity");
+
+    // Disconnect: while away, entities die, an id is reused with a new generation, others are born.
+    dir.detach_recipient(1);
+    for id in 1..=20u16 {
+        assert!(dir.remove_veh(id, pop_despawn_reason::EXPLICIT_OWNER));
+    }
+    dir.upsert_veh(veh(5, 2, 2, 999.0), 8.0, false, t1 + 100); // id 5 reused, generation 2
+    for id in 601..=640u16 {
+        dir.upsert_ped(ped(id, 1, 3, 50.0), 1.0, false, t1 + 100);
+    }
+
+    // Reconnect.
+    cache.reset();
+    cache.on_connected(t1 + 5_000);
+    dir.attach_recipient(1, [0.0; 3], t1 + 5_000);
+    let t2 = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], t1 + 5_000, 20_000, &mut link)
+        .unwrap_or_else(|| panic!("no parity after reconnect: {:?}", parity(&dir, &cache)));
+    eprintln!("s4 reconnect: first parity {} ms, parity again {} ms after reconnect", t1 - 1_000, t2 - (t1 + 5_000));
+    assert!(t2 > t1);
+    assert_eq!(cache.vehs().get(&5).map(|e| e.entry.entity_gen), Some(2), "reused id carries the new generation");
+    assert!(cache.vehs().get(&6).is_none(), "removed while away stays removed");
+    assert!(cache.peds().contains_key(&640), "born while away is present");
+}
+
+#[test]
+fn live_removal_is_generation_fenced_and_a_reused_id_is_not_deleted() {
+    let mut dir = GlobalPopDirectory::new(1);
+    populate(&mut dir, 10, 30, 1_000);
+    let mut cache = GlobalPopCache::default();
+    cache.on_connected(1_000);
+    dir.attach_recipient(1, [0.0; 3], 1_000);
+    let mut link = Link::new(11, 0.0);
+    let t = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], 1_000, 10_000, &mut link).expect("parity");
+    // Remove id 7 and immediately reuse it with generation 2 before the despawn is delivered.
+    assert!(dir.remove_veh(7, pop_despawn_reason::EXPLICIT_OWNER));
+    dir.upsert_veh(veh(7, 2, 2, 12.0), 8.0, false, t + 10);
+    let t2 = run_until_parity(&mut dir, &mut cache, 1, [0.0; 3], t + 33, 10_000, &mut link)
+        .unwrap_or_else(|| panic!("no parity: {:?}", parity(&dir, &cache)));
+    assert!(t2 > t);
+    assert_eq!(cache.vehs().get(&7).map(|e| e.entry.entity_gen), Some(2), "the old-generation despawn must not remove the new life");
+}
+
+#[test]
+fn saturation_serves_near_before_far_and_no_tier_starves() {
+    // 1,500 vehicles spread to 3 km plus 800 peds; a recipient at the origin. Ids grow with
+    // distance REVERSED (id 1 is the farthest) so id order cannot pass for distance order.
+    let mut dir = GlobalPopDirectory::new(1);
+    let x_of = |id: u16| f32::from(1_500 - id) * 2.0;
+    for id in 1..=1_500u16 {
+        dir.upsert_veh(veh(id, 1, 2, x_of(id)), 8.0, false, 1_000);
+    }
+    for i in 0..800u16 {
+        dir.upsert_ped(ped(i + 1, 1, 2, f32::from(i) * 3.5), 1.0, false, 1_000);
+    }
+    let mut cache = GlobalPopCache::default();
+    cache.on_connected(1_000);
+    dir.attach_recipient(1, [0.0; 3], 1_000);
+    let mut link = Link::new(5, 0.05);
+    // Catch-up order: when do the nearest and the farthest vehicle first reach the cache?
+    let mut seen: BTreeMap<u16, u64> = BTreeMap::new();
+    let mut now = 1_000;
+    let t = loop {
+        pump(&mut dir, &mut cache, 1, [0.0; 3], now, &mut link);
+        for id in [1u16, 750, 1_500] {
+            if !seen.contains_key(&id) && cache.vehs().contains_key(&id) {
+                seen.insert(id, now - 1_000);
+            }
+        }
+        if parity(&dir, &cache).0 {
+            break now;
+        }
+        assert!(now < 61_000, "no parity under saturation: {:?}", parity(&dir, &cache));
+        now += 33;
+    };
+    eprintln!("s4 saturation: parity after {} ms; first seen during catch-up (ms): {seen:?}", t - 1_000);
+
+    // Steady state: move every vehicle and check each LOD tier keeps receiving updates.
+    let moved: Vec<u16> = vec![1_500, 1_476, 1_400, 1_000, 100]; // 0 m, 48 m, 200 m, 1,000 m, 2,800 m
+    for &id in &moved {
+        dir.upsert_veh(veh(id, 1, 2, x_of(id) + 30.0), 8.0, false, t + 50);
+    }
+    let mut now = t + 66;
+    let deadline = t + 30_000;
+    let mut first_update: BTreeMap<u16, u64> = BTreeMap::new();
+    while now <= deadline && first_update.len() < moved.len() {
+        pump(&mut dir, &mut cache, 1, [0.0; 3], now, &mut link);
+        for &id in &moved {
+            let want = x_of(id) + 30.0;
+            if !first_update.contains_key(&id)
+                && cache.vehs().get(&id).is_some_and(|e| (e.entry.pos[0] - want).abs() < 2.5)
+            {
+                first_update.insert(id, now - t);
+            }
+        }
+        now += 33;
+    }
+    eprintln!("s4 saturation: first steady update after a move (ms): {first_update:?}");
+    assert_eq!(first_update.len(), moved.len(), "every tier must be updated within 30 s: {first_update:?}");
+    // Near before far (tier cadence 10 Hz .. 0.2 Hz): the nearest update arrives no later than the farthest.
+    assert!(first_update[&1_500] <= first_update[&100], "{first_update:?}");
+    assert!(first_update[&1_500] <= 2_000, "near entity updated slowly: {first_update:?}");
+}

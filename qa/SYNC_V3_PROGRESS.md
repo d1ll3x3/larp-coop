@@ -311,7 +311,38 @@ differs from the mirror ped's (reused id). Tests:
 Still not implemented (needs the live evidence first): a defined state for parent-absent occupants
 (hold hidden, or release on foot with a native task).
 
+## S4 — global directory and priorities
+
+### S4.1 Audit (code reading)
+
+- `coop-server/src/global_pop.rs` (directory), `coop-client/src/global_cache.rs` (cache),
+  `coop-proto/src/global_pop.rs` (types, LOD tiers 60 / 280 / 800 m, MTU-safe chunkers). Membership is
+  global for every client; distance changes only cadence and payload. Removals are reliable and
+  generation-fenced; catch-up is paged and byte-budgeted; missing pages and full resyncs go through
+  `PopGlobalSyncReq`.
+- Existing coverage: process-level e2e tests (`coop-client/tests/global_active_network.rs`: four
+  clients, 1,640 entities, reconnect; 10 % loss over 60 ms WAN) and unit tests on both sides.
+  Missing: a fast, deterministic test that couples the directory and the cache directly through loss,
+  reconnection with changes while away, id reuse, and saturation priorities.
+
+### S4.2 In-process end-to-end tests (verified)
+
+`crates/coop-client/tests/global_s4_inproc.rs`: directory -> seeded lossy link -> cache, with the
+cache's sync requests going back on a reliable lane. Results from
+`cargo test --offline --locked -p coop-client --test global_s4_inproc -- --nocapture`:
+
+| test | result |
+|---|---|
+| loss 10 % (20 seeds) and 30 % (5 seeds), 400 peds + 500 vehicles | full id+generation parity in every seed; worst 1.2 s (10 %), 1.7 s (30 %) |
+| reconnection with 20 removals, an id reused with a new generation and 40 births while away | parity 0.2 s after reconnect; reused id carries generation 2; removed stays removed |
+| live removal + immediate reuse of the id before the despawn arrives | the old-generation despawn does not delete the new life |
+| saturation: 1,500 vehicles to 3 km (ids anti-correlated with distance) + 800 peds, 5 % loss | parity 1.9 s; catch-up serves the nearest first (0 ms) and the farthest last (1.5 s); after moves: 0–200 m updated in 66 ms, 1 km in 3.7 s, 2.8 km in 4.6 s (no tier starves) |
+
+Conclusion: the directory/cache layer already behaves as the plan asks under these conditions; no
+S4 code change is justified by evidence yet. Remaining S4 risk lives in the game side (materialization,
+S1/S3) and in real WAN behaviour, which these in-process tests do not model (no reordering of
+reliable frames, no bandwidth contention with other channels).
+
 ## Next
 
 - S2: real-trace run, then an observe-mode game prototype.
-- S3: peds/occupants audit; S4: global directory and priorities audit.
