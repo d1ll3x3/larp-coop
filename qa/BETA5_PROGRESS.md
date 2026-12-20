@@ -289,3 +289,27 @@ with and without loss, a 1.5 s blackout beyond the quick repeats (spaced refresh
 
 Each would bump the wire version (30 -> 31) and needs a compatibility rejection test; none is done in
 this phase (plan: keep wire/IPC and compatibility).
+
+## S10 — global parity and priorities at scale (verified offline)
+
+`coop-client/tests/global_s4_inproc.rs` `s10_scale_2400_entities_four_recipients_parity_cost_and_no_far_starvation`:
+1,200 peds + 1,200 vehicles over ~4 km, three owners, four recipients at 0 / 1.3 / 2.6 / 3.9 km, 5 %
+loss, 1 in 10 vehicles moving (0.5 m every 3 ticks), 60 s simulated at 33 ms ticks.
+
+| measure | result |
+|---|---|
+| directory parity (id + generation) per recipient | 1,947 / 1,947 / 1,980 / 1,914 ms |
+| every cache holds all 2,400 entities wherever it stands | yes |
+| downlink per recipient (estimated sealed bytes) | 9.4 KB/s average (462–664 KB over 60 s) |
+| server planning + client apply per tick, 4 recipients | release p50 343 µs, p99 419 µs (debug p50 2.0 ms) |
+| client cache payload | ~131 KB (`CachedGlobalEntity` x 2,400) |
+| near vs far freshness at the end | near vehicle within 0.5 m of truth; the vehicle 3.99 km away was updated (it carries an older position from its slow tier) |
+
+Directory, simulation and physical presence are different things here: the test covers the directory
+(server records) and each client's cache; which entities a game materializes (S1/S3/S5) and who
+simulates them (S9) are not simulated. Coverage was not reduced to improve any figure.
+
+A first version of this test moved no vehicle (`now % 99` never matched the 33 ms steps) and passed the
+far-update check trivially; fixed before recording the numbers above.
+
+Pending: a live session at this scale (bytes, CPU and memory on real hardware and a real WAN).

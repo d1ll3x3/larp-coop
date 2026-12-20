@@ -578,3 +578,89 @@ fn late_old_identity_page_is_repaired_by_the_owner_refresh() {
     }
     eprintln!("s4 late old page: regressed={regressed}, repaired {} ms later", now - t_old);
 }
+
+/// Sync v3 / S10: 2,400 active entities spread over ~4 km, four recipients at different places,
+/// 5 % loss, entities moving every tick. Directory = server records; cache = each client's copy;
+/// physical presence (what a game materializes) is not simulated here.
+#[test]
+fn s10_scale_2400_entities_four_recipients_parity_cost_and_no_far_starvation() {
+    use std::time::Instant;
+    let mut dir = GlobalPopDirectory::new(1);
+    let n_peds = 1_200u16;
+    let n_vehs = 1_200u16;
+    let place = |i: u16| -> f32 { f32::from(i % 400) * 10.0 }; // 0..4 km along x
+    for i in 1..=n_peds {
+        dir.upsert_ped(ped(i, 1, 2 + (i % 3) as u8, place(i)), 1.0, false, 1_000);
+    }
+    for i in 1..=n_vehs {
+        dir.upsert_veh(veh(i, 1, 2 + (i % 3) as u8, place(i)), 8.0, false, 1_000);
+    }
+    assert_eq!(dir.total_entities(), 2_400);
+    let recipients: [(u8, [f32; 3]); 4] = [(1, [0.0; 3]), (5, [1_300.0, 0.0, 0.0]), (6, [2_600.0, 0.0, 0.0]), (7, [3_900.0, 0.0, 0.0])];
+    let mut caches: Vec<GlobalPopCache> = (0..4).map(|_| GlobalPopCache::default()).collect();
+    let mut links: Vec<Link> = (0..4).map(|k| Link::new(100 + k, 0.05)).collect();
+    for (k, (pid, pos)) in recipients.iter().enumerate() {
+        caches[k].on_connected(1_000);
+        dir.attach_recipient(*pid, *pos, 1_000);
+    }
+    let mut parity_at: [Option<u64>; 4] = [None; 4];
+    let mut tick_cpu_us: Vec<u128> = Vec::new();
+    let mut now = 1_000u64;
+    let mut tick = 0u64;
+    let offset = |tick: u64| (tick / 3 % 40) as f32 * 0.5; // advances 0.5 m every 3 ticks, wraps at 20 m
+    while now < 61_000 {
+        // Every 3rd tick, 1 in 10 vehicles moves (traffic), with the same generation and owner.
+        if tick.is_multiple_of(3) {
+            for i in (1..=n_vehs).step_by(10) {
+                dir.upsert_veh(veh(i, 1, 2 + (i % 3) as u8, place(i) + offset(tick)), 8.0, false, now);
+            }
+        }
+        tick += 1;
+        let t0 = Instant::now();
+        for (k, (pid, pos)) in recipients.iter().enumerate() {
+            pump(&mut dir, &mut caches[k], *pid, *pos, now, &mut links[k]);
+        }
+        tick_cpu_us.push(t0.elapsed().as_micros());
+        for k in 0..4 {
+            if parity_at[k].is_none() && parity(&dir, &caches[k]).0 {
+                parity_at[k] = Some(now - 1_000);
+            }
+        }
+        now += 33;
+    }
+    let bytes: Vec<u64> = recipients.iter().map(|(pid, _)| dir.recipient_tx_bytes(*pid)).collect();
+    tick_cpu_us.sort_unstable();
+    let p50 = tick_cpu_us[tick_cpu_us.len() / 2];
+    let p99 = tick_cpu_us[tick_cpu_us.len() * 99 / 100];
+    let cache_bytes = caches[0].peds().len() * std::mem::size_of::<coop_client::global_cache::CachedGlobalEntity>()
+        + caches[0].vehs().len() * std::mem::size_of::<coop_client::global_cache::CachedGlobalEntity>();
+    eprintln!(
+        "s10 scale: 2,400 entities, 4 recipients, 5 % loss, 60 s: parity at {parity_at:?} ms; tx bytes per recipient {bytes:?} (avg {:.1} KB/s); server plan + client apply per tick p50 {p50} us p99 {p99} us ({} build, 4 recipients); cache payload ~{} KB per client",
+        bytes.iter().sum::<u64>() as f64 / 4.0 / 60.0 / 1024.0,
+        if cfg!(debug_assertions) { "debug" } else { "release" },
+        cache_bytes / 1024
+    );
+    for (k, p) in parity_at.iter().enumerate() {
+        assert!(p.is_some_and(|t| t <= 20_000), "recipient {k} parity: {parity_at:?}");
+    }
+    // Every recipient holds every entity (directory parity), wherever it stands.
+    for c in &caches {
+        assert_eq!(c.peds().len() + c.vehs().len(), 2_400);
+    }
+    // No far starvation: the farthest moving vehicle from recipient 1 (~3.99 km) was updated.
+    let far_id = (1..=n_vehs).step_by(10).max_by(|a, b| place(*a).total_cmp(&place(*b))).expect("ids");
+    let want = dir.veh_ids_and_gens();
+    assert!(want.contains_key(&far_id));
+    let got_x = caches[0].vehs().get(&far_id).map(|e| e.entry.pos[0]).expect("far vehicle cached");
+    let near_id = (1..=n_vehs).step_by(10).min_by(|a, b| place(*a).total_cmp(&place(*b))).expect("ids");
+    let near_x = caches[0].vehs().get(&near_id).map(|e| e.entry.pos[0]).expect("near vehicle cached");
+    let truth_off = offset(tick - 1);
+    eprintln!(
+        "s10 freshness at the end: near offset seen {:.1} m, far offset seen {:.1} m, truth {truth_off:.1} m (moves 0..19.5 m)",
+        near_x - place(near_id),
+        got_x - place(far_id)
+    );
+    // The far vehicle (~3.99 km) must have received at least one update after it started moving.
+    assert!(got_x - place(far_id) > 0.0, "far vehicle never updated: {got_x} vs {}", place(far_id));
+    assert!((near_x - place(near_id) - truth_off).abs() <= 2.0, "near vehicle must be current");
+}
