@@ -158,3 +158,10 @@ one command with modes `combinado` (default) / `control` / `suavidad` / `pasajer
   - no stray processes at the end;
   - the repeat path waits for the game process to exit before relaunching.
 - **Reassignment under loss.** Already covered by the S4 in-process suite (`global_s4_inproc.rs`), which is part of the 910 passing tests; not repeated here.
+
+## 10. Correction found while checking the passenger natives
+
+The passenger fix called `CLEAR_PED_TASKS` with one cell. Every existing call in this build passes
+two cells, `(ped, false)` (`win/fight.rs`, `win/game.rs` revive path), and `qa/MOVEMENT_HANDOFF.md`
+records that this call breaks a `TaskStandStill(-1)` cleanly. The call now uses the same two-cell
+form. Package binaries were rebuilt from this commit.

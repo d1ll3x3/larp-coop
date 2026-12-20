@@ -5270,7 +5270,7 @@ unsafe fn try_seat_mirror(pid: Entity, vid: Entity, seat: i8, now: f64, retry_at
         if seat_now {
             if clear {
                 // Non-immediate clear: drops the on-foot task without ejecting anyone.
-                call(Native::ClearPedTasks, Args::new().entity(pid));
+                call(Native::ClearPedTasks, Args::new().entity(pid).flag(false));
             }
             call(Native::SetPedIntoVehicle, Args::new().entity(pid).entity(vid).int(i32::from(seat)));
             call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(pid).int(1));
