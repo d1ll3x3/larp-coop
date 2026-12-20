@@ -205,7 +205,7 @@ DLL's `sync_*` enabled lines per run (`flags.txt`).
 
 ### Candidate package (outside git)
 
-`~/Descargas/LARP-Beta5-Pulido-local`: binaries from `25c9974` (DLL + Linux client/server/launcher with
+`~/Descargas/LARP-Beta5-Pulido-local`: binaries from `25c9974` (refreshed to `f4809ae` after block 6) (DLL + Linux client/server/launcher with
 Direct), `SHA256SUMS.txt`, `BUILD-COMMIT.txt`, `prueba-pulido.sh` (`--check` preflight; modes `control`,
 `s0`, `s1`, `s3`, `b`, `oriented`, `hold`, `combined`; DLL flags exported to the game, bridge flags given to
 the guest client only; refuses flags inherited from the shell), Spanish guide `GUIA-PRUEBA.md`
@@ -285,3 +285,12 @@ offset), and the output did change while on.
   per-recipient cap 4,096; steady budget, 26 entities per page). Green: recovered at 137 s (77 + 60).
 - Cost: about one identity page per 26 owned entities per minute per owner.
 - Rollback: restore the removal after the last step.
+
+### Regression after block 6 (commit `f4809ae`)
+
+882 workspace tests passed (0 failed), clippy Linux and MSVC 0 warnings, Wine isolated 563 passed,
+release builds OK. Candidate refreshed to `f4809ae` (previous binaries kept in `control-25c9974/`),
+`prueba-pulido.sh --check` OK.
+
+Still pending (needs the game / a person): the candidate's modes in game, one real hour in the city and
+a session with a second human. Nothing here is validated in game.
