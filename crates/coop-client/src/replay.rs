@@ -234,13 +234,18 @@ impl ConvergenceTracker {
     }
 }
 
-/// Formats captured frames as a `larp-sync-trace` v1 text (vehicles only: id, position, velocity).
+/// Formats captured frames as a `larp-sync-trace` v1 text (vehicles only: id, generation,
+/// position, velocity).
 pub fn capture_trace_text(frames: &[CapturedFrame]) -> String {
     let mut s = String::from(coop_proto::sync_eval::TRACE_HEADER);
     s.push('\n');
     for f in frames {
-        let rows: Vec<(u32, [f32; 3], [f32; 3])> =
-            f.vehs.iter().filter(|v| v.active != 0 && v.net_id != 0).map(|v| (u32::from(v.net_id), v.pos, v.vel)).collect();
+        let rows: Vec<coop_proto::sync_eval::TraceRow> = f
+            .vehs
+            .iter()
+            .filter(|v| v.active != 0 && v.net_id != 0)
+            .map(|v| (u32::from(v.net_id), u32::from(v.entity_gen), v.pos, v.vel))
+            .collect();
         s.push_str(&coop_proto::sync_eval::trace_line(f64::from(f.offset_ms), &rows));
         s.push('\n');
     }

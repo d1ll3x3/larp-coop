@@ -29,19 +29,31 @@ pub struct Sample {
     pub vel: [f32; 3],
 }
 
-/// One entity's samples, sorted by time.
+/// One continuous life of one entity, sorted by time. A net id that disappears and comes
+/// back, changes generation, or has a time gap above [`MAX_GAP_MS`] starts a new segment.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Track {
     pub id: u32,
+    pub generation: u32,
+    pub segment: u32,
     pub samples: Vec<Sample>,
 }
+
+/// Longest gap (ms) between two samples of one segment.
+pub const MAX_GAP_MS: f64 = 1_000.0;
+/// Trace times must lie in `0..=MAX_TRACE_MS` (24 h).
+pub const MAX_TRACE_MS: f64 = 86_400_000.0;
+/// Positions beyond this (m) on any axis are rejected.
+pub const MAX_COORD_M: f64 = 100_000.0;
+/// Longest render loop per track (frames), a guard against malformed input.
+pub const MAX_FRAMES_PER_TRACK: f64 = 10_000_000.0;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Trace {
     pub tracks: Vec<Track>,
 }
 
-/// Acceleration above this (m/s^2) between consecutive frames counts as a jerk event.
+/// Acceleration above this (m/s^2) between consecutive frames counts as a high-acceleration frame.
 pub const JERK_LIMIT_MPS2: f32 = 40.0;
 /// A frame-to-frame jump above this (m) counts as a warp.
 pub const WARP_M: f32 = 5.0;
@@ -100,7 +112,9 @@ pub struct Score {
     pub frames: usize,
     pub err_median_m: f32,
     pub err_p95_m: f32,
-    pub jerk_per_veh_min: f32,
+    /// Frames whose frame-to-frame acceleration exceeds [`JERK_LIMIT_MPS2`], per vehicle-minute.
+    /// A numeric proxy only: not a measure of perceived stutter.
+    pub accel_frames_per_veh_min: f32,
     pub warps: usize,
 }
 
@@ -179,7 +193,7 @@ impl Rng {
 
 /// `(arrival time, sample)` sorted by arrival.
 pub fn deliver(track: &Track, net: NetModel) -> Vec<(f64, Sample)> {
-    let mut rng = Rng(net.seed ^ (u64::from(track.id).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1);
+    let mut rng = Rng(net.seed ^ ((u64::from(track.id) << 32 | u64::from(track.segment)).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1);
     let mut out = Vec::with_capacity(track.samples.len());
     let mut last_sent = f64::NEG_INFINITY;
     for s in &track.samples {
@@ -272,13 +286,16 @@ fn decay(dt_ms: f64, tau_ms: f64) -> f32 {
 
 /// Scores one strategy over the whole trace.
 pub fn evaluate(trace: &Trace, strategy: Strategy, net: NetModel, fps: f64) -> Score {
-    let frame_ms = 1000.0 / fps.max(1.0);
+    let frame_ms = 1000.0 / if fps.is_finite() { fps.clamp(1.0, 1000.0) } else { 60.0 };
     let mut errs: Vec<f32> = Vec::new();
     let mut jerks = 0usize;
     let mut warps = 0usize;
     let mut veh_ms = 0.0f64;
     for track in &trace.tracks {
         let (Some(first), Some(last)) = (track.samples.first(), track.samples.last()) else { continue };
+        if !(first.t_ms.is_finite() && last.t_ms.is_finite()) || (last.t_ms - first.t_ms) / frame_ms > MAX_FRAMES_PER_TRACK {
+            continue;
+        }
         let arrivals = deliver(track, net);
         let mut buf: Vec<Sample> = Vec::new();
         let mut next = 0usize;
@@ -325,7 +342,7 @@ pub fn evaluate(trace: &Trace, strategy: Strategy, net: NetModel, fps: f64) -> S
         frames: errs.len(),
         err_median_m: pct(0.5),
         err_p95_m: pct(0.95),
-        jerk_per_veh_min: if veh_ms > 0.0 { (jerks as f64 / (veh_ms / 60_000.0)) as f32 } else { 0.0 },
+        accel_frames_per_veh_min: if veh_ms > 0.0 { (jerks as f64 / (veh_ms / 60_000.0)) as f32 } else { 0.0 },
         warps,
     }
 }
@@ -341,7 +358,9 @@ pub fn report(trace: &Trace, strategies: &[Strategy], net: NetModel, fps: f64) -
         net.seed,
         trace.tracks.len()
     );
-    s.push_str("| strategy | frames | error median (m) | error p95 (m) | jerk / veh-min | warps |\n|---|---:|---:|---:|---:|---:|\n");
+    s.push_str(
+        "| strategy | frames | error median (m) | error p95 (m) | frames |a|>40 m/s2 per veh-min | warps |\n|---|---:|---:|---:|---:|---:|\n",
+    );
     for st in strategies {
         let r = evaluate(trace, *st, net, fps);
         s.push_str(&format!(
@@ -350,7 +369,7 @@ pub fn report(trace: &Trace, strategies: &[Strategy], net: NetModel, fps: f64) -
             r.frames,
             r.err_median_m,
             r.err_p95_m,
-            r.jerk_per_veh_min,
+            r.accel_frames_per_veh_min,
             r.warps
         ));
     }
@@ -362,15 +381,18 @@ pub fn report(trace: &Trace, strategies: &[Strategy], net: NetModel, fps: f64) -
 /// Trace header line written first in every trace file.
 pub const TRACE_HEADER: &str = "{\"format\":\"larp-sync-trace\",\"version\":1}";
 
-/// One trace line: `{"t_ms":T,"v":[[id,x,y,z,vx,vy,vz],...]}`.
-pub fn trace_line(t_ms: f64, rows: &[(u32, [f32; 3], [f32; 3])]) -> String {
+/// One trace row: `(net id, generation, position, velocity)`.
+pub type TraceRow = (u32, u32, [f32; 3], [f32; 3]);
+
+/// One trace line: `{"t_ms":T,"v":[[id,gen,x,y,z,vx,vy,vz],...]}`.
+pub fn trace_line(t_ms: f64, rows: &[TraceRow]) -> String {
     let mut s = format!("{{\"t_ms\":{t_ms:.1},\"v\":[");
-    for (i, (id, p, v)) in rows.iter().enumerate() {
+    for (i, (id, generation, p, v)) in rows.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
         s.push_str(&format!(
-            "[{id},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}]",
+            "[{id},{generation},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}]",
             p[0], p[1], p[2], v[0], v[1], v[2]
         ));
     }
@@ -385,41 +407,68 @@ fn number_after(line: &str, key: &str) -> Option<f64> {
     rest[..end].parse().ok()
 }
 
-/// Parses a trace written with [`TRACE_HEADER`] + [`trace_line`].
+/// Parses a trace written with [`TRACE_HEADER`] + [`trace_line`], splitting each net id into
+/// segments (absent in a frame then back, generation change, or gap above [`MAX_GAP_MS`]).
+/// Rejects non-finite or out-of-range times and positions, and times that go backwards.
 pub fn parse_trace(text: &str) -> Result<Trace, String> {
+    use std::collections::BTreeMap;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     match lines.next() {
         Some(h) if h.trim() == TRACE_HEADER => {}
         _ => return Err("missing larp-sync-trace v1 header".to_owned()),
     }
-    let mut by_id: std::collections::BTreeMap<u32, Vec<Sample>> = std::collections::BTreeMap::new();
-    for (n, line) in lines.enumerate() {
-        let t = number_after(line, "\"t_ms\":").ok_or_else(|| format!("line {}: no t_ms", n + 2))?;
-        let Some(vi) = line.find("\"v\":[") else { return Err(format!("line {}: no v", n + 2)) };
+    // net id -> (index of the frame it was last seen in, generation, open segment)
+    let mut open: BTreeMap<u32, (usize, u32, Track)> = BTreeMap::new();
+    let mut done: Vec<Track> = Vec::new();
+    let mut next_segment = 0u32;
+    let mut prev_t = f64::NEG_INFINITY;
+    for (frame, line) in lines.enumerate() {
+        let n = frame + 2;
+        let t = number_after(line, "\"t_ms\":").ok_or_else(|| format!("line {n}: no t_ms"))?;
+        if !t.is_finite() || !(0.0..=MAX_TRACE_MS).contains(&t) {
+            return Err(format!("line {n}: t_ms out of range"));
+        }
+        if t < prev_t {
+            return Err(format!("line {n}: t_ms goes backwards"));
+        }
+        prev_t = t;
+        let Some(vi) = line.find("\"v\":[") else { return Err(format!("line {n}: no v")) };
         let body = &line[vi + 5..];
         for row in body.split('[').skip(1) {
             let row = row.split(']').next().unwrap_or("");
             let nums: Vec<f64> = row.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            if nums.len() != 7 {
-                return Err(format!("line {}: row with {} numbers", n + 2, nums.len()));
+            if nums.len() != 8 {
+                return Err(format!("line {n}: row with {} numbers", nums.len()));
             }
+            if nums.iter().any(|x| !x.is_finite()) || nums[2..5].iter().any(|x| x.abs() > MAX_COORD_M) {
+                return Err(format!("line {n}: non-finite or out-of-range value"));
+            }
+            let id = nums[0] as u32;
+            let generation = nums[1] as u32;
             let f = |i: usize| nums[i] as f32;
-            by_id.entry(nums[0] as u32).or_default().push(Sample {
-                t_ms: t,
-                pos: [f(1), f(2), f(3)],
-                vel: [f(4), f(5), f(6)],
+            let sample = Sample { t_ms: t, pos: [f(2), f(3), f(4)], vel: [f(5), f(6), f(7)] };
+            let continues = open.get(&id).is_some_and(|(seen, g, tr)| {
+                *seen + 1 == frame
+                    && *g == generation
+                    && tr.samples.last().is_some_and(|l| t - l.t_ms <= MAX_GAP_MS && t > l.t_ms)
             });
+            if continues {
+                let e = open.get_mut(&id).expect("checked");
+                e.0 = frame;
+                e.2.samples.push(sample);
+            } else {
+                if let Some((_, _, tr)) = open.remove(&id) {
+                    done.push(tr);
+                }
+                open.insert(id, (frame, generation, Track { id, generation, segment: next_segment, samples: vec![sample] }));
+                next_segment += 1;
+            }
         }
     }
-    let mut tracks = Vec::new();
-    for (id, mut samples) in by_id {
-        samples.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms));
-        samples.dedup_by(|a, b| a.t_ms == b.t_ms);
-        if samples.len() >= 2 {
-            tracks.push(Track { id, samples });
-        }
-    }
-    Ok(Trace { tracks })
+    done.extend(open.into_values().map(|(_, _, tr)| tr));
+    done.retain(|tr| tr.samples.len() >= 2);
+    done.sort_by_key(|tr| tr.segment);
+    Ok(Trace { tracks: done })
 }
 
 // ---------------------------------------------------------------- synthetic traces
@@ -431,6 +480,8 @@ pub fn synthetic(step_ms: f64, secs: f64) -> Trace {
     // Straight 15 m/s.
     tracks.push(Track {
         id: 1,
+        generation: 1,
+        segment: 0,
         samples: (0..=n)
             .map(|k| {
                 let t = k as f64 * step_ms;
@@ -442,6 +493,8 @@ pub fn synthetic(step_ms: f64, secs: f64) -> Trace {
     // Circle radius 30 m at 12 m/s.
     tracks.push(Track {
         id: 2,
+        generation: 1,
+        segment: 1,
         samples: (0..=n)
             .map(|k| {
                 let t = k as f64 * step_ms;
@@ -490,7 +543,7 @@ pub fn synthetic(step_ms: f64, secs: f64) -> Trace {
         x += (v + nv.min(20.0)) * 0.5 * dt;
         v = nv.min(20.0);
     }
-    tracks.push(Track { id: 3, samples });
+    tracks.push(Track { id: 3, generation: 1, segment: 2, samples });
     Trace { tracks }
 }
 
@@ -552,19 +605,75 @@ mod tests {
         assert!(rep.contains("RC5 model") && rep.contains("B blend"));
     }
 
+    fn row(id: u32, generation: u32, x: f32) -> TraceRow {
+        (id, generation, [x, 0.0, 0.0], [1.0, 0.0, 0.0])
+    }
+
+    fn text(frames: &[(f64, Vec<TraceRow>)]) -> String {
+        let mut t = String::from(TRACE_HEADER);
+        t.push('\n');
+        for (ms, rows) in frames {
+            t.push_str(&trace_line(*ms, rows));
+            t.push('\n');
+        }
+        t
+    }
+
     #[test]
     fn trace_round_trip() {
-        let mut text = String::from(TRACE_HEADER);
-        text.push('\n');
-        text.push_str(&trace_line(0.0, &[(7, [1.0, 2.0, 3.0], [0.5, 0.0, 0.0]), (8, [0.0; 3], [0.0; 3])]));
-        text.push('\n');
-        text.push_str(&trace_line(100.0, &[(7, [1.05, 2.0, 3.0], [0.5, 0.0, 0.0])]));
-        text.push('\n');
-        let tr = parse_trace(&text).expect("parse");
-        assert_eq!(tr.tracks.len(), 1, "single-sample tracks are dropped");
-        assert_eq!(tr.tracks[0].id, 7);
-        assert_eq!(tr.tracks[0].samples.len(), 2);
-        assert!((tr.tracks[0].samples[1].pos[0] - 1.05).abs() < 1e-6);
+        let tr = parse_trace(&text(&[
+            (0.0, vec![row(7, 1, 1.0), row(8, 1, 0.0)]),
+            (100.0, vec![row(7, 1, 1.1)]),
+        ]))
+        .expect("parse");
+        assert_eq!(tr.tracks.len(), 1, "single-sample segments are dropped");
+        assert_eq!((tr.tracks[0].id, tr.tracks[0].samples.len()), (7, 2));
+        assert!((tr.tracks[0].samples[1].pos[0] - 1.1).abs() < 1e-6);
         assert!(parse_trace("{}\n").is_err());
+    }
+
+    #[test]
+    fn reused_id_disappearance_gap_and_generation_split_segments() {
+        let tr = parse_trace(&text(&[
+            (0.0, vec![row(5, 1, 0.0)]),
+            (100.0, vec![row(5, 1, 0.1)]),
+            (200.0, vec![]),                  // gone for a frame
+            (300.0, vec![row(5, 1, 50.0)]),   // reused id: new segment, never interpolated with the old life
+            (400.0, vec![row(5, 1, 50.1)]),
+            (500.0, vec![row(5, 2, 90.0)]),   // generation change
+            (600.0, vec![row(5, 2, 90.1)]),
+            (5_000.0, vec![row(5, 2, 95.0)]), // long gap
+            (5_100.0, vec![row(5, 2, 95.1)]),
+        ]))
+        .expect("parse");
+        let lens: Vec<usize> = tr.tracks.iter().map(|t| t.samples.len()).collect();
+        assert_eq!(lens, vec![2, 2, 2, 2], "{tr:?}");
+        assert!(tr.tracks.windows(2).all(|w| w[0].segment < w[1].segment));
+        assert_eq!(tr.tracks[2].generation, 2);
+    }
+
+    #[test]
+    fn rejects_bad_times_and_values() {
+        let bad_t = format!("{TRACE_HEADER}\n{{\"t_ms\":1e300,\"v\":[]}}\n");
+        assert!(parse_trace(&bad_t).is_err());
+        let back = text(&[(100.0, vec![row(1, 1, 0.0)]), (50.0, vec![row(1, 1, 0.0)])]);
+        assert!(parse_trace(&back).is_err());
+        let far = text(&[(0.0, vec![(1, 1, [1e9, 0.0, 0.0], [0.0; 3])])]);
+        assert!(parse_trace(&far).is_err());
+        let nan = format!("{TRACE_HEADER}\n{{\"t_ms\":0.0,\"v\":[[1,1,NaN,0,0,0,0,0]]}}\n");
+        assert!(parse_trace(&nan).is_err());
+        // A huge but valid span is skipped by the frame guard instead of looping.
+        let tr = Trace {
+            tracks: vec![Track {
+                id: 1,
+                generation: 1,
+                segment: 0,
+                samples: vec![
+                    Sample { t_ms: 0.0, pos: [0.0; 3], vel: [0.0; 3] },
+                    Sample { t_ms: 1e12, pos: [0.0; 3], vel: [0.0; 3] },
+                ],
+            }],
+        };
+        assert_eq!(evaluate(&tr, Strategy::InterpA { delay_ms: 0.0 }, perfect(), 60.0).frames, 0);
     }
 }

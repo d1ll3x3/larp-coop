@@ -195,8 +195,14 @@ read-only reader of the counter and is left open.
 
 - Every strategy sees the same samples, the same seeded arrivals (one-way delay + uniform jitter +
   loss, reordering allowed) and the same render frames. Error is measured against the truth **at
-  render time**, so lag is error. Jerk = frame-to-frame acceleration above 40 m/s^2 per vehicle-minute;
-  warps = frame jumps above 5 m.
+  render time**, so lag is error. "Accel frames" = frames whose frame-to-frame acceleration exceeds
+  40 m/s^2, per vehicle-minute: a numeric proxy, **not** a measure of perceived stutter. Warps = frame
+  jumps above 5 m.
+- Trace parsing splits each net id into lives: a new segment when the id is absent in a frame and comes
+  back (reused id), when its generation changes, or after a gap above 1 s; samples are never
+  interpolated across lives. Non-finite or out-of-range times/positions and backwards times are
+  rejected; a per-track frame cap guards the render loop (tests
+  `reused_id_disappearance_gap_and_generation_split_segments`, `rejects_bad_times_and_values`).
 - Strategies: `RC5 model` (a model of the shipped pipeline: interpolation 100 ms behind, written
   every 16 ms in whole ms, held by the game with at most 25 ms extrapolation, game work at most
   every 10 ms — a model, not the code), `A` (session-timeline interpolation every frame), `B`
@@ -217,7 +223,7 @@ CARGO_BUILD_JOBS=3 cargo run --offline --locked -q -p coop-client -- sync-eval -
 ### S2.2 First synthetic results (model only — not validation)
 
 Synthetic set: straight 15 m/s, circle r=30 m at 12 m/s, brake-stop-go, owner samples every 66 ms,
-60 s. Error median / p95 in m, jerk per vehicle-minute:
+60 s. Error median / p95 in m, accel frames per vehicle-minute:
 
 | link | RC5 model | A 100 ms | A 60 ms | B 20 ms tau 150 | B 60 ms tau 300 | C 200 ms |
 |---|---|---|---|---|---|---|
@@ -229,12 +235,12 @@ Synthetic set: straight 15 m/s, circle r=30 m at 12 m/s, brake-stop-go, owner sa
 Readings (hypotheses for the live A/B, not conclusions):
 
 - At 60 fps the RC5 model and A-100 are the same: the 6/16 ms sampling is not what limits them;
-  the 100 ms delay is (lag ~ speed x delay). At 144 fps the model's hold/pacing adds jerk.
-- Shortening the delay alone (A 60) extrapolates more often and jerks; B keeps the short delay
-  but hides corrections, and wins on error and jerk in every profile here.
+  the 100 ms delay is (lag ~ speed x delay). At 144 fps the model's hold/pacing adds accel frames.
+- Shortening the delay alone (A 60) extrapolates more often and adds accel frames; B keeps the short
+  delay but hides corrections, and wins on error and accel frames in every profile here.
 - C is smooth but trails by ~2.4 m: only for far, non-interactive entities.
 - Limits: synthetic paths with exact velocities; no physics, collisions, suspension or engine
-  steering; the jerk metric grows with fps. A real trace (capture above) is needed before choosing.
+  steering; the accel-frame count grows with fps. A real trace (capture above) is needed before choosing.
 
 Next for S2: run `sync-eval --trace` on a captured street trace; then a game-side prototype of the
 chosen strategy behind a flag, first in observe mode (log its target next to RC5's, no commands).
