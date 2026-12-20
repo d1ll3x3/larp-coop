@@ -2146,6 +2146,42 @@ mod tests {
     }
 
     #[test]
+    fn four_occupants_with_a_foreign_seat_and_a_late_spawn() {
+        // Seats -1 (driver), 0, 1, 2. Seat 1 is held by someone else (local player or another
+        // ped); the ped for seat 2 spawns 1.2 s late. Seat checks every 500 ms, as the DLL does.
+        let foreign: Entity = [0xf00d, 0];
+        let mut seated = [false; 4];
+        let mut orders: Vec<(usize, f64, bool, bool, bool)> = Vec::new();
+        for tick in 0..12 {
+            let now = f64::from(tick) * 500.0;
+            for (i, sat) in seated.iter_mut().enumerate() {
+                if i == 3 && now < 1_200.0 {
+                    continue; // not spawned yet
+                }
+                let occupant = if i == 2 { Some(foreign) } else if *sat { Some([i as u64 + 1, 0]) } else { None };
+                let already = *sat;
+                let seat_now = !already && seat_retry_due(occupant, now, 0.0);
+                let (stand, clear, seat) = seat_orders(already, seat_now, true, true);
+                orders.push((i, now, stand, clear, seat));
+                if seat {
+                    *sat = true;
+                }
+            }
+        }
+        // Never a stand-still in the same tick as a seat placement; a placement always clears first.
+        assert!(orders.iter().all(|o| !(o.2 && o.4)));
+        assert!(orders.iter().filter(|o| o.4).all(|o| o.3));
+        // The foreign occupant is never displaced; that ped only waits standing still.
+        assert!(orders.iter().filter(|o| o.0 == 2).all(|o| !o.4 && o.2));
+        // Driver and passenger 0 seat on the first check; the late passenger on its first check.
+        assert_eq!((seated[0], seated[1], seated[2], seated[3]), (true, true, false, true));
+        let late_first = orders.iter().find(|o| o.0 == 3).map(|o| (o.1, o.4));
+        assert_eq!(late_first, Some((1_500.0, true)));
+        // Seated peds get no orders afterwards.
+        assert!(orders.iter().filter(|o| o.0 == 0 && o.1 > 0.0).all(|o| !o.2 && !o.3 && !o.4));
+    }
+
+    #[test]
     fn seat_placement_never_carries_a_stand_still_into_the_seat() {
         assert_eq!(seat_orders(false, true, true, false), (true, false, true), "old: stand + seat in one tick");
         assert_eq!(seat_orders(false, true, true, true), (false, true, true), "fix: clear then seat");

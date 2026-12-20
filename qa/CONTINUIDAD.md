@@ -129,3 +129,32 @@ one command with modes `combinado` (default) / `control` / `suavidad` / `pasajer
 - Boats keep the warp rule (9 of the 10 remaining warps); not changed on purpose.
 - Resume: run the package (`combinado`, then `control` on another launch), read `INFORME.md` of
   both folders; if smoothing wins, make it default; read `sync_cont pax` types for seated peds.
+
+## 9. Additional blocks
+
+- **Loss and jitter.** `traj_eval` got seeded loss and jitter. With 5 % loss and 0-80 ms jitter, the slot error p95 rises from 2.6-4.2 m to 3.4-5.5 m.
+  DLL stage on those slots:
+
+| actuator model | variant | warps | err p95 (m) | visible stops <50/50-120/>120 | rush frames 
+| ideal | control | 11 | 16.03 | 0/0/0 | 91046 
+| ideal | trajectory | 4 | 9.61 | 0/0/0 | 78751 
+| ideal | trajectory + smooth | 4 | 9.63 | 0/0/0 | 78705 
+| no effect beyond 100 m | control | 804 | 56.76 | 0/89/1691 | 8880 
+| no effect beyond 100 m | trajectory | 35 | 17.84 | 0/33/608 | 66794 
+| no effect beyond 100 m | trajectory + smooth | 0 | 26.65 | 0/21/157 | 61431 
+
+  Smoothing keeps 0 warps. Visible stops beyond 120 m drop from 608 to 157.
+- **Braking and queueing at a crossing.** `braking_and_queueing_at_a_crossing_is_never_a_stall`: cruise, brake to 0, a 6 s queue and pull-away with a working actuator give 0 stalls and 0 warps, with and without smoothing. Blocked corridors return before the progress check, so a queued body is never followed through the car in front.
+- **Four occupants.** `four_occupants_with_a_foreign_seat_and_a_late_spawn`:
+  - no stand-still and seat placement in the same tick;
+  - every placement clears first;
+  - a foreign-held seat is never taken;
+  - a late spawn is seated on its first check;
+  - seated peds get no further orders.
+- **Repeated test runs.** `--ensayo` with `LARP_QA_ENSAYO_REPEATS=5`:
+  - 6 runs, each FIN, each in its own folder;
+  - at most 2 helper processes alive at any time (one HUD, one simulated bot);
+  - `exec` replaces the script on repeat, so nothing accumulates;
+  - no stray processes at the end;
+  - the repeat path waits for the game process to exit before relaunching.
+- **Reassignment under loss.** Already covered by the S4 in-process suite (`global_s4_inproc.rs`), which is part of the 910 passing tests; not repeated here.

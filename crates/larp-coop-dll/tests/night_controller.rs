@@ -631,3 +631,32 @@ fn smoothing_removes_the_periodic_visible_stops_of_a_dead_actuator() {
     assert!(sm.rush_frames < t.rush_frames);
     assert_eq!(sm.warps, 0);
 }
+
+/// Always-on: braking to a stop at a crossing, waiting 6 s and pulling away again with a working
+/// actuator is never judged as a stall (no coordinate follow, no warp), with or without smoothing.
+#[test]
+fn braking_and_queueing_at_a_crossing_is_never_a_stall() {
+    let mut rows = Vec::new();
+    let (mut y, mut v) = (0.0f32, 12.0f32);
+    for k in 0..1_200u64 {
+        let t = k * 16;
+        let ts = t as f32 / 1000.0;
+        // 0-3 s cruise, 3-5 s brake to 0, 5-11 s queue, 11-14 s pull away to 10 m/s.
+        v = if ts < 3.0 {
+            12.0
+        } else if ts < 5.0 {
+            (12.0 - 6.0 * (ts - 3.0)).max(0.0)
+        } else if ts < 11.0 {
+            0.0
+        } else {
+            (3.4 * (ts - 11.0)).min(10.0)
+        };
+        y += v * 0.016;
+        rows.push(SlotRow { t, id: 1, pos: [40.0, y, 0.0], vel: [0.0, v, 0.0], heading: 0.0, truth: [40.0, y, 0.0], dist: 40.0 });
+    }
+    let _ = v;
+    for smooth in [false, true] {
+        let s = run_slots(&rows, SlotModel { dead_beyond_m: f32::INFINITY, ask_latency_ms: 0, trajectory: true, smooth });
+        assert_eq!((s.stalls, s.warps), (0, 0), "smooth={smooth}");
+    }
+}

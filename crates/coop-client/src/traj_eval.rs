@@ -22,6 +22,25 @@ const FRAME_MS: u64 = 16;
 #[derive(Debug, Clone, Copy)]
 pub struct Model {
     pub one_way_ms: u64,
+    /// Uniform extra delay `0..=jitter_ms` per datagram (seeded).
+    pub jitter_ms: u64,
+    /// Datagram loss in percent (seeded).
+    pub loss_pct: u32,
+    pub seed: u64,
+}
+
+impl Model {
+    pub fn clean(one_way_ms: u64) -> Model {
+        Model { one_way_ms, jitter_ms: 0, loss_pct: 0, seed: 1 }
+    }
+}
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// One receiver frame of one vehicle.
@@ -69,6 +88,7 @@ pub fn run(frames: &[CapturedFrame], m: Model) -> Out {
     let mut inflight: Vec<(u64, PopVehState)> = Vec::new();
     let mut rx: BTreeMap<u16, (PopVehInterp, u64)> = BTreeMap::new();
     let mut next_send = 0u64;
+    let mut rng = m.seed;
     let mut t = 0u64;
     while t <= end_ms + 1_000 {
         if t >= next_send && t <= end_ms {
@@ -116,7 +136,11 @@ pub fn run(frames: &[CapturedFrame], m: Model) -> Out {
                         let d = (st.pos[0] - anchor[0]).hypot(st.pos[1] - anchor[1]);
                         out.intervals.push((d, st.vel[0].hypot(st.vel[1]), t - p));
                     }
-                    inflight.push((t + m.one_way_ms, *st));
+                    let lost = m.loss_pct > 0 && splitmix(&mut rng) % 100 < u64::from(m.loss_pct);
+                    let jitter = if m.jitter_ms > 0 { splitmix(&mut rng) % (m.jitter_ms + 1) } else { 0 };
+                    if !lost {
+                        inflight.push((t + m.one_way_ms + jitter, *st));
+                    }
                 }
             }
         }
@@ -236,8 +260,8 @@ mod tests {
         // Hypothesis tested and refuted on the real scheduler: a moving car 200 m away is NOT left on
         // the 2 s tier-3 period; `prioritize_veh_tier` promotes moving vehicles, so the slot the mirror
         // receives stays within a few metres of the owner at any distance (no stop-go leaps).
-        let far = run(&frames_line(300, 12.0, 200.0), Model { one_way_ms: 40 });
-        let near = run(&frames_line(300, 12.0, 40.0), Model { one_way_ms: 40 });
+        let far = run(&frames_line(300, 12.0, 200.0), Model::clean(40));
+        let near = run(&frames_line(300, 12.0, 40.0), Model::clean(40));
         let p50 = |o: &Out| {
             let mut v: Vec<f32> = o.intervals.iter().map(|x| x.2 as f32).collect();
             q(&mut v, 0.5)
@@ -256,8 +280,10 @@ mod tests {
     fn saved_capture_slot_trajectories() {
         let Ok(path) = std::env::var("LARP_COOP_TRAJ_CAPTURE") else { return };
         let frames = crate::replay::parse_capture_file(&std::fs::read_to_string(&path).expect("read")).expect("parse");
-        let o = run(&frames, Model { one_way_ms: 40 });
-        println!("{}", report(&o));
+        let loss: u32 = std::env::var("LARP_COOP_TRAJ_LOSS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let jitter: u64 = std::env::var("LARP_COOP_TRAJ_JITTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let o = run(&frames, Model { one_way_ms: 40, jitter_ms: jitter, loss_pct: loss, seed: 7 });
+        println!("loss {loss} % jitter 0..{jitter} ms\n{}", report(&o));
         if let Ok(out) = std::env::var("LARP_COOP_TRAJ_OUT") {
             std::fs::write(out, slot_trace_text(&o)).expect("write");
         }
