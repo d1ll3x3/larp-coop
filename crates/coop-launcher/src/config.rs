@@ -570,7 +570,15 @@ impl LauncherConfig {
         {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, self.to_ini())
+        // The config contains the session key. Restrict newly created files on Unix.
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.write(true).create(true).truncate(true).open(path)?;
+        std::io::Write::write_all(&mut file, self.to_ini().as_bytes())
     }
 }
 
@@ -627,23 +635,11 @@ pub fn format_server_target(addr: &str, default_port: u16) -> String {
     format!("{t}:{default_port}")
 }
 
-/// Generates a readable 12-character alphanumeric session secret from current time
-/// and process state via BLAKE3 (no extra RNG crate required).
-pub fn generate_secret() -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-    let mut hasher = blake3::Hasher::new();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0u128, |d| d.as_nanos());
-    hasher.update(&now.to_le_bytes());
-    hasher.update(&std::process::id().to_le_bytes());
-    let stack_addr = (&hasher as *const blake3::Hasher) as usize;
-    hasher.update(&stack_addr.to_le_bytes());
-    let hash = hasher.finalize();
-    hash.as_bytes()[..12]
-        .iter()
-        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
-        .collect()
+/// Generate a fresh 128-bit key from the operating system.
+pub fn generate_secret() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
 /// Resolves the effective IPC file path from config, env var, co-located `mods/`
@@ -718,8 +714,16 @@ pub fn build_client_args(
         Some(t) => t.to_owned(),
         None => {
             let formatted = format_server_target(&cfg.server_address, port);
-            if formatted.is_empty() {
-                return Err("Enter the server address (for example 100.x.x.x:27060).".into());
+            let valid = formatted.rsplit_once(':').is_some_and(|(host, port)| {
+                let host_ok = if host.contains(':') {
+                    host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+                } else {
+                    !host.is_empty() && !host.contains(['/', '?', '#', '@']) && !host.chars().any(char::is_whitespace)
+                };
+                host_ok && port.parse::<u16>().is_ok_and(|p| p > 0)
+            });
+            if !valid {
+                return Err("Enter a server IP or hostname and a port from 1 to 65535.".into());
             }
             formatted
         }
@@ -890,9 +894,21 @@ mod tests {
     }
 
     #[test]
-    fn generated_secret_is_twelve_alphanumeric_chars() {
-        let s = generate_secret();
-        assert_eq!(s.len(), 12);
+    fn direct_join_uses_invite_port_and_rejects_bad_addresses() {
+        let mut cfg = LauncherConfig { mode: Mode::Connect, secret: "test".into(), ..Default::default() };
+        for bad in ["", "http://example.org", ":5000", "host:0", "host:65536", "host:no", "host:70 key"] {
+            cfg.server_address = bad.into();
+            assert!(build_client_args(&cfg, Path::new("test.ipc"), None, None).is_err(), "{bad}");
+        }
+        cfg.server_address = " 203.0.113.8:30001 ".into();
+        let args = build_client_args(&cfg, Path::new("test.ipc"), None, None).unwrap();
+        assert_eq!(&args[..2], ["--server", "203.0.113.8:30001"]);
+    }
+
+    #[test]
+    fn generated_secret_has_128_bits() {
+        let s = generate_secret().unwrap();
+        assert_eq!(s.len(), 32);
         assert!(s.chars().all(|c| c.is_ascii_alphanumeric()));
     }
 

@@ -5,33 +5,35 @@
 
 use std::f32::consts::TAU;
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+};
 
 // ---- Studio Obsidian color tokens ----
 
-pub const BG_APP: Color32 = Color32::from_rgb(11, 14, 20);
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(14, 18, 27);
-pub const BG_TOPBAR: Color32 = Color32::from_rgb(15, 19, 29);
-pub const BG_CARD: Color32 = Color32::from_rgb(20, 25, 37);
-pub const BG_SUBCARD: Color32 = Color32::from_rgb(15, 20, 30);
-pub const BG_SURFACE: Color32 = Color32::from_rgb(27, 34, 50);
-pub const BG_HOVER: Color32 = Color32::from_rgb(35, 44, 64);
+pub const BG_APP: Color32 = Color32::from_rgb(13, 13, 24);
+pub const BG_SIDEBAR: Color32 = Color32::from_rgb(20, 19, 35);
+pub const BG_TOPBAR: Color32 = Color32::from_rgb(18, 17, 31);
+pub const BG_CARD: Color32 = Color32::from_rgb(28, 27, 46);
+pub const BG_SUBCARD: Color32 = Color32::from_rgb(21, 21, 37);
+pub const BG_SURFACE: Color32 = Color32::from_rgb(44, 41, 66);
+pub const BG_HOVER: Color32 = Color32::from_rgb(62, 54, 87);
 pub const BG_ACTIVE: Color32 = Color32::from_rgb(43, 55, 80);
 pub const BG_TERMINAL: Color32 = Color32::from_rgb(9, 12, 18);
 
-pub const BORDER_HAIRLINE: Color32 = Color32::from_rgb(29, 36, 52);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 48, 69);
+pub const BORDER_HAIRLINE: Color32 = Color32::from_rgb(47, 43, 66);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(62, 57, 86);
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(56, 70, 99);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 250);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(163, 177, 204);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(110, 126, 156);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(156, 153, 183);
 
-pub const ACCENT_BLUE: Color32 = Color32::from_rgb(56, 189, 248);
-pub const ACCENT_GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+pub const ACCENT_BLUE: Color32 = Color32::from_rgb(94, 232, 220);
+pub const ACCENT_GREEN: Color32 = Color32::from_rgb(102, 235, 169);
 pub const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 pub const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
-pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
+pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(252, 138, 187);
 pub const STATUS_GRAY: Color32 = Color32::from_rgb(100, 116, 139);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,7 +218,10 @@ pub fn sidebar_nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool, do
     painter.rect(rect, CornerRadius::same(8), bg, border, StrokeKind::Inside);
 
     if selected {
-        let bar = Rect::from_min_max(pos2(rect.left() + 2.0, rect.top() + 8.0), pos2(rect.left() + 5.0, rect.bottom() - 8.0));
+        let bar = Rect::from_min_max(
+            pos2(rect.left() + 2.0, rect.top() + 8.0),
+            pos2(rect.left() + 5.0, rect.bottom() - 8.0),
+        );
         painter.rect_filled(bar, CornerRadius::same(2), ACCENT_BLUE);
     }
 
@@ -333,4 +338,115 @@ pub fn avatar_badge(ui: &mut Ui, initials: &str, accent: Color32, size: f32) {
         FontId::proportional(size * 0.38),
         accent,
     );
+}
+
+/// Original dusk waterfront. Coordinates are relative to the right bank so the
+/// skyline stays behind the controls on small displays.
+pub fn waterfront(ui: &Ui, r: Rect) {
+    let p = ui.painter_at(r);
+    let rgb = Color32::from_rgb;
+    let ink = rgb(19, 18, 42);
+    let horizon = r.bottom() - 26.;
+    let right = r.right();
+    let mut sky = egui::Mesh::default();
+    for (y, c) in [
+        (r.top(), rgb(57, 36, 110)),
+        (r.top() + 58., rgb(198, 69, 142)),
+        (horizon, rgb(255, 154, 91)),
+        (r.bottom(), rgb(39, 29, 79)),
+    ] {
+        let n = sky.vertices.len() as u32;
+        sky.colored_vertex(pos2(r.left(), y), c);
+        sky.colored_vertex(pos2(right, y), c);
+        if n > 0 {
+            sky.add_triangle(n - 2, n - 1, n);
+            sky.add_triangle(n, n - 1, n + 1);
+        }
+    }
+    p.add(sky);
+    let sun = pos2(right - 173., horizon - 54.);
+    for i in [68, 60, 54] {
+        p.circle_filled(sun, i as f32, Color32::from_white_alpha(14));
+    }
+    for i in -48..48 {
+        if i > 0 && i % 7 < 2 {
+            continue;
+        }
+        let w = (48_f32.powi(2) - (i as f32 + 0.5).powi(2)).sqrt();
+        let y = sun.y + i as f32;
+        p.rect_filled(
+            Rect::from_min_max(pos2(sun.x - w, y), pos2(sun.x + w, y + 1.1)),
+            0,
+            rgb(255, (205 - i) as u8, 151),
+        );
+    }
+    for layer in 0..2 {
+        let mut x = right;
+        for i in 0..32 {
+            let w = (10 + (i * 29 + layer * 7) % 17) as f32;
+            let h = (12 + (i * 37 + layer * 19) % 39) as f32 + if [4, 5, 13, 16].contains(&i) { 44. } else { 0. };
+            let y = horizon - h + layer as f32 * 8.;
+            let color = if layer == 0 { rgb(105, 46, 99) } else { ink };
+            x -= w;
+            p.rect_filled(Rect::from_min_max(pos2(x, y), pos2(x + w + 1., horizon)), 0, color);
+            if h > 50. {
+                p.line_segment([pos2(x + 5., y), pos2(x + 5., y - 12.)], Stroke::new(1.5, color));
+                p.rect_filled(Rect::from_min_size(pos2(x + 2., y - 4.), vec2(w - 5., 6.)), 0, color);
+            }
+            if layer == 1 {
+                for j in 0..((h - 12.) / 6.) as i32 {
+                    if (i + j) % 3 == 0 {
+                        continue;
+                    }
+                    let light = if i % 3 == 0 { rgb(122, 227, 233) } else { rgb(248, 131, 164) };
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(x + 3., y + 5. + 6. * j as f32), vec2(w * 0.35, 1.3)),
+                        0,
+                        light,
+                    );
+                }
+            }
+        }
+    }
+    p.rect_filled(
+        Rect::from_min_size(pos2(r.left(), horizon), vec2(r.width(), 26.)),
+        0,
+        rgb(45, 28, 76),
+    );
+    for i in 0..86 {
+        let x = right - ((i * 73) % 488) as f32;
+        let y = horizon + ((i * 29) % 25) as f32;
+        p.line_segment(
+            [pos2(x, y), pos2(x + 9. + (i % 18) as f32, y)],
+            Stroke::new(1., Color32::from_rgba_unmultiplied(255, 146, 189, 110)),
+        );
+    }
+    for (dx, s) in [(51., 1.), (97., 0.65), (381., 0.80)] {
+        let top = pos2(right - dx, r.bottom() - 123. * s);
+        p.line_segment([top, pos2(top.x + 12., r.bottom())], Stroke::new(5. * s, ink));
+        for dir in [-1., 1.] {
+            for (w, h) in [(22., -32.), (46., -14.), (43., 9.), (26., 30.)] {
+                let mut prev = top;
+                for k in 1..=12 {
+                    let t = k as f32 / 12.;
+                    let pt = top + vec2(w * t * dir, h * t - 52. * t * (1. - t)) * s;
+                    p.line_segment([prev, pt], Stroke::new((7. - 6. * t) * s, ink));
+                    p.line_segment([pt, pt + vec2(dir * 4., 10. * (1. - t)) * s], Stroke::new(1.6, ink));
+                    prev = pt;
+                }
+            }
+        }
+    }
+    let mut veil = egui::Mesh::default();
+    for (x, a) in [(r.left(), 255), (r.left() + 240., 248), (right - 40., 0)] {
+        let n = veil.vertices.len() as u32;
+        for y in [r.top(), r.bottom()] {
+            veil.colored_vertex(pos2(x, y), Color32::from_rgba_unmultiplied(24, 21, 50, a));
+        }
+        if n > 0 {
+            veil.add_triangle(n - 2, n - 1, n);
+            veil.add_triangle(n, n - 1, n + 1);
+        }
+    }
+    p.add(veil);
 }

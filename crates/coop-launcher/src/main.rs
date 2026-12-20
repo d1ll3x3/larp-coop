@@ -3,7 +3,7 @@
 //!
 //! Supports three modes:
 //! - **Host Server + Play**: starts local `coop-server` + local `coop-client`
-//!   in 1 click and shows Tailscale/LAN IP + port + Copy.
+//!   in 1 click and supports direct IPv4, LAN and Tailscale invitations.
 //! - **Connect to Server**: connects `coop-client` to any `coop-server`.
 //! - **Dedicated Server Only**: runs `coop-server` headless without launching a client.
 
@@ -40,7 +40,7 @@ use crate::theme::{
 };
 use crate::updater::{ReleaseInfo, UpdateState, Updater};
 
-const WINDOW_DEFAULT_SIZE: [f32; 2] = [1040.0, 740.0];
+const WINDOW_DEFAULT_SIZE: [f32; 2] = [1160.0, 830.0];
 const WINDOW_MIN_SIZE: [f32; 2] = [720.0, 520.0];
 const WINDOW_COMPACT_BOT_SIZE: [f32; 2] = [660.0, 360.0];
 
@@ -285,7 +285,7 @@ fn main() -> eframe::Result {
         println!("coop-launcher {} ({RELEASE_CANDIDATE_TAG})", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let title = format!("larp-coop v2 Launcher — {}", launcher_version_label());
+    let title = format!("LARP Co-op  •  Direct  —  {}", launcher_version_label());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(&title)
@@ -576,6 +576,9 @@ struct LauncherApp {
     started_at: Instant,
     last_save_restore_poll: Instant,
     addrs: Arc<Mutex<HostAddresses>>,
+    network_tab: usize,
+    public_ip: String,
+    ip_lookup: Option<std::sync::mpsc::Receiver<Option<std::net::Ipv4Addr>>>,
     addrs_busy: Arc<Mutex<bool>>,
     procs: ProcessManager,
     ipc: IpcMonitor,
@@ -665,6 +668,9 @@ impl LauncherApp {
             started_at: Instant::now(),
             last_save_restore_poll: Instant::now() - Duration::from_secs(5),
             addrs: Arc::new(Mutex::new(HostAddresses::default())),
+            network_tab: 0,
+            public_ip: String::new(),
+            ip_lookup: None,
             addrs_busy: Arc::new(Mutex::new(false)),
             procs: ProcessManager::default(),
             ipc: IpcMonitor::new(ipc_path),
@@ -795,6 +801,10 @@ impl LauncherApp {
     }
 
     fn start_session(&mut self) {
+        if self.port_text.trim().parse::<u16>().ok() != Some(self.cfg.port) || self.cfg.port == 0 {
+            self.set_toast("Enter a port from 1 to 65535.", ACCENT_AMBER);
+            return;
+        }
         self.save_if_dirty(true);
         let ipc_path = config::effective_ipc_path(&self.cfg);
         self.ipc.set_path(ipc_path.clone());
@@ -1535,11 +1545,11 @@ impl LauncherApp {
         // Brand header
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(if ui.available_width()<150. {20.} else {34.}), egui::Sense::hover());
             theme::draw_icon(ui.painter(), icon_rect, Icon::Logo, ACCENT_BLUE);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("larp-coop").size(16.0).strong().color(TEXT_PRIMARY));
+                ui.label(RichText::new("LARP  CO-OP").size(if ui.available_width()<115. {14.} else {18.}).strong().color(TEXT_PRIMARY));
                 ui.label(RichText::new(launcher_version_label()).small().color(TEXT_MUTED));
             });
         });
@@ -1548,7 +1558,7 @@ impl LauncherApp {
         ui.separator();
         ui.add_space(10.0);
 
-        ui.label(RichText::new("NAVIGATION").size(10.5).strong().color(TEXT_MUTED));
+        ui.label(RichText::new("P L A Y").size(10.5).strong().color(TEXT_MUTED));
         ui.add_space(4.0);
 
         for (tab, icon, label, dot) in [
@@ -1559,6 +1569,10 @@ impl LauncherApp {
             (MainTab::Settings, Icon::Settings, "Settings", setup_warn.then_some(ACCENT_AMBER)),
             (MainTab::Logs, Icon::Logs, "Logs", has_err.then_some(ACCENT_RED)),
         ] {
+            if tab == MainTab::TestBot {
+                ui.add_space(10.);
+                ui.label(RichText::new("T O O L S").size(10.5).color(TEXT_MUTED));
+            }
             if theme::sidebar_nav_item(ui, icon, label, self.active_tab == tab, dot).clicked() {
                 self.active_tab = tab;
                 if tab == MainTab::Logs && matches!(self.log_view, LogView::Game | LogView::Crash) {
@@ -1713,93 +1727,204 @@ impl LauncherApp {
     // ---- View 1: Play ----
 
     fn render_play_hero(&mut self, ui: &mut egui::Ui, running: bool) {
-        theme::card_frame().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let start_label = match self.cfg.mode {
-                    Mode::HostPlay => "Start Server + Client",
-                    Mode::Connect => "Connect to Server",
-                    Mode::DedicatedServer => "Start Dedicated Server",
-                };
-                if running {
-                    if theme::solid_button(ui, "Stop Session", ACCENT_RED, Color32::WHITE, Vec2::new(190.0, 42.0)).clicked() {
-                        self.stop_session();
-                    }
-                } else if theme::solid_button(ui, start_label, ACCENT_GREEN, Color32::BLACK, Vec2::new(190.0, 42.0)).clicked() {
-                    self.start_session();
-                }
-
-                if self.cfg.mode != Mode::DedicatedServer {
-                    let entry = mod_files::find_game_entrypoint(Path::new(self.cfg.larp_folder.trim()));
-                    let resp = ui.add_enabled(
-                        entry.is_some(),
-                        egui::Button::new(RichText::new("Launch Game").size(13.5).strong().color(TEXT_PRIMARY))
-                            .fill(ACCENT_BLUE.linear_multiply(0.16))
-                            .stroke(Stroke::new(1.2, ACCENT_BLUE.linear_multiply(0.75)))
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(150.0, 42.0)),
-                    );
-                    let resp = match &entry {
-                        Some(p) => resp.on_hover_text(format!("Launches {} with v2 IPC & crash guard", p.display())),
-                        None => resp.on_disabled_hover_text("Select a valid larp folder in Settings first"),
-                    };
-                    if resp.clicked() {
-                        self.launch_larp();
-                    }
-                }
-
-                // Quick Share IP pill when hosting
-                if matches!(self.cfg.mode, Mode::HostPlay | Mode::DedicatedServer) {
-                    let addrs = self.addrs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let port = self.cfg.port;
-                    if let Some((tag, ip)) = addrs
-                        .tailscale
-                        .as_deref()
-                        .map(|ip| ("Tailscale", ip))
-                        .or_else(|| addrs.lan.as_deref().map(|ip| ("LAN", ip)))
-                    {
-                        let full = format!("{ip}:{port}");
-                        if theme::tinted_button(ui, &format!("Copy {tag}  {full}"), ACCENT_BLUE, Vec2::new(0.0, 42.0)).clicked() {
-                            ui.ctx().copy_text(full.clone());
-                            self.set_toast(format!("Copied {full}"), ACCENT_GREEN);
+        let wide = ui.available_width() >= 744.;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 152.), egui::Sense::hover());
+        theme::waterfront(ui, r);
+        let (title, action) = match self.cfg.mode {
+            Mode::HostPlay => ("Host a session", "Start hosting"),
+            Mode::Connect => ("Join a session", "Connect"),
+            Mode::DedicatedServer => ("Dedicated server", "Start server"),
+        };
+        let p = ui.painter();
+        let at = |x, y| r.min + Vec2::new(x, y);
+        p.text(
+            at(22., 18.),
+            egui::Align2::LEFT_TOP,
+            "L A R P    /    C O - O P",
+            FontId::proportional(12.),
+            ACCENT_BLUE,
+        );
+        p.text(
+            at(20., 39.),
+            egui::Align2::LEFT_TOP,
+            title,
+            FontId::proportional(34.),
+            Color32::WHITE,
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(at(20., 92.), r.max)),
+            |ui| {
+                ui.horizontal(|ui| {
+                    if running {
+                        if theme::solid_button(ui, "Stop session", ACCENT_RED, Color32::BLACK, Vec2::new(145., 39.)).clicked() {
+                            self.stop_session();
                         }
+                    } else if theme::solid_button(ui, action, ACCENT_BLUE, Color32::BLACK, Vec2::new(145., 39.)).clicked() {
+                        self.start_session();
                     }
-                }
-
-                if self.cfg.mode != Mode::DedicatedServer {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .checkbox(&mut self.cfg.skip_intro, RichText::new("Skip Intro Video").color(TEXT_SECONDARY))
-                            .on_hover_text(
-                                "Passes LARP_SKIP_INTRO=1 to skip only the startup intro movie (4K, 450 frames). Never disables in-game or mission videos.",
-                            )
-                            .changed()
+                    if self.cfg.mode != Mode::DedicatedServer {
+                        let entry = mod_files::find_game_entrypoint(Path::new(self.cfg.larp_folder.trim()));
+                        let live = self.ipc.status().game_live;
+                        let response = ui.add_enabled(
+                            entry.is_some() && !live,
+                            egui::Button::new(if live { "Game running" } else { "Launch game" })
+                                .fill(BG_SURFACE)
+                                .min_size(Vec2::new(121., 39.)),
+                        );
+                        if response
+                            .on_disabled_hover_text(if live {
+                                "Already attached"
+                            } else {
+                                "Choose your game folder in Settings"
+                            })
+                            .clicked()
+                        {
+                            self.launch_larp();
+                        }
+                        if wide
+                            && ui
+                                .checkbox(&mut self.cfg.skip_intro, RichText::new("Skip intro").color(Color32::WHITE))
+                                .changed()
                         {
                             self.mark_dirty();
                         }
-                    });
+                    }
+                });
+            },
+        );
+    }
+
+    fn render_network(&mut self, ui: &mut egui::Ui) {
+        let port = self.cfg.port;
+        let addrs = self.addrs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let busy = *self.addrs_busy.lock().unwrap_or_else(|e| e.into_inner());
+        let host = self.cfg.mode != Mode::Connect;
+        if let Some(rx) = &self.ip_lookup {
+            match rx.try_recv() {
+                Ok(Some(ip)) => {
+                    self.public_ip = ip.to_string();
+                    self.ip_lookup = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                _ => {
+                    self.ip_lookup = None;
+                    self.set_toast("Could not detect your IP. Enter it manually.", ACCENT_AMBER);
+                }
+            }
+        }
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                theme::section_header(ui, if host { "Invite friends" } else { "Direct connection" }, None);
+                if host {
+                    for (n, title) in ["Internet", "LAN", "Tailscale"].iter().enumerate() {
+                        ui.selectable_value(&mut self.network_tab, n, *title);
+                    }
                 }
             });
+            if !host {
+                ui.label("Paste your host’s IP:port in Server address and enter their session key. Only the host needs port forwarding.");
+                return;
+            }
+            if self.port_text.trim().parse::<u16>().ok() != Some(port) || port == 0 {
+                ui.colored_label(ACCENT_AMBER, "Enter a port from 1 to 65535.");
+                return;
+            }
+            if self.network_tab == 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled(
+                        self.ip_lookup.is_none(),
+                        egui::TextEdit::singleline(&mut self.public_ip).desired_width(145.).hint_text("Public IPv4"),
+                    );
+                    if ui
+                        .add_enabled(
+                            self.ip_lookup.is_none(),
+                            egui::Button::new(if self.ip_lookup.is_some() { "Looking up…" } else { "Detect via ipify" }),
+                        )
+                        .on_hover_text("Contacts api.ipify.org once to read your public IPv4. No session key is sent.")
+                        .clicked()
+                    {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.ip_lookup = Some(rx);
+                        thread::spawn(move || {
+                            let _ = tx.send(net::lookup_public_ip());
+                        });
+                    }
+                    let ip = net::public_v4(&self.public_ip);
+                    if ui
+                        .add_enabled(ip.is_some() && self.ip_lookup.is_none(), egui::Button::new(format!("Copy IP:{port}")))
+                        .on_hover_text("Address only. Share your key privately.")
+                        .clicked()
+                        && let Some(ip) = ip
+                    {
+                        ui.ctx().copy_text(format!("{ip}:{port}"));
+                        self.set_toast("Public address copied. Send the session key separately.", ACCENT_GREEN);
+                    }
+                    if ip.is_none() && !self.public_ip.trim().is_empty() {
+                        ui.colored_label(ACCENT_AMBER, "Public IPv4 required");
+                    }
+                });
+                let lan = addrs.lan.as_deref().unwrap_or("this PC’s LAN address");
+                ui.label(
+                    RichText::new(format!("Forward UDP {port} to {lan}:{port} for gameplay. Add TCP {port} only for save sync."))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.collapsing("Router setup & connection checks", |ui| {
+                    ui.label("1. Reserve this PC’s LAN address. Add the rule above in your router and allow it in the host firewall.");
+                    ui.label(
+                        "2. Generate a fresh session key. Start hosting, then share your public address and key privately with friends.",
+                    );
+                    ui.label("3. Test from another network. IP detection does not check the port.");
+                    ui.label("If the WAN address differs, check for double NAT, CGNAT or a VPN. Try Tailscale if needed.");
+                    ui.label("Remove the rules when finished. Do not expose the whole PC via DMZ.");
+                    if ui.add_enabled(!busy, egui::Button::new("Refresh LAN address")).clicked() {
+                        self.refresh_addresses();
+                    }
+                });
+            } else {
+                let (ip, msg) = if self.network_tab == 1 {
+                    (addrs.lan, "Use this address on the same local network.")
+                } else {
+                    (addrs.tailscale, "Both players must be on the same Tailscale network.")
+                };
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(ip) = ip {
+                        let addr = format!("{ip}:{port}");
+                        if ui.button(format!("Copy {addr}")).clicked() {
+                            ui.ctx().copy_text(addr);
+                            self.set_toast("Address copied.", ACCENT_GREEN);
+                        }
+                    } else {
+                        ui.label("No address detected");
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Refresh")).clicked() {
+                        self.refresh_addresses();
+                    }
+                    ui.label(msg);
+                });
+            }
         });
     }
 
     fn render_mode_and_session(&mut self, ui: &mut egui::Ui, running: bool) {
         theme::card_frame().show(ui, |ui| {
+            let body_width = ui.available_width();
+            ui.set_width(body_width);
             ui.horizontal_wrapped(|ui| {
-                theme::section_header(ui, "Session Setup", None);
-                ui.add_space(10.0);
+                if ui.available_width()>480. {theme::section_header(ui, "Session", None);ui.add_space(10.0);}
                 ui.add_enabled_ui(!running, |ui| {
                     for mode in [Mode::HostPlay, Mode::Connect, Mode::DedicatedServer] {
                         let selected = self.cfg.mode == mode;
                         let btn = egui::Button::new(
-                            RichText::new(mode.label())
+                            RichText::new(match mode {Mode::HostPlay=>"Host & play",Mode::Connect=>"Join",Mode::DedicatedServer=>"Dedicated"})
                                 .strong()
                                 .color(if selected { Color32::BLACK } else { TEXT_PRIMARY }),
                         )
                         .fill(if selected { ACCENT_BLUE } else { BG_SURFACE })
                         .stroke(Stroke::new(1.0, if selected { ACCENT_BLUE } else { BORDER_SUBTLE }))
                         .corner_radius(CornerRadius::same(7))
-                        .min_size(Vec2::new(142.0, 30.0));
-                        if ui.add(btn).clicked() {
+                        .min_size(Vec2::new(105.0, 32.0));
+                        if ui.add(btn).on_hover_text(mode.label()).clicked() {
                             self.cfg.set_mode(mode);
                             self.mark_dirty();
                             if mode == Mode::HostPlay && self.has_synced_solo_backup() && self.cfg.auto_restore_save {
@@ -1814,21 +1939,34 @@ impl LauncherApp {
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(5.0);
             ui.separator();
-            ui.add_space(10.0);
+            ui.add_space(5.0);
 
-            egui::Grid::new("session_grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+            let narrow = body_width < 710.0;
+            if narrow && self.cfg.mode != Mode::DedicatedServer && ui.checkbox(&mut self.cfg.skip_intro,"Skip intro").changed() {self.mark_dirty();}
+            let row = |ui: &mut egui::Ui, name: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
+                let label = egui::Label::new(RichText::new(name).color(TEXT_SECONDARY));
+                if narrow {
+                    ui.label(RichText::new(name).small().color(TEXT_MUTED));
+                    ui.horizontal_wrapped(body);
+                } else {
+                    ui.horizontal(|ui|{
+                        ui.add_sized([100., 27.],label);
+                        ui.horizontal_wrapped(body);
+                    });
+                }
+            };
+            ui.scope(|ui| {
                 if self.cfg.mode != Mode::DedicatedServer {
-                    ui.label(RichText::new("Player & Role").color(TEXT_SECONDARY));
-                    ui.horizontal_wrapped(|ui| {
+                    row(ui, "Player", &mut |ui| {
                         if ui
                             .add_enabled(!running, egui::TextEdit::singleline(&mut self.cfg.player_name).desired_width(190.0))
                             .changed()
                         {
                             self.mark_dirty();
                         }
-                        ui.add_space(8.0);
+                        if narrow {ui.end_row();} else {ui.add_space(8.0);}
                         ui.label(RichText::new("Protagonist").small().color(TEXT_MUTED));
                         ui.add_enabled_ui(!running, |ui| {
                             egui::ComboBox::from_id_salt("role_combo")
@@ -1842,38 +1980,43 @@ impl LauncherApp {
                                     }
                                 });
                         });
-                        if ui.small_button("Customize Character →").clicked() {
+                        if ui.small_button("Customize").clicked() {
                             self.active_tab = MainTab::Characters;
                         }
                     });
-                    ui.end_row();
                 }
 
-                ui.label(RichText::new("Session Secret").color(TEXT_SECONDARY));
-                ui.horizontal_wrapped(|ui| {
+                row(ui, "Session key", &mut |ui| {
                     let edit = egui::TextEdit::singleline(&mut self.cfg.secret)
                         .password(!self.show_secret)
-                        .hint_text("Shared BLAKE3 secret passphrase")
+                        .hint_text("Private key shared with friends")
                         .desired_width(240.0);
                     if ui.add_enabled(!running, edit).changed() {
                         self.mark_dirty();
                     }
+                    if narrow {ui.end_row();}
                     if ui.button(if self.show_secret { "Hide" } else { "Show" }).clicked() {
                         self.show_secret = !self.show_secret;
                     }
-                    if ui.add_enabled(!running, egui::Button::new("Generate")).clicked() {
-                        self.cfg.secret = config::generate_secret();
-                        self.show_secret = true;
+                    if ui.add_enabled(!self.cfg.secret.trim().is_empty(),egui::Button::new("Copy key")).clicked(){
+                        ui.ctx().copy_text(self.cfg.secret.trim().to_owned());
+                        self.set_toast("Key copied. Share privately.",ACCENT_GREEN);
+                    }
+                    if ui.add_enabled(!running && self.cfg.mode != Mode::Connect, egui::Button::new("Generate")).clicked() {
+                        let Ok(secret)=config::generate_secret() else{
+                            self.set_toast("System random source unavailable.",ACCENT_RED);
+                            return;
+                        };
+                        self.cfg.secret = secret;
+                        self.show_secret = false;
                         self.mark_dirty();
                         self.set_toast("Generated new session secret.", ACCENT_BLUE);
                     }
                 });
-                ui.end_row();
 
                 match self.cfg.mode {
                     Mode::HostPlay | Mode::DedicatedServer => {
-                        ui.label(RichText::new("Port & Host IPs").color(TEXT_SECONDARY));
-                        ui.horizontal_wrapped(|ui| {
+                        row(ui, "Server port", &mut |ui| {
                             if ui
                                 .add_enabled(!running, egui::TextEdit::singleline(&mut self.port_text).desired_width(76.0))
                                 .changed()
@@ -1883,31 +2026,11 @@ impl LauncherApp {
                                 self.cfg.port = p;
                                 self.mark_dirty();
                             }
-                            let busy = *self.addrs_busy.lock().unwrap_or_else(|e| e.into_inner());
-                            let addrs = self.addrs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            let port = self.cfg.port;
-                            if let Some(ts) = addrs.tailscale {
-                                let full = format!("{ts}:{port}");
-                                if ui.button(format!("Copy Tailscale {full}")).clicked() {
-                                    ui.ctx().copy_text(full.clone());
-                                    self.set_toast(format!("Copied {full}"), ACCENT_GREEN);
-                                }
-                            }
-                            if let Some(lan) = addrs.lan {
-                                let full = format!("{lan}:{port}");
-                                if ui.button(format!("Copy LAN {full}")).clicked() {
-                                    ui.ctx().copy_text(full.clone());
-                                    self.set_toast(format!("Copied {full}"), ACCENT_GREEN);
-                                }
-                            }
-                            if ui.add_enabled(!busy, egui::Button::new(if busy { "Scanning..." } else { "Refresh IPs" })).clicked() {
-                                self.refresh_addresses();
-                            }
+                            if narrow {ui.end_row();}
+                            ui.label(RichText::new("UDP for play   /   TCP for campaign saves").small().color(TEXT_MUTED));
                         });
-                        ui.end_row();
 
-                        ui.label(RichText::new("World Start").color(TEXT_SECONDARY));
-                        ui.horizontal_wrapped(|ui| {
+                        row(ui, "World", &mut |ui| {
                             ui.label(RichText::new("Clock").small().color(TEXT_MUTED));
                             if ui
                                 .add_enabled(!running, egui::TextEdit::singleline(&mut self.cfg.clock_start).desired_width(58.0))
@@ -1929,7 +2052,7 @@ impl LauncherApp {
                                         }
                                     });
                             });
-                            ui.add_space(6.0);
+                            if narrow {ui.end_row();} else {ui.add_space(6.0);}
                             ui.label(RichText::new("Players").small().color(TEXT_MUTED));
                             ui.add_enabled_ui(!running, |ui| {
                                 egui::ComboBox::from_id_salt("max_players_combo")
@@ -1987,24 +2110,22 @@ impl LauncherApp {
                                 });
                             }
                         });
-                        ui.end_row();
                     }
                     Mode::Connect => {
-                        ui.label(RichText::new("Server Address").color(TEXT_SECONDARY));
-                        ui.horizontal_wrapped(|ui| {
+                        row(ui, "Server address", &mut |ui| {
                             if ui
                                 .add_enabled(
                                     !running,
                                     egui::TextEdit::singleline(&mut self.cfg.server_address)
-                                        .hint_text("100.x.x.x:27060 or server IP:port")
+                                        .hint_text("Public IP:port, LAN or Tailscale")
                                         .desired_width(250.0),
                                 )
                                 .changed()
                             {
                                 self.mark_dirty();
                             }
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("Default Port").small().color(TEXT_MUTED));
+                            if narrow {ui.end_row();}else{ui.add_space(8.0);}
+                            ui.label(RichText::new("Default port").small().color(TEXT_MUTED));
                             if ui
                                 .add_enabled(!running, egui::TextEdit::singleline(&mut self.port_text).desired_width(72.0))
                                 .changed()
@@ -2015,7 +2136,6 @@ impl LauncherApp {
                                 self.mark_dirty();
                             }
                         });
-                        ui.end_row();
                     }
                 }
             });
@@ -2026,9 +2146,9 @@ impl LauncherApp {
         let st = self.ipc.status().clone();
         theme::card_frame().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                theme::section_header(ui, "Readiness & Engine Health", None);
+                theme::section_header(ui, "System status", None);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Open Settings →").clicked() {
+                    if ui.small_button("Open settings").clicked() {
                         self.active_tab = MainTab::Settings;
                     }
                 });
@@ -4272,7 +4392,7 @@ impl eframe::App for LauncherApp {
 
         // 1. Left navigation rail
         egui::Panel::left("studio_sidebar")
-            .exact_size(206.0)
+            .exact_size(if ui.available_width() < 850. { 153. } else { 206. })
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -4281,7 +4401,14 @@ impl eframe::App for LauncherApp {
                     .inner_margin(Margin::symmetric(12, 12)),
             )
             .show(ui, |ui| {
-                self.render_sidebar(ui);
+                if ui.available_height() < 575. {
+                    egui::ScrollArea::vertical().id_salt("short_sidebar").show(ui, |ui| {
+                        ui.set_min_height(575.);
+                        self.render_sidebar(ui);
+                    });
+                } else {
+                    self.render_sidebar(ui);
+                }
             });
 
         // 2. Slim top status bar
@@ -4336,9 +4463,11 @@ impl eframe::App for LauncherApp {
                     .show(ui, |ui| match self.active_tab {
                         MainTab::Play => {
                             self.render_play_hero(ui, running);
-                            ui.add_space(12.0);
+                            ui.add_space(23.0);
                             self.render_mode_and_session(ui, running);
                             ui.add_space(12.0);
+                            self.render_network(ui);
+                            ui.add_space(10.0);
                             self.render_play_readiness(ui);
                         }
                         MainTab::Characters => {
@@ -4742,6 +4871,9 @@ mod tests {
             started_at: Instant::now(),
             last_save_restore_poll: Instant::now() - Duration::from_secs(5),
             addrs: Arc::new(Mutex::new(HostAddresses::default())),
+            network_tab: 0,
+            public_ip: String::new(),
+            ip_lookup: None,
             addrs_busy: Arc::new(Mutex::new(false)),
             procs: ProcessManager::default(),
             ipc: IpcMonitor::new(ipc_path),

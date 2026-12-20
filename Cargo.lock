@@ -463,6 +463,7 @@ dependencies = [
  "coop-ipc",
  "coop-proto",
  "eframe",
+ "getrandom",
 ]
 
 [[package]]
