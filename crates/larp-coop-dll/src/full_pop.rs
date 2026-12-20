@@ -1308,7 +1308,16 @@ pub enum HeadroomReplaceOutcome {
     WaitingForEvictionOrCooldown,
     /// Safe 1-for-1 demotion approved.
     Replace(SmartVehReplacement),
+    /// Sync v3 S1 cascade guard (opt-in): earlier demotions did not lower the script-vehicle
+    /// counter, so demoting another live mirror would not admit the waiting one. Holds until
+    /// the counter falls or [`CASCADE_RETRY_MS`] passes (then one more probe is allowed).
+    HaltedNoSlotFreed,
 }
+
+/// Demotions in a row allowed to leave the counter unchanged before the cascade guard halts.
+pub const CASCADE_UNFREED_LIMIT: u8 = 1;
+/// After a halt, one more demotion is allowed after this long (ms) to re-test.
+pub const CASCADE_RETRY_MS: f64 = 15_000.0;
 
 /// Anti-cascade headroom replacement controller enforcing `pending_veh_evictions == 0`,
 /// `350 ms` cooldown, minimum residency dwell (`3-4 s`), out-of-view preference, and strict
@@ -1316,14 +1325,68 @@ pub enum HeadroomReplaceOutcome {
 #[derive(Debug, Default)]
 pub struct HeadroomDemoteGate {
     last_demote_ms: Option<f64>,
+    /// Sync v3 S1: halt demotions that free no counter slot (off by default).
+    cascade_guard: bool,
+    /// Counter value when the last demotion was approved (cleared once it falls below).
+    demote_counter: Option<u16>,
+    /// Approved demotions in a row that did not lower the counter.
+    unfreed: u8,
+    /// Evaluations refused by the guard (cumulative, for telemetry).
+    pub halted_total: u64,
 }
 
 impl HeadroomDemoteGate {
     pub fn reset(&mut self) {
         self.last_demote_ms = None;
+        self.demote_counter = None;
+        self.unfreed = 0;
     }
 
+    pub fn set_cascade_guard(&mut self, on: bool) {
+        if self.cascade_guard != on {
+            self.cascade_guard = on;
+            self.demote_counter = None;
+            self.unfreed = 0;
+        }
+    }
+
+    /// Runs [`Self::evaluate_inner`] behind the opt-in cascade guard. With the guard off this
+    /// is exactly the RC5 behaviour. The guard only ever refuses a demotion; it never adds one.
     pub fn evaluate(
+        &mut self,
+        candidates: &[SmartRegVehCandidate],
+        pools: PhysicalPoolState,
+        pending_veh_evictions: usize,
+        now_ms: f64,
+    ) -> HeadroomReplaceOutcome {
+        if !self.cascade_guard {
+            return self.evaluate_inner(candidates, pools, pending_veh_evictions, now_ms);
+        }
+        if let Some(c0) = self.demote_counter
+            && pools.script_veh_used < c0
+        {
+            self.demote_counter = None;
+            self.unfreed = 0;
+        }
+        let retry_due = self.last_demote_ms.is_none_or(|t| now_ms < t || now_ms - t >= CASCADE_RETRY_MS);
+        if self.unfreed >= CASCADE_UNFREED_LIMIT && !retry_due {
+            if pools.script_veh_headroom() == 0 {
+                self.halted_total += 1;
+                return HeadroomReplaceOutcome::HaltedNoSlotFreed;
+            }
+            return HeadroomReplaceOutcome::None;
+        }
+        let out = self.evaluate_inner(candidates, pools, pending_veh_evictions, now_ms);
+        if let HeadroomReplaceOutcome::Replace(_) = out {
+            if self.demote_counter.is_some() {
+                self.unfreed = self.unfreed.saturating_add(1);
+            }
+            self.demote_counter = Some(pools.script_veh_used);
+        }
+        out
+    }
+
+    fn evaluate_inner(
         &mut self,
         candidates: &[SmartRegVehCandidate],
         pools: PhysicalPoolState,
@@ -1993,6 +2056,68 @@ impl PopPresenceBreakdown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sync v3 S1: the opt-in cascade guard refuses demotions that freed no counter slot
+    /// (the RC5 replay demoted 75 mirrors while the counter stayed 79-82), allows one probe
+    /// after `CASCADE_RETRY_MS`, re-arms once the counter falls, and is a no-op when off.
+    #[test]
+    fn cascade_guard_halts_demotions_that_free_no_slot() {
+        let driving = ViewerMotion { pos: [0.0, 0.0, 0.0], vel: [25.0, 0.0, 0.0], heading_rad: 0.0 };
+        let cand = |net_id, band, pos: Vec3, mat| SmartRegVehCandidate {
+            net_id,
+            band,
+            spatial: eval_vehicle_spatial(driving, pos, [0.0; 3], band),
+            materialized: mat,
+            in_flight: false,
+            promoted: false,
+            has_seated_peds: false,
+            face_pop_blocked: false,
+            resident_ms: 10_000.0,
+        };
+        let cands: Vec<SmartRegVehCandidate> = (0..20u16)
+            .map(|i| cand(100 + i, VehPriorityBand::ParkedAmbient, [-80.0 - f32::from(i) * 5.0, 0.0, 0.0], true))
+            .chain(std::iter::once(cand(1, VehPriorityBand::ActiveTraffic, [40.0, 0.0, 0.0], false)))
+            .collect();
+        let mut pools = healthy_pools();
+        pools.script_veh_used = 80;
+        let step = 400.0; // > 350 ms cooldown
+        let run = |gate: &mut HeadroomDemoteGate, pools: PhysicalPoolState, t0: f64, n: usize| {
+            (0..n)
+                .filter(|&k| matches!(gate.evaluate(&cands, pools, 0, t0 + k as f64 * step), HeadroomReplaceOutcome::Replace(_)))
+                .count()
+        };
+
+        // Off: RC5 behaviour, a demotion on every evaluation past the cooldown.
+        let mut off = HeadroomDemoteGate::default();
+        assert_eq!(run(&mut off, pools, 10_000.0, 10), 10);
+
+        // On, counter never falls: two demotions, then halted.
+        let mut on = HeadroomDemoteGate::default();
+        on.set_cascade_guard(true);
+        assert_eq!(run(&mut on, pools, 10_000.0, 10), 2);
+        assert_eq!(on.evaluate(&cands, pools, 0, 14_400.0), HeadroomReplaceOutcome::HaltedNoSlotFreed);
+        assert!(on.halted_total > 0);
+        // One probe after the retry window, then halted again.
+        assert!(matches!(on.evaluate(&cands, pools, 0, 10_400.0 + CASCADE_RETRY_MS), HeadroomReplaceOutcome::Replace(_)));
+        assert_eq!(
+            on.evaluate(&cands, pools, 0, 10_800.0 + CASCADE_RETRY_MS),
+            HeadroomReplaceOutcome::HaltedNoSlotFreed
+        );
+
+        // Counter falls below the value at the last demotion: re-armed.
+        let mut freed = pools;
+        freed.script_veh_used = 79;
+        let mut full = freed;
+        full.script_veh_used = 80;
+        let t = 12_000.0 + CASCADE_RETRY_MS;
+        assert!(!matches!(on.evaluate(&cands, freed, 0, t), HeadroomReplaceOutcome::HaltedNoSlotFreed));
+        assert!(matches!(on.evaluate(&cands, full, 0, t + step), HeadroomReplaceOutcome::Replace(_)));
+
+        // With headroom the guard never reports a halt.
+        let mut roomy = pools;
+        roomy.script_veh_used = 10;
+        assert_eq!(on.evaluate(&cands, roomy, 0, t + 2.0 * step), HeadroomReplaceOutcome::None);
+    }
 
     fn healthy_pools() -> PhysicalPoolState {
         PhysicalPoolState {

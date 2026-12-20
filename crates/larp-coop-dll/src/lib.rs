@@ -95,6 +95,10 @@ pub mod env {
     /// `1` enables the strictly read-only Sync v3 S0 vehicle-slot census (off by default).
     pub const SYNC_S0: &str = "LARP_COOP_SYNC_S0";
     pub const SYNC_S0_ALT: &str = "COOP_SYNC_S0";
+    /// `1` enables the Sync v3 S1 cascade guard: stop demoting live mirrors at the script-vehicle
+    /// ceiling when earlier demotions freed no slot (off by default; RC5 behaviour when off).
+    pub const SYNC_S1_CASCADE_GUARD: &str = "LARP_COOP_SYNC_S1_CASCADE_GUARD";
+    pub const SYNC_S1_CASCADE_GUARD_ALT: &str = "COOP_SYNC_S1_CASCADE_GUARD";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";

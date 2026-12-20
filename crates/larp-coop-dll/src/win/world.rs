@@ -301,6 +301,8 @@ pub struct WorldCtx<'a> {
     pub story_probe_on: bool,
     /// Sync v3 S0 read-only census and retire ledger (`LARP_COOP_SYNC_S0=1`).
     pub sync_s0_on: bool,
+    /// Sync v3 S1 cascade guard on the headroom replacement (`LARP_COOP_SYNC_S1_CASCADE_GUARD=1`).
+    pub sync_s1_cascade_guard: bool,
     pub health: HealthGate,
     /// Verified live engine pool occupancy & ceilings (`VEHICLE_SCRIPT_COUNT`, `PENDING_VEH_SET`, etc.).
     pub pools: PhysicalPoolState,
@@ -463,6 +465,7 @@ pub struct WorldPop {
     s0_ledger: crate::s0_census::RetireLedger,
     s0_clock: crate::s0_census::CensusClock,
     s0_chain_log_ms: f64,
+    s1_halt_log_ms: f64,
 }
 
 /// Collects `c.local_pos` plus live positions of every stand-in / protected ped so nearby
@@ -3207,6 +3210,7 @@ impl WorldPop {
                     resident_ms,
                 });
             }
+            self.headroom_gate.set_cascade_guard(c.sync_s1_cascade_guard);
             match self.headroom_gate.evaluate(
                 &self.scratch_reg_vehs,
                 c.pools,
@@ -3216,6 +3220,16 @@ impl WorldPop {
                 HeadroomReplaceOutcome::None => {}
                 HeadroomReplaceOutcome::WaitingForEvictionOrCooldown => {
                     self.dense_metrics.record_evict_wait();
+                }
+                HeadroomReplaceOutcome::HaltedNoSlotFreed => {
+                    if c.now - self.s1_halt_log_ms >= 10_000.0 || self.s1_halt_log_ms == 0.0 {
+                        self.s1_halt_log_ms = c.now;
+                        log!(
+                            "sync_s1: cascade guard holding demotions (counter {} did not fall after the last demotions; halted evaluations {})",
+                            c.pools.script_veh_used,
+                            self.headroom_gate.halted_total
+                        );
+                    }
                 }
                 HeadroomReplaceOutcome::Replace(decision) => {
                     if let Some(mv) = self.mirror_vehs.remove(&decision.demote_net_id) {

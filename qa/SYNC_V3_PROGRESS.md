@@ -101,7 +101,49 @@ Not run yet: `test-wine.sh` (Windows unit tests under Wine), packaging, live rep
   retired in the same tick appears as `retired` one second later, never twice.
 - `no_handle` counts pool vehicles without a script handle; they are not attributed.
 
+### S0.3 Binary check of the counter (read-only, partial)
+
+Full disassembly of the title's `.text` (`objdump -d -M intel`) searched for RIP-relative references to
+the counter address and its neighbourhood (`grep -E '14a4aca[2-6][0-9a-f]'`):
+
+- One direct reader: the request-ceiling check (`mov eax,[counter]; add eax,ecx; cmp eax,0x65; setb al`).
+- One routine that zeroes 15 consecutive dwords ending at the counter (a reset of an array of counters).
+- No direct increment or decrement: the writers use base + index addressing, so the direct search
+  cannot name them. A nearby routine updates a per-type counter array with `lock inc [base+type*4]`
+  next to the entity flag mask `0x380000` (3 bits); that fits "count by population type" but is **not**
+  proof that this address is element 7.
+
+Conclusion: whether the counter equals the number of live type-7 vehicles, and which paths lower it,
+stays **unverified**. The live census tests it directly (`gap`, and the type-7/type-8 split).
+
+## S1 — lifecycle
+
+### S1.1 Cascade guard (verified by tests; experimental, off by default)
+
+Evidence it acts on (observed, independent of which hypothesis holds): at zero headroom the RC5
+replacement demoted 75 live mirrors while the counter never fell, so no waiting vehicle could be admitted.
+
+`LARP_COOP_SYNC_S1_CASCADE_GUARD=1` wraps `HeadroomDemoteGate::evaluate` (`full_pop.rs`):
+
+- off: exactly the RC5 code path (`evaluate_inner`, unchanged);
+- on: after a demotion, a second one is allowed; if neither lowered the counter, further demotions
+  are refused (`HaltedNoSlotFreed`, logged at most every 10 s) until the counter falls below the value
+  at the last demotion, or one probe after 15 s. It only ever refuses demotions; it never adds one and
+  never destroys anything.
+- Test: `full_pop::tests::cascade_guard_halts_demotions_that_free_no_slot` (off = 10 demotions in
+  10 evaluations; on = 2 then halt; one probe after the window; re-arm when the counter falls; no halt
+  with headroom).
+
+Expected effect if enabled: live mirrors stay near the level reached at the ceiling instead of decaying
+to 8; it does not create new slots, so waiting vehicles stay deferred. Kill criterion: if a live run
+with the guard shows the counter falling normally after demotions (guard never halts), the cascade
+has another cause; if it halts while the census shows the demoted vehicles gone and `gap` growing,
+the real fix is in the counter's release path (hypothesis 2) and the guard stays only as a safety net.
+
+**Pending live:** a replay with `LARP_COOP_SYNC_S0=1` (and a second one adding the guard) on the same
+street, 120 s recovery, plus a solo control and a no-mod control.
+
 ## Next
 
-- S0: binary check of who changes the counter (read-only disassembly of the title).
-- S1: chosen only after the live census.
+- S2: offline A/B/C comparison on one recorded trace (needs a trace capture: none is stored today;
+  the replay keeps its capture in memory only).

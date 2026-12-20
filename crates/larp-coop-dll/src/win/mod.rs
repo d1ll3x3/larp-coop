@@ -418,6 +418,12 @@ fn worker_main() {
     if sync_s0_on {
         log!("sync_s0: enabled (LARP_COOP_SYNC_S0=1, strictly read-only vehicle-slot census, 1 Hz)");
     }
+    let s1_guard_on = env::var_any(env::SYNC_S1_CASCADE_GUARD, env::SYNC_S1_CASCADE_GUARD_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_sync_s1_guard_on(s1_guard_on);
+    if s1_guard_on {
+        log!("sync_s1: cascade guard enabled (LARP_COOP_SYNC_S1_CASCADE_GUARD=1, experimental)");
+    }
     let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),
