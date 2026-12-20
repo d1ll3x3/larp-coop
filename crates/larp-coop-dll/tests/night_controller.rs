@@ -704,10 +704,6 @@ fn capture_kinds(path: &str) -> HashMap<u16, u8> {
     out
 }
 
-fn run_variant(rows: &[SlotRow], me: Vec3, dead_beyond_m: f32, v: Variant) -> HybScore {
-    run_variant_k(rows, me, dead_beyond_m, v, &HashMap::new())
-}
-
 fn run_variant_k(rows: &[SlotRow], me: Vec3, dead_beyond_m: f32, v: Variant, kinds: &HashMap<u16, u8>) -> HybScore {
     struct B {
         pos: Vec3,
@@ -908,7 +904,8 @@ fn hybrid_far_error_diagnosis() {
     let rows = parse_slots(&std::fs::read_to_string(path).expect("read"));
     let me = [-414.95, 1375.79, 2.85];
     // Per-vehicle kinematic error: run only the arbiter, record error vs truth and vs slot.
-    let mut st: HashMap<u16, (HybridState, Vec3, f32, f32, f32, u32, u32)> = HashMap::new();
+    type Diag = (HybridState, Vec3, f32, f32, f32, u32, u32);
+    let mut st: HashMap<u16, Diag> = HashMap::new();
     let mut by_t: std::collections::BTreeMap<u64, Vec<&SlotRow>> = std::collections::BTreeMap::new();
     for r in &rows {
         by_t.entry(r.t).or_default().push(r);
