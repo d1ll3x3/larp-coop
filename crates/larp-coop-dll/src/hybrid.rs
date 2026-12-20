@@ -124,6 +124,8 @@ pub struct HybridState {
     last_slot: Option<(Vec3, Vec3, f64)>,
     last_change_ms: f64,
     last_tick_ms: Option<f64>,
+    /// Slot position on the previous tick, to measure the trajectory's real advance rate.
+    prev_slot_pos: Option<Vec3>,
 }
 
 /// What the arbiter asks the engine side to do this tick.
@@ -210,7 +212,11 @@ impl HybridState {
         if stale && reset.is_none() && self.mode == Mode::Kinematic {
             reset = Some(Reset::Absence);
         }
-        let speed = slot_vel[0].hypot(slot_vel[1]);
+        // Allowance: the trajectory's declared speed or its real advance this tick, whichever is
+        // larger (an interpolated slot can move faster than its blended velocity says).
+        let advance = self.prev_slot_pos.map_or(0.0, |p| if jumped { 0.0 } else { far2(p, slot_pos) / dt_s });
+        self.prev_slot_pos = Some(slot_pos);
+        let speed = slot_vel[0].hypot(slot_vel[1]).max(advance);
         let must_physics = trig.player_inside_or_entering || trig.damaged || risk.ttc <= RISK_TTC_ENTER_S || risk.min_dist <= RISK_NEAR_ENTER_M;
         let calm = !trig.player_inside_or_entering
             && !trig.damaged
@@ -391,6 +397,21 @@ mod tests {
             // While the trigger stays, never back to kinematic, whatever the time.
             assert_eq!(h.step(ID, [0.0; 3], [0.0; 3], 0.0, 0.0, [0.0; 3], calm(), trig, 60_000.0).0, Plan::Physics);
         }
+    }
+
+    #[test]
+    fn a_slot_moving_faster_than_its_declared_velocity_is_still_followed() {
+        let mut h = HybridState::default();
+        let mut here = [0.0f32; 3];
+        for k in 0..200 {
+            let t = f64::from(k) * 16.0;
+            // Moves 20 m/s but declares 8 m/s (blended velocity lagging an acceleration).
+            let y = 20.0 * t as f32 / 1000.0;
+            if let (Plan::Place { pos, .. }, _) = h.step(ID, [0.0, y, 0.0], [0.0, 8.0, 0.0], 0.0, 0.0, here, calm(), ground(), t) {
+                here = pos;
+            }
+        }
+        assert!((here[1] - 20.0 * 3.184).abs() < 1.0, "{here:?}");
     }
 
     #[test]

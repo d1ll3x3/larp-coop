@@ -660,3 +660,288 @@ fn braking_and_queueing_at_a_crossing_is_never_a_stall() {
         assert_eq!((s.stalls, s.warps), (0, 0), "smooth={smooth}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Hybrid stage: control (Trajectory), Continuity smoothing and the hybrid arbiter on the same
+// reproduced slots, same clock. Modelled engine as above; the local player stands at `me`.
+// Kinematic bodies are placed by the arbiter (no actuator involved); physics bodies use the real
+// smoother with the actuator model. Bodies of other vehicles are taken from the previous tick.
+
+use larp_coop::hybrid::{HybridState, Mode, Other, Plan as HPlan, Triggers, interaction_risk};
+
+#[derive(Default)]
+struct HybScore {
+    warps: u32,
+    veh_s: f64,
+    err: [Vec<f32>; 3],
+    stops: [u32; 3],
+    handovers: u32,
+    handover_step_max: f32,
+    physics_s: f64,
+    /// Frames where two bodies overlap (< 2.2 m, same level): pass-through proxy.
+    overlaps: u64,
+    max_step: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Variant {
+    Control,
+    Smooth,
+    Hybrid,
+}
+
+/// Vehicle kind per owner-local id from a saved capture (`larp-replay-capture v1`).
+fn capture_kinds(path: &str) -> HashMap<u16, u8> {
+    let mut out = HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for l in text.lines().filter(|l| l.starts_with("V ")) {
+            let p: Vec<&str> = l.split_whitespace().collect();
+            if let (Some(k), Some(id)) = (p.get(3).and_then(|x| x.parse().ok()), p.get(5).and_then(|x| x.parse().ok())) {
+                out.entry(id).or_insert(k);
+            }
+        }
+    }
+    out
+}
+
+fn run_variant(rows: &[SlotRow], me: Vec3, dead_beyond_m: f32, v: Variant) -> HybScore {
+    run_variant_k(rows, me, dead_beyond_m, v, &HashMap::new())
+}
+
+fn run_variant_k(rows: &[SlotRow], me: Vec3, dead_beyond_m: f32, v: Variant, kinds: &HashMap<u16, u8>) -> HybScore {
+    struct B {
+        pos: Vec3,
+        vel: Vec3,
+        heading: f32,
+        sm: PopVehSmoother,
+        prog: ProgressWatch,
+        hold: KinematicHold,
+        pacer: larp_coop::pool::StallPacer,
+        stall_until: Option<f64>,
+        hyb: HybridState,
+        still_since: Option<f64>,
+    }
+    let mut by_t: std::collections::BTreeMap<u64, Vec<&SlotRow>> = std::collections::BTreeMap::new();
+    for r in rows {
+        by_t.entry(r.t).or_default().push(r);
+    }
+    let mut bodies: HashMap<u16, B> = HashMap::new();
+    let mut sc = HybScore::default();
+    let dt = 0.016f32;
+    for (&t, frame) in &by_t {
+        let now = t as f64;
+        let snapshot: Vec<(u16, Vec3)> = bodies.iter().map(|(&id, b)| (id, b.pos)).collect();
+        for r in frame {
+            let b = bodies.entry(r.id).or_insert(B {
+                pos: r.pos,
+                vel: [0.0; 3],
+                heading: r.heading,
+                sm: PopVehSmoother::default(),
+                prog: ProgressWatch::default(),
+                hold: KinematicHold::default(),
+                pacer: larp_coop::pool::StallPacer::default(),
+                stall_until: None,
+                hyb: HybridState::default(),
+                still_since: None,
+            });
+            let before = b.pos;
+            let actuator_ok = r.dist <= dead_beyond_m;
+            let mut physics = true;
+            // Same eligibility as the DLL: ground or bike only (kinds from the capture when given).
+            let eligible = kinds.get(&r.id).is_none_or(|&k| k <= 1);
+            if v == Variant::Hybrid && eligible {
+                // Only local bodies matter: remote bodies on their owners' trajectories were already
+                // resolved by the owner's physics. Here: the local player standing at `me`.
+                let others = [Other { pos: me, vel: [0.0; 3] }];
+                let _ = &snapshot;
+                let risk = interaction_risk(b.pos, r.vel, &others);
+                let was = b.hyb.mode;
+                let (plan, _) = b.hyb.step((r.id, 1, 0), r.pos, r.vel, r.heading, 0.0, b.pos, risk, Triggers { ground_loaded: true, ..Triggers::default() }, now);
+                match plan {
+                    HPlan::Place { pos, .. } => {
+                        b.pos = pos;
+                        physics = false;
+                    }
+                    HPlan::Hold | HPlan::LeavePhysics => physics = false,
+                    HPlan::EnterPhysics { vel } => {
+                        b.vel = vel;
+                        b.sm.reset();
+                        physics = false;
+                    }
+                    HPlan::Physics => {}
+                }
+                if was != b.hyb.mode {
+                    sc.handovers += 1;
+                    sc.handover_step_max = sc.handover_step_max.max(dist2(before, b.pos));
+                }
+                if b.hyb.mode == Mode::Physics {
+                    sc.physics_s += f64::from(dt);
+                }
+            }
+            if physics {
+                let smooth = v == Variant::Smooth;
+                if let Some(until) = b.stall_until {
+                    if now < until {
+                        let cap = if smooth { larp_coop::pool::stall_step_cap(r.vel[0].hypot(r.vel[1]), dt) } else { larp_coop::pool::STALL_FOLLOW_MAX_STEP_M };
+                        if let Some(p) = b.hold.step_bounded(r.pos, r.vel, b.pos, now, cap) {
+                            b.pos = p;
+                        }
+                    } else {
+                        b.stall_until = None;
+                        b.sm.reset();
+                        b.prog.reset();
+                        b.vel = r.vel;
+                        if smooth {
+                            b.pacer.start_probe(now);
+                        }
+                    }
+                }
+                if b.stall_until.is_none() {
+                    b.hold.reset();
+                    match b.sm.step(PopVehInput {
+                        kind: VehicleKind::Ground,
+                        slot_pos: r.pos,
+                        slot_vel: r.vel,
+                        slot_rot: [0.0, 0.0, r.heading],
+                        slot_steer_i8: 0,
+                        here: b.pos,
+                        cur_vel: b.vel,
+                        cur_rot: [0.0, 0.0, b.heading],
+                        on_ground: true,
+                        now_ms: now,
+                    }) {
+                        PopVehPlan::Warp { pos, heading, vel } => {
+                            sc.warps += 1;
+                            b.pos = pos;
+                            b.heading = heading;
+                            b.vel = vel;
+                            b.prog.reset();
+                        }
+                        PopVehPlan::Drive { velocity, .. } => {
+                            let engine = if actuator_ok { b.vel[0].hypot(b.vel[1]) } else { 0.0 };
+                            let probe_stalled = smooth
+                                && match b.pacer.probe_result(engine, r.vel[0].hypot(r.vel[1]), now) {
+                                    Some(true) => true,
+                                    Some(false) => {
+                                        b.pacer.physics_ok();
+                                        false
+                                    }
+                                    None => false,
+                                };
+                            if probe_stalled || b.prog.step(b.pos, r.pos, now) {
+                                b.stall_until = Some(now + if smooth { b.pacer.retry_after_ms() } else { PROGRESS_RETRY_MS });
+                            } else if actuator_ok {
+                                let a = 1.0 - (-dt / 0.25f32).exp();
+                                for (bv, cv) in b.vel.iter_mut().zip(velocity).take(2) {
+                                    *bv += (cv - *bv) * a;
+                                }
+                                b.pos[0] += b.vel[0] * dt;
+                                b.pos[1] += b.vel[1] * dt;
+                            }
+                            b.pos[2] = r.pos[2];
+                        }
+                    }
+                }
+            }
+            let step = dist2(before, b.pos);
+            if step < 30.0 {
+                sc.max_step = sc.max_step.max(step);
+            }
+            let band = if r.dist < 50.0 { 0 } else if r.dist <= 120.0 { 1 } else { 2 };
+            sc.err[band].push(dist2(b.pos, r.truth));
+            let ts = r.vel[0].hypot(r.vel[1]);
+            if ts > 3.0 && step / dt < 0.5 {
+                b.still_since.get_or_insert(now);
+            } else if let Some(t0) = b.still_since.take()
+                && now - t0 >= 500.0
+            {
+                sc.stops[band] += 1;
+            }
+            sc.veh_s += f64::from(dt);
+        }
+        // Overlaps that the owner's world does not have (same level, < 2.2 m between centres while
+        // the owners' vehicles are >= 3 m apart): pass-through proxy.
+        let ps: Vec<(Vec3, Vec3)> = frame.iter().filter_map(|r| bodies.get(&r.id).map(|b| (b.pos, r.truth))).collect();
+        for i in 0..ps.len() {
+            for j in (i + 1)..ps.len() {
+                if (ps[i].0[2] - ps[j].0[2]).abs() < 1.6 && dist2(ps[i].0, ps[j].0) < 2.2 && dist2(ps[i].1, ps[j].1) >= 3.0 {
+                    sc.overlaps += 1;
+                }
+            }
+        }
+    }
+    sc
+}
+
+fn hyb_row(name: &str, label: &str, s: &mut HybScore) -> String {
+    let pm = f64::from(s.warps) / (s.veh_s / 60.0).max(1e-9);
+    let e = |v: &mut Vec<f32>| format!("{:.1}/{:.1}", Score::pct(v, 0.95), Score::pct(v, 1.0));
+    let (a, b, c) = (e(&mut s.err[0]), e(&mut s.err[1]), e(&mut s.err[2]));
+    format!(
+        "| {name} | {label} | {} | {pm:.2} | {a} | {b} | {c} | {}/{}/{} | {} | {:.1} | {:.0} | {} | {:.1} |",
+        s.warps, s.stops[0], s.stops[1], s.stops[2], s.handovers, s.handover_step_max, s.physics_s, s.overlaps, s.max_step
+    )
+}
+
+#[test]
+#[ignore = "needs a slot trace in LARP_COOP_NIGHT_SLOTS"]
+fn reproduced_slots_control_continuity_hybrid() {
+    let Ok(path) = std::env::var("LARP_COOP_NIGHT_SLOTS") else { return };
+    let rows = parse_slots(&std::fs::read_to_string(path).expect("read"));
+    let me = [-414.95, 1375.79, 2.85]; // capturing player's position (saved capture, first frame)
+    println!("| actuator model | variant | warps | warps/veh-min | err p95/max <50 (m) | 50-120 | >120 | visible stops <50/50-120/>120 | handovers | handover step max (m) | physics s | overlap frames | max step (m) |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    let kinds = std::env::var("LARP_COOP_NIGHT_CAPTURE").map(|p| capture_kinds(&p)).unwrap_or_default();
+    println!("vehicle kinds from capture: {}", kinds.len());
+    for (name, dead) in [("ideal", f32::INFINITY), ("no effect beyond 100 m", 100.0), ("no effect beyond 60 m", 60.0)] {
+        for (label, v) in [("control (Trajectory)", Variant::Control), ("Continuity smoothing", Variant::Smooth), ("hybrid", Variant::Hybrid)] {
+            let mut s = run_variant_k(&rows, me, dead, v, &kinds);
+            println!("{}", hyb_row(name, label, &mut s));
+        }
+    }
+}
+
+#[test]
+#[ignore = "diagnosis: needs LARP_COOP_NIGHT_SLOTS"]
+fn hybrid_far_error_diagnosis() {
+    let Ok(path) = std::env::var("LARP_COOP_NIGHT_SLOTS") else { return };
+    let rows = parse_slots(&std::fs::read_to_string(path).expect("read"));
+    let me = [-414.95, 1375.79, 2.85];
+    // Per-vehicle kinematic error: run only the arbiter, record error vs truth and vs slot.
+    let mut st: HashMap<u16, (HybridState, Vec3, f32, f32, f32, u32, u32)> = HashMap::new();
+    let mut by_t: std::collections::BTreeMap<u64, Vec<&SlotRow>> = std::collections::BTreeMap::new();
+    for r in &rows {
+        by_t.entry(r.t).or_default().push(r);
+    }
+    for (&t, frame) in &by_t {
+        for r in frame {
+            let e = st.entry(r.id).or_insert((HybridState::default(), r.pos, 0.0, 0.0, 0.0, 0, 0));
+            let risk = interaction_risk(e.1, r.vel, &[Other { pos: me, vel: [0.0; 3] }]);
+            let (plan, reset) = e.0.step((r.id, 1, 0), r.pos, r.vel, r.heading, 0.0, e.1, risk, Triggers { ground_loaded: true, ..Triggers::default() }, t as f64);
+            match plan {
+                HPlan::Place { pos, teleport, .. } => {
+                    e.1 = pos;
+                    if teleport {
+                        e.5 += 1;
+                    }
+                }
+                HPlan::Physics | HPlan::EnterPhysics { .. } => e.1 = r.pos, // ideal physics
+                HPlan::Hold | HPlan::LeavePhysics => {}
+            }
+            if reset.is_some() {
+                e.6 += 1;
+            }
+            if r.dist > 120.0 {
+                e.2 = e.2.max(dist2(e.1, r.truth));
+                e.3 = e.3.max(dist2(r.pos, r.truth));
+                e.4 = e.4.max(r.vel[0].hypot(r.vel[1]));
+            }
+        }
+    }
+    let mut v: Vec<_> = st.iter().map(|(id, e)| (e.2, *id, e.3, e.4, e.5, e.6)).collect();
+    v.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("id | body err max | slot err max | max speed | teleports | resets");
+    for (err, id, serr, sp, tp, rs) in v.iter().take(12) {
+        println!("{id} | {err:.1} | {serr:.1} | {sp:.1} | {tp} | {rs}");
+    }
+}
