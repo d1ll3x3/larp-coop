@@ -168,3 +168,61 @@ rotation itself; coverage within 50 m and time to appear are logged by S5 (`sync
   `stand_still_unseated`), `sync_s3 life` (`restarts/ped-min`, `no_order`, `first_order_ms`, `seat_ms`).
 - Risk (engine): hidden + frozen peds are invisible to the local player until the vehicle comes back or
   the owner shows them on foot. Rollback: unset the flag.
+
+## 5. Integration and delivery
+
+### Soak, four recipients (sim)
+
+`global_s4_inproc.rs` `pulido_soak_four_clients_2400_entities_control_vs_ordered_cache`
+(`PULIDO_SOAK_MIN`, default 3): 1,200 peds + 1,200 vehicles, four recipients at 0 / 1.3 / 2.6 / 3.9 km,
+churn every 500 ms (owner change and id reuse), 1 in 10 vehicles moving, 30 s phases of 0 / 10 / 30 %
+loss with 20 / 60 / 120 ms reordering, a 600 ms burst per phase, a reconnection of one recipient per cycle,
+then recovery until id + generation + owner parity on all four. Run twice on identical traffic.
+
+```sh
+cargo test --offline --locked --release -p coop-client --test global_s4_inproc pulido_soak -- --nocapture
+```
+
+| | control (unordered cache) | ordered cache |
+|---|---|---|
+| worst recovery to full parity | 21.7 s | 21.7 s |
+| position error p95, <60 / <800 / >800 m from recipient 1 | 2.00 / 3.50 / 5.50 m | same |
+| age p95, same bands | 2.3 / 14.7 / 29.1 s | same |
+| downlink per recipient | — | 8.3 KB/s |
+| server plan + client apply p95, 4 recipients (release) | — | 424 µs per tick |
+
+Reading: the ordered cache is never worse and, on this traffic, not measurably better: reordering within
+120 ms rarely puts an older and a newer datagram of the same entity in flight together; the exact case is
+covered by the red/green unit test (block 1b). Far-band age reflects the far tier's 20 s keepalive. The
+21.7 s worst recovery is a 30 % phase followed by a reconnection under 10 % loss with 2,400 entities.
+
+### Real processes on loopback (local net, no game)
+
+Candidate `coop-server` + guest `coop-client` for ~14 s: with `LARP_COOP_SYNC_B_VEHICLES=1
+LARP_COOP_SYNC_S6_OBSERVE=1` the bridge log has the `sync_s6 observe` line, without them none — the
+bridge flags take effect in the real process. DLL flags need the game: the candidate script records the
+DLL's `sync_*` enabled lines per run (`flags.txt`).
+
+### Candidate package (outside git)
+
+`~/Descargas/LARP-Beta5-Pulido-local`: binaries from `25c9974` (DLL + Linux client/server/launcher with
+Direct), `SHA256SUMS.txt`, `BUILD-COMMIT.txt`, `prueba-pulido.sh` (`--check` preflight; modes `control`,
+`s0`, `s1`, `s3`, `b`, `oriented`, `hold`, `combined`; DLL flags exported to the game, bridge flags given to
+the guest client only; refuses flags inherited from the shell), Spanish guide `GUIA-PRUEBA.md`
+(2-minute and ~1-hour runs). Version string unchanged (`2.0.0-beta.4.6`): identity = DLL hash + commit.
+`prueba-pulido.sh --check` -> OK.
+
+### Flags (all off by default; control = none)
+
+| flag | where | block |
+|---|---|---|
+| `LARP_COOP_SYNC_S0` | DLL | observation (S0/S3/S5) |
+| `LARP_COOP_SYNC_S1_CASCADE_GUARD` | DLL | S1 |
+| `LARP_COOP_SYNC_S3_OCCUPANT_GUARD` | DLL | S3 |
+| `LARP_COOP_SYNC_ORIENTED_CLEARANCE` | DLL | Pulido 3 |
+| `LARP_COOP_SYNC_OCCUPANT_HOLD` | DLL | Pulido 4 |
+| `LARP_COOP_SYNC_B_VEHICLES` | guest bridge | Pulido 2 |
+| `LARP_COOP_SYNC_S6_OBSERVE` | guest bridge | observation (S6) |
+
+Default-on changes in this round: packet-ordered global cache (client, Pulido 1b) and the S4 identity
+re-sends (server). Not validated in game; a second human and one real hour remain pending.
