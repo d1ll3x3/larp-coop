@@ -1308,16 +1308,22 @@ pub enum HeadroomReplaceOutcome {
     WaitingForEvictionOrCooldown,
     /// Safe 1-for-1 demotion approved.
     Replace(SmartVehReplacement),
-    /// Sync v3 S1 cascade guard (opt-in): earlier demotions did not lower the script-vehicle
-    /// counter, so demoting another live mirror would not admit the waiting one. Holds until
-    /// the counter falls or [`CASCADE_RETRY_MS`] passes (then one more probe is allowed).
+    /// Sync v3 S1 cascade guard (opt-in): the last demotion admitted nobody (its waiting
+    /// vehicle never materialized nor went in flight), so demoting another live mirror would
+    /// only lose it. Holds until the next probe of an exponential backoff.
     HaltedNoSlotFreed,
 }
 
-/// Demotions in a row allowed to leave the counter unchanged before the cascade guard halts.
-pub const CASCADE_UNFREED_LIMIT: u8 = 1;
-/// After a halt, one more demotion is allowed after this long (ms) to re-test.
-pub const CASCADE_RETRY_MS: f64 = 15_000.0;
+/// Time (ms) the admitted vehicle has to materialize or go in flight after its demotion.
+pub const CASCADE_ADMIT_WINDOW_MS: f64 = 5_000.0;
+/// First probe interval (ms) after a demotion that admitted nobody; doubles per failure.
+pub const CASCADE_PROBE_BASE_MS: f64 = 15_000.0;
+/// Probe interval cap (ms) for ordinary waiting vehicles (worst case 30 unadmitted demotions/h).
+pub const CASCADE_PROBE_CAP_MS: f64 = 120_000.0;
+/// Probe interval cap (ms) when the waiting vehicle is urgent (mission, police, or close or
+/// approaching traffic): retried more often so nearby traffic is never blocked for good
+/// (worst case 60 unadmitted demotions/h).
+pub const CASCADE_PROBE_URGENT_CAP_MS: f64 = 60_000.0;
 
 /// Anti-cascade headroom replacement controller enforcing `pending_veh_evictions == 0`,
 /// `350 ms` cooldown, minimum residency dwell (`3-4 s`), out-of-view preference, and strict
@@ -1325,29 +1331,44 @@ pub const CASCADE_RETRY_MS: f64 = 15_000.0;
 #[derive(Debug, Default)]
 pub struct HeadroomDemoteGate {
     last_demote_ms: Option<f64>,
-    /// Sync v3 S1: halt demotions that free no counter slot (off by default).
+    /// Sync v3 S1: halt demotions that admit nobody (off by default).
     cascade_guard: bool,
-    /// Counter value when the last demotion was approved (cleared once it falls below).
-    demote_counter: Option<u16>,
-    /// Approved demotions in a row that did not lower the counter.
-    unfreed: u8,
+    /// `(admitted net id, demotion time)` awaiting confirmation.
+    pending_admit: Option<(u16, f64)>,
+    /// Consecutive demotions that admitted nobody.
+    failures: u8,
     /// Evaluations refused by the guard (cumulative, for telemetry).
     pub halted_total: u64,
+    /// Demotions confirmed by a real admission / that admitted nobody (cumulative).
+    pub admitted_total: u64,
+    pub unadmitted_total: u64,
 }
 
 impl HeadroomDemoteGate {
     pub fn reset(&mut self) {
         self.last_demote_ms = None;
-        self.demote_counter = None;
-        self.unfreed = 0;
+        self.pending_admit = None;
+        self.failures = 0;
     }
 
     pub fn set_cascade_guard(&mut self, on: bool) {
         if self.cascade_guard != on {
             self.cascade_guard = on;
-            self.demote_counter = None;
-            self.unfreed = 0;
+            self.pending_admit = None;
+            self.failures = 0;
         }
+    }
+
+    /// Probe interval after `failures` demotions in a row that admitted nobody.
+    pub fn probe_interval_ms(failures: u8, urgent: bool) -> f64 {
+        let cap = if urgent { CASCADE_PROBE_URGENT_CAP_MS } else { CASCADE_PROBE_CAP_MS };
+        (CASCADE_PROBE_BASE_MS * 2f64.powi(i32::from(failures.saturating_sub(1)).min(16))).min(cap)
+    }
+
+    fn urgent(c: &SmartRegVehCandidate) -> bool {
+        matches!(c.band, VehPriorityBand::Mission | VehPriorityBand::Police)
+            || (c.band == VehPriorityBand::ActiveTraffic
+                && (c.spatial.dist_m <= 70.0 || (c.spatial.closing_mps >= 5.0 && c.spatial.dist_m <= 110.0)))
     }
 
     /// Runs [`Self::evaluate_inner`] behind the opt-in cascade guard. With the guard off this
@@ -1362,26 +1383,45 @@ impl HeadroomDemoteGate {
         if !self.cascade_guard {
             return self.evaluate_inner(candidates, pools, pending_veh_evictions, now_ms);
         }
-        if let Some(c0) = self.demote_counter
-            && pools.script_veh_used < c0
-        {
-            self.demote_counter = None;
-            self.unfreed = 0;
-        }
-        let retry_due = self.last_demote_ms.is_none_or(|t| now_ms < t || now_ms - t >= CASCADE_RETRY_MS);
-        if self.unfreed >= CASCADE_UNFREED_LIMIT && !retry_due {
-            if pools.script_veh_headroom() == 0 {
-                self.halted_total += 1;
-                return HeadroomReplaceOutcome::HaltedNoSlotFreed;
+        // Settle the last demotion: a real admission is the waiting vehicle materializing or
+        // going in flight. Counter dips are not used (they oscillate for unrelated reasons).
+        if let Some((admit, at)) = self.pending_admit {
+            let admitted = candidates.iter().any(|c| c.net_id == admit && (c.materialized || c.in_flight));
+            if admitted {
+                self.pending_admit = None;
+                self.failures = 0;
+                self.admitted_total += 1;
+            } else if now_ms < at || now_ms - at >= CASCADE_ADMIT_WINDOW_MS {
+                self.pending_admit = None;
+                self.failures = self.failures.saturating_add(1);
+                self.unadmitted_total += 1;
+            } else {
+                // Still inside the admission window: never stack a second demotion on top.
+                return if pools.script_veh_headroom() == 0 {
+                    HeadroomReplaceOutcome::WaitingForEvictionOrCooldown
+                } else {
+                    HeadroomReplaceOutcome::None
+                };
             }
-            return HeadroomReplaceOutcome::None;
+        }
+        if self.failures > 0 {
+            let urgent = candidates
+                .iter()
+                .filter(|c| !c.materialized && !c.in_flight && !c.promoted && !c.face_pop_blocked)
+                .any(Self::urgent);
+            let wait = Self::probe_interval_ms(self.failures, urgent);
+            let due = self.last_demote_ms.is_none_or(|t| now_ms < t || now_ms - t >= wait);
+            if !due {
+                if pools.script_veh_headroom() == 0 {
+                    self.halted_total += 1;
+                    return HeadroomReplaceOutcome::HaltedNoSlotFreed;
+                }
+                return HeadroomReplaceOutcome::None;
+            }
         }
         let out = self.evaluate_inner(candidates, pools, pending_veh_evictions, now_ms);
-        if let HeadroomReplaceOutcome::Replace(_) = out {
-            if self.demote_counter.is_some() {
-                self.unfreed = self.unfreed.saturating_add(1);
-            }
-            self.demote_counter = Some(pools.script_veh_used);
+        if let HeadroomReplaceOutcome::Replace(d) = out {
+            self.pending_admit = Some((d.admit_net_id, now_ms));
         }
         out
     }
@@ -2057,11 +2097,7 @@ impl PopPresenceBreakdown {
 mod tests {
     use super::*;
 
-    /// Sync v3 S1: the opt-in cascade guard refuses demotions that freed no counter slot
-    /// (the RC5 replay demoted 75 mirrors while the counter stayed 79-82), allows one probe
-    /// after `CASCADE_RETRY_MS`, re-arms once the counter falls, and is a no-op when off.
-    #[test]
-    fn cascade_guard_halts_demotions_that_free_no_slot() {
+    fn guard_cands(admit_state: Option<(u16, bool)>) -> Vec<SmartRegVehCandidate> {
         let driving = ViewerMotion { pos: [0.0, 0.0, 0.0], vel: [25.0, 0.0, 0.0], heading_rad: 0.0 };
         let cand = |net_id, band, pos: Vec3, mat| SmartRegVehCandidate {
             net_id,
@@ -2074,49 +2110,94 @@ mod tests {
             face_pop_blocked: false,
             resident_ms: 10_000.0,
         };
-        let cands: Vec<SmartRegVehCandidate> = (0..20u16)
+        let mut v: Vec<SmartRegVehCandidate> = (0..20u16)
             .map(|i| cand(100 + i, VehPriorityBand::ParkedAmbient, [-80.0 - f32::from(i) * 5.0, 0.0, 0.0], true))
-            .chain(std::iter::once(cand(1, VehPriorityBand::ActiveTraffic, [40.0, 0.0, 0.0], false)))
             .collect();
+        // Waiting vehicles: a far parked one (not urgent) and, optionally, the admitted one's state.
+        v.push(cand(1, VehPriorityBand::ParkedAmbient, [-60.0, 0.0, 0.0], false));
+        if let Some((id, mat)) = admit_state
+            && let Some(c) = v.iter_mut().find(|c| c.net_id == id)
+        {
+            c.materialized = mat;
+        }
+        v
+    }
+
+    /// Sync v3 S1: the opt-in cascade guard is keyed on real admissions, not counter dips.
+    #[test]
+    fn cascade_guard_off_is_rc5_behaviour() {
+        let cands = guard_cands(None);
         let mut pools = healthy_pools();
         pools.script_veh_used = 80;
-        let step = 400.0; // > 350 ms cooldown
-        let run = |gate: &mut HeadroomDemoteGate, pools: PhysicalPoolState, t0: f64, n: usize| {
-            (0..n)
-                .filter(|&k| matches!(gate.evaluate(&cands, pools, 0, t0 + k as f64 * step), HeadroomReplaceOutcome::Replace(_)))
-                .count()
-        };
-
-        // Off: RC5 behaviour, a demotion on every evaluation past the cooldown.
         let mut off = HeadroomDemoteGate::default();
-        assert_eq!(run(&mut off, pools, 10_000.0, 10), 10);
+        let n = (0..10)
+            .filter(|&k| matches!(off.evaluate(&cands, pools, 0, 10_000.0 + f64::from(k) * 400.0), HeadroomReplaceOutcome::Replace(_)))
+            .count();
+        assert_eq!(n, 10);
+    }
 
-        // On, counter never falls: two demotions, then halted.
-        let mut on = HeadroomDemoteGate::default();
-        on.set_cascade_guard(true);
-        assert_eq!(run(&mut on, pools, 10_000.0, 10), 2);
-        assert_eq!(on.evaluate(&cands, pools, 0, 14_400.0), HeadroomReplaceOutcome::HaltedNoSlotFreed);
-        assert!(on.halted_total > 0);
-        // One probe after the retry window, then halted again.
-        assert!(matches!(on.evaluate(&cands, pools, 0, 10_400.0 + CASCADE_RETRY_MS), HeadroomReplaceOutcome::Replace(_)));
-        assert_eq!(
-            on.evaluate(&cands, pools, 0, 10_800.0 + CASCADE_RETRY_MS),
-            HeadroomReplaceOutcome::HaltedNoSlotFreed
-        );
+    #[test]
+    fn cascade_guard_ignores_counter_oscillation_without_admission() {
+        let cands = guard_cands(None); // the admitted vehicle (#1) never materializes
+        let mut gate = HeadroomDemoteGate::default();
+        gate.set_cascade_guard(true);
+        let mut demotions = 0;
+        for k in 0..200u32 {
+            let mut pools = healthy_pools();
+            pools.script_veh_used = [81, 80, 81][k as usize % 3]; // 81/80/81 never re-arms anything
+            if pools.script_veh_headroom() > 0 {
+                pools.script_veh_used = 80;
+            }
+            if matches!(gate.evaluate(&cands, pools, 0, 10_000.0 + f64::from(k) * 400.0), HeadroomReplaceOutcome::Replace(_)) {
+                demotions += 1;
+            }
+        }
+        // 80 s: first demotion at 10 s, failure settled at 15 s, probes at +15 s and +30 s.
+        assert_eq!(demotions, 3, "oscillating counter must not re-arm demotions");
+        assert_eq!(gate.admitted_total, 0);
+        assert!(gate.halted_total > 0);
+    }
 
-        // Counter falls below the value at the last demotion: re-armed.
-        let mut freed = pools;
-        freed.script_veh_used = 79;
-        let mut full = freed;
-        full.script_veh_used = 80;
-        let t = 12_000.0 + CASCADE_RETRY_MS;
-        assert!(!matches!(on.evaluate(&cands, freed, 0, t), HeadroomReplaceOutcome::HaltedNoSlotFreed));
-        assert!(matches!(on.evaluate(&cands, full, 0, t + step), HeadroomReplaceOutcome::Replace(_)));
+    #[test]
+    fn cascade_guard_bounds_losses_over_an_hour_without_admissions() {
+        let cands = guard_cands(None);
+        let mut pools = healthy_pools();
+        pools.script_veh_used = 80;
+        let mut gate = HeadroomDemoteGate::default();
+        gate.set_cascade_guard(true);
+        let mut demotions = 0u32;
+        let mut t = 0.0;
+        while t < 3_600_000.0 {
+            if matches!(gate.evaluate(&cands, pools, 0, t), HeadroomReplaceOutcome::Replace(_)) {
+                demotions += 1;
+            }
+            t += 400.0;
+        }
+        // Backoff 15, 30, 60, 120 s then the 120 s cap: about 30 per hour, not 240.
+        assert!(demotions <= 35, "unadmitted demotions per hour must stay bounded, got {demotions}");
+        assert!(demotions >= 20, "probing must continue so traffic is never blocked for good, got {demotions}");
+    }
 
-        // With headroom the guard never reports a halt.
-        let mut roomy = pools;
-        roomy.script_veh_used = 10;
-        assert_eq!(on.evaluate(&cands, roomy, 0, t + 2.0 * step), HeadroomReplaceOutcome::None);
+    #[test]
+    fn cascade_guard_urgent_waiting_probes_sooner_and_admission_resets() {
+        assert_eq!(HeadroomDemoteGate::probe_interval_ms(1, false), CASCADE_PROBE_BASE_MS);
+        assert_eq!(HeadroomDemoteGate::probe_interval_ms(9, false), CASCADE_PROBE_CAP_MS);
+        assert_eq!(HeadroomDemoteGate::probe_interval_ms(9, true), CASCADE_PROBE_URGENT_CAP_MS);
+
+        let mut pools = healthy_pools();
+        pools.script_veh_used = 80;
+        let mut gate = HeadroomDemoteGate::default();
+        gate.set_cascade_guard(true);
+        let waiting = guard_cands(None);
+        let first = gate.evaluate(&waiting, pools, 0, 10_000.0);
+        let HeadroomReplaceOutcome::Replace(d) = first else { panic!("{first:?}") };
+        // Inside the admission window no second demotion is stacked.
+        assert_eq!(gate.evaluate(&waiting, pools, 0, 10_400.0), HeadroomReplaceOutcome::WaitingForEvictionOrCooldown);
+        // The admitted vehicle materializes: success, demotions continue at the normal cadence.
+        let admitted = guard_cands(Some((d.admit_net_id, true)));
+        let next = gate.evaluate(&admitted, pools, 0, 11_000.0);
+        assert_eq!(gate.admitted_total, 1);
+        assert!(!matches!(next, HeadroomReplaceOutcome::HaltedNoSlotFreed));
     }
 
     fn healthy_pools() -> PhysicalPoolState {

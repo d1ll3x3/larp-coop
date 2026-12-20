@@ -3225,8 +3225,10 @@ impl WorldPop {
                     if c.now - self.s1_halt_log_ms >= 10_000.0 || self.s1_halt_log_ms == 0.0 {
                         self.s1_halt_log_ms = c.now;
                         log!(
-                            "sync_s1: cascade guard holding demotions (counter {} did not fall after the last demotions; halted evaluations {})",
+                            "sync_s1: cascade guard holding demotions (counter {}; demotions admitted={} unadmitted={}; halted evaluations {})",
                             c.pools.script_veh_used,
+                            self.headroom_gate.admitted_total,
+                            self.headroom_gate.unadmitted_total,
                             self.headroom_gate.halted_total
                         );
                     }

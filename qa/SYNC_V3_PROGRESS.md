@@ -125,20 +125,33 @@ replacement demoted 75 live mirrors while the counter never fell, so no waiting 
 
 `LARP_COOP_SYNC_S1_CASCADE_GUARD=1` wraps `HeadroomDemoteGate::evaluate` (`full_pop.rs`):
 
-- off: exactly the RC5 code path (`evaluate_inner`, unchanged);
-- on: after a demotion, a second one is allowed; if neither lowered the counter, further demotions
-  are refused (`HaltedNoSlotFreed`, logged at most every 10 s) until the counter falls below the value
-  at the last demotion, or one probe after 15 s. It only ever refuses demotions; it never adds one and
-  never destroys anything.
-- Test: `full_pop::tests::cascade_guard_halts_demotions_that_free_no_slot` (off = 10 demotions in
-  10 evaluations; on = 2 then halt; one probe after the window; re-arm when the counter falls; no halt
-  with headroom).
+- off: exactly the RC5 code path (`evaluate_inner`, unchanged).
+- on: success is a **real admission** — the vehicle the demotion was for materializes or goes in
+  flight within 5 s. Counter dips are not used: the counter oscillates (79–82 in RC5) for reasons
+  this phase has not attributed, and a dip would re-arm the guard falsely.
+  - While a demotion awaits its admission, no second demotion is stacked.
+  - After a demotion that admitted nobody, the next one waits 15 s, then 30, 60, 120 s (cap). If the
+    waiting vehicle is urgent (mission, police, traffic within 70 m or closing within 110 m) the cap is
+    60 s, so nearby traffic is retried and never blocked for good.
+  - Any real admission resets the backoff.
+  - It only ever refuses demotions; it never adds or destroys anything. Logged at most every 10 s with
+    admitted / unadmitted / halted counts.
+- Bounded loss without admissions: about 30 demoted mirrors per hour (60 with urgent waiters), against
+  ~240/h for a fixed 15 s probe and unbounded for RC5 (one per 350 ms cooldown at the ceiling).
+- Tests (`full_pop::tests`): `cascade_guard_off_is_rc5_behaviour` (10/10 demotions),
+  `cascade_guard_ignores_counter_oscillation_without_admission` (81/80/81 for 80 s: 3 demotions, 0
+  admissions), `cascade_guard_bounds_losses_over_an_hour_without_admissions` (20–35 per simulated
+  hour), `cascade_guard_urgent_waiting_probes_sooner_and_admission_resets`.
+
+Risks: (1) a slow spawn (> 5 s) is counted as no admission and slows replacements; (2) when the
+cascade is caused by our own release path, the guard only limits the damage and the waiting
+vehicles stay deferred; (3) causality is not established: RC5 numbers are aggregates (75 demotions,
+counter flat) and the guard is justified by the damage pattern, not by a proven cause.
 
 Expected effect if enabled: live mirrors stay near the level reached at the ceiling instead of decaying
-to 8; it does not create new slots, so waiting vehicles stay deferred. Kill criterion: if a live run
-with the guard shows the counter falling normally after demotions (guard never halts), the cascade
-has another cause; if it halts while the census shows the demoted vehicles gone and `gap` growing,
-the real fix is in the counter's release path (hypothesis 2) and the guard stays only as a safety net.
+to 8. Kill criterion: if a live run shows real admissions after most demotions (guard rarely halts),
+the cascade has another cause; if it halts while the census shows demoted vehicles gone and `gap`
+growing, the real fix belongs to the counter's release path and the guard stays only as a safety net.
 
 **Pending live:** a replay with `LARP_COOP_SYNC_S0=1` (and a second one adding the guard) on the same
 street, 120 s recovery, plus a solo control and a no-mod control.
