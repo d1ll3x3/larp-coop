@@ -4795,12 +4795,17 @@ fn note_birth(id: u16, origin: &str, err0: f32, req_stale: f32, me: Option<f32>)
 }
 
 /// Bounded stall record (body did not follow its velocity for one window).
-fn note_stall(id: u16, moved: f32, want: f32, gap: f32, me: f32) {
+#[allow(clippy::too_many_arguments)]
+fn note_stall(id: u16, moved: f32, want: f32, gap: f32, me: f32, driver: bool, engine_speed: f32, on_ground: bool) {
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Relaxed) + 1;
     if n <= 400 {
-        log!("sync_traj stall id={id} moved_1s={moved:.1}m want_1s={want:.1}m gap={gap:.1}m me={me:.0}m n={n}");
+        log!(
+            "sync_traj stall id={id} moved_1s={moved:.1}m want_1s={want:.1}m gap={gap:.1}m me={me:.0}m driver={} engine_speed={engine_speed:.2}m/s on_ground={} n={n}",
+            u8::from(driver),
+            u8::from(on_ground)
+        );
     }
 }
 
@@ -5001,6 +5006,7 @@ unsafe fn steer_mirror_vehicle(
         let cur_rot = call(Native::GetEntityRotation, Args::new().entity(vid).int(2)).map_or([f32::NAN; 3], vector_of);
 
         let mut warps = 0u32;
+        mv.smoother.set_ground_pull_up_only(super::game::sync_trajectory_on());
         match mv.smoother.step(PopVehInput {
             kind: mv.veh_kind,
             slot_pos: slot.pos,
@@ -5070,7 +5076,9 @@ unsafe fn steer_mirror_vehicle(
                 mv.trail.note(false, false, now);
                 if super::game::sync_trajectory_on() && verified_wheeled && !afloat && mv.progress.step(here, slot.pos, now) {
                     let (moved, want) = mv.progress.last;
-                    note_stall(slot.net_id, moved, want, far(here, slot.pos), coords(me).map_or(-1.0, |p| far(here, p)));
+                    let driver = call(Native::GetPedInVehicleSeat, Args::new().entity(vid).int(-1)).and_then(entity_of).is_some();
+                    let speed_now = call(Native::GetEntitySpeed, Args::new().entity(vid)).map(float_of).unwrap_or(f32::NAN);
+                    note_stall(slot.net_id, moved, want, far(here, slot.pos), coords(me).map_or(-1.0, |p| far(here, p)), driver, speed_now, on_ground);
                     mv.stall_until = Some(now + crate::pool::PROGRESS_RETRY_MS);
                     mv.stall_clearance = (on_ground && verified_wheeled)
                         .then(|| super::vehicles::probe_ground_z([here[0], here[1], here[2] + 2.0]).map(|g| here[2] - g))

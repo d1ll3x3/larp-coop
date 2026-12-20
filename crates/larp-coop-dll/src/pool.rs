@@ -1453,11 +1453,18 @@ pub struct PopVehSmoother {
     /// Largest stream jump (m) seen since the last warp: the distance between where the previous
     /// slot predicted the vehicle would be and where the next slot put it.
     stream_jump_m: f32,
+    /// Trajectory: a grounded wheeled body is only pulled up towards the owner's height, never down
+    /// into the road (gravity and suspension handle descents). Re-applied every tick by the caller.
+    ground_pull_up_only: bool,
 }
 
 impl PopVehSmoother {
     pub fn reset(&mut self) {
         *self = PopVehSmoother::default();
+    }
+
+    pub fn set_ground_pull_up_only(&mut self, on: bool) {
+        self.ground_pull_up_only = on;
     }
 
     /// Age (ms) of the newest slot change at `now`.
@@ -1666,6 +1673,10 @@ impl PopVehSmoother {
         let vz = if grounded_wheeled {
             if dz.abs() < POP_VEH_PRESERVE_VZ_DZ_M {
                 // Preserve live cur_vel[2] so engine gravity and wheel suspension work naturally!
+                own_vz
+            } else if self.ground_pull_up_only && dz < 0.0 {
+                // Resting on its wheels: a lower owner origin is ground detail or suspension, not
+                // a place to push the wheels into.
                 own_vz
             } else {
                 let want_vz = (inp.slot_vel[2] + dz * 1.6).clamp(-6.0, 6.0);
@@ -2033,6 +2044,26 @@ mod tests {
         assert_eq!(stall_follow_z(10.3, Some(16.0), Some(0.42)), 10.3);
         assert_eq!(stall_follow_z(10.3, None, Some(0.42)), 10.3);
         assert_eq!(stall_follow_z(10.3, Some(9.9), None), 10.3);
+    }
+
+    #[test]
+    fn grounded_wheels_are_never_pulled_down_into_the_road() {
+        // Body resting on its wheels; owner origin 0.6 m lower (other ground detail or suspension).
+        let run = |up_only: bool| {
+            let mut sm = PopVehSmoother::default();
+            sm.set_ground_pull_up_only(up_only);
+            match sm.step(veh_in([0.0, 0.0, 9.4], [0.0, 8.0, 0.0], [0.0, 0.0, 10.0], 0.0)) {
+                PopVehPlan::Drive { velocity, .. } => velocity[2],
+                PopVehPlan::Warp { .. } => f32::NAN,
+            }
+        };
+        assert!(run(false) < -0.1, "control presses the wheels down: {}", run(false));
+        assert_eq!(run(true), 0.0, "up-only keeps the body's own vertical speed");
+        // An owner that is higher (ramp, kerb) is still followed upwards.
+        let mut sm = PopVehSmoother::default();
+        sm.set_ground_pull_up_only(true);
+        let PopVehPlan::Drive { velocity, .. } = sm.step(veh_in([0.0, 0.0, 10.6], [0.0, 8.0, 0.0], [0.0, 0.0, 10.0], 0.0)) else { panic!() };
+        assert!(velocity[2] > 0.1);
     }
 
     #[test]

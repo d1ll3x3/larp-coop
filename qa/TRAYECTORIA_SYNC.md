@@ -101,11 +101,31 @@ correction (velocity, physics), warp (destination-checked teleport, the only sna
 and kinematic hold both run only while the body is frozen; the smoother is reset when physics
 resumes, so there is no double prediction.
 
+## 4b. Ground contact: a downward pull into the road
+
+`PopVehSmoother` (grounded wheeled branch): when the owner's origin is 0.45-0.85 m below the
+body, the controller commanded a vertical speed towards it every frame (`dz * 1.6`, blended 25 %:
+-0.24 m/s for a 0.6 m difference). A body already resting on its wheels cannot go lower, so a
+systematic difference (other ground detail, the owner's suspension compression) keeps pressing
+the wheels into the road. The binary research (`RESEARCH_NATIVE_NET_AND_ONESYNC.md`, root cause 2)
+names downward `vz` on a dynamic vehicle as a wheel-penetration cause. With `LARP_COOP_SYNC_TRAJECTORY`
+a grounded wheeled body is only pulled up (ramps, kerbs), never down; descents are left to gravity
+and suspension. No fixed offset, no snapping, boats and aircraft untouched (other branches).
+Test `grounded_wheels_are_never_pulled_down_into_the_road` (red with a no-op setter, green after).
+Whether this was the penetration the user saw is not measured offline; `sync_traj ground` and the
+stall line measure contact in the next run.
+
+Velocity setter (same research, line 40): `SET_ENTITY_VELOCITY` writes the velocity of the
+**active** physics collider; a body whose collider is not active ignores it, which matches bodies
+that stand still between warps. The stall line now records whether a driver sits in the driver
+seat, the engine-reported speed and wheel contact, to separate "collider inactive" from "occupant
+AI braking" in the next run.
+
 ## 5. Bounded instrumentation for the next run
 
 - `sync_traj birth id= origin= err0= request_stale= me=` (first 400 births): error at birth and
   how stale the async request pose was.
-- `sync_traj stall id= moved_1s= want_1s= gap= me=` (first 400): the actuator failure itself.
+- `sync_traj stall id= moved_1s= want_1s= gap= me= driver= engine_speed= on_ground=` (first 400): the actuator failure itself.
 - `traffic warp ... sample_age= moved_1s= want_1s=`: genuine data age and achieved vs wanted
   progress just before the warp.
 - `sync_traj ground n= abs_dz_p50= abs_dz_max= mean_dz=`: vertical correction the engine applies
