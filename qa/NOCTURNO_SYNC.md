@@ -76,3 +76,50 @@ Tests (red before: the old formula published frame 1 at 30 100 ms; green after):
 
 The bursts account for 10 of 40 (combined) and 10 of 57 (control) warps. The remaining 30 and 47
 happen during the first and second passes without any stream jump. Block 3 deals with them.
+
+## Block 2: census and ped diagnostics that measured the wrong thing
+
+### Script population type
+
+- Combined capture: 166/166 `sync_s0 census` samples have `counter == p8` (the two empty samples
+  have counter 0 and no vehicles) and `type7 = 0` in all of them. Control (census off): no lines.
+- The census hard-coded `SCRIPT_POP_TYPE = 7` (the convention of another title) and dropped any
+  type above 8. In this build the vehicles counted by the script ceiling report type 8, so the
+  owner split (`type7_by_owner`) stayed empty for the whole run: S0 attributed nothing.
+- Fix: `ScriptPopLearner` learns the type from the vehicles we ourselves marked as mission
+  entities (our live mirrors). It needs 20 observations and 95 % agreement; until then the census
+  keeps 7 and prints `script_pop=7(default)`. When learned it prints
+  `script_pop=8(learned n=.. share=..%) script=.. gap=..` and the split becomes
+  `script_by_owner=[..]`. Types up to 15 are kept. Nothing is equated by decree: if the counter
+  and the learned type disagree the gap stays visible.
+- Test: `script_type_is_learned_from_own_mirrors_not_assumed` (the old assumption on the same
+  vehicles attributes 0 of 3; the learned one attributes 3 of 3 with gap 0; mixed evidence is
+  not trusted).
+
+### Release cost per life (combined capture, last `sync_s5 life` line)
+
+117 births, 64 releases confirmed by absence from the pool, 67 still pending with the oldest at
+29.5 s when the run ended. `latency_max=0.0s` on the last line is the per-window value after the
+mirror phase, not the run maximum. One orphaned ask, one expired, one reaped. The real release
+latency per life needs the window lines during the mirror phase; the new run will show it with
+the learned script type.
+
+### "Restarts" of ped tasks
+
+- Combined capture: `restarts/ped-min=688.5`. The DLL noted `Order::Locomotion` on **every frame**
+  of every on-foot mirror ped (`world.rs`, after the seat check), and any same-family order within
+  1 s counted as a restart. The native `TaskGoStraightToCoord` is only issued when the ped
+  smoother asks for a retask (about every 500 ms by design).
+- Fix: the order is noted where the native is really issued (both `TaskGoStraightToCoord` sites);
+  locomotion refreshes are counted as orders but never as restarts of a one-shot order.
+  StandStill and Seat keep the restart rule. Test: `locomotion_refresh_is_not_a_restart`.
+- Order and pose are different facts: these counters say which order was sent, not whether the
+  ped showed a T pose. Nothing here measures poses.
+
+### Pedestrian 95 % coverage 16.29 s (combined) vs 10.68 s (control)
+
+Not attributable to a flag: the runs are not paired (different traffic and second of the day).
+What differs and is visible: the occupant guard defers passengers whose parent vehicle is not
+materialized (`defer_parent` median 2 -> 4.5 combined vs 0 -> 1 control), and the hold keeps such
+passengers hidden, so they reach the live count later. A paired run from the same saved capture
+(block 1 now allows it without the seam) is needed before calling it a regression or a cost.

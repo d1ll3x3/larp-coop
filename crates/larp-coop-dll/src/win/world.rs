@@ -476,6 +476,8 @@ pub struct WorldPop {
     s0_on: bool,
     s0_ledger: crate::s0_census::RetireLedger,
     s0_clock: crate::s0_census::CensusClock,
+    /// Script population type learned from our own mission-marked mirrors.
+    s0_script_pop: crate::s0_census::ScriptPopLearner,
     s0_chain_log_ms: f64,
     s1_halt_log_ms: f64,
     s3_tally: crate::s3_occupants::OccupantTally,
@@ -3915,7 +3917,7 @@ impl WorldPop {
     unsafe fn s0_census(&mut self, c: &WorldCtx) {
         use crate::s0_census::{Census, Membership, chain_line};
         let counter = rt::script_vehicle_count().map(|(n, _)| n);
-        let mut census = Census::begin(c.now, counter);
+        let mut census = Census::begin_learned(c.now, counter, &self.s0_script_pop);
         let mirror_here: Vec<Entity> = self
             .mirror_vehs
             .values()
@@ -3950,6 +3952,9 @@ impl WorldPop {
                     owner_published: self.owner_veh_ids.contains_key(&id) || self.owner_published_vehs.contains(&id),
                     deleting: rt::is_entity_being_destroyed(rec),
                 };
+                if m.mirror {
+                    self.s0_script_pop.observe_own(pop);
+                }
                 census.add(pop, id, number, m, &self.s0_ledger);
             });
         }
@@ -5113,7 +5118,6 @@ unsafe fn drive_mirror_ped(
             rt::set_visible(pid, true);
         }
         mp.next_seat_check_ms = 0.0;
-        crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::Locomotion, c.now);
         if mp.seated_veh.take().is_some() {
             place(pid, slot.pos, slot.heading);
             mp.smoother.reset();
@@ -5193,6 +5197,7 @@ unsafe fn drive_mirror_ped(
                             args = args.cell(cell);
                         }
                         call(Native::TaskGoStraightToCoord, args);
+                        crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::Locomotion, c.now);
                     }
                 }
             }
@@ -5299,6 +5304,7 @@ unsafe fn drive_mirror_ped(
                         args = args.cell(cell);
                     }
                     call(Native::TaskGoStraightToCoord, args);
+                    crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::Locomotion, c.now);
                 }
             }
         }

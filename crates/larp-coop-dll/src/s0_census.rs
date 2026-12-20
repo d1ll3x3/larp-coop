@@ -28,9 +28,44 @@ pub const UNKNOWN_SAMPLES: usize = 6;
 /// Census cadence (ms).
 pub const CENSUS_EVERY_MS: f64 = 1_000.0;
 /// Highest population type bucketed individually (larger values go to `other`).
-pub const MAX_POP_TYPE: usize = 8;
+pub const MAX_POP_TYPE: usize = 15;
 /// The population type counted by the title's script-vehicle ceiling.
 pub const SCRIPT_POP_TYPE: u32 = 7;
+/// Own mission-marked mirrors needed before the census trusts a learned script population type.
+pub const SCRIPT_POP_MIN_SAMPLES: u32 = 20;
+/// Share of those mirrors that must report the same type.
+pub const SCRIPT_POP_MIN_SHARE: f32 = 0.95;
+
+/// Learns which population type this build gives to script (mission) vehicles from the vehicles
+/// we ourselves marked as mission entities (our live mirrors), instead of assuming the value of
+/// another title. Until enough evidence exists the census keeps [`SCRIPT_POP_TYPE`] and says so.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptPopLearner {
+    seen: [u32; MAX_POP_TYPE + 2],
+}
+
+impl ScriptPopLearner {
+    /// One observation of an own mission-marked mirror's population type.
+    pub fn observe_own(&mut self, pop: u32) {
+        let i = usize::try_from(pop).ok().filter(|&p| p <= MAX_POP_TYPE).unwrap_or(MAX_POP_TYPE + 1);
+        self.seen[i] = self.seen[i].saturating_add(1);
+    }
+
+    /// `(type, Some((samples, share)))` when learned, `(SCRIPT_POP_TYPE, None)` otherwise.
+    pub fn script_pop(&self) -> (u32, Option<(u32, f32)>) {
+        let total: u32 = self.seen.iter().sum();
+        let (best, n) = self.seen[..=MAX_POP_TYPE]
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, n)| *n)
+            .map_or((0, 0), |(i, n)| (i, *n));
+        if total >= SCRIPT_POP_MIN_SAMPLES && n as f32 >= SCRIPT_POP_MIN_SHARE * total as f32 {
+            (best as u32, Some((total, n as f32 / total as f32)))
+        } else {
+            (SCRIPT_POP_TYPE, None)
+        }
+    }
+}
 
 /// Which lifecycle path retired or released a vehicle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -377,8 +412,11 @@ pub struct Census {
     /// `(handle low word, entity number)` of a few unknown type-7 vehicles.
     pub unknown_samples: Vec<(u64, Option<u32>)>,
     /// The title's script-vehicle ceiling counter read in the same tick. Whether it equals
-    /// the type-7 count is a hypothesis this census tests (see `coverage_gap`), not a fact.
+    /// the script-type count is a hypothesis this census tests (see `coverage_gap`), not a fact.
     pub counter: Option<u32>,
+    /// Population type treated as "script" in this pass and its evidence (`None` = default).
+    pub script_pop: u32,
+    pub script_pop_evidence: Option<(u32, f32)>,
 }
 
 impl Census {
@@ -386,8 +424,15 @@ impl Census {
         Self {
             at_ms,
             counter,
+            script_pop: SCRIPT_POP_TYPE,
             ..Self::default()
         }
+    }
+
+    /// Like [`Census::begin`], with the script type learned from own mirrors.
+    pub fn begin_learned(at_ms: f64, counter: Option<u32>, learner: &ScriptPopLearner) -> Self {
+        let (script_pop, script_pop_evidence) = learner.script_pop();
+        Self { at_ms, counter, script_pop, script_pop_evidence, ..Self::default() }
     }
 
     /// Adds one live vehicle.
@@ -407,7 +452,7 @@ impl Census {
         if m.deleting {
             self.deleting += 1;
         }
-        if pop != SCRIPT_POP_TYPE {
+        if pop != self.script_pop {
             return;
         }
         let ev = ledger.last_for(handle, number);
@@ -427,8 +472,9 @@ impl Census {
         }
     }
 
+    /// Count of the population type treated as script in this pass.
     pub fn type7(&self) -> u32 {
-        self.by_pop[SCRIPT_POP_TYPE as usize]
+        usize::try_from(self.script_pop).ok().and_then(|p| self.by_pop.get(p)).copied().unwrap_or(0)
     }
 
     /// Census type-7 count minus the title's counter (`None` when the counter was unreadable).
@@ -440,11 +486,14 @@ impl Census {
     /// One log line (no addresses).
     pub fn line(&self, ledger: &RetireLedger) -> String {
         let mut s = format!(
-            "sync_s0 census t={:.1} vehs={} counter={} type7={} gap={} deleting={} pop=[",
+            "sync_s0 census t={:.1} vehs={} counter={} script_pop={}({}) script={} gap={} deleting={} pop=[",
             self.at_ms / 1000.0,
             self.vehicles,
             self.counter
                 .map_or_else(|| "-".to_owned(), |c| c.to_string()),
+            self.script_pop,
+            self.script_pop_evidence
+                .map_or_else(|| "default".to_owned(), |(n, sh)| format!("learned n={n} share={:.0}%", sh * 100.0)),
             self.type7(),
             self.coverage_gap()
                 .map_or_else(|| "-".to_owned(), |g| g.to_string()),
@@ -458,7 +507,7 @@ impl Census {
         if self.pop_other > 0 {
             s.push_str(&format!("other={} ", self.pop_other));
         }
-        s.push_str("] type7_by_owner=[");
+        s.push_str("] script_by_owner=[");
         for o in Owner::ALL {
             let n = self.owners[o as usize];
             if n > 0 {
@@ -668,6 +717,42 @@ mod tests {
     }
 
     #[test]
+    fn script_type_is_learned_from_own_mirrors_not_assumed() {
+        // What the captures showed: counter == p8 in every sample, p7 = 0. Assuming type 7
+        // left every script vehicle unattributed (all owner groups empty).
+        let l = RetireLedger::default();
+        let mut learner = ScriptPopLearner::default();
+        for _ in 0..(SCRIPT_POP_MIN_SAMPLES - 1) {
+            learner.observe_own(8);
+        }
+        assert_eq!(learner.script_pop(), (SCRIPT_POP_TYPE, None), "not enough evidence yet");
+        learner.observe_own(8);
+        assert_eq!(learner.script_pop().0, 8);
+        let mut c = Census::begin_learned(1_000.0, Some(3), &learner);
+        c.add(8, h(1), Some(1), Membership { mirror: true, ..Membership::default() }, &l);
+        c.add(8, h(2), Some(2), Membership { dormant: true, ..Membership::default() }, &l);
+        c.add(8, h(3), Some(3), Membership::default(), &l);
+        c.add(6, h(4), Some(4), Membership::default(), &l);
+        assert_eq!(c.type7(), 3);
+        assert_eq!(c.coverage_gap(), Some(0));
+        assert_eq!(c.owners.iter().sum::<u32>(), 3);
+        assert_eq!(c.owners[Owner::Mirror as usize], 1);
+        assert_eq!(c.owners[Owner::Dormant as usize], 1);
+        let line = c.line(&l);
+        assert!(line.contains("script_pop=8(learned n=20 share=100%) script=3 gap=0"), "{line}");
+        // The old assumption on the same vehicles: nothing attributed.
+        let mut old = Census::begin(1_000.0, Some(3));
+        old.add(8, h(1), Some(1), Membership { mirror: true, ..Membership::default() }, &l);
+        assert_eq!((old.type7(), old.owners.iter().sum::<u32>()), (0, 0));
+        // A mixed population of own mirrors is not trusted.
+        let mut mixed = ScriptPopLearner::default();
+        for k in 0..40 {
+            mixed.observe_own(if k % 5 == 0 { 7 } else { 8 });
+        }
+        assert_eq!(mixed.script_pop(), (SCRIPT_POP_TYPE, None));
+    }
+
+    #[test]
     fn census_groups_only_type7_and_sums_match() {
         let mut l = RetireLedger::default();
         l.record(ev(h(10), Some(1), RetireOutcome::ReleaseRequested, 500.0));
@@ -719,7 +804,7 @@ mod tests {
         assert!((c.retired_age_max_ms - 1_500.0).abs() < 1e-6);
         let line = c.line(&l);
         assert!(
-            line.contains("type7=5") && line.contains("p8=1") && line.contains("no_data=1"),
+            line.contains("script_pop=7(default) script=5") && line.contains("p8=1") && line.contains("no_data=1"),
             "{line}"
         );
         assert!(

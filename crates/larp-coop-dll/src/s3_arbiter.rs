@@ -64,7 +64,9 @@ pub fn note_order(ped: Entity, o: Order, now_ms: f64) {
             if l.first.is_none() {
                 l.first = Some((o, now_ms));
             }
-            if l.last.is_some_and(|(prev, at)| prev == o && now_ms - at < RESTART_MS) {
+            // Locomotion is a steering refresh re-issued about every 500 ms by design: it is
+            // counted as an order, never as a restart of a one-shot order.
+            if o != Order::Locomotion && l.last.is_some_and(|(prev, at)| prev == o && now_ms - at < RESTART_MS) {
                 l.restarts = l.restarts.saturating_add(1);
             }
             l.last = Some((o, now_ms));
@@ -476,6 +478,22 @@ mod tests {
         t.observe((2, 1), falling, false, lo(0.0, Some((Order::Locomotion, 100.0)), Some((Order::Locomotion, 100.0))), 3_000.0);
         assert_eq!(t.protected_violations, 1, "only the order 0.5 s before the fall snapshot counts");
         assert!(t.line(3_000.0).contains("fall_orders=1"));
+    }
+
+    #[test]
+    fn locomotion_refresh_is_not_a_restart() {
+        // The captured combined run reported 688.5 restarts per ped-minute: locomotion was noted
+        // every frame and every note within 1 s counted as a restart.
+        let _g = crate::s3_occupants::TEST_SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::s3_occupants::set_on(true);
+        let ped = [0xbeef_4242, 3];
+        begin_life(ped, 0.0);
+        for k in 0..60 {
+            note_order(ped, Order::Locomotion, f64::from(k) * 500.0);
+        }
+        let l = life(ped).expect("life");
+        assert_eq!((l.count, l.restarts), (60, 0));
+        end_life(ped);
     }
 
     #[test]
