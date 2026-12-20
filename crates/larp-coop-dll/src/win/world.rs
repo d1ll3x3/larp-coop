@@ -293,6 +293,8 @@ struct MirrorVeh {
     /// Hybrid: per-entity arbiter state and whether the hybrid path froze this body.
     hyb: crate::hybrid::HybridState,
     hyb_frozen: bool,
+    /// Last kinematic placement written `(pos, rot)` (rest switch); cleared whenever physics owns it.
+    hyb_last_write: Option<(Vec3, Vec3)>,
     /// RC7 sync plan: passive per-frame diagnostics.
     diag: VehDiag,
 }
@@ -309,6 +311,30 @@ struct VehDiag {
     /// Owner generation of the traced life.
     life_gen: Option<u16>,
     last_ms: Option<f64>,
+    /// Position writes on the current tick (a second one in the same tick is a double write).
+    pos_writes: u8,
+}
+
+/// Position writes by path, for the double-write and rest micro-correction audit.
+#[derive(Clone, Copy)]
+enum WriteKind {
+    Kinematic = 0,
+    RestSkip = 1,
+    GateFollow = 2,
+    StallFollow = 3,
+    Warp = 4,
+    Double = 5,
+}
+
+static WRITES: [std::sync::atomic::AtomicU32; 6] = [const { std::sync::atomic::AtomicU32::new(0) }; 6];
+
+fn note_write(k: WriteKind) {
+    WRITES[k as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn writes_line() -> String {
+    let n: Vec<u32> = WRITES.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    format!("writes kin={} rest_skip={} gate_follow={} stall_follow={} warp={} double={}", n[0], n[1], n[2], n[3], n[4], n[5])
 }
 
 impl MirrorVeh {
@@ -480,6 +506,10 @@ pub struct WorldPop {
     traffic_positions: Vec<(Option<usize>, Vec3)>,
     /// Pulido: record -> owner heading of this tick's mirrors (oriented clearance only).
     traffic_headings: HashMap<usize, f32>,
+    /// Engine records of this tick's materialized mirror vehicles (hybrid risk and the local audit).
+    mirror_recs: HashSet<usize>,
+    /// Next read-only audit of residual / duplicate local vehicles (ms).
+    next_local_audit_ms: f64,
     scratch_asking_vehs: Vec<(usize, Entity, u64, Vec3)>,
     /// Anti-cascade headroom replacement controller (`pending_veh_evictions == 0` + `350 ms` cooldown).
     headroom_gate: HeadroomDemoteGate,
@@ -3397,9 +3427,14 @@ impl WorldPop {
             }
         }
         self.traffic_positions.clear();
+        self.mirror_recs.clear();
         for v in self.mirror_vehs.values() {
-            if let MirrorVehStage::Asking { at, .. } = v.stage {
-                self.traffic_positions.push((None, at));
+            match v.stage {
+                MirrorVehStage::Asking { at, .. } => self.traffic_positions.push((None, at)),
+                MirrorVehStage::Here { record, .. } if record >= 0x1_0000 => {
+                    self.mirror_recs.insert(record);
+                }
+                _ => {}
             }
         }
         self.scratch_asking_vehs.clear();
@@ -3431,6 +3466,11 @@ impl WorldPop {
         }
 
         // 4. Spawn/adopt/recycle and steer each registered vehicle within verified physical ceilings.
+        if c.now >= self.next_local_audit_ms && !self.mirror_recs.is_empty() {
+            self.next_local_audit_ms = c.now + 2_000.0;
+            // SAFETY: script thread; read-only record queries on live pool entries.
+            unsafe { audit_local_vehicles(c, &self.traffic_positions, &self.mirror_recs) };
+        }
         for order_i in 0..self.scratch_veh_order.len() {
             let (band, _, slot_idx, spatial) = self.scratch_veh_order[order_i];
             let slot = &slots[slot_idx];
@@ -3541,6 +3581,7 @@ impl WorldPop {
                             rest_probe_ms: 0.0,
                             hyb: crate::hybrid::HybridState::default(),
                             hyb_frozen: false,
+                            hyb_last_write: None,
                             diag: VehDiag::default(),
                         },
                     );
@@ -3614,6 +3655,7 @@ impl WorldPop {
                             rest_probe_ms: 0.0,
                             hyb: crate::hybrid::HybridState::default(),
                             hyb_frozen: false,
+                            hyb_last_write: None,
                             diag: VehDiag::default(),
                         },
                     );
@@ -3683,6 +3725,7 @@ impl WorldPop {
                             rest_probe_ms: 0.0,
                             hyb: crate::hybrid::HybridState::default(),
                             hyb_frozen: false,
+                            hyb_last_write: None,
                             diag: VehDiag::default(),
                         },
                     );
@@ -3824,7 +3867,7 @@ impl WorldPop {
                                 *record = rt::live_vehicle_record(*record, vid).unwrap_or(0);
                                 let headings = c.sync_oriented_clearance.then_some(&self.traffic_headings);
                                 let (w, h, to, vis) =
-                                    steer_mirror_vehicle(vid, mv, slot, c.me, c.local_pos, c.now, col_req, &mut self.traffic_positions, headings);
+                                    steer_mirror_vehicle(vid, mv, slot, c.me, c.local_pos, c.now, col_req, &mut self.traffic_positions, headings, &self.mirror_recs);
                                 self.tick_veh_warps = self.tick_veh_warps.saturating_add(w);
                                 self.tick_col_holds = self.tick_col_holds.saturating_add(h);
                                 self.tick_col_timeouts = self.tick_col_timeouts.saturating_add(to);
@@ -4864,6 +4907,55 @@ unsafe fn note_seated_tasks(id: u16, seat: i8, when: &str, pid: Entity) {
     }
 }
 
+/// Read-only audit (every 2 s while mirrors exist): local, non-mirrored vehicles in the pool, how
+/// many sit next to a mirrored one (a contact the hybrid would attribute to traffic following) and
+/// how many look like duplicates of a mirror (same model within 3 m). Never deletes or hides
+/// anything; mission and protected vehicles and the player's own vehicle are counted apart.
+unsafe fn audit_local_vehicles(c: &WorldCtx, occupied: &[(Option<usize>, Vec3)], mirror_recs: &HashSet<usize>) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let mirrors: Vec<(usize, Vec3)> = occupied.iter().filter_map(|&(id, p)| id.filter(|r| mirror_recs.contains(r)).map(|r| (r, p))).collect();
+    let (mut local, mut own, mut protected, mut near_mirror, mut dup) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut seen = HashSet::new();
+    for &(id, p) in occupied {
+        let Some(rec) = id else { continue };
+        if mirror_recs.contains(&rec) || !seen.insert(rec) {
+            continue;
+        }
+        // SAFETY: script thread; read-only.
+        let eid = unsafe { rt::script_id(rec) };
+        if eid.is_some() && (eid == c.local_veh || eid == c.entering_veh) {
+            own += 1;
+            continue;
+        }
+        if eid.is_some_and(|e| c.protected_vehs.contains(&e)) {
+            protected += 1;
+            continue;
+        }
+        local += 1;
+        let near: Vec<&(usize, Vec3)> = mirrors.iter().filter(|(_, q)| far(p, *q) <= crate::hybrid::RISK_NEAR_ENTER_M).collect();
+        if !near.is_empty() {
+            near_mirror += 1;
+            let model = rt::model_key(rec);
+            if model.is_some() && near.iter().any(|(r, q)| far(p, *q) <= 3.0 && rt::model_key(*r) == model) {
+                dup += 1;
+            }
+        }
+    }
+    if N.fetch_add(1, Relaxed) < 300 {
+        log!(
+            "sync_audit local_vehicles mirrors={} local={} near_mirror_lt14m={} duplicate_lt3m={} own={} protected={} in_mission={}",
+            mirrors.len(),
+            local,
+            near_mirror,
+            dup,
+            own,
+            protected,
+            u8::from(c.in_mission)
+        );
+    }
+}
+
 /// One hybrid tick. `Some(result)` = the hybrid path wrote (or deliberately held) the body this
 /// tick and the physics controller must not run; `None` = physics controller owns the tick.
 #[allow(clippy::too_many_arguments)]
@@ -4876,30 +4968,36 @@ unsafe fn hybrid_tick(
     live_rec: Option<usize>,
     now: f64,
     occupied: &mut Vec<(Option<usize>, Vec3)>,
+    mirror_recs: &HashSet<usize>,
 ) -> Option<(u32, u32, u32, u32)> {
     use crate::hybrid::{Other, Plan, Triggers, interaction_risk};
+    use super::game::{RC8_LOCAL_RISK, RC8_POSE, RC8_REST, sync_rc8};
     // SAFETY: script thread; natives below are in the verified table.
     unsafe {
+        let local_risk = sync_rc8(RC8_LOCAL_RISK);
+        let pose_on = sync_rc8(RC8_POSE);
         let me_pos = coords(me);
         let me_vel = world_velocity_of(me).unwrap_or([0.0; 3]);
-        let mut others: Vec<Other> = Vec::with_capacity(occupied.len() + 1);
-        if let Some(p) = me_pos {
-            others.push(Other { pos: p, vel: me_vel });
-        }
         // Other bodies: positions only (their velocities are not known here); treated as still.
-        for &(id, p) in occupied.iter() {
-            if live_rec.is_some() && id == live_rec {
-                continue;
-            }
-            if (p[0] - here[0]).hypot(p[1] - here[1]) < crate::hybrid::RISK_NEAR_EXIT_M * 2.0 {
-                others.push(Other { pos: p, vel: [0.0; 3] });
-            }
-        }
+        let (others, near_local_body) = crate::hybrid::risk_bodies(
+            me_pos.map(|p| Other { pos: p, vel: me_vel }),
+            occupied,
+            live_rec,
+            |r| mirror_recs.contains(&r),
+            local_risk,
+            here,
+        );
         let risk = interaction_risk(here, slot.vel, &others);
         let using = call(Native::GetVehiclePedIsUsing, Args::new().entity(me).flag(false)).and_then(entity_of) == Some(vid);
         let damaged = call(Native::HasEntityBeenDamagedByEntity, Args::new().entity(vid).entity(me).flag(true).flag(true))
             .is_some_and(|r| r[0] as u8 != 0);
-        let trig = Triggers { player_inside_or_entering: using, damaged, ground_loaded: collision_loaded(vid) };
+        let mut trig = Triggers { player_inside_or_entering: using, damaged, ground_loaded: collision_loaded(vid) };
+        // Pose switch: release physics only onto a surface at the body's own level. Probed only
+        // when the arbiter would hand over, so far kinematic traffic costs nothing extra.
+        if pose_on && trig.ground_loaded && mv.hyb.mode == crate::hybrid::Mode::Kinematic && crate::hybrid::wants_physics(risk, trig) {
+            let g = super::vehicles::probe_ground_z([here[0], here[1], here[2] + 2.0]);
+            trig.ground_loaded = crate::hybrid::surface_ok(here[2], g);
+        }
         let heading = slot.rot[2].rem_euclid(std::f32::consts::TAU);
         let (plan, reset) =
             mv.hyb.step((slot.net_id, slot.entity_gen, 0), slot.pos, slot.vel, heading, f64::from(slot.age_ms), here, risk, trig, now);
@@ -4915,7 +5013,13 @@ unsafe fn hybrid_tick(
             } else if risk.ttc <= crate::hybrid::RISK_TTC_ENTER_S {
                 Reason::Contact
             } else if risk.min_dist <= crate::hybrid::RISK_NEAR_ENTER_M {
-                if me_only.is_some_and(|r| r.min_dist <= crate::hybrid::RISK_NEAR_ENTER_M) { Reason::NearLocal } else { Reason::NearRemote }
+                if me_only.is_some_and(|r| r.min_dist <= crate::hybrid::RISK_NEAR_ENTER_M) {
+                    Reason::NearLocal
+                } else if near_local_body {
+                    Reason::NearLocalBody
+                } else {
+                    Reason::NearRemote
+                }
             } else if moving && f64::from(slot.age_ms) > crate::hybrid::KIN_STALE_MS {
                 Reason::Stale
             } else {
@@ -4950,7 +5054,21 @@ unsafe fn hybrid_tick(
                 mv.diag.hyb_set = true;
                 mv.diag.ctl = if free { crate::frame_trace::Ctl::Kinematic } else { crate::frame_trace::Ctl::KinHold };
                 if free {
-                    place(vid, pos, heading);
+                    let rot = if pose_on { crate::hybrid::kinematic_rotation(slot.rot, heading) } else { [0.0, 0.0, heading] };
+                    if sync_rc8(RC8_REST) && !teleport && crate::hybrid::rest_skip(mv.hyb_last_write, here, pos, rot) {
+                        note_write(WriteKind::RestSkip);
+                    } else {
+                        if pose_on {
+                            // One pose write: position, then the owner's full orientation.
+                            put(vid, pos);
+                            call(Native::SetEntityRotation, Args::new().entity(vid).vector(rot).int(2).flag(true));
+                        } else {
+                            place(vid, pos, heading);
+                        }
+                        mv.hyb_last_write = Some((pos, rot));
+                        mv.diag.pos_writes += 1;
+                        note_write(WriteKind::Kinematic);
+                    }
                     occupied.push((live_rec, pos));
                 } else {
                     occupied.push((live_rec, here));
@@ -4968,6 +5086,7 @@ unsafe fn hybrid_tick(
                 mv.diag.hyb_set = true;
                 mv.diag.ctl = crate::frame_trace::Ctl::EnterPhysics;
                 note_hybrid(slot.net_id, "to_physics", &risk, here, reason, me_pos);
+                mv.hyb_last_write = None;
                 if mv.hyb_frozen {
                     freeze(vid, false);
                     mv.hyb_frozen = false;
@@ -5104,6 +5223,7 @@ unsafe fn steer_mirror_vehicle(
     col_req: &mut vehicle::CollisionRequestScheduler,
     occupied: &mut Vec<(Option<usize>, Vec3)>,
     headings: Option<&HashMap<usize, f32>>,
+    mirror_recs: &HashSet<usize>,
 ) -> (u32, u32, u32, u32) {
     // SAFETY: script thread; same natives as before plus the read-only on-screen query on dumps.
     unsafe {
@@ -5113,7 +5233,11 @@ unsafe fn steer_mirror_vehicle(
             trace_vehicle(vid, mv, slot, here, me_pos, now);
         }
         mv.diag.hyb_set = false;
-        let r = steer_mirror_vehicle_inner(vid, mv, slot, me, here, now, col_req, occupied, headings);
+        mv.diag.pos_writes = 0;
+        let r = steer_mirror_vehicle_inner(vid, mv, slot, me, here, now, col_req, occupied, headings, mirror_recs);
+        if mv.diag.pos_writes > 1 {
+            note_write(WriteKind::Double);
+        }
         if trace_on && !mv.diag.hyb_set {
             use crate::frame_trace::Ctl;
             mv.diag.reason = crate::frame_trace::Reason::None;
@@ -5226,7 +5350,7 @@ unsafe fn trace_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlot, here
     }
     if now - *last_summary >= SUMMARY_MS {
         *last_summary = now;
-        log!("sync_frame summary {}", stats.line());
+        log!("sync_frame summary {} {}", stats.line(), writes_line());
     }
 }
 
@@ -5241,6 +5365,7 @@ unsafe fn steer_mirror_vehicle_inner(
     col_req: &mut vehicle::CollisionRequestScheduler,
     occupied: &mut Vec<(Option<usize>, Vec3)>,
     headings: Option<&HashMap<usize, f32>>,
+    mirror_recs: &HashSet<usize>,
 ) -> (u32, u32, u32, u32) {
     unsafe {
         let live_rec = match mv.stage {
@@ -5267,7 +5392,7 @@ unsafe fn steer_mirror_vehicle_inner(
             && !afloat
             && matches!(mv.veh_kind, VehicleKind::Ground | VehicleKind::Bike);
         if hybrid_eligible {
-            if let Some(r) = hybrid_tick(vid, mv, slot, me, here, live_rec, now, occupied) {
+            if let Some(r) = hybrid_tick(vid, mv, slot, me, here, live_rec, now, occupied, mirror_recs) {
                 return r;
             }
         } else if mv.hyb_frozen {
@@ -5331,6 +5456,8 @@ unsafe fn steer_mirror_vehicle_inner(
                     // Never slide a frozen body through another one on its way to a free spot.
                     if free && crate::pool::traffic_path_free(here, p, live_rec, occupied) {
                         place(vid, p, h);
+                        mv.diag.pos_writes += 1;
+                        note_write(WriteKind::GateFollow);
                         occupied.push((live_rec, p));
                     }
                 }
@@ -5361,6 +5488,8 @@ unsafe fn steer_mirror_vehicle_inner(
                         && crate::pool::traffic_path_free(here, p, live_rec, occupied)
                     {
                         place(vid, p, h);
+                        mv.diag.pos_writes += 1;
+                        note_write(WriteKind::StallFollow);
                         occupied.push((live_rec, p));
                     }
                 }
@@ -5486,6 +5615,8 @@ unsafe fn steer_mirror_vehicle_inner(
                 // Preserve the authoritative vehicle origin on slopes and stacked roads.
                 // Recheck the new location before applying speed or grounding the car.
                 place(vid, pos, h);
+                mv.diag.pos_writes += 1;
+                note_write(WriteKind::Warp);
                 if !afloat && !collision_loaded(vid) {
                     freeze(vid, true);
                     mv.gate = CollisionGate::traffic_spawn(vid, true);

@@ -141,6 +141,21 @@ pub mod env {
     /// dumps around anomalies; on by default).
     pub const SYNC_FRAME_TRACE: &str = "LARP_COOP_SYNC_FRAME_TRACE";
     pub const SYNC_FRAME_TRACE_ALT: &str = "COOP_SYNC_FRAME_TRACE";
+    /// `1`: hybrid kinematic placements use the owner's full orientation (pitch, roll, heading) and
+    /// physics is released only on a surface at the body's own level (RC7 plan step 2; off by default).
+    pub const SYNC_HYBRID_POSE: &str = "LARP_COOP_SYNC_HYBRID_POSE";
+    pub const SYNC_HYBRID_POSE_ALT: &str = "COOP_SYNC_HYBRID_POSE";
+    /// `1`: hybrid interaction risk counts only local bodies; mirrored bodies following their owners'
+    /// trajectories never hand each other to physics (RC7 plan step 4; off by default).
+    pub const SYNC_HYBRID_LOCAL_RISK: &str = "LARP_COOP_SYNC_HYBRID_LOCAL_RISK";
+    pub const SYNC_HYBRID_LOCAL_RISK_ALT: &str = "COOP_SYNC_HYBRID_LOCAL_RISK";
+    /// `1`: one native seat transition per wait, a confirmation barrier before any retry, bounded
+    /// retries, no stand-still in the seating tick (RC7 plan step 3; off by default).
+    pub const SYNC_SEAT_ONCE: &str = "LARP_COOP_SYNC_SEAT_ONCE";
+    pub const SYNC_SEAT_ONCE_ALT: &str = "COOP_SYNC_SEAT_ONCE";
+    /// `1`: a resting frozen hybrid body is not re-placed every tick (RC7 plan steps 2/4; off by default).
+    pub const SYNC_HYBRID_REST: &str = "LARP_COOP_SYNC_HYBRID_REST";
+    pub const SYNC_HYBRID_REST_ALT: &str = "COOP_SYNC_HYBRID_REST";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";

@@ -681,13 +681,23 @@ struct HybScore {
     /// Frames where two bodies overlap (< 2.2 m, same level): pass-through proxy.
     overlaps: u64,
     max_step: f32,
+    /// RC7 plan: kinematic placements written, and those a resting body would skip (rest switch).
+    kin_writes: u64,
+    rest_skips: u64,
+    /// RC7 plan: frame-trace anomalies on the simulated bodies (frozen, jump) and writer changes.
+    trace_frozen: u32,
+    trace_jump: u32,
+    trace_trans: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Variant {
     Control,
     Smooth,
+    /// Hybrid with local risk only (`LARP_COOP_SYNC_HYBRID_LOCAL_RISK`, what the offline model always did).
     Hybrid,
+    /// Hybrid as RC7 ships it: every pool body within range counts, mirrored neighbours included.
+    HybridPool,
 }
 
 /// Vehicle kind per owner-local id from a saved capture (`larp-replay-capture v1`).
@@ -716,6 +726,8 @@ fn run_variant_k(rows: &[SlotRow], me: Vec3, dead_beyond_m: f32, v: Variant, kin
         stall_until: Option<f64>,
         hyb: HybridState,
         still_since: Option<f64>,
+        trace: larp_coop::frame_trace::VehTrace,
+        last_write: Option<(Vec3, Vec3)>,
     }
     let mut by_t: std::collections::BTreeMap<u64, Vec<&SlotRow>> = std::collections::BTreeMap::new();
     for r in rows {
@@ -739,30 +751,53 @@ fn run_variant_k(rows: &[SlotRow], me: Vec3, dead_beyond_m: f32, v: Variant, kin
                 stall_until: None,
                 hyb: HybridState::default(),
                 still_since: None,
+                trace: larp_coop::frame_trace::VehTrace::default(),
+                last_write: None,
             });
             let before = b.pos;
             let actuator_ok = r.dist <= dead_beyond_m;
             let mut physics = true;
             // Same eligibility as the DLL: ground or bike only (kinds from the capture when given).
             let eligible = kinds.get(&r.id).is_none_or(|&k| k <= 1);
-            if v == Variant::Hybrid && eligible {
-                // Only local bodies matter: remote bodies on their owners' trajectories were already
-                // resolved by the owner's physics. Here: the local player standing at `me`.
-                let others = [Other { pos: me, vel: [0.0; 3] }];
-                let _ = &snapshot;
+            let mut ctl = larp_coop::frame_trace::Ctl::Physics;
+            if matches!(v, Variant::Hybrid | Variant::HybridPool) && eligible {
+                // Same filter as the DLL: the local player standing at `me` plus the other bodies of
+                // the previous tick (all mirrored here); `Hybrid` drops mirrored bodies.
+                let pool: Vec<(Option<usize>, Vec3)> = snapshot.iter().map(|&(id, p)| (Some(usize::from(id)), p)).collect();
+                let (others, _) = larp_coop::hybrid::risk_bodies(
+                    Some(Other { pos: me, vel: [0.0; 3] }),
+                    &pool,
+                    Some(usize::from(r.id)),
+                    |_| true,
+                    v == Variant::Hybrid,
+                    b.pos,
+                );
                 let risk = interaction_risk(b.pos, r.vel, &others);
                 let was = b.hyb.mode;
                 let (plan, _) = b.hyb.step((r.id, 1, 0), r.pos, r.vel, r.heading, 0.0, b.pos, risk, Triggers { ground_loaded: true, ..Triggers::default() }, now);
                 match plan {
-                    HPlan::Place { pos, .. } => {
+                    HPlan::Place { pos, heading, .. } => {
+                        let rot = [0.0, 0.0, heading];
+                        if larp_coop::hybrid::rest_skip(b.last_write, b.pos, pos, rot) {
+                            sc.rest_skips += 1;
+                        } else {
+                            b.last_write = Some((pos, rot));
+                        }
+                        sc.kin_writes += 1;
                         b.pos = pos;
                         physics = false;
+                        ctl = larp_coop::frame_trace::Ctl::Kinematic;
                     }
-                    HPlan::Hold | HPlan::LeavePhysics => physics = false,
+                    HPlan::Hold | HPlan::LeavePhysics => {
+                        physics = false;
+                        ctl = larp_coop::frame_trace::Ctl::KinHold;
+                    }
                     HPlan::EnterPhysics { vel } => {
                         b.vel = vel;
                         b.sm.reset();
+                        b.last_write = None;
                         physics = false;
+                        ctl = larp_coop::frame_trace::Ctl::EnterPhysics;
                     }
                     HPlan::Physics => {}
                 }
@@ -839,6 +874,22 @@ fn run_variant_k(rows: &[SlotRow], me: Vec3, dead_beyond_m: f32, v: Variant, kin
                     }
                 }
             }
+            if physics && b.stall_until.is_some() {
+                ctl = larp_coop::frame_trace::Ctl::StallFollow;
+            }
+            let mut evs = Vec::new();
+            b.trace.push(
+                larp_coop::frame_trace::Sample { t_ms: now, slot: r.pos, slot_vel: r.vel, actual: b.pos, ctl, ..Default::default() },
+                &mut evs,
+            );
+            for e in &evs {
+                match e {
+                    larp_coop::frame_trace::Event::Anomaly { cause: larp_coop::frame_trace::Cause::Frozen, .. } => sc.trace_frozen += 1,
+                    larp_coop::frame_trace::Event::Anomaly { cause: larp_coop::frame_trace::Cause::Jump, .. } => sc.trace_jump += 1,
+                    larp_coop::frame_trace::Event::Transition(_) => sc.trace_trans += 1,
+                    _ => {}
+                }
+            }
             let step = dist2(before, b.pos);
             if step < 30.0 {
                 sc.max_step = sc.max_step.max(step);
@@ -893,6 +944,29 @@ fn reproduced_slots_control_continuity_hybrid() {
         for (label, v) in [("control (Trajectory)", Variant::Control), ("Continuity smoothing", Variant::Smooth), ("hybrid", Variant::Hybrid)] {
             let mut s = run_variant_k(&rows, me, dead, v, &kinds);
             println!("{}", hyb_row(name, label, &mut s));
+        }
+    }
+}
+
+/// RC7 plan steps 2/4: RC7 hybrid (pool neighbours count) vs local-risk hybrid, with frame-trace
+/// anomaly counts and the rest-switch write audit. Trace anomalies are capped per life (2 per
+/// cause), so they count lives with at least one anomaly rather than every occurrence.
+#[test]
+#[ignore = "needs a slot trace in LARP_COOP_NIGHT_SLOTS"]
+fn reproduced_slots_rc7_pool_vs_local_risk() {
+    let Ok(path) = std::env::var("LARP_COOP_NIGHT_SLOTS") else { return };
+    let rows = parse_slots(&std::fs::read_to_string(path).expect("read"));
+    let me = [-414.95, 1375.79, 2.85];
+    let kinds = std::env::var("LARP_COOP_NIGHT_CAPTURE").map(|p| capture_kinds(&p)).unwrap_or_default();
+    println!("| actuator model | variant | warps | stops <50/50-120/>120 | handovers | physics s | overlap frames | trace frozen | trace jump | writer changes | kinematic writes | rest skips |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for (name, dead) in [("ideal", f32::INFINITY), ("no effect beyond 100 m", 100.0), ("no effect beyond 60 m", 60.0)] {
+        for (label, v) in [("control (Trajectory)", Variant::Control), ("RC7 hybrid (pool risk)", Variant::HybridPool), ("hybrid + local risk", Variant::Hybrid)] {
+            let s = run_variant_k(&rows, me, dead, v, &kinds);
+            println!(
+                "| {name} | {label} | {} | {}/{}/{} | {} | {:.0} | {} | {} | {} | {} | {} | {} |",
+                s.warps, s.stops[0], s.stops[1], s.stops[2], s.handovers, s.physics_s, s.overlaps, s.trace_frozen, s.trace_jump, s.trace_trans, s.kin_writes, s.rest_skips
+            );
         }
     }
 }

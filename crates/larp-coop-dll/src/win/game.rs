@@ -129,6 +129,14 @@ static SYNC_HYBRID_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_RC8_BITS: AtomicU8 = AtomicU8::new(0);
 /// Passive per-frame trace of mirrored vehicles.
 pub const RC8_TRACE: u8 = 1;
+/// Hybrid kinematic pose: full owner orientation and release only on a surface at the body's level.
+pub const RC8_POSE: u8 = 2;
+/// Hybrid risk only from local bodies (mirrored bodies on their owners' trajectories never count).
+pub const RC8_LOCAL_RISK: u8 = 4;
+/// Single native seat transition with a confirmation barrier and bounded retries.
+pub const RC8_SEAT_ONCE: u8 = 8;
+/// No re-placement of a resting frozen body (micro-corrections at rest).
+pub const RC8_REST: u8 = 16;
 static SYNC_HOLD_ON: AtomicU8 = AtomicU8::new(0);
 /// How often the read-only local task-tree probe samples (ms).
 const TASK_PROBE_EVERY_MS: f64 = 50.0;

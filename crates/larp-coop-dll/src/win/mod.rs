@@ -486,6 +486,19 @@ fn worker_main() {
     if trace_on {
         log!("sync_frame: per-frame vehicle trace enabled (passive; LARP_COOP_SYNC_FRAME_TRACE=0 turns it off)");
     }
+    let on = |name, alt| env::var_any(name, alt).is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    for (bit, name, alt, what) in [
+        (game::RC8_POSE, env::SYNC_HYBRID_POSE, env::SYNC_HYBRID_POSE_ALT, "hybrid full pose + level-checked release"),
+        (game::RC8_LOCAL_RISK, env::SYNC_HYBRID_LOCAL_RISK, env::SYNC_HYBRID_LOCAL_RISK_ALT, "hybrid risk from local bodies only"),
+        (game::RC8_SEAT_ONCE, env::SYNC_SEAT_ONCE, env::SYNC_SEAT_ONCE_ALT, "single seat transition with confirmation barrier"),
+        (game::RC8_REST, env::SYNC_HYBRID_REST, env::SYNC_HYBRID_REST_ALT, "no re-placement of resting frozen bodies"),
+    ] {
+        let v = on(name, alt);
+        game::set_sync_rc8(bit, v);
+        if v {
+            log!("sync_rc8: {what} enabled ({name}=1, experimental)");
+        }
+    }
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),
         !off(env::HANDS_OFF_MELEE, env::HANDS_OFF_MELEE_ALT),

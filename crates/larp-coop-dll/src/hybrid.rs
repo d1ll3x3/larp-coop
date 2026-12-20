@@ -268,8 +268,99 @@ impl HybridState {
     }
 }
 
+/// Risk bodies for one vehicle: the local player (if known) plus the nearby bodies of the pool.
+///
+/// `bodies` are `(record, position)`; a record of `None` is a mirror still being created. A body is
+/// *mirrored* when `is_mirror(record)` says so or it has no record: it follows its owner's
+/// trajectory, where the owner's own physics already resolved contacts. With `local_only`
+/// (`LARP_COOP_SYNC_HYBRID_LOCAL_RISK`) mirrored bodies never count, so two replayed cars driving
+/// close together far from the player stay kinematic. Returns the bodies and whether a local,
+/// non-mirrored body other than the player is within [`RISK_NEAR_ENTER_M`] (diagnosis: a residual or
+/// duplicate local entity).
+pub fn risk_bodies(
+    me: Option<Other>,
+    bodies: &[(Option<usize>, Vec3)],
+    self_rec: Option<usize>,
+    is_mirror: impl Fn(usize) -> bool,
+    local_only: bool,
+    here: Vec3,
+) -> (Vec<Other>, bool) {
+    let mut out: Vec<Other> = Vec::with_capacity(8);
+    out.extend(me);
+    let mut near_local_body = false;
+    for &(id, p) in bodies {
+        if self_rec.is_some() && id == self_rec {
+            continue;
+        }
+        let mirrored = id.is_none_or(&is_mirror);
+        let d = far2(p, here);
+        if !mirrored && d <= RISK_NEAR_ENTER_M {
+            near_local_body = true;
+        }
+        if local_only && mirrored {
+            continue;
+        }
+        if d < RISK_NEAR_EXIT_M * 2.0 {
+            out.push(Other { pos: p, vel: [0.0; 3] });
+        }
+    }
+    (out, near_local_body)
+}
+
+/// Rest switch (`LARP_COOP_SYNC_HYBRID_REST`): a frozen body whose new placement differs from
+/// the last one written by less than this (m)...
+pub const REST_POS_M: f32 = 0.01;
+/// ...and less than this per axis (radians, about 0.25 degrees) is left alone (no write).
+pub const REST_ROT_RAD: f32 = 0.004;
+
+/// `true` when writing `pos`/`rot` again would only re-place a resting frozen body where it already
+/// is (a micro-correction): the last write `last` matches, and the body is still there (`here`).
+pub fn rest_skip(last: Option<(Vec3, Vec3)>, here: Vec3, pos: Vec3, rot: Vec3) -> bool {
+    let Some((lp, lr)) = last else { return false };
+    let ang = |a: f32, b: f32| {
+        let d = (a - b).rem_euclid(std::f32::consts::TAU);
+        d.min(std::f32::consts::TAU - d)
+    };
+    far3(lp, pos) < REST_POS_M
+        && far3(lp, here) < 2.0 * REST_POS_M
+        && (0..3).all(|k| ang(lr[k], rot[k]) < REST_ROT_RAD)
+}
+
 fn far2(a: Vec3, b: Vec3) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// Pose switch (`LARP_COOP_SYNC_HYBRID_POSE`): the body may rest this far below its probed ground
+/// (suspension compression, probe noise) and still count as standing on it (m).
+pub const SURFACE_BELOW_M: f32 = 0.3;
+/// ...and at most this far above it (vehicle origin height over the road plus margin, m). A probe
+/// that hits a deck above or a road far below is another level: physics must wait.
+pub const SURFACE_ABOVE_M: f32 = 2.0;
+
+/// `true` when the probed ground under the body is on the body's own level, so releasing physics
+/// lets the wheels land on the right surface (never a road under a bridge or a deck above).
+pub fn surface_ok(body_z: f32, ground_z: Option<f32>) -> bool {
+    match ground_z {
+        Some(g) if g.is_finite() && body_z.is_finite() => {
+            let h = body_z - g;
+            (-SURFACE_BELOW_M..=SURFACE_ABOVE_M).contains(&h)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the arbiter would hand a kinematic body to physics this tick (same rule as
+/// [`HybridState::step`]). Lets the caller probe the surface only when it matters.
+pub fn wants_physics(risk: Risk, trig: Triggers) -> bool {
+    trig.player_inside_or_entering || trig.damaged || risk.ttc <= RISK_TTC_ENTER_S || risk.min_dist <= RISK_NEAR_ENTER_M
+}
+
+/// Orientation for a kinematic placement: the owner's full pose (pitch, roll, heading; radians).
+/// Heading alone leaves a frozen body level on a slope or a camber, with wheels in the road at
+/// one end and in the air at the other. Non-finite pitch or roll fall back to level.
+pub fn kinematic_rotation(slot_rot: Vec3, heading: f32) -> Vec3 {
+    let clean = |a: f32| if a.is_finite() { a } else { 0.0 };
+    [clean(slot_rot[0]), clean(slot_rot[1]), heading]
 }
 
 fn far3(a: Vec3, b: Vec3) -> f32 {
@@ -429,6 +520,83 @@ mod tests {
             }
         }
         assert!((here[1] - 10.0 * 1.904).abs() < 0.5, "caught up: {here:?}");
+    }
+
+    #[test]
+    fn two_replayed_cars_driving_close_together_far_away_stay_kinematic_with_local_risk() {
+        // Convoy 8 m apart, 150 m from the player; the second car is another mirror (record 2).
+        let me = Some(Other { pos: [0.0, -150.0, 0.0], vel: [0.0; 3] });
+        let pool = [(Some(1usize), [0.0, 0.0, 0.0]), (Some(2usize), [0.0, 8.0, 0.0]), (None, [3.0, -6.0, 0.0])];
+        let mirror = |r: usize| r == 1 || r == 2;
+        let (shipped, near_local) = risk_bodies(me, &pool, Some(1), mirror, false, [0.0; 3]);
+        assert!(!near_local);
+        let risk = interaction_risk([0.0; 3], [0.0, 10.0, 0.0], &shipped);
+        assert!(wants_physics(risk, ground()), "RC7 counts the neighbour mirror: needless handover");
+        let (local, _) = risk_bodies(me, &pool, Some(1), mirror, true, [0.0; 3]);
+        assert_eq!(local.len(), 1, "only the player is left");
+        let risk = interaction_risk([0.0; 3], [0.0, 10.0, 0.0], &local);
+        assert!(!wants_physics(risk, ground()));
+        // A local, non-mirrored car (record 9) right next to it still counts and is flagged.
+        let pool = [(Some(9usize), [2.5, 1.0, 0.0])];
+        let (local, near_local) = risk_bodies(me, &pool, Some(1), mirror, true, [0.0; 3]);
+        assert!(near_local);
+        assert!(wants_physics(interaction_risk([0.0; 3], [0.0, 10.0, 0.0], &local), ground()));
+        // The player approaching still hands over with local risk.
+        let me_near = Some(Other { pos: [0.0, 20.0, 0.0], vel: [0.0, -10.0, 0.0] });
+        let (local, _) = risk_bodies(me_near, &[], Some(1), mirror, true, [0.0; 3]);
+        assert!(wants_physics(interaction_risk([0.0; 3], [0.0, 10.0, 0.0], &local), ground()));
+    }
+
+    #[test]
+    fn a_resting_frozen_body_is_not_rewritten_but_any_real_move_is() {
+        let p = [1.0, 2.0, 3.0];
+        let r = [0.01, 0.0, 6.2];
+        assert!(!rest_skip(None, p, p, r), "first write always happens");
+        assert!(rest_skip(Some((p, r)), p, [1.004, 2.0, 3.0], [0.012, 0.0, 6.2]));
+        // Heading wrap-around near 2*pi counts as the same angle.
+        assert!(rest_skip(Some((p, [0.0, 0.0, std::f32::consts::TAU - 0.0001])), p, p, [0.0, 0.0, 0.0001]));
+        // Target moved 5 cm: write.
+        assert!(!rest_skip(Some((p, r)), p, [1.05, 2.0, 3.0], r));
+        // Target turned 1 degree: write.
+        assert!(!rest_skip(Some((p, r)), p, p, [0.01, 0.0, 6.2175]));
+        // Something moved the body (not where we left it): write.
+        assert!(!rest_skip(Some((p, r)), [1.3, 2.0, 3.0], p, r));
+    }
+
+    #[test]
+    fn release_waits_for_a_surface_on_the_bodys_own_level() {
+        // Resting on the road (origin ~0.6 m above it), slightly compressed, or probe noise.
+        assert!(surface_ok(10.6, Some(10.0)));
+        assert!(surface_ok(9.8, Some(10.0)));
+        // Bridge deck: the probe hits the river road 12 m below -> another level, wait.
+        assert!(!surface_ok(22.0, Some(10.0)));
+        // Under a bridge with the probe on the deck above (should not happen from z + 2, but safe).
+        assert!(!surface_ok(10.0, Some(16.0)));
+        // No collision under the body.
+        assert!(!surface_ok(10.0, None));
+        assert!(!surface_ok(f32::NAN, Some(10.0)));
+    }
+
+    #[test]
+    fn kinematic_pose_keeps_the_owners_pitch_and_roll() {
+        let r = kinematic_rotation([0.12, -0.05, 9.0], 1.5);
+        assert_eq!(r, [0.12, -0.05, 1.5]);
+        assert_eq!(kinematic_rotation([f32::NAN, f32::INFINITY, 0.0], 0.3), [0.0, 0.0, 0.3]);
+    }
+
+    #[test]
+    fn wants_physics_matches_the_arbiter() {
+        let near = Risk { min_dist: 10.0, ttc: f32::INFINITY };
+        for (risk, trig) in [
+            (calm(), ground()),
+            (near, ground()),
+            (Risk { min_dist: 30.0, ttc: 1.0 }, ground()),
+            (calm(), Triggers { damaged: true, ground_loaded: true, ..Triggers::default() }),
+        ] {
+            let mut h = HybridState::default();
+            let (plan, _) = h.step(ID, [0.0; 3], [0.0; 3], 0.0, 0.0, [0.0; 3], risk, trig, 0.0);
+            assert_eq!(wants_physics(risk, trig), matches!(plan, Plan::EnterPhysics { .. }), "{risk:?} {trig:?}");
+        }
     }
 
     #[test]

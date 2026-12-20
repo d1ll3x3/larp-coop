@@ -121,6 +121,8 @@ pub enum Reason {
     NearRemote = 5,
     Stale = 6,
     NoGround = 7,
+    /// A local (non-mirrored) body other than the player: residual or duplicate local entity.
+    NearLocalBody = 8,
 }
 
 impl Reason {
@@ -130,10 +132,11 @@ impl Reason {
             Self::PlayerUsing => "player",
             Self::Damage => "damage",
             Self::Contact => "ttc",
-            Self::NearLocal => "near_local",
+            Self::NearLocal => "near_player",
             Self::NearRemote => "near_remote",
             Self::Stale => "stale",
             Self::NoGround => "no_ground",
+            Self::NearLocalBody => "near_local_body",
         }
     }
 }
