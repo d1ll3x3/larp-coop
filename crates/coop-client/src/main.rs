@@ -112,6 +112,15 @@ enum Cmd {
         /// Per-scenario table (braking, curve, ramp, bridge) at 30, 60 and 144 fps instead.
         #[arg(long)]
         scenarios: bool,
+        /// Lose every sample sent during this many ms ...
+        #[arg(long, default_value_t = 0.0)]
+        burst_ms: f64,
+        /// ... once every this many ms (0 = no bursts).
+        #[arg(long, default_value_t = 0.0)]
+        burst_every_ms: f64,
+        /// Only compare the shipped rule (RC5, arrival stamps) with the candidate B'.
+        #[arg(long)]
+        candidate_only: bool,
     },
     /// Send live automation/QA commands to a running game over `coop-ipc`.
     Bridge {
@@ -201,11 +210,16 @@ fn main() -> Result<()> {
             let path = ipc.unwrap_or_else(coop_ipc::default_path);
             return inspect::inspect_with_global_options(&path, once, json, entities, global_pop);
         }
-        Some(Cmd::SyncEval { trace, one_way_ms, jitter_ms, loss, send_ms, fps, seed, scenarios }) => {
+        Some(Cmd::SyncEval { trace, one_way_ms, jitter_ms, loss, send_ms, fps, seed, scenarios, burst_ms, burst_every_ms, candidate_only }) => {
             use coop_proto::sync_eval::{NetModel, Strategy, parse_trace, report, scenario_report, synthetic};
             if scenarios {
-                let net = NetModel { one_way_ms, jitter_ms, loss, send_ms, seed };
-                print!("{}", scenario_report(&Strategy::standard_set(), net, &[30.0, 60.0, 144.0]));
+                let net = NetModel { one_way_ms, jitter_ms, loss, send_ms, seed, burst_every_ms, burst_len_ms: burst_ms };
+                let set = if candidate_only {
+                    vec![Strategy::Rc5Arrival, Strategy::ArrivalB { delay_ms: 20.0, max_extra_ms: 200.0, tau_ms: 150.0, snap_m: 8.0 }]
+                } else {
+                    Strategy::standard_set()
+                };
+                print!("{}", scenario_report(&set, net, &[30.0, 60.0, 144.0]));
                 return Ok(());
             }
             let tr = match &trace {
@@ -215,7 +229,7 @@ fn main() -> Result<()> {
                 }
                 None => synthetic(66.0, 60.0),
             };
-            let net = NetModel { one_way_ms, jitter_ms, loss, send_ms, seed };
+            let net = NetModel { one_way_ms, jitter_ms, loss, send_ms, seed, ..NetModel::default() };
             println!("trace: {}", trace.as_ref().map_or_else(|| "synthetic (straight, curve, brake-stop-go; 66 ms samples)".to_owned(), |p| p.display().to_string()));
             print!("{}", report(&tr, &Strategy::standard_set(), net, fps));
             return Ok(());

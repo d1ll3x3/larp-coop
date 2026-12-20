@@ -253,6 +253,33 @@ pub(crate) struct PopVehInterp {
     last_pkt: Option<u32>,
 }
 
+/// `1`/`true`/`yes` in either environment variable.
+fn env_flag(primary: &str, alt: &str) -> bool {
+    std::env::var(primary)
+        .or_else(|_| std::env::var(alt))
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+/// The world-vehicle state the bridge writes: the RC5 sample, or (opt-in) the same state with its
+/// position from B' on the vehicle's per-life arrival history. Falls back to RC5 whenever B' has
+/// no estimate (unknown life, too little history, after a cut).
+pub(crate) fn shape_pop_veh(
+    obs: Option<&mut coop_proto::sync_observe::Observer>,
+    apply_b: bool,
+    id: u16,
+    rc5: PopVehState,
+    now_ms: u64,
+) -> PopVehState {
+    let mut out = rc5;
+    if apply_b
+        && let Some(o) = obs
+        && let Some(p) = o.estimate_b(id, now_ms as f64)
+    {
+        out.pos = p;
+    }
+    out
+}
+
 impl PopVehInterp {
     pub(crate) fn new(first: PopVehState, now_ms: u64) -> PopVehInterp {
         let mut samples = [(PopVehState::default(), 0.0); 4];
@@ -1028,6 +1055,8 @@ pub struct Client<D = UdpSocket> {
     /// Sync v3 S6 observation of A'/B' next to RC5 (`LARP_COOP_SYNC_S6_OBSERVE=1`, log only).
     s6_observer: Option<coop_proto::sync_observe::Observer>,
     s6_last_log_ms: u64,
+    /// Pulido: drive the real world-vehicle output with B' (`LARP_COOP_SYNC_B_VEHICLES=1`).
+    s6_apply_b: bool,
     /// Wire v30 unbounded Global Active Population Cache (`Option A`: active for Owners, Mirrors & Solo).
     global_cache: GlobalPopCache,
     last_global_sidecar_ms: u64,
@@ -1219,12 +1248,11 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             story_cmd_seq: 0,
             pop_peds: BTreeMap::new(),
             pop_vehs: BTreeMap::new(),
-            s6_observer: std::env::var("LARP_COOP_SYNC_S6_OBSERVE")
-                .or_else(|_| std::env::var("COOP_SYNC_S6_OBSERVE"))
-                .ok()
-                .filter(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-                .map(|_| coop_proto::sync_observe::Observer::default()),
+            s6_observer: (env_flag("LARP_COOP_SYNC_S6_OBSERVE", "COOP_SYNC_S6_OBSERVE")
+                || env_flag("LARP_COOP_SYNC_B_VEHICLES", "COOP_SYNC_B_VEHICLES"))
+            .then(coop_proto::sync_observe::Observer::default),
             s6_last_log_ms: 0,
+            s6_apply_b: env_flag("LARP_COOP_SYNC_B_VEHICLES", "COOP_SYNC_B_VEHICLES"),
             global_cache: GlobalPopCache::default(),
             last_global_sidecar_ms: 0,
             last_global_sidecar_ver: 0,
@@ -3538,14 +3566,12 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
             let dist_to_me = |pos: [f32; 3]| -> f32 { me_pos.map_or(0.0, |m| distance(m, pos)) };
 
             let (projected_vehs, projected_peds, overflow_peds, overflow_vehs) = if self.zone.profile == PopProfile::Full as u8 {
-                let live_vehs: HashMap<u16, (PopVehState, u32)> = self
-                    .pop_vehs
-                    .iter()
-                    .map(|(&id, tr)| {
-                        let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
-                        (id, (tr.sample(now_ms), age_ms))
-                    })
-                    .collect();
+                let mut live_vehs: HashMap<u16, (PopVehState, u32)> = HashMap::with_capacity(self.pop_vehs.len());
+                for (&id, tr) in &self.pop_vehs {
+                    let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
+                    let v = shape_pop_veh(self.s6_observer.as_mut(), self.s6_apply_b, id, tr.sample(now_ms), now_ms);
+                    live_vehs.insert(id, (v, age_ms));
+                }
                 let live_peds: HashMap<u16, (PopPedState, u32)> = self
                     .pop_peds
                     .iter()
@@ -3586,7 +3612,7 @@ impl<D: coop_proto::transport::Datagram> Client<D> {
                 // Legacy profiles (`Off`/`Light`/`Medium`/`Heavy`): unchanged proximity-sampled projection.
                 let mut sampled_vehs: Vec<(u8, f32, u16, PopVehState, u32)> = Vec::with_capacity(self.pop_vehs.len());
                 for (&id, tr) in &self.pop_vehs {
-                    let v = tr.sample(now_ms);
+                    let v = shape_pop_veh(self.s6_observer.as_mut(), self.s6_apply_b, id, tr.sample(now_ms), now_ms);
                     let age_ms = now_ms.saturating_sub(tr.heard_ms()).min(u64::from(u32::MAX - 1)) as u32;
                     sampled_vehs.push((v.priority_tier, dist_to_me(v.pos), id, v, age_ms));
                 }
@@ -3883,6 +3909,38 @@ fn task_slot(sig: &coop_proto::TaskSig) -> coop_ipc::TaskSigSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pulido: the opt-in B' path really changes the written world-vehicle position, and with the
+    /// flag off the output is the RC5 sample bit for bit (identical control).
+    #[test]
+    fn pulido_b_vehicles_flag_changes_output_and_off_is_identical() {
+        let mk = |x: f32| PopVehState { net_id: 4, entity_gen: 1, model_hash: 0xAA, pos: [x, 0.0, 0.0], vel: [10.0, 0.0, 0.0], ..PopVehState::default() };
+        let mut tr = PopVehInterp::new(mk(0.0), 1_000);
+        let mut obs = coop_proto::sync_observe::Observer::default();
+        obs.push(4, 1, [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], 1_000.0);
+        // Jittered arrivals of a car at 10 m/s, samples every 66 ms of sender time.
+        let mut t = 1_000u64;
+        for k in 1..40u32 {
+            t += if k % 3 == 0 { 96 } else { 51 };
+            let x = 0.66 * k as f32;
+            tr.push(mk(x), t);
+            obs.push(4, 1, [x, 0.0, 0.0], [10.0, 0.0, 0.0], t as f64);
+        }
+        let rc5 = tr.sample(t + 8);
+        let off = shape_pop_veh(Some(&mut obs), false, 4, rc5, t + 8);
+        assert_eq!(off, rc5, "flag off: identical to RC5");
+        let none = shape_pop_veh(None, true, 4, rc5, t + 8);
+        assert_eq!(none, rc5, "no observer: RC5");
+        let on = shape_pop_veh(Some(&mut obs), true, 4, rc5, t + 8);
+        assert_ne!(on.pos, rc5.pos, "flag on: the written position comes from B'");
+        assert_eq!((on.rot, on.vel, on.flags, on.entity_gen), (rc5.rot, rc5.vel, rc5.flags, rc5.entity_gen), "only the position changes");
+        // B' sits closer to the newest arrival (less lag) than RC5's 100 ms-behind sample.
+        let newest = 0.66 * 39.0;
+        assert!((newest - on.pos[0]).abs() < (newest - rc5.pos[0]).abs(), "B' {:?} vs RC5 {:?}", on.pos, rc5.pos);
+        // Unknown vehicle: RC5.
+        let other = shape_pop_veh(Some(&mut obs), true, 99, rc5, t + 8);
+        assert_eq!(other, rc5);
+    }
 
     fn mk_veh(x: f32, vx: f32, yaw: f32, steer: i8) -> PopVehState {
         PopVehState {

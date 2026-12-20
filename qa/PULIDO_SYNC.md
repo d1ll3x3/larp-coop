@@ -53,3 +53,62 @@ here). Each block: file/symbol, cause (demonstrated or hypothesis), commands, re
 - Risk: if a server ever sent datagrams out of packet-number order, a valid update would be skipped
   until the next one (deltas and refreshes repeat). Rollback: revert the call-site change in
   `client.rs` (two calls back to the unordered API).
+
+## 2. World-vehicle movement: opt-in B' on the real output
+
+### Path traced (code)
+
+Receive `client.rs` `UnreliableMsg::PopVehBatch` -> `PopVehInterp::push` (stamped with **arrival** time;
+the batch has no sender time; `seq` is a server-wide counter, not a clock) -> every IPC write tick both
+population paths call `PopVehInterp::sample(now)` (`Full`: `live_vehs` fed to
+`GlobalPopCache::project_to_ipc`; legacy: `sampled_vehs`) -> IPC `RemotePopSnapshot` -> DLL
+`win/world.rs` `steer_mirror_vehicle` (single writer per tick: hold / skip / warp / drive). The DLL adds at
+most 25 ms of intra-tick extrapolation (`pool::POP_VEH_INTRA_MAX_MS`) between bridge writes.
+
+### Change (opt-in, off by default)
+
+`LARP_COOP_SYNC_B_VEHICLES=1` (alias `COOP_SYNC_B_VEHICLES`) in the **guest bridge**: `shape_pop_veh`
+replaces only the written **position** with B' (`sync_observe::Observer::estimate_b`: smoothed-arrival
+timeline, 20 ms behind, extrapolation <= 200 ms then hold, correction decaying over 150 ms, snap above
+8 m). One time source (smoothed arrival), its own state per life; cuts on generation change, gap > 1 s,
+jump > 25 m and on whole-population clears (authority/role); no estimate -> the RC5 sample. Rotation,
+velocity, flags, generation are untouched. Collision and pause cuts are not available in the bridge
+(game-side signals); the DLL's own collision hold and warp rules still apply on top.
+
+Double prediction: B' already predicts to ~20 ms behind arrival; the DLL's <= 25 ms intra-tick
+extrapolation bridges one 16 ms write gap, so the combined lead stays below one write interval. Not
+removed (that would need an IPC change).
+
+Tests: `client::tests::pulido_b_vehicles_flag_changes_output_and_off_is_identical` (flag off = RC5
+bit for bit; no observer = RC5; flag on changes the position only and sits closer to the newest arrival;
+unknown vehicle = RC5); `sync_observe::tests::estimate_b_needs_history_restarts_on_cut_and_tracks_motion`.
+
+### Comparison on the same traces (sim)
+
+```sh
+cargo run --offline --locked -q -p coop-client -- sync-eval --scenarios --candidate-only
+cargo run --offline --locked -q -p coop-client -- sync-eval --scenarios --candidate-only --jitter-ms=40 --loss=0.10 --burst-ms=600 --burst-every-ms=10000
+```
+
+60 fps; error median / p95 (m), high-acceleration frames per vehicle-minute, warps, max step (m):
+
+| scenario | link | RC5 (arrival) | B' |
+|---|---|---|---|
+| braking | 60 ms, 18 jitter, 2 % | 1.38 / 3.43, 1014, 0, 0.51 | 0.70 / 1.70, 142, 0, 0.43 |
+| stop + reverse | same | 0.69 / 1.05, 436, 0, 0.15 | 0.36 / 0.53, 47, 0, 0.14 |
+| high-speed 40 m/s | same | 6.76 / 7.06, 2591, 0, 1.00 | 3.38 / 3.58, 493, 0, 0.84 |
+| curve / ramp / overpass | same | 2.03 / 2.12, ~1490, 0, 0.30 | 1.01 / 1.07, ~140, 0, 0.25 |
+| crossing, 2 identical cars | same | 2.03 / 2.11, 1459, 0, 0.30 | 1.01 / 1.07, 112, 0, 0.24 |
+| braking | 40 jitter, 10 % loss, 600 ms burst / 10 s | 1.48 / 3.73, 1326, 2, 5.45 | 0.80 / 1.99, 415, 0, 1.09 |
+| curve | same | 2.16 / 2.37, 2020, 0, 4.83 | 1.11 / 2.44, 623, 0, 0.86 |
+| high-speed | same | 7.21 / 7.91, 2742, 5, 13.30 | 3.69 / 4.33, 984, 5, 18.45 |
+| crossing | same | 2.16 / 2.37, 2009, 0, 4.80 | 1.10 / 2.41, 535, 0, 0.86 |
+
+At 30 and 144 fps the ordering is the same (full tables: the two commands above).
+
+Reading (sim, synthetic paths): B' halves the median error and cuts high-acceleration frames 3–10x
+in every scenario. Under bursts its p95 equals RC5's within ~3 % (curve 2.44 vs 2.37), and at 40 m/s
+after a 600 ms burst both warp 5 times while B' shows the larger single step (18.5 m vs 13.3 m: it
+snaps where RC5 coasts). Discard criteria not met in the normal links; the burst/high-speed case is a
+known cost. Decision: keep **opt-in**; a real trace and a live run decide. Rollback: unset the flag
+(control path identical, tested).

@@ -32,6 +32,8 @@ struct Life {
     arrivals: VecDeque<(f64, Sample)>,
     b_state: State,
     a_state: State,
+    /// State of the B' estimate used for the real output (kept apart from the observed one).
+    apply_state: State,
     last: [Option<[f32; 3]>; 3],
 }
 
@@ -117,6 +119,21 @@ impl Observer {
     /// Drops lives of vehicles the bridge no longer tracks.
     pub fn retain(&mut self, mut keep: impl FnMut(u16) -> bool) {
         self.lives.retain(|&id, _| keep(id));
+    }
+
+    /// B' position for this vehicle at `now_ms` from its current life, or `None` when the life is
+    /// unknown or has too little history (callers then keep the RC5 value). Uses its own state, so
+    /// it can drive the real output while [`Self::observe`] keeps measuring.
+    pub fn estimate_b(&mut self, net_id: u16, now_ms: f64) -> Option<[f32; 3]> {
+        let life = self.lives.get_mut(&net_id)?;
+        if life.arrivals.len() < 2 {
+            return None;
+        }
+        let arrivals: Vec<f64> = life.arrivals.iter().map(|(a, _)| *a).collect();
+        let stamps = smooth_arrivals(&arrivals);
+        let buf: Vec<Sample> = life.arrivals.iter().zip(&stamps).map(|((_, s), &t)| Sample { t_ms: t, ..*s }).collect();
+        let out = display(B, &mut life.apply_state, &buf, now_ms)?;
+        out.iter().all(|c| c.is_finite()).then_some(out)
     }
 
     /// One write tick: `rc5` is what the bridge writes now for this vehicle.
@@ -240,5 +257,19 @@ mod tests {
         feed(&mut o, 2, 1, 0.0, 3, 0.0);
         o.retain(|id| id == 2);
         assert!(o.line(0.0).contains("lives=1"));
+    }
+
+    #[test]
+    fn estimate_b_needs_history_restarts_on_cut_and_tracks_motion() {
+        let mut o = Observer::default();
+        assert!(o.estimate_b(3, 0.0).is_none());
+        o.push(3, 1, [0.0; 3], [10.0, 0.0, 0.0], 0.0);
+        assert!(o.estimate_b(3, 10.0).is_none(), "one sample is not enough");
+        let end = feed(&mut o, 3, 1, 66.0, 30, 0.66);
+        let p = o.estimate_b(3, end).expect("estimate");
+        assert!(p[0] > 10.0 && p[0].is_finite());
+        // A generation change cuts the life: back to "no estimate" until history rebuilds.
+        o.push(3, 2, [500.0, 0.0, 0.0], [0.0; 3], end + 66.0);
+        assert!(o.estimate_b(3, end + 70.0).is_none());
     }
 }

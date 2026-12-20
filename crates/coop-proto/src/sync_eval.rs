@@ -66,11 +66,14 @@ pub struct NetModel {
     /// Minimum spacing between sent samples (0 = every sample).
     pub send_ms: f64,
     pub seed: u64,
+    /// Every `burst_every_ms` (0 = never), all samples sent during `burst_len_ms` are lost.
+    pub burst_every_ms: f64,
+    pub burst_len_ms: f64,
 }
 
 impl Default for NetModel {
     fn default() -> Self {
-        Self { one_way_ms: 60.0, jitter_ms: 18.0, loss: 0.02, send_ms: 0.0, seed: 1 }
+        Self { one_way_ms: 60.0, jitter_ms: 18.0, loss: 0.02, send_ms: 0.0, seed: 1, burst_every_ms: 0.0, burst_len_ms: 0.0 }
     }
 }
 
@@ -190,6 +193,8 @@ pub struct Score {
     /// A numeric proxy only: not a measure of perceived stutter.
     pub accel_frames_per_veh_min: f32,
     pub warps: usize,
+    /// Largest displayed step between two frames (m).
+    pub max_step_m: f32,
 }
 
 // ---------------------------------------------------------------- math
@@ -275,7 +280,8 @@ pub fn deliver(track: &Track, net: NetModel) -> Vec<(f64, Sample)> {
             continue;
         }
         last_sent = s.t_ms;
-        let lost = rng.next_f64() < net.loss;
+        let in_burst = net.burst_every_ms > 0.0 && (s.t_ms % net.burst_every_ms) < net.burst_len_ms;
+        let lost = rng.next_f64() < net.loss || in_burst;
         let jitter = rng.next_f64() * net.jitter_ms;
         if !lost {
             out.push((s.t_ms + net.one_way_ms + jitter, *s));
@@ -365,6 +371,7 @@ pub fn evaluate(trace: &Trace, strategy: Strategy, net: NetModel, fps: f64) -> S
     let mut errs: Vec<f32> = Vec::new();
     let mut jerks = 0usize;
     let mut warps = 0usize;
+    let mut max_step = 0.0f32;
     let mut veh_ms = 0.0f64;
     for track in &trace.tracks {
         let (Some(first), Some(last)) = (track.samples.first(), track.samples.last()) else { continue };
@@ -407,6 +414,7 @@ pub fn evaluate(trace: &Trace, strategy: Strategy, net: NetModel, fps: f64) -> S
                 veh_ms += frame_ms;
                 if let Some(p) = prev {
                     let step = len(sub(shown, p));
+                    max_step = max_step.max(step);
                     if step > WARP_M {
                         warps += 1;
                     }
@@ -434,6 +442,7 @@ pub fn evaluate(trace: &Trace, strategy: Strategy, net: NetModel, fps: f64) -> S
         err_p95_m: pct(0.95),
         accel_frames_per_veh_min: if veh_ms > 0.0 { (jerks as f64 / (veh_ms / 60_000.0)) as f32 } else { 0.0 },
         warps,
+        max_step_m: max_step,
     }
 }
 
@@ -607,21 +616,60 @@ pub fn scenarios(step_ms: f64, secs: f64) -> Vec<(&'static str, Trace)> {
             (0.0, 0.0)
         }
     });
+    let line = |id: u32, f: &dyn Fn(f64) -> ([f32; 3], [f32; 3])| -> Track {
+        let samples = (0..=n)
+            .map(|k| {
+                let t = k as f64 * step_ms;
+                let (pos, vel) = f(t / 1000.0);
+                Sample { t_ms: t, pos, vel }
+            })
+            .collect();
+        Track { id, generation: 1, segment: 0, samples }
+    };
+    // Stop-and-reverse: 8 s cycle — 3 s forward 6 m/s, brake 1 s, 3 s reverse 4 m/s, 1 s still.
+    let reverse = line(20, &|t: f64| {
+        let cyc = 8.0;
+        let k = (t / cyc).floor();
+        let u = t - k * cyc;
+        let base_x = k * (18.0 + 3.0 - 12.0);
+        let (x, v) = if u < 3.0 {
+            (6.0 * u, 6.0)
+        } else if u < 4.0 {
+            let d = u - 3.0;
+            (18.0 + 6.0 * d - 3.0 * d * d, 6.0 - 6.0 * d)
+        } else if u < 7.0 {
+            (21.0 - 4.0 * (u - 4.0), -4.0)
+        } else {
+            (9.0, 0.0)
+        };
+        ([(base_x + x) as f32, 30.0, 0.0], [v as f32, 0.0, 0.0])
+    });
+    // High-speed entry: 40 m/s straight.
+    let fast = line(21, &|t: f64| ([(40.0 * t) as f32, 40.0, 0.0], [40.0, 0.0, 0.0]));
+    // Crossing: two identical cars on perpendicular lanes, both at the junction at t = 5 s
+    // (continuous paths, no teleport).
+    let cross_a = line(22, &|t: f64| ([(12.0 * (t - 5.0)) as f32, 0.0, 0.0], [12.0, 0.0, 0.0]));
+    let cross_b = line(23, &|t: f64| ([0.0, (12.0 * (t - 5.0)) as f32, 0.0], [0.0, 12.0, 0.0]));
     vec![
         ("braking", Trace { tracks: vec![base.tracks[2].clone()] }),
+        ("reverse", Trace { tracks: vec![reverse] }),
+        ("high-speed", Trace { tracks: vec![fast] }),
         ("curve", Trace { tracks: vec![base.tracks[1].clone()] }),
         ("ramp", Trace { tracks: vec![ramp] }),
         ("bridge", Trace { tracks: vec![bridge] }),
+        ("crossing x2", Trace { tracks: vec![cross_a, cross_b] }),
     ]
 }
 
 /// Markdown report per scenario and frame rate for one strategy set.
 pub fn scenario_report(strategies: &[Strategy], net: NetModel, fps_list: &[f64]) -> String {
     let mut s = format!(
-        "net: one-way {:.0} ms, jitter {:.0} ms, loss {:.1} %, seed {}\n\n| scenario | fps | strategy | error median (m) | error p95 (m) | frames |a|>40 m/s2 per veh-min | warps |\n|---|---:|---|---:|---:|---:|---:|\n",
+        "net: one-way {:.0} ms, jitter {:.0} ms, loss {:.1} %, bursts {:.0} ms every {:.0} ms, seed {}\n\n| scenario | fps | strategy | error median (m) | error p95 (m) | frames |a|>40 m/s2 per veh-min | warps | max step (m) |\n|---|---:|---|---:|---:|---:|---:|---:|\n",
         net.one_way_ms,
         net.jitter_ms,
         net.loss * 100.0,
+        net.burst_len_ms,
+        net.burst_every_ms,
         net.seed
     );
     for (name, tr) in scenarios(66.0, 60.0) {
@@ -629,12 +677,13 @@ pub fn scenario_report(strategies: &[Strategy], net: NetModel, fps_list: &[f64])
             for st in strategies {
                 let r = evaluate(&tr, *st, net, fps);
                 s.push_str(&format!(
-                    "| {name} | {fps:.0} | {} | {:.3} | {:.3} | {:.1} | {} |\n",
+                    "| {name} | {fps:.0} | {} | {:.3} | {:.3} | {:.1} | {} | {:.2} |\n",
                     st.name(),
                     r.err_median_m,
                     r.err_p95_m,
                     r.accel_frames_per_veh_min,
-                    r.warps
+                    r.warps,
+                    r.max_step_m
                 ));
             }
         }
@@ -721,7 +770,7 @@ mod tests {
     use super::*;
 
     fn perfect() -> NetModel {
-        NetModel { one_way_ms: 0.0, jitter_ms: 0.0, loss: 0.0, send_ms: 0.0, seed: 1 }
+        NetModel { one_way_ms: 0.0, jitter_ms: 0.0, loss: 0.0, send_ms: 0.0, seed: 1, ..NetModel::default() }
     }
 
     #[test]
@@ -872,7 +921,7 @@ mod tests {
     #[test]
     fn arrival_stamps_add_error_on_jittery_links_and_scenarios_run() {
         let tr = Trace { tracks: vec![synthetic(66.0, 30.0).tracks[1].clone()] };
-        let net = NetModel { one_way_ms: 60.0, jitter_ms: 40.0, loss: 0.02, send_ms: 0.0, seed: 3 };
+        let net = NetModel { one_way_ms: 60.0, jitter_ms: 40.0, loss: 0.02, send_ms: 0.0, seed: 3, ..NetModel::default() };
         let sender = evaluate(&tr, Strategy::Rc5Model, net, 60.0);
         let arrival = evaluate(&tr, Strategy::Rc5Arrival, net, 60.0);
         assert!(arrival.err_median_m > sender.err_median_m, "arrival stamping adds the one-way delay and jitter: {sender:?} vs {arrival:?}");
