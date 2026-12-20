@@ -13,27 +13,66 @@ use std::sync::Mutex;
 
 use crate::native::Entity;
 
-/// Last order family per ped handle (filled where orders are issued, only while observing).
-static ORDER_LOG: Mutex<Option<HashMap<Entity, (Order, f64)>>> = Mutex::new(None);
-const ORDERS_CAP: usize = 4096;
+/// Orders of one materialized life of a mirror ped, recorded when they are issued.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LifeOrders {
+    pub appeared_ms: f64,
+    pub first: Option<(Order, f64)>,
+    pub last: Option<(Order, f64)>,
+    pub count: u32,
+}
 
-/// Records that our code gave `ped` an order of family `o` (no-op unless observation is on).
+/// Live lives per ped handle (only while observing). A life starts at materialization
+/// ([`begin_life`]) and ends at release ([`end_life`]) or when the census no longer sees it.
+static LIVES: Mutex<Option<HashMap<Entity, LifeOrders>>> = Mutex::new(None);
+const LIVES_CAP: usize = 4096;
+
+fn with_lives<R>(f: impl FnOnce(&mut HashMap<Entity, LifeOrders>) -> R) -> Option<R> {
+    LIVES.lock().ok().map(|mut g| f(g.get_or_insert_with(HashMap::new)))
+}
+
+/// A mirror ped just materialized: a new life (replaces any older life of a reused handle).
+pub fn begin_life(ped: Entity, now_ms: f64) {
+    if !crate::s3_occupants::is_on() {
+        return;
+    }
+    with_lives(|m| {
+        if m.len() >= LIVES_CAP && !m.contains_key(&ped) {
+            return;
+        }
+        m.insert(ped, LifeOrders { appeared_ms: now_ms, first: None, last: None, count: 0 });
+    });
+}
+
+/// The ped was released: its life ends.
+pub fn end_life(ped: Entity) {
+    with_lives(|m| m.remove(&ped));
+}
+
+/// Records an order to `ped`'s current life (ignored when it has no life being tracked).
 pub fn note_order(ped: Entity, o: Order, now_ms: f64) {
     if !crate::s3_occupants::is_on() {
         return;
     }
-    if let Ok(mut g) = ORDER_LOG.lock() {
-        let m = g.get_or_insert_with(HashMap::new);
-        if m.len() >= ORDERS_CAP && !m.contains_key(&ped) {
-            m.clear();
+    with_lives(|m| {
+        if let Some(l) = m.get_mut(&ped) {
+            if l.first.is_none() {
+                l.first = Some((o, now_ms));
+            }
+            l.last = Some((o, now_ms));
+            l.count = l.count.saturating_add(1);
         }
-        m.insert(ped, (o, now_ms));
-    }
+    });
 }
 
-/// Latest recorded order for `ped`.
-pub fn last_order(ped: Entity) -> Option<(Order, f64)> {
-    ORDER_LOG.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&ped).copied()))
+/// Current life of `ped`.
+pub fn life(ped: Entity) -> Option<LifeOrders> {
+    with_lives(|m| m.get(&ped).copied()).flatten()
+}
+
+/// Ends every life whose handle is not in `alive` (census-time cleanup).
+pub fn retain_lives(alive: &[Entity]) {
+    with_lives(|m| m.retain(|k, _| alive.contains(k)));
 }
 
 /// Without any order this long after appearing (ms), a ped counts as "no order".
@@ -134,7 +173,7 @@ pub fn intent(f: IntentFacts) -> Intent {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Life {
     appeared_ms: f64,
-    first_order_ms: Option<f64>,
+    first_order_recorded: bool,
     seat_wanted_ms: Option<f64>,
     seated_ms: Option<f64>,
     last_intent: Option<Intent>,
@@ -192,23 +231,30 @@ impl LifeTracker {
         self.agree = 0;
     }
 
-    /// One ped this snapshot. `key` = (net id, generation); `last_order` = the latest order
-    /// family our code gave it and when (`None` = never).
-    pub fn observe(&mut self, key: (u16, u16), f: IntentFacts, seated: bool, last_order: Option<(Order, f64)>, now: f64) {
+    /// One ped this snapshot. `key` = (net id, generation); `orders` = its current life as
+    /// recorded at emission time (`None` = no life tracked, e.g. adopted before observation).
+    pub fn observe(&mut self, key: (u16, u16), f: IntentFacts, seated: bool, orders: Option<LifeOrders>, now: f64) {
+        let appeared = orders.map_or(now, |o| o.appeared_ms);
         let life = self.lives.entry(key).or_insert(Life {
-            appeared_ms: now,
-            first_order_ms: None,
+            appeared_ms: appeared,
+            first_order_recorded: false,
             seat_wanted_ms: None,
             seated_ms: None,
             last_intent: None,
         });
-        if life.first_order_ms.is_none()
-            && let Some((_, at)) = last_order
+        if let Some(o) = orders
+            && o.appeared_ms > life.appeared_ms
         {
-            let at = at.max(life.appeared_ms);
-            life.first_order_ms = Some(at);
-            push_bounded(&mut self.to_first_order, at - life.appeared_ms);
+            // Same key, newer life (handle reused under the same id/generation): start over.
+            *life = Life { appeared_ms: o.appeared_ms, first_order_recorded: false, seat_wanted_ms: None, seated_ms: None, last_intent: None };
         }
+        if !life.first_order_recorded
+            && let Some((_, at)) = orders.and_then(|o| o.first)
+        {
+            life.first_order_recorded = true;
+            push_bounded(&mut self.to_first_order, (at - life.appeared_ms).max(0.0));
+        }
+        let last_order = orders.and_then(|o| o.last);
         let it = intent(f);
         if life.last_intent.is_some_and(|p| p != it) {
             self.transitions += 1;
@@ -282,6 +328,10 @@ mod tests {
         IntentFacts { human: true, dead: false, wants_vehicle: wants, parent_here: here, speed_mps: speed }
     }
 
+    fn lo(appeared: f64, first: Option<(Order, f64)>, last: Option<(Order, f64)>) -> Option<LifeOrders> {
+        Some(LifeOrders { appeared_ms: appeared, first, last, count: u32::from(first.is_some()) })
+    }
+
     #[test]
     fn intent_picks_one_owner() {
         assert_eq!(intent(IntentFacts { dead: true, ..facts(true, true, 5.0) }), Intent::Dead);
@@ -293,32 +343,63 @@ mod tests {
     }
 
     #[test]
+    fn global_log_keeps_first_order_across_several_orders_and_resets_on_reuse() {
+        let _g = crate::s3_occupants::TEST_SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::s3_occupants::set_on(true);
+        let ped = [0xdead_0001, 7];
+        begin_life(ped, 1_000.0);
+        note_order(ped, Order::StandStill, 1_050.0);
+        note_order(ped, Order::Seat, 1_300.0);
+        note_order(ped, Order::StandStill, 1_800.0);
+        let l = life(ped).expect("life");
+        assert_eq!(l.first, Some((Order::StandStill, 1_050.0)), "first order kept, not truncated");
+        assert_eq!(l.last, Some((Order::StandStill, 1_800.0)));
+        assert_eq!(l.count, 3);
+        // Released, then the handle is reused by a new life: nothing carries over.
+        end_life(ped);
+        assert!(life(ped).is_none());
+        note_order(ped, Order::Seat, 1_900.0);
+        assert!(life(ped).is_none(), "orders without a life are ignored");
+        begin_life(ped, 2_000.0);
+        assert_eq!(life(ped).map(|l| (l.first, l.count)), Some((None, 0)));
+        retain_lives(&[]);
+        assert!(life(ped).is_none(), "census cleanup ends lives it no longer sees");
+        crate::s3_occupants::set_on(false);
+    }
+
+    #[test]
     fn distinguishes_no_order_from_waiting_seat() {
         let mut t = LifeTracker::default();
         t.begin();
-        t.observe((1, 1), facts(false, false, 0.0), false, None, 0.0);
-        t.observe((2, 1), facts(true, true, 0.0), false, Some((Order::StandStill, 0.0)), 0.0);
-        t.end(&[(1, 1), (2, 1)]);
-        t.begin();
-        t.observe((1, 1), facts(false, false, 0.0), false, None, 3_000.0);
-        t.observe((2, 1), facts(true, true, 0.0), false, Some((Order::StandStill, 500.0)), 3_000.0);
+        t.observe((1, 1), facts(false, false, 0.0), false, lo(0.0, None, None), 3_000.0);
+        t.observe((2, 1), facts(true, true, 0.0), false, lo(0.0, Some((Order::StandStill, 40.0)), Some((Order::StandStill, 2_500.0))), 3_000.0);
         t.end(&[(1, 1), (2, 1)]);
         assert_eq!(t.no_order, 1, "ped 1 never got an order");
         assert_eq!(t.waiting_seat, 1, "ped 2 has an order and waits for its seat");
-        assert_eq!(t.to_first_order, vec![0.0]);
+        assert_eq!(t.to_first_order, vec![40.0], "exact emission time, not the 1 Hz sample");
         t.begin();
-        t.observe((2, 1), facts(true, true, 0.0), true, Some((Order::Seat, 3_500.0)), 4_000.0);
+        t.observe((2, 1), facts(true, true, 0.0), true, lo(0.0, Some((Order::StandStill, 40.0)), Some((Order::Seat, 3_500.0))), 4_000.0);
         t.end(&[(2, 1)]);
-        assert_eq!(t.to_seat, vec![4_000.0]);
-        assert!(t.line(4_000.0).contains("seat_ms(med=4000"));
+        assert_eq!(t.to_first_order.len(), 1, "first order counted once per life");
+        assert_eq!(t.to_seat, vec![1_000.0]);
+    }
+
+    #[test]
+    fn newer_life_under_same_key_starts_over() {
+        let mut t = LifeTracker::default();
+        t.begin();
+        t.observe((9, 1), facts(false, false, 0.0), false, lo(0.0, Some((Order::Locomotion, 100.0)), Some((Order::Locomotion, 100.0))), 1_000.0);
+        t.observe((9, 1), facts(false, false, 0.0), false, lo(5_000.0, None, None), 8_000.0);
+        assert_eq!(t.no_order, 1, "the new life has no order of its own");
+        assert_eq!(t.to_first_order, vec![100.0]);
     }
 
     #[test]
     fn hold_for_parent_is_always_a_disagreement_today() {
         let mut t = LifeTracker::default();
         t.begin();
-        t.observe((3, 1), facts(true, false, 0.0), false, Some((Order::StandStill, 0.0)), 0.0);
-        t.observe((4, 1), facts(true, false, 0.0), false, None, 0.0);
+        t.observe((3, 1), facts(true, false, 0.0), false, lo(0.0, Some((Order::StandStill, 0.0)), Some((Order::StandStill, 0.0))), 0.0);
+        t.observe((4, 1), facts(true, false, 0.0), false, lo(0.0, None, None), 0.0);
         assert_eq!(t.disagree[Intent::HoldForParent as usize][Order::StandStill as usize], 1);
         assert_eq!(t.disagree[Intent::HoldForParent as usize][ORDERS], 1);
         let line = t.line(0.0);
@@ -329,12 +410,13 @@ mod tests {
     fn generation_change_is_a_new_life_and_transitions_count() {
         let mut t = LifeTracker::default();
         t.begin();
-        t.observe((5, 1), facts(false, false, 2.0), false, Some((Order::Locomotion, 0.0)), 0.0);
-        t.observe((5, 1), facts(true, true, 0.0), false, Some((Order::Locomotion, 0.0)), 1_000.0);
+        let o = lo(0.0, Some((Order::Locomotion, 0.0)), Some((Order::Locomotion, 0.0)));
+        t.observe((5, 1), facts(false, false, 2.0), false, o, 0.0);
+        t.observe((5, 1), facts(true, true, 0.0), false, o, 1_000.0);
         assert_eq!(t.transitions, 1);
         t.end(&[(5, 2)]);
         t.begin();
-        t.observe((5, 2), facts(false, false, 0.0), false, None, 2_000.0);
+        t.observe((5, 2), facts(false, false, 0.0), false, lo(2_000.0, None, None), 2_000.0);
         assert_eq!(t.no_order, 0, "the new life has just appeared");
     }
 }

@@ -114,6 +114,10 @@ impl SeatOutcome {
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
+
+/// Serializes unit tests that flip the global observation switch.
+#[cfg(test)]
+pub static TEST_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SEAT: [AtomicU64; OUTCOMES] = [const { AtomicU64::new(0) }; OUTCOMES];
 /// Stand-still orders given to an occupant whose seat was not confirmed.
 static STAND_STILL_UNSEATED: AtomicU64 = AtomicU64::new(0);
@@ -196,6 +200,39 @@ impl OccupantTally {
     }
 }
 
+/// Index of the owner's ped slots by net id, built from the **current** snapshot.
+pub fn index_ped_slots(slots: &[coop_ipc::PopPedSlot]) -> HashMap<u16, usize> {
+    slots.iter().enumerate().filter(|(_, s)| s.active != 0 && s.net_id != 0).map(|(i, s)| (s.net_id, i)).collect()
+}
+
+/// The slot of a mirror ped in the current snapshot, only if its generation still matches
+/// (a zero generation on either side cannot be checked and is accepted).
+pub fn current_slot<'a>(
+    slots: &'a [coop_ipc::PopPedSlot],
+    index: &HashMap<u16, usize>,
+    net_id: u16,
+    entity_gen: u16,
+) -> Option<&'a coop_ipc::PopPedSlot> {
+    index
+        .get(&net_id)
+        .and_then(|&i| slots.get(i))
+        .filter(|s| s.net_id == net_id && (entity_gen == 0 || s.entity_gen == 0 || s.entity_gen == entity_gen))
+}
+
+/// Non-shared parent vehicles expected by the given materialized mirror peds `(net id, generation)`.
+pub fn expected_parents(slots: &[coop_ipc::PopPedSlot], peds: &[(u16, u16)]) -> Vec<u32> {
+    let index = index_ped_slots(slots);
+    let mut out: Vec<u32> = peds
+        .iter()
+        .filter_map(|&(nid, generation)| current_slot(slots, &index, nid, generation))
+        .filter(|s| s.veh_net_id != 0 && s.flags & coop_proto::pop_pflag::PARENT_SHARED_VEH == 0)
+        .map(|s| s.veh_net_id)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,8 +274,27 @@ mod tests {
         assert!(t.line(9_000.0).contains("unseated=1"));
     }
 
+    fn slot(net_id: u16, generation: u16, veh: u32) -> coop_ipc::PopPedSlot {
+        coop_ipc::PopPedSlot { active: 1, net_id, entity_gen: generation, veh_net_id: veh, ..coop_ipc::PopPedSlot::default() }
+    }
+
+    #[test]
+    fn current_snapshot_lookup_survives_reordering_and_checks_generation() {
+        let a = [slot(10, 1, 500), slot(11, 1, 0), slot(12, 3, 501)];
+        let b = [slot(12, 3, 501), slot(10, 1, 500), slot(11, 1, 0)]; // reordered
+        let ia = index_ped_slots(&a);
+        let ib = index_ped_slots(&b);
+        assert_eq!(current_slot(&a, &ia, 12, 3).map(|s| s.veh_net_id), Some(501));
+        assert_eq!(current_slot(&b, &ib, 12, 3).map(|s| s.veh_net_id), Some(501), "found after reorder");
+        assert!(current_slot(&b, &ia, 12, 3).is_none_or(|s| s.net_id == 12), "a stale index never yields another ped");
+        assert!(current_slot(&b, &ib, 12, 4).is_none(), "generation mismatch = reused id, not this ped");
+        assert_eq!(expected_parents(&b, &[(10, 1), (12, 3), (11, 1)]), vec![500, 501]);
+        assert_eq!(expected_parents(&b, &[(12, 9)]), Vec::<u32>::new());
+    }
+
     #[test]
     fn counters_only_move_when_on() {
+        let _g = TEST_SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         set_on(false);
         let before = SEAT[SeatOutcome::Busy as usize].load(Ordering::Relaxed);
         note_seat(SeatOutcome::Busy);

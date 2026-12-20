@@ -278,9 +278,11 @@ after rotation demotions (`sync_s0 chain` `rotation=`), and the wrong poses seen
 
 `crates/larp-coop-dll/src/s3_arbiter.rs` (4 tests), same `LARP_COOP_SYNC_S0=1` flag, no new orders:
 
-- Every materialized mirror ped, keyed by (net id, generation), gets a life: appeared, first order
-  of ours (stand still / seat / locomotion, recorded where the existing code issues it), seat wanted,
-  seat confirmed. Line once per second:
+- Every materialized mirror ped gets a life that starts when it materializes (`prime_ped_pose`) and
+  ends at release (`release_mirror_ped`) or when the census no longer sees it. Orders (stand still /
+  seat / locomotion) are recorded **when issued**: the first one per life is kept with its exact time
+  (several orders between two 1 Hz samples never overwrite it), and a reused handle starts a new life.
+  The tracker keys lives by (net id, generation). Line once per second:
 
 ```
 sync_s3 life t=.. first_order_ms(med=.. p95=.. n=..) seat_ms(med=.. p95=.. n=..) no_order>2s=.. waiting_seat=.. transitions=.. agree=.. disagree=[intent/order=..]
@@ -296,9 +298,15 @@ sync_s3 life t=.. first_order_ms(med=.. p95=.. n=..) seat_ms(med=.. p95=.. n=..)
 
 `LARP_COOP_SYNC_S3_OCCUPANT_GUARD=1`: the headroom rotation also treats a vehicle as occupied when any
 materialized mirror ped expects to sit in it (from the owner's slot), seated or not, so it is not
-demoted from under its occupants. It only removes demotion candidates. The pure helper
-`expected_mirror_parents` lives in `win/world.rs` (Windows-only module); the gate's own tests already
-cover that occupied vehicles are never chosen.
+demoted from under its occupants. It only removes demotion candidates.
+
+The guard and the S3 telemetry read the owner's ped slots from the **current** snapshot through a
+fresh index (`s3_occupants::index_ped_slots` / `current_slot` / `expected_parents`), never the
+previous tick's map (vehicles are stepped before peds rebuild it), and they drop a slot whose generation
+differs from the mirror ped's (reused id). Tests:
+`current_snapshot_lookup_survives_reordering_and_checks_generation`,
+`global_log_keeps_first_order_across_several_orders_and_resets_on_reuse`,
+`distinguishes_no_order_from_waiting_seat`, `newer_life_under_same_key_starts_over`.
 
 Still not implemented (needs the live evidence first): a defined state for parent-absent occupants
 (hold hidden, or release on foot with a native task).

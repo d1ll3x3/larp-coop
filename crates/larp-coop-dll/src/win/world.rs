@@ -3184,8 +3184,15 @@ impl WorldPop {
         //    preferring distant out-of-view/behind parked ambient mirrors (NEVER Mission/Police/occupied/promoted).
         if c.pools.script_veh_headroom() == 0 && !self.scratch_veh_order.is_empty() {
             // S3 occupant guard: vehicles any materialized mirror ped expects to sit in (non-shared).
+            // Built from the current snapshot (slots can reorder) with the generation checked.
             let expected_occupants: Vec<u32> = if c.sync_s3_occupant_guard {
-                c.remote_pop.map_or_else(Vec::new, |r| expected_mirror_parents(&self.mirror_peds, &self.scratch_ped_map, r))
+                let here: Vec<(u16, u16)> = self
+                    .mirror_peds
+                    .iter()
+                    .filter(|(_, mp)| matches!(mp.stage, MirrorPedStage::Here { .. }))
+                    .map(|(&nid, mp)| (nid, mp.entity_gen))
+                    .collect();
+                c.remote_pop.map_or_else(Vec::new, |r| crate::s3_occupants::expected_parents(&r.peds, &here))
             } else {
                 Vec::new()
             };
@@ -3883,12 +3890,14 @@ impl WorldPop {
             self.s3_tally.begin();
             self.s3_life.begin();
             let mut alive: Vec<(u16, u16)> = Vec::new();
+            let mut alive_ids: Vec<Entity> = Vec::new();
+            let index = crate::s3_occupants::index_ped_slots(&remote.peds);
             for (&nid, mp) in &self.mirror_peds {
                 let MirrorPedStage::Here { id: ped_id, .. } = mp.stage else {
                     continue;
                 };
-                let Some(slot) = self.scratch_ped_map.get(&nid).and_then(|&i| remote.peds.get(i)).filter(|s| s.net_id == nid)
-                else {
+                alive_ids.push(ped_id);
+                let Some(slot) = crate::s3_occupants::current_slot(&remote.peds, &index, nid, mp.entity_gen) else {
                     continue;
                 };
                 let wants_vehicle = slot.veh_net_id != 0;
@@ -3918,10 +3927,11 @@ impl WorldPop {
                     parent_here,
                     speed_mps: slot.vel[0].hypot(slot.vel[1]),
                 };
-                self.s3_life.observe(key, ifacts, facts.seated, crate::s3_arbiter::last_order(ped_id), c.now);
+                self.s3_life.observe(key, ifacts, facts.seated, crate::s3_arbiter::life(ped_id), c.now);
             }
             self.s3_tally.end();
             self.s3_life.end(&alive);
+            crate::s3_arbiter::retain_lives(&alive_ids);
             log!("{}", self.s3_tally.line(c.now));
             log!("{}", self.s3_life.line(c.now));
         }
@@ -4535,6 +4545,9 @@ impl WorldPop {
     }
 
     unsafe fn release_mirror_ped(&mut self, mut mp: MirrorPed, local_pos: Option<Vec3>, now: f64) {
+        if let MirrorPedStage::Here { id, .. } = mp.stage {
+            crate::s3_arbiter::end_life(id);
+        }
         unsafe {
             match &mut mp.stage {
                 MirrorPedStage::Loading { hold, .. } => hold.release(),
@@ -4815,6 +4828,7 @@ unsafe fn steer_mirror_vehicle(
 unsafe fn prime_ped_pose(
     pid: Entity, slot: &PopPedSlot, human: bool, parent: Option<Entity>, shared: bool, now: f64,
 ) -> Option<(bool, u32)> {
+    crate::s3_arbiter::begin_life(pid, now);
     if !human || slot.flags & pop_pflag::DEAD != 0 {
         return None;
     }
@@ -4829,25 +4843,6 @@ unsafe fn prime_ped_pose(
         }
     }
     None
-}
-
-/// Non-shared parent vehicle ids that materialized mirror peds expect to sit in (from the
-/// owner's slots), whether or not their seat is confirmed yet.
-fn expected_mirror_parents(
-    peds: &HashMap<u16, MirrorPed>,
-    map: &HashMap<u16, usize>,
-    remote: &RemotePopSnapshot,
-) -> Vec<u32> {
-    let mut out: Vec<u32> = peds
-        .iter()
-        .filter(|(_, mp)| matches!(mp.stage, MirrorPedStage::Here { .. }))
-        .filter_map(|(nid, _)| map.get(nid).and_then(|&i| remote.peds.get(i)).filter(|s| s.net_id == *nid))
-        .filter(|s| s.veh_net_id != 0 && s.flags & pop_pflag::PARENT_SHARED_VEH == 0)
-        .map(|s| s.veh_net_id)
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
 }
 
 // Check the physical seat, including re-created parents with the same network ID.
