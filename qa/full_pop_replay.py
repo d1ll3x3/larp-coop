@@ -262,6 +262,20 @@ def extract_sample(snap: dict[str, Any], t_rel: float) -> dict[str, Any]:
     }
 
 
+def _after_handover_release(mirror_rows: list[dict]) -> list[dict]:
+    """Mirror rows from the first one after the host's own population was released."""
+    if len(mirror_rows) < 2:
+        return mirror_rows
+    first = int(mirror_rows[0]["vehs_live"])
+    for i, r in enumerate(mirror_rows[1:], start=1):
+        if int(r["vehs_live"]) < first:
+            rest = mirror_rows[i:]
+            if max(int(x["vehs_live"]) for x in rest) < first:
+                return rest
+            break
+    return mirror_rows
+
+
 def compute_scorecard(samples: list[dict[str, Any]]) -> dict[str, Any]:
     """Compute convergence (`first`/`95%`/`100%`), per-ID, police, and post-exit drain metrics."""
     mirror_rows = [r for r in samples if r.get("zone_role") == 2]
@@ -271,16 +285,20 @@ def compute_scorecard(samples: list[dict[str, Any]]) -> dict[str, Any]:
         if mirror_rows and r["t_s"] > mirror_rows[-1]["t_s"] and r.get("zone_role") in (0, 1)
     ]
     t_mirror_start = mirror_rows[0]["t_s"] if mirror_rows else None
-    peak_vehs_live = max((r["vehs_live"] for r in mirror_rows), default=0)
+    # The first mirror samples can still count the host's own population (before the handover
+    # releases it); its size then becomes the "peak" and 95 %/100 % read 0 s. Convergence is
+    # measured from the first sample after that release; times still count from mirror start.
+    conv_rows = _after_handover_release(mirror_rows)
+    peak_vehs_live = max((r["vehs_live"] for r in conv_rows), default=0)
     peak_vehs_reg = max((r["vehs_reg"] for r in mirror_rows), default=0)
-    peak_peds_live = max((r["peds_live"] for r in mirror_rows), default=0)
+    peak_peds_live = max((r["peds_live"] for r in conv_rows), default=0)
     peak_peds_reg = max((r["peds_reg"] for r in mirror_rows), default=0)
 
     def _milestones(field: str, peak: int) -> tuple[float | None, float | None, float | None]:
         if t_mirror_start is None or peak <= 0:
             return None, None, None
         t_first = t_95 = t_100 = None
-        for r in mirror_rows:
+        for r in conv_rows:
             val = int(r[field])
             dt = round(float(r["t_s"]) - float(t_mirror_start), 2)
             if t_first is None and val >= 1:

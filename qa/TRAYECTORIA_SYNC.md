@@ -24,9 +24,12 @@ stated engine model.
 - Signature of the repeats: gap ~58 m at ~10 m/s. With the rule `34 m + 0.9 v` sustained 800 ms
   a body that does not move at all warps after `43/v + 0.8` = 5.1 s with a ~51 m gap: the observed
   numbers are those of a body that is essentially not moving between warps.
-- Wrapper `cobertura 95 % = 0 s`: the replay wrapper's scorecard takes `first` sample of the mirror
-  phase as zero and the host already had the mirrors counted at that sample (handover adoption),
-  so 0 s is the first mirror sample, not a measured convergence. Not used as evidence.
+- Wrapper `cobertura 95 % = 0 s` was an artifact: the first mirror sample still counted the
+  host's own 200 vehicles and 286 peds (before the handover released them); that became the
+  "peak", so 95 % and 100 % read 0 s. Fixed in `qa/full_pop_replay.py`
+  (`_after_handover_release`): convergence is measured from the first sample after the release,
+  times still from mirror start. Same run, recomputed: vehicles first 0.51 s, 95 % 7.12 s,
+  100 % 20.85 s; peds 95 % 26.45 s, 100 % 40.72 s.
 
 ## 2. Case 2590 (parked, gap 119 m, 24 m from the player): wrong adoption by number
 
