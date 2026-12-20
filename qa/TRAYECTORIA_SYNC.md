@@ -153,12 +153,12 @@ sources verified clean).
 
 | check | result |
 |---|---|
-| `cargo test --workspace` (Linux) | 904 passed, 0 failed |
+| `cargo test --workspace` (Linux) | 905 passed, 0 failed (after 9a2c89e) |
 | clippy `-D warnings`, Linux and `x86_64-pc-windows-msvc`, workspace, all targets | 0 warnings |
-| `test-wine.sh` (isolated prefix): Windows tests + `load_dll`, Linux <-> Wine IPC/UDP loopback, package smoke | 576 passed, 0 failed; PASS |
+| `test-wine.sh` (isolated prefix): Windows tests + `load_dll`, Linux <-> Wine IPC/UDP loopback, package smoke | 577 passed, 0 failed; PASS (after 9a2c89e) |
 | release builds (Linux stripped as `build-all.sh`, Windows DLL) | OK, no local paths |
 
-Candidate package (outside git): binaries of `fc86194` with the Direct launcher, hashes, the
+Candidate package (outside git): binaries of `9a2c89e` (previous `fc86194` kept beside them) with the Direct launcher, hashes, the
 previous night candidate as control, the existing capture copied unchanged and verified
 compatible with the current parser, one command that replays that capture with the candidate
 flags (and an optional control run from the same capture), preflight passed.
