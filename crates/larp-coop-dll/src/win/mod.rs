@@ -486,7 +486,7 @@ fn worker_main() {
     if trace_on {
         log!("sync_frame: per-frame vehicle trace enabled (passive; LARP_COOP_SYNC_FRAME_TRACE=0 turns it off)");
     }
-    let on = |name, alt| env::var_any(name, alt).is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let on = |name, alt| env::var_any(name, alt).is_none_or(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     for (bit, name, alt, what) in [
         (game::RC8_POSE, env::SYNC_HYBRID_POSE, env::SYNC_HYBRID_POSE_ALT, "hybrid full pose + level-checked release"),
         (game::RC8_LOCAL_RISK, env::SYNC_HYBRID_LOCAL_RISK, env::SYNC_HYBRID_LOCAL_RISK_ALT, "hybrid risk from local bodies only"),

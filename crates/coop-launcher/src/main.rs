@@ -274,8 +274,8 @@ fn filter_log_lines(raw: &str, needle: &str) -> String {
 }
 
 /// Human-readable release candidate suffix shown in the launcher title/header
-/// so RC7 local builds cannot be confused with RC1 (`2.0.0-beta.4`) or RC2 (`2.0.0-beta.4.2`).
-const RELEASE_CANDIDATE_TAG: &str = "RC7";
+/// so RC8 local builds cannot be confused with RC1 (`2.0.0-beta.4`) or RC2 (`2.0.0-beta.4.2`).
+const RELEASE_CANDIDATE_TAG: &str = "RC8";
 
 fn launcher_version_label() -> String {
     format!("v{} ({RELEASE_CANDIDATE_TAG})", env!("CARGO_PKG_VERSION"))
@@ -2358,7 +2358,7 @@ impl LauncherApp {
         }
 
         let is_extra_role = st.server_connected && st.local_role == "Extra (NPC)";
-        // RC7 safe identity: local non-protagonist CHANGE_PLAYER_PED is disabled fail-closed in the DLL
+        // RC8 safe identity: local non-protagonist CHANGE_PLAYER_PED is disabled fail-closed in the DLL
         // to eliminate build 1.0.2.1 slot-0x25 crashes and preserve native Phone/Melee/Wallet.
         let can_npc_swap = false;
 
@@ -2512,7 +2512,7 @@ impl LauncherApp {
             });
             ui.add_space(8.0);
 
-            // 2.0 Safe RC7 Identity Notice (never touches saves, money, or logical role).
+            // 2.0 Safe RC8 Identity Notice (never touches saves, money, or logical role).
             theme::subcard_frame().show(ui, |ui| {
                 if is_extra_role {
                     ui.label(
@@ -2522,7 +2522,7 @@ impl LauncherApp {
                     );
                 } else {
                     ui.label(
-                        RichText::new("Primary/Secondary keep their real story protagonist identity (100% Phone, Melee, Wallet & Missions). Local non-protagonist NPC swaps are disabled in RC7 for crash safety. For clothing & hair, use the in-game F1 -> LOOK Co-op Wardrobe; the browser below remains available for Test Bot models.")
+                        RichText::new("Primary/Secondary keep their real story protagonist identity (100% Phone, Melee, Wallet & Missions). Local non-protagonist NPC swaps are disabled in RC8 for crash safety. For clothing & hair, use the in-game F1 -> LOOK Co-op Wardrobe; the browser below remains available for Test Bot models.")
                             .small()
                             .color(TEXT_SECONDARY),
                     );
@@ -2591,7 +2591,7 @@ impl LauncherApp {
                     if !can_switch_live {
                         ui.label(RichText::new("Attach to a live session for protagonist switching or inspect models for Test Bot.").small().color(TEXT_MUTED));
                     } else if !can_npc_swap {
-                        ui.label(RichText::new("Local NPC swaps are disabled in RC7 (safe mode). Use F1 -> LOOK for clothing/hair or 'Set Bot' below.").small().color(ACCENT_AMBER));
+                        ui.label(RichText::new("Local NPC swaps are disabled in RC8 (safe mode). Use F1 -> LOOK for clothing/hair or 'Set Bot' below.").small().color(ACCENT_AMBER));
                     }
                 });
             });
@@ -5314,9 +5314,9 @@ mod tests {
     }
 
     #[test]
-    fn launcher_version_label_displays_beta4_rc7() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.0-beta.4.7");
-        assert_eq!(crate::updater::CURRENT_VERSION, "2.0.0-beta.4.7");
-        assert_eq!(launcher_version_label(), "v2.0.0-beta.4.7 (RC7)");
+    fn launcher_version_label_displays_beta4_rc8() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.0-beta.4.8");
+        assert_eq!(crate::updater::CURRENT_VERSION, "2.0.0-beta.4.8");
+        assert_eq!(launcher_version_label(), "v2.0.0-beta.4.8 (RC8)");
     }
 }
