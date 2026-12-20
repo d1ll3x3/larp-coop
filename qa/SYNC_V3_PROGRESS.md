@@ -423,6 +423,31 @@ Not run: the network/packaging part of `test-wine.sh`, `package-all.sh`, the pri
 package, and any live game run. Every new game path is off by default; validated items stay
 "pending live" until the single QA recipe above is run.
 
+## Handoff to the supervisor (blockers and decisions)
+
+Done offline (S0–S4), committed locally on `global-active` (`6cd0c96..` this commit), no push, nothing
+installed, no game run. Everything that changes game behaviour is opt-in and off by default.
+
+The S0 RC5 report is final for the recorded data: `qa/rc5_report.py` reproduces the aggregates
+from the real logs (524 samples; medians 154->153 registered, 74->8 live, counter 79->81, deferred
+by headroom 0->132.5; 75 demotions; 38 warps on 19 ids). Its open question (what holds the counter)
+cannot be closed from the existing logs: they carry no per-vehicle attribution.
+
+Blockers (need a person and the game):
+
+1. Run the single QA recipe (runs A and B) and the solo control; send `dll.log`, the sampler
+   `.jsonl`, `trace-A.jsonl` / `trace-B.jsonl` and the time of any visual problem.
+2. Second human player for one short session before attributing replay artefacts to real play.
+
+Decisions waiting on that evidence:
+
+- S0: which hypothesis (our lifecycle, counter not lowered by destroy, other consumers) -> one S1 fix.
+- S1/S3: keep the cascade and occupant guards as safety nets, enable them by default, or drop them.
+- S2: choose A or B per entity class from the real-trace table, then an observe-mode game prototype.
+- S3: defined state for parent-absent occupants (hold hidden vs release on foot with a native task).
+- S4: the identity re-send fix is in the default path (server side, wire unchanged); confirm it is
+  wanted before any release.
+
 ## Next
 
 - S2: real-trace run, then an observe-mode game prototype.
