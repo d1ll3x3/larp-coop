@@ -412,6 +412,12 @@ fn worker_main() {
     if story_probe_on {
         log!("story probe: enabled (LARP_COOP_STORY_PROBE=1, strictly read-only Stage 0 telemetry on already-read signals)");
     }
+    let sync_s0_on = env::var_any(env::SYNC_S0, env::SYNC_S0_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_sync_s0_on(sync_s0_on);
+    if sync_s0_on {
+        log!("sync_s0: enabled (LARP_COOP_SYNC_S0=1, strictly read-only vehicle-slot census, 1 Hz)");
+    }
     let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),

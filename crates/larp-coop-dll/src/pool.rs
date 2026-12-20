@@ -889,6 +889,14 @@ impl EntityRecyclePool {
             || self.evict_queue.iter().any(|e| e.id == id)
     }
 
+    /// Read-only S0 membership of a vehicle: `(parked in the dormant cache, in the destroy queue)`.
+    pub fn veh_membership(&self, id: Entity) -> (bool, bool) {
+        (
+            self.dormant_vehs.iter().any(|e| e.id == id),
+            self.evict_queue.iter().any(|e| e.id == id && e.is_vehicle),
+        )
+    }
+
     /// Tries to recycle a dormant ped with the exact `model_hash` (0 allocations).
     pub fn acquire_ped(&mut self, model_hash: u64) -> Option<DormantEntity> {
         let idx = self.dormant_peds.iter().position(|e| e.model_hash == model_hash)?;

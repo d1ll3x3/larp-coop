@@ -37,6 +37,7 @@ pub mod ped_anim;
 pub mod pool;
 pub mod protagonist;
 pub mod sandbox;
+pub mod s0_census;
 pub mod scenario;
 pub mod shield;
 pub mod sky;
@@ -91,6 +92,9 @@ pub mod env {
     /// `1` enables the strictly read-only Stage 0 story observation log (off by default).
     pub const STORY_PROBE: &str = "LARP_COOP_STORY_PROBE";
     pub const STORY_PROBE_ALT: &str = "COOP_STORY_PROBE";
+    /// `1` enables the strictly read-only Sync v3 S0 vehicle-slot census (off by default).
+    pub const SYNC_S0: &str = "LARP_COOP_SYNC_S0";
+    pub const SYNC_S0_ALT: &str = "COOP_SYNC_S0";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";

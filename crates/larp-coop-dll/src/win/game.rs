@@ -115,6 +115,7 @@ const WEAPON_EQUIP_EVERY_MS: f64 = 50.0;
 static CLIMB_SYNC_OFF: AtomicU8 = AtomicU8::new(0);
 static TASK_PROBE_OFF: AtomicU8 = AtomicU8::new(0);
 static STORY_PROBE_ON: AtomicU8 = AtomicU8::new(0);
+static SYNC_S0_ON: AtomicU8 = AtomicU8::new(0);
 /// How often the read-only local task-tree probe samples (ms).
 const TASK_PROBE_EVERY_MS: f64 = 50.0;
 /// At most this many explosions from other games are shown per tick.
@@ -158,6 +159,14 @@ pub fn set_task_probe_off(off: bool) {
 
 fn task_probe_on() -> bool {
     TASK_PROBE_OFF.load(Ordering::Relaxed) == 0
+}
+
+pub fn set_sync_s0_on(on: bool) {
+    SYNC_S0_ON.store(u8::from(on), Ordering::Relaxed);
+}
+
+fn sync_s0_on() -> bool {
+    SYNC_S0_ON.load(Ordering::Relaxed) != 0
 }
 
 pub fn set_story_probe_on(on: bool) {
@@ -6629,6 +6638,7 @@ unsafe fn tick_inner() {
             in_mission: story.in_mission,
             in_cutscene: hard_cutscene,
             story_probe_on: story_probe_on(),
+            sync_s0_on: sync_s0_on(),
             health: g.health_gate,
             pools,
             protected_peds: &protected_peds,

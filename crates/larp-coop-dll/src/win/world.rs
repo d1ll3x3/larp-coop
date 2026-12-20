@@ -299,6 +299,8 @@ pub struct WorldCtx<'a> {
     pub in_mission: bool,
     pub in_cutscene: bool,
     pub story_probe_on: bool,
+    /// Sync v3 S0 read-only census and retire ledger (`LARP_COOP_SYNC_S0=1`).
+    pub sync_s0_on: bool,
     pub health: HealthGate,
     /// Verified live engine pool occupancy & ceilings (`VEHICLE_SCRIPT_COUNT`, `PENDING_VEH_SET`, etc.).
     pub pools: PhysicalPoolState,
@@ -456,6 +458,11 @@ pub struct WorldPop {
     tick_col_holds: u32,
     tick_col_timeouts: u32,
     tick_visual_applies: u32,
+    /// Sync v3 S0: on for this tick (copied from the context).
+    s0_on: bool,
+    s0_ledger: crate::s0_census::RetireLedger,
+    s0_clock: crate::s0_census::CensusClock,
+    s0_chain_log_ms: f64,
 }
 
 /// Collects `c.local_pos` plus live positions of every stand-in / protected ped so nearby
@@ -618,7 +625,18 @@ impl WorldPop {
                             }
                             self.orphaned_asks.push((*model, *at, now));
                         }
-                        MirrorVehStage::Here { id, .. } => {
+                        MirrorVehStage::Here { id, record, .. } => {
+                            if self.s0_on {
+                                let rec = unsafe { rt::live_vehicle_record(*record, *id) };
+                                self.s0_note(
+                                    *id,
+                                    rec,
+                                    net_id,
+                                    crate::s0_census::RetirePath::Promoted,
+                                    crate::s0_census::RetireOutcome::KeptInPlace,
+                                    now,
+                                );
+                            }
                             self.promoted_entities.insert(*id, (net_id, now));
                             log!("phase4: mirrored vehicle #{net_id} promoted in place via server reason=PROMOTED_SHARED ({:#x})", id[0]);
                         }
@@ -636,7 +654,16 @@ impl WorldPop {
                     }
                 }
             } else if let Some(mv) = self.mirror_vehs.remove(&net_id) {
-                unsafe { self.release_mirror_veh(mv, local_pos, now, crate::pool::MAX_DORMANT_VEHS, veh_damages) };
+                unsafe {
+                    self.release_mirror_veh(
+                        mv,
+                        local_pos,
+                        now,
+                        crate::pool::MAX_DORMANT_VEHS,
+                        veh_damages,
+                        crate::s0_census::RetirePath::Other,
+                    );
+                };
             }
         } else if let Some(mp) = self.mirror_peds.remove(&net_id) {
             unsafe { self.release_mirror_ped(mp, local_pos, now) };
@@ -1391,7 +1418,16 @@ impl WorldPop {
                             call(Native::SetSirenWithNoDriver, Args::new().entity(*id).flag(false));
                             let _ = veh_damages.take_remote_lock(*id);
                             freeze(*id, false);
-                            if should_release_adopted_veh_mission_flag(mv.kind, c.in_mission, false) {
+                            let release = should_release_adopted_veh_mission_flag(mv.kind, c.in_mission, false);
+                            if self.s0_on {
+                                let o = if release {
+                                    crate::s0_census::RetireOutcome::ReleaseRequested
+                                } else {
+                                    crate::s0_census::RetireOutcome::KeptMission
+                                };
+                                self.s0_note(*id, live_rec, nid, crate::s0_census::RetirePath::AdoptOwner, o, c.now);
+                            }
+                            if release {
                                 super::vehicles::release_mission_entity(*id);
                                 released_v += 1;
                             }
@@ -1459,6 +1495,8 @@ impl WorldPop {
     ) {
         let mut released_v = 0usize;
         let mut released_p = 0usize;
+        let s0_on = self.s0_on;
+        let mut s0_events: Vec<(Entity, Option<usize>, u16, crate::s0_census::RetireOutcome)> = Vec::new();
         for (_, mut mv) in self.mirror_vehs.drain() {
             match &mut mv.stage {
                 MirrorVehStage::Loading { hold, .. } => unsafe { hold.release() },
@@ -1481,7 +1519,16 @@ impl WorldPop {
                             let is_mission_prot = c.in_mission && mv.kind == PopVehKind::MissionLocked as u8;
                             super::vehicles::maybe_unlock_coop_locked(*id, veh_damages, false, is_mission_prot, true);
                             freeze(*id, false);
-                            if should_release_adopted_veh_mission_flag(mv.kind, c.in_mission, false) {
+                            let release = should_release_adopted_veh_mission_flag(mv.kind, c.in_mission, false);
+                            if s0_on {
+                                let o = if release {
+                                    crate::s0_census::RetireOutcome::ReleaseRequested
+                                } else {
+                                    crate::s0_census::RetireOutcome::KeptMission
+                                };
+                                s0_events.push((*id, live_rec, mv.net_id, o));
+                            }
+                            if release {
                                 super::vehicles::release_mission_entity(*id);
                             }
                         }
@@ -1489,6 +1536,9 @@ impl WorldPop {
                     }
                 }
             }
+        }
+        for (id, rec, net_id, o) in s0_events {
+            self.s0_note(id, rec, net_id, crate::s0_census::RetirePath::ReleaseSolo, o, c.now);
         }
         for (_, mut mp) in self.mirror_peds.drain() {
             match &mut mp.stage {
@@ -1620,6 +1670,10 @@ impl WorldPop {
         }
         self.hands_off.clear();
         self.hands_off.extend(c.protected_vehs.iter().copied().chain(c.local_veh).chain(c.entering_veh).chain(self.last_local_veh));
+        self.s0_on = c.sync_s0_on;
+        if self.s0_on && self.s0_clock.due(c.now) {
+            unsafe { self.s0_census(c) };
+        }
         unsafe { self.detach_promoted(c) };
         let zone = c.remote_pop.filter(|_| c.open_world_on).map(|r| r.zone);
         let next_role = match zone {
@@ -1672,7 +1726,12 @@ impl WorldPop {
         self.pool.trim_dormant_vehs(dormant_veh_cap);
         crash::push(c.now as u32, phase::WORLD_POP_POOL, self.pool.pending_evictions() as u64, 0);
         if let Some(evict) = self.pool.poll_next_destroy(c.health, c.now) {
+            use crate::s0_census::{RetireOutcome as O, RetirePath as P};
+            let s0_veh = self.s0_on && evict.is_vehicle;
             unsafe {
+                if s0_veh && !exists(evict.id) {
+                    self.s0_note(evict.id, None, 0, P::Evict, O::DropGone, c.now);
+                }
                 if exists(evict.id) {
                     let live_rec = if evict.is_vehicle {
                         rt::live_vehicle_record(evict.record, evict.id)
@@ -1681,10 +1740,20 @@ impl WorldPop {
                     };
                     if let Some(rec) = live_rec {
                         if rt::is_entity_being_destroyed(rec) {
+                            if s0_veh {
+                                self.s0_note(evict.id, Some(rec), 0, P::Evict, O::DropBeingDestroyed, c.now);
+                            }
                             self.delete_ledger.record_stale_skip();
                         } else {
                             let key = rt::entity_number(rec).map(|n| (rec, n));
-                            if self.delete_ledger.try_claim(key, Some(evict.id), c.now) {
+                            let claimed = self.delete_ledger.try_claim(key, Some(evict.id), c.now);
+                            if !claimed && s0_veh {
+                                self.s0_note(evict.id, Some(rec), 0, P::Evict, O::DropClaimDup, c.now);
+                            }
+                            if claimed {
+                                if s0_veh {
+                                    self.s0_note(evict.id, Some(rec), 0, P::Evict, O::ReleaseRequested, c.now);
+                                }
                                 super::vehicles::release_mission_entity(evict.id);
                                 let after_exists = exists(evict.id);
                                 let after_rec = if after_exists {
@@ -1700,13 +1769,27 @@ impl WorldPop {
                                 if let Some(live) =
                                     crate::shield::can_destroy_after_release(Some(rec), after_exists, after_rec, after_deleting)
                                 {
-                                    let _ = rt::destroy_checked(live);
+                                    let outcome = rt::destroy_checked(live);
+                                    if s0_veh {
+                                        let o = match outcome {
+                                            DestroyOutcome::Queued => O::DestroyQueued,
+                                            DestroyOutcome::AlreadyPending => O::DestroyAlreadyPending,
+                                            DestroyOutcome::NotDestroyable => O::DestroyNotDestroyable,
+                                        };
+                                        self.s0_note(evict.id, Some(live), 0, P::Evict, o, c.now);
+                                    }
                                 } else {
+                                    if s0_veh {
+                                        self.s0_note(evict.id, after_rec, 0, P::Evict, O::DropAfterRelease, c.now);
+                                    }
                                     self.delete_ledger.record_stale_skip();
                                 }
                             }
                         }
                     } else {
+                        if s0_veh {
+                            self.s0_note(evict.id, None, 0, P::Evict, O::DropNoRecord, c.now);
+                        }
                         self.delete_ledger.record_stale_skip();
                     }
                 }
@@ -1771,7 +1854,16 @@ impl WorldPop {
                 let vehs: Vec<u16> = self.mirror_vehs.keys().copied().collect();
                 for id in vehs {
                     if let Some(mv) = self.mirror_vehs.remove(&id) {
-                        unsafe { self.release_mirror_veh(mv, c.local_pos, c.now, dormant_veh_cap, veh_damages) };
+                        unsafe {
+                            self.release_mirror_veh(
+                                mv,
+                                c.local_pos,
+                                c.now,
+                                dormant_veh_cap,
+                                veh_damages,
+                                crate::s0_census::RetirePath::Other,
+                            );
+                        };
                     }
                 }
                 let peds: Vec<u16> = self.mirror_peds.keys().copied().collect();
@@ -3065,7 +3157,16 @@ impl WorldPop {
         for i in 0..self.scratch_gone.len() {
             let nid = self.scratch_gone[i];
             if let Some(mv) = self.mirror_vehs.remove(&nid) {
-                unsafe { self.release_mirror_veh(mv, c.local_pos, c.now, dormant_veh_cap, veh_damages) };
+                unsafe {
+                    self.release_mirror_veh(
+                        mv,
+                        c.local_pos,
+                        c.now,
+                        dormant_veh_cap,
+                        veh_damages,
+                        crate::s0_census::RetirePath::Despawn,
+                    );
+                };
             }
         }
         // Keep `self.promoted` for its full `PROMOTED_FORGET_MS` TTL (pruned in `detach_promoted`)
@@ -3118,7 +3219,16 @@ impl WorldPop {
                 }
                 HeadroomReplaceOutcome::Replace(decision) => {
                     if let Some(mv) = self.mirror_vehs.remove(&decision.demote_net_id) {
-                        unsafe { self.release_mirror_veh(mv, c.local_pos, c.now, 0, veh_damages) };
+                        unsafe {
+                            self.release_mirror_veh(
+                                mv,
+                                c.local_pos,
+                                c.now,
+                                0,
+                                veh_damages,
+                                crate::s0_census::RetirePath::Rotation,
+                            );
+                        };
                         self.dense_metrics.record_demote(decision.reason);
                     }
                 }
@@ -3690,6 +3800,67 @@ impl WorldPop {
         }
     }
 
+    /// Records one S0 lifecycle event (read-only; the entity number comes from `rec` when known).
+    fn s0_note(
+        &mut self,
+        id: Entity,
+        rec: Option<usize>,
+        net_id: u16,
+        path: crate::s0_census::RetirePath,
+        outcome: crate::s0_census::RetireOutcome,
+        now: f64,
+    ) {
+        let number = rec.filter(|&r| r >= 0x1_0000).and_then(rt::entity_number);
+        self.s0_ledger.record(crate::s0_census::RetireEvent { handle: id, number, net_id, path, outcome, at_ms: now });
+    }
+
+    /// Sync v3 S0: one read-only pass over the vehicle pool, attributing every
+    /// population-type-7 vehicle to exactly one group, logged next to the title's counter.
+    unsafe fn s0_census(&mut self, c: &WorldCtx) {
+        use crate::s0_census::{Census, Membership, chain_line};
+        let counter = rt::script_vehicle_count().map(|(n, _)| n);
+        let mut census = Census::begin(c.now, counter);
+        let mirror_here: Vec<Entity> = self
+            .mirror_vehs
+            .values()
+            .filter_map(|v| match v.stage {
+                MirrorVehStage::Here { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let mut no_handle = 0u32;
+        unsafe {
+            rt::each_vehicle(|rec| {
+                let Some(id) = rt::script_id(rec) else {
+                    no_handle += 1;
+                    return;
+                };
+                let number = rt::entity_number(rec);
+                let pop = population_type(id);
+                let (dormant, evict_queue) = self.pool.veh_membership(id);
+                let m = Membership {
+                    mirror: mirror_here.contains(&id),
+                    dormant,
+                    evict_queue,
+                    shared: c.protected_vehs.contains(&id)
+                        || c.shared_vehs.iter().any(|&(e, _)| e == id)
+                        || c.local_veh == Some(id)
+                        || self.last_local_veh == Some(id),
+                    hands_off: self.hands_off.contains(&id) || self.promoted_entities.contains_key(&id),
+                    owner_published: self.owner_veh_ids.contains_key(&id) || self.owner_published_vehs.contains(&id),
+                    deleting: rt::is_entity_being_destroyed(rec),
+                };
+                census.add(pop, id, number, m, &self.s0_ledger);
+            });
+        }
+        log!("{} no_handle={no_handle}", census.line(&self.s0_ledger));
+        if c.now - self.s0_chain_log_ms >= 5_000.0 || self.s0_chain_log_ms == 0.0 {
+            self.s0_chain_log_ms = c.now;
+            log!("{}", chain_line(c.now, &self.s0_ledger.counters));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn release_mirror_veh(
         &mut self,
         mut mv: MirrorVeh,
@@ -3697,8 +3868,27 @@ impl WorldPop {
         now: f64,
         max_dormant_vehs: usize,
         veh_damages: &mut crate::veh_damage::VehDamageLedger,
+        s0_path: crate::s0_census::RetirePath,
     ) {
+        use crate::s0_census::RetireOutcome as O;
         unsafe {
+            if let MirrorVehStage::Here { record, id, .. } = mv.stage
+                && self.s0_on
+            {
+                    let outcome = if self.hands_off.contains(&id) {
+                        O::KeptInPlace
+                    } else if !exists(id) {
+                        O::GoneBefore
+                    } else if rt::live_vehicle_record(record, id).is_none() {
+                        O::RecordMismatch
+                    } else if max_dormant_vehs.min(crate::pool::MAX_DORMANT_VEHS) == 0 {
+                        O::QueuedDestroy
+                    } else {
+                        O::Parked
+                    };
+                    let rec = rt::live_vehicle_record(record, id).unwrap_or(record);
+                    self.s0_note(id, Some(rec), mv.net_id, s0_path, outcome, now);
+            }
             match &mut mv.stage {
                 MirrorVehStage::Loading { hold, .. } => hold.release(),
                 MirrorVehStage::Asking { model, at, hold, .. } => {
