@@ -11,6 +11,8 @@ coop-ipc.workspace = true
 coop-proto.workspace = true
 blake3.workspace = true
 getrandom = "0.4.4"
+igd-next = { version = "=0.18.0", default-features = false, features = ["aio_tokio"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
 
 [lints]

@@ -15,6 +15,7 @@ mod diagnostics;
 mod ipc_watch;
 mod mod_files;
 mod net;
+mod ports;
 mod process;
 mod theme;
 mod updater;
@@ -577,6 +578,7 @@ struct LauncherApp {
     last_save_restore_poll: Instant,
     addrs: Arc<Mutex<HostAddresses>>,
     network_tab: usize,
+    ports: ports::Ports,
     public_ip: String,
     ip_lookup: Option<std::sync::mpsc::Receiver<Option<std::net::Ipv4Addr>>>,
     addrs_busy: Arc<Mutex<bool>>,
@@ -668,7 +670,8 @@ impl LauncherApp {
             started_at: Instant::now(),
             last_save_restore_poll: Instant::now() - Duration::from_secs(5),
             addrs: Arc::new(Mutex::new(HostAddresses::default())),
-            network_tab: 0,
+            network_tab: 1,
+            ports: ports::Ports::default(),
             public_ip: String::new(),
             ip_lookup: None,
             addrs_busy: Arc::new(Mutex::new(false)),
@@ -801,6 +804,10 @@ impl LauncherApp {
     }
 
     fn start_session(&mut self) {
+        if self.ports.busy(){
+            self.set_toast("Please wait for the previous port lease to close.", ACCENT_AMBER);
+            return;
+        }
         if self.port_text.trim().parse::<u16>().ok() != Some(self.cfg.port) || self.cfg.port == 0 {
             self.set_toast("Enter a port from 1 to 65535.", ACCENT_AMBER);
             return;
@@ -848,6 +855,10 @@ impl LauncherApp {
 
         match self.procs.start_specs(&specs) {
             Ok(()) => {
+                self.ports.note = None;
+                if needs_server && self.network_tab == 0 && self.ports.automatic {
+                    self.ports.start(self.cfg.port);
+                }
                 self.log_view = LogView::Session;
                 let msg = match self.cfg.mode {
                     Mode::HostPlay => "Server + Client started.",
@@ -863,6 +874,7 @@ impl LauncherApp {
     fn stop_session(&mut self) {
         self.bot.stop();
         bot::clear_ipc_input_mute(self.ipc.path());
+        self.ports.stop();
         self.procs.stop_all();
         self.procs.clear_error();
         self.save_restore.on_session_stopped();
@@ -1516,6 +1528,7 @@ impl LauncherApp {
         self.save_if_dirty(true);
         self.bot.stop();
         if self.procs.is_running() {
+            self.ports.stop();
             self.procs.stop_all();
             self.procs.clear_error();
         }
@@ -1740,7 +1753,7 @@ impl LauncherApp {
         p.text(
             at(22., 18.),
             egui::Align2::LEFT_TOP,
-            "L A R P    /    C O - O P",
+            if self.cfg.mode != Mode::Connect && self.ports.automatic && self.network_tab == 0 && !running { "L A R P    /    INTERNET   +   UPnP" } else { "L A R P    /    C O - O P" },
             FontId::proportional(12.),
             ACCENT_BLUE,
         );
@@ -1799,6 +1812,7 @@ impl LauncherApp {
         let addrs = self.addrs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let busy = *self.addrs_busy.lock().unwrap_or_else(|e| e.into_inner());
         let host = self.cfg.mode != Mode::Connect;
+        let serving = self.procs.has_label("server");
         if let Some(rx) = &self.ip_lookup {
             match rx.try_recv() {
                 Ok(Some(ip)) => {
@@ -1818,7 +1832,10 @@ impl LauncherApp {
                 theme::section_header(ui, if host { "Invite friends" } else { "Direct connection" }, None);
                 if host {
                     for (n, title) in ["Internet", "LAN", "Tailscale"].iter().enumerate() {
-                        ui.selectable_value(&mut self.network_tab, n, *title);
+                        if ui.selectable_value(&mut self.network_tab, n, *title).changed() && !serving {
+                            self.ports.automatic = n == 0;
+                            self.ports.note = None;
+                        }
                     }
                 }
             });
@@ -1830,7 +1847,71 @@ impl LauncherApp {
                 ui.colored_label(ACCENT_AMBER, "Enter a port from 1 to 65535.");
                 return;
             }
+            if self.ports.busy() || self.ports.note.is_some() {
+                let protocols = if self.ports.saves { "UDP + TCP" } else { "UDP" };
+                match &self.ports.note {
+                    Some(ports::Event::Ready(_)) => {
+                        ui.colored_label(ACCENT_GREEN, format!("Router confirmed {protocols} {port}   /   Temporary UPnP lease"));
+                    }
+                    Some(ports::Event::Failed(msg)) => {
+                        ui.colored_label(ACCENT_AMBER, *msg);
+                    }
+                    Some(ports::Event::Closed) => {
+                        ui.colored_label(ACCENT_GREEN, "Temporary router rules removed.");
+                    }
+                    None => {
+                        ui.label(if self.ports.closing() { "Closing temporary ports…" } else { "Checking router…" });
+                    }
+                }
+            }
             if self.network_tab == 0 {
+                ui.horizontal_wrapped(|ui| {
+                    if serving {
+                        if self.ports.busy() {
+                            if ui.button("Close router ports").clicked() {
+                                self.ports.stop();
+                            }
+                        } else if ui.button("Open temporary UDP port").clicked() {
+                            self.ports.automatic = true;
+                            self.ports.start(port);
+                        }
+                    } else {
+                        ui.add_enabled(!self.ports.busy(), egui::Checkbox::new(&mut self.ports.automatic, "Auto-open UDP on host (UPnP)"));
+                    }
+                    ui.add_enabled(
+                        !self.ports.busy() && (serving || self.ports.automatic),
+                        egui::Checkbox::new(&mut self.ports.saves, "Also TCP for campaign saves"),
+                    );
+                });
+                if !serving && self.ports.automatic {
+                    ui.label(
+                        RichText::new("Temporary rules are removed on stop or exit. Use a fresh generated key.").small().color(TEXT_SECONDARY),
+                    );
+                }
+                if serving {
+                    let protocols = if self.ports.saves && self.ports.automatic { "UDP and TCP" } else { "UDP" };
+                    ui.colored_label(
+                        ACCENT_AMBER,
+                        format!("Firewall check   /   If friends cannot join, allow inbound {protocols} {port} for coop-server."),
+                    );
+                    #[cfg(windows)]
+                    if ui.button("Open Windows Firewall").clicked() {
+                        if std::process::Command::new("control.exe").arg("firewall.cpl").spawn().is_err() {
+                            self.set_toast("Open Windows Firewall in Control Panel.", ACCENT_AMBER);
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    ui.collapsing("Linux firewall help", |ui| {
+                        ui.label("If UFW is active, replace FRIEND_IP with your friend’s public IPv4. Remove manual rules after play.");
+                        for protocol in ["udp", "tcp"] {
+                            if protocol == "tcp" && !(self.ports.automatic && self.ports.saves) {
+                                continue;
+                            }
+                            ui.monospace(format!("sudo ufw allow from FRIEND_IP to any port {port} proto {protocol}"));
+                            ui.monospace(format!("sudo ufw delete allow from FRIEND_IP to any port {port} proto {protocol}"));
+                        }
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.add_enabled(
                         self.ip_lookup.is_none(),
@@ -1865,15 +1946,10 @@ impl LauncherApp {
                     }
                 });
                 let lan = addrs.lan.as_deref().unwrap_or("this PC’s LAN address");
-                ui.label(
-                    RichText::new(format!("Forward UDP {port} to {lan}:{port} for gameplay. Add TCP {port} only for save sync."))
-                        .color(TEXT_SECONDARY),
-                );
-                ui.collapsing("Router setup & connection checks", |ui| {
+                ui.collapsing("Manual setup & connection checks", |ui| {
+                    ui.label(format!("Forward UDP {port} to {lan}:{port} for gameplay. Add TCP {port} only for save sync."));
                     ui.label("1. Reserve this PC’s LAN address. Add the rule above in your router and allow it in the host firewall.");
-                    ui.label(
-                        "2. Generate a fresh session key. Start hosting, then share your public address and key privately with friends.",
-                    );
+                    ui.label("2. Generate a fresh session key. Start hosting, then share your public address and key privately with friends.");
                     ui.label("3. Test from another network. IP detection does not check the port.");
                     ui.label("If the WAN address differs, check for double NAT, CGNAT or a VPN. Try Tailscale if needed.");
                     ui.label("Remove the rules when finished. Do not expose the whole PC via DMZ.");
@@ -1882,6 +1958,12 @@ impl LauncherApp {
                     }
                 });
             } else {
+                if !serving {
+                    ui.label(
+                        RichText::new("Playing from different networks? Select Internet before hosting to open a temporary port.")
+                            .color(TEXT_SECONDARY),
+                    );
+                }
                 let (ip, msg) = if self.network_tab == 1 {
                     (addrs.lan, "Use this address on the same local network.")
                 } else {
@@ -4331,6 +4413,8 @@ impl LauncherApp {
 impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let running = self.procs.is_running();
+        if !self.procs.has_label("server") { self.ports.stop(); }
+        self.ports.poll(&mut self.public_ip);
         if self.last_ipc_poll.elapsed() >= Duration::from_millis(200) {
             let client_running = self.procs.has_label("client");
             let server_running = self.procs.has_label("server");
@@ -4363,6 +4447,7 @@ impl eframe::App for LauncherApp {
             self.restarting = true;
             self.save_if_dirty(true);
             self.bot.stop();
+            self.ports.stop();
             self.procs.stop_all();
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -4503,6 +4588,7 @@ impl eframe::App for LauncherApp {
         self.save_if_dirty(true);
         self.bot.stop();
         bot::clear_ipc_input_mute(self.ipc.path());
+        self.ports.shutdown();
         self.procs.stop_all();
         if self.cfg.auto_restore_save && self.has_synced_solo_backup() {
             let larp_running = updater::is_larp_running(self.ipc.status().game_live);
@@ -4871,7 +4957,8 @@ mod tests {
             started_at: Instant::now(),
             last_save_restore_poll: Instant::now() - Duration::from_secs(5),
             addrs: Arc::new(Mutex::new(HostAddresses::default())),
-            network_tab: 0,
+            network_tab: 1,
+            ports: ports::Ports::default(),
             public_ip: String::new(),
             ip_lookup: None,
             addrs_busy: Arc::new(Mutex::new(false)),
