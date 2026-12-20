@@ -345,10 +345,10 @@ cache's sync requests going back on a reliable lane. Results from
 
 | test | result |
 |---|---|
-| loss 10 % (20 seeds) and 30 % (5 seeds), 400 peds + 500 vehicles | full id+generation parity in every seed; worst 1.6 s (10 %), 2.0 s (30 %) |
+| loss 10 % (20 seeds) and 30 % (5 seeds), 400 peds + 500 vehicles | full id+generation parity in every seed; worst 1,584 ms (10 %), 1,980 ms (30 %) |
 | reconnection with 20 removals, an id reused with a new generation and 40 births while away | parity 0.2 s after reconnect; reused id carries generation 2; removed stays removed |
 | live removal + immediate reuse; the old-generation despawn is **held** and delivered after the new life (intermediate assertion: new life present, despawn still pending) | the late `(7, gen 1)` despawn does not delete `(7, gen 2)` |
-| owner reassignment of 60 vehicles + 30 peds without generation change, 10 % loss; parity checks `(generation, owner_id)` | before the fix 10.1 s; after 0.07 s (this seed) |
+| owner reassignment of 60 vehicles + 30 peds without generation change, 10 % loss; parity checks `(generation, owner_id)` | before the fix 10.1 s; after 66 ms |
 | saturation: 1,500 vehicles to 3 km (ids anti-correlated with distance) + 800 peds, 5 % loss | parity 1.9 s; catch-up serves the nearest first (0 ms) and the farthest last (1.5 s); after moves: 0–200 m updated in 66 ms, 1 km in 3.7 s, 2.8 km in 4.6 s (no tier starves) |
 | identity re-send cost: 100-vehicle handover vs a quiet window, 3 s each | 12.8 KB vs 1.2 KB (bounded: test limit quiet + 14 KB) |
 
