@@ -466,12 +466,23 @@ pub struct TraceStats {
     pub trans_dv: Vec<f32>,
     /// Transitions whose excess step exceeds 0.5 m (a visible hop at the change).
     pub trans_hops: u32,
+    /// Age (ms) of the newest genuine sample behind moving targets, per distance band (bounded):
+    /// network cadence per entity before any radius is widened.
+    pub ages: [Vec<u32>; BANDS],
 }
 
 impl TraceStats {
     pub fn observe(&mut self, kind: Kind, band: Band, spawn: bool, dt_s: f64) {
         if dt_s.is_finite() && dt_s > 0.0 && dt_s < GAP_MS / 1000.0 {
             self.secs[kind as usize][band as usize][usize::from(spawn)] += dt_s;
+        }
+    }
+
+    /// Records the sample age of a moving target (bounded memory: first 4096 per band).
+    pub fn age(&mut self, band: Band, moving: bool, age_ms: u32) {
+        let v = &mut self.ages[band as usize];
+        if moving && age_ms != u32::MAX && v.len() < 4096 {
+            v.push(age_ms);
         }
     }
 
@@ -513,15 +524,22 @@ impl TraceStats {
                 }
             }
         }
+        let age = |b: Band| {
+            let v: Vec<f32> = self.ages[b as usize].iter().map(|&a| a as f32).collect();
+            format!("{}={:.0}/{:.0}", b.tag(), pct(&v, 50), pct(&v, 95))
+        };
         format!(
-            "secs[{}] events[{}] trans n={} hops_gt0.5m={} excess_p95={:.2}m dv_p50={:.1} dv_p95={:.1}m/s",
+            "secs[{}] events[{}] trans n={} hops_gt0.5m={} excess_p95={:.2}m dv_p50={:.1} dv_p95={:.1}m/s age_p50/p95[{} {} {}]ms",
             secs.join(" "),
             evs.join(" "),
             self.transitions,
             self.trans_hops,
             pct(&self.trans_excess, 95),
             pct(&self.trans_dv, 50),
-            pct(&self.trans_dv, 95)
+            pct(&self.trans_dv, 95),
+            age(Band::Near),
+            age(Band::Mid),
+            age(Band::Far)
         )
     }
 }
@@ -746,6 +764,10 @@ mod tests {
         assert!(line.contains("boat/gt120/spawn=0.2"), "{line}");
         assert!(line.contains("frozen/car/lt50/steady=1"), "{line}");
         assert!(line.contains("trans n=1 hops_gt0.5m=1"), "{line}");
+        st.age(Band::Near, true, 120);
+        st.age(Band::Near, false, 9_000); // parked: not a cadence sample
+        st.age(Band::Near, true, u32::MAX); // no sample yet
+        assert!(st.line().contains("age_p50/p95[lt50=120/120"), "{}", st.line());
         assert!(!line.contains('/') || !line.contains("home"), "no paths");
         assert_eq!(Band::of(49.9), Band::Near);
         assert_eq!(Band::of(50.0), Band::Mid);

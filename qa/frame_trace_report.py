@@ -41,6 +41,7 @@ RE_TRANS = re.compile(
     r"excess=(?P<ex>[\d.]+)m dv=(?P<dv>[\d.]+)m/s"
 )
 RE_SUMMARY = re.compile(TS + r"sync_frame summary (?P<body>.*)$")
+RE_AUDIT = re.compile(TS + r"sync_audit local_vehicles (?P<body>.*)$")
 RE_SEAT = re.compile(TS + r"sync_seat (?P<what>\w+) id=(?P<id>\d+) seat=(?P<seat>-?\d+)(?P<rest>.*)$")
 
 # Approximate player spot of the shared capture (older logs carry no distance on handovers).
@@ -61,6 +62,7 @@ def parse(lines: list[str]) -> dict:
     trans = []
     seats = []
     summary = None
+    audits: list[dict] = []
     for line in lines:
         if m := RE_HYB.search(line):
             d = m.groupdict()
@@ -85,9 +87,11 @@ def parse(lines: list[str]) -> dict:
             trans.append({"kind": m["kind"], "band": m["band"], "to": m["to"], "excess": float(m["ex"]), "dv": float(m["dv"])})
         elif m := RE_SUMMARY.search(line):
             summary = m["body"]
+        elif m := RE_AUDIT.search(line):
+            audits.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", m["body"])})
         elif m := RE_SEAT.search(line):
             seats.append({"what": m["what"], "id": int(m["id"]), "seat": int(m["seat"]), "rest": m["rest"].strip()})
-    return {"hyb": hyb, "stalls": stalls, "dumps": dumps, "trans": trans, "summary": summary, "seats": seats}
+    return {"hyb": hyb, "stalls": stalls, "dumps": dumps, "trans": trans, "summary": summary, "seats": seats, "audits": audits}
 
 
 def chain(hyb: list[dict], stalls: list[dict]) -> dict:
@@ -143,6 +147,10 @@ def report(data: dict) -> dict:
             "dv_p95": pct([t["dv"] for t in sel], 95),
         }
     out["summary"] = data["summary"]
+    au = data.get("audits", [])
+    out["audit_samples"] = len(au)
+    for k in ("local", "near_mirror_lt14m", "duplicate_lt3m"):
+        out[f"audit_{k}_max"] = max((a.get(k, 0) for a in au), default=None)
     seats = data["seats"]
     out["seat_events"] = dict(Counter(s["what"] for s in seats))
     out["seat_posture"] = dict(Counter(re.search(r"posture=(\S+)", s["rest"]).group(1) for s in seats if "posture=" in s["rest"]))
@@ -170,6 +178,7 @@ def markdown(r: dict, name: str) -> str:
         f"- by cause/kind/band/phase: {r['dumps_by'] or '-'}",
         f"- by cause@writer: {r['dumps_ctl'] or '-'}",
         f"- last summary: {r['summary'] or '-'}",
+        f"- local vehicle audit ({r['audit_samples']} samples): local max {r['audit_local_max']}, next to a mirror max {r['audit_near_mirror_lt14m_max']}, possible duplicates max {r['audit_duplicate_lt3m_max']}",
         "",
         "## Writer changes",
         "",

@@ -40,6 +40,7 @@ pub mod pool;
 pub mod protagonist;
 pub mod sandbox;
 pub mod s0_census;
+pub mod seat;
 pub mod s3_arbiter;
 pub mod s5_model;
 pub mod s3_occupants;

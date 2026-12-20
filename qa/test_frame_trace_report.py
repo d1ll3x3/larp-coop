@@ -21,6 +21,7 @@ LOG = """\
 [    75.100] sync_frame trans id=10 kind=car band=50-120 to=phys excess=0.80m dv=6.0m/s err_before=0.10m err_after=0.90m
 [    75.200] sync_frame trans id=12 kind=bike band=lt50 to=coords excess=0.00m dv=0.2m/s err_before=0.10m err_after=0.10m
 [    90.000] sync_frame summary secs[car/50-120/steady=12.0] events[frozen/car/50-120/steady=1] trans n=2 hops_gt0.5m=1 excess_p95=0.80m dv_p50=0.2 dv_p95=6.0m/s
+[    90.500] sync_audit local_vehicles mirrors=40 local=3 near_mirror_lt14m=2 duplicate_lt3m=1 own=1 protected=0 in_mission=0
 [    91.000] sync_seat placed id=40 seat=0 tries=1
 [    92.000] sync_seat probe id=40 seat=0 when=after_1500ms posture=vehicle_task
 [    93.000] sync_seat probe id=41 seat=1 when=after_1500ms posture=no_vehicle_task
@@ -52,6 +53,8 @@ class FrameTraceReportTests(unittest.TestCase):
         self.assertEqual(r["trans_coords"]["n"], 1)
         self.assertIn("frozen/car/50-120/steady=1", r["summary"])
         self.assertEqual(r["seat_posture"], {"vehicle_task": 1, "no_vehicle_task": 1})
+        self.assertEqual(r["audit_duplicate_lt3m_max"], 1)
+        self.assertEqual(r["audit_near_mirror_lt14m_max"], 2)
 
     def test_old_logs_fall_back_to_the_capture_spot(self) -> None:
         old = "[    68.460] sync_hybrid to_physics id=1013 min_dist=7.6m ttc=- at=(-411,1258)\n"

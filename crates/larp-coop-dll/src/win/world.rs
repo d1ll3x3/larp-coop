@@ -232,6 +232,8 @@ struct MirrorPed {
     hold: crate::s3_occupants::HoldState,
     /// Continuity: when to log this ped's seated task types again (`None` = not pending).
     pax_probe_at: Option<f64>,
+    /// RC7 plan step 3 (`LARP_COOP_SYNC_SEAT_ONCE`): seat transition planner with a barrier.
+    seat_plan: crate::seat::SeatPlan,
 }
 
 impl MirrorPed {
@@ -4540,6 +4542,7 @@ impl WorldPop {
                             is_human,
                             hold: crate::s3_occupants::HoldState::default(),
                             pax_probe_at: None,
+                            seat_plan: crate::seat::SeatPlan::default(),
                         },
                     );
                 } else if let Some(d) = self.pool.acquire_ped(slot.model_hash)
@@ -4600,6 +4603,7 @@ impl WorldPop {
                             is_human,
                             hold: crate::s3_occupants::HoldState::default(),
                             pax_probe_at: None,
+                            seat_plan: crate::seat::SeatPlan::default(),
                         },
                     );
                 } else {
@@ -4650,6 +4654,7 @@ impl WorldPop {
                             is_human: !slot_non_human_hint,
                             hold: crate::s3_occupants::HoldState::default(),
                             pax_probe_at: None,
+                            seat_plan: crate::seat::SeatPlan::default(),
                         },
                     );
                 }
@@ -5300,6 +5305,7 @@ unsafe fn trace_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlot, here
     let Ok(mut guard) = STATS.lock() else { return };
     let (stats, last_summary) = guard.get_or_insert_with(|| (TraceStats::default(), now));
     stats.observe(kind, band, spawn, dt_s);
+    stats.age(band, slot.vel[0].hypot(slot.vel[1]) >= 0.5, slot.age_ms);
     for ev in &out {
         stats.note(ev, kind, band, spawn);
         match ev {
@@ -5733,7 +5739,10 @@ unsafe fn prime_ped_pose(
     }
     unsafe {
         if let Some(vid) = parent {
-            if try_seat_mirror(pid, vid, slot.seat, now, 0.0, true) {
+            // Seat switch: one placement without a stand-still in the same tick; the planner
+            // confirms it on the first check.
+            let stand = !super::game::sync_rc8(super::game::RC8_SEAT_ONCE);
+            if try_seat_mirror(pid, vid, slot.seat, now, 0.0, stand) {
                 return Some((shared, slot.veh_net_id));
             }
         } else {
@@ -5756,7 +5765,8 @@ unsafe fn try_seat_mirror(pid: Entity, vid: Entity, seat: i8, now: f64, retry_at
             return true;
         }
         let seat_now = current.is_some_and(|raw| crate::pool::seat_retry_due(entity_of(raw), now, retry_at));
-        let (stand, clear, _) = crate::pool::seat_orders(false, seat_now, stand, super::game::sync_passengers_on());
+        let fix = super::game::sync_passengers_on() || super::game::sync_rc8(super::game::RC8_SEAT_ONCE);
+        let (stand, clear, _) = crate::pool::seat_orders(false, seat_now, stand, fix);
         if stand {
             call(Native::TaskStandStill, Args::new().entity(pid).int(-1));
             note_stand_still_unseated();
@@ -5777,6 +5787,92 @@ unsafe fn try_seat_mirror(pid: Entity, vid: Entity, seat: i8, now: f64, retry_at
         let busy = current.and_then(entity_of).is_some();
         note_seat(if busy { SeatOutcome::Busy } else { SeatOutcome::NotDue });
         false
+    }
+}
+
+/// One seat-planner check for a mirrored occupant (RC7 plan step 3). Owner intent, local seat state
+/// and the ped's posture are read separately; at most one native order per check.
+unsafe fn plan_seat(pid: Entity, vid: Entity, mp: &mut MirrorPed, slot: &PopPedSlot, shared: bool, now: f64) {
+    use crate::s3_occupants::{SeatOutcome, note_seat, note_stand_still_unseated};
+    use crate::seat::{Action, Note, Occupant, posture_of};
+    // SAFETY: script thread; verified natives (same set as `try_seat_mirror`) and the read-only task walk.
+    unsafe {
+        let task_types = |pid: Entity| -> Option<Vec<u16>> {
+            rt::task_tree_snapshot(pid).map(|snap| snap.trees.iter().flat_map(|t| t.nodes.iter().map(|n| n.ty)).collect())
+        };
+        let occupant = match call(Native::GetPedInVehicleSeat, Args::new().entity(vid).int(i32::from(slot.seat))) {
+            None => Occupant::Unknown,
+            Some(raw) => match entity_of(raw) {
+                Some(e) if e == pid => Occupant::Me,
+                Some(_) => Occupant::Other,
+                None => Occupant::Empty,
+            },
+        };
+        // The exit check reads the task trees only when an order could follow (seat empty).
+        let exiting = occupant == Occupant::Empty
+            && task_types(pid).is_some_and(|t| t.contains(&crate::seat::EXIT_TASK));
+        let key = slot.veh_net_id ^ (u32::from(shared) << 31);
+        let (mut action, note) = mp.seat_plan.step((key, slot.seat), occupant, exiting, now);
+        let mut notes = Vec::with_capacity(2);
+        notes.extend(note);
+        if action == Action::Probe {
+            let p = posture_of(task_types(pid).as_deref());
+            let (a, n) = mp.seat_plan.posture(p);
+            action = a;
+            notes.push(n);
+        }
+        match action {
+            Action::Stand => {
+                call(Native::TaskStandStill, Args::new().entity(pid).int(-1));
+                note_stand_still_unseated();
+                crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::StandStill, now);
+            }
+            Action::Seat => {
+                // Non-immediate clear (does not eject), then the native seat placement.
+                call(Native::ClearPedTasks, Args::new().entity(pid).flag(false));
+                call(Native::SetPedIntoVehicle, Args::new().entity(pid).entity(vid).int(i32::from(slot.seat)));
+                call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(pid).int(1));
+                crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::Seat, now);
+            }
+            Action::None | Action::Probe => {}
+        }
+        for n in notes {
+            match n {
+                Note::Placed { .. } => note_seat(SeatOutcome::Placed),
+                Note::Failed { .. } | Note::Resting => note_seat(SeatOutcome::PlaceFailed),
+                Note::Busy => note_seat(SeatOutcome::Busy),
+                Note::Posture { .. } | Note::PostureRetry => {}
+            }
+            note_seat_plan(mp.net_id, slot.seat, n);
+        }
+        mp.seated_veh = mp.seat_plan.seated().then_some((shared, slot.veh_net_id));
+    }
+}
+
+/// Bounded seat-planner log (first 800 events): `sync_seat <what> id= seat= ...`.
+fn note_seat_plan(id: u16, seat: i8, n: crate::seat::Note) {
+    use crate::seat::{Note, Posture};
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Relaxed) >= 800 {
+        return;
+    }
+    let role = if seat < 0 { "driver" } else { "passenger" };
+    match n {
+        Note::Placed { attempt, waited_ms } => log!("sync_seat placed id={id} seat={seat} role={role} tries={attempt} waited={waited_ms}ms"),
+        Note::Failed { attempt } => log!("sync_seat failed id={id} seat={seat} role={role} tries={attempt}"),
+        Note::Resting => log!("sync_seat resting id={id} seat={seat} role={role}"),
+        Note::Busy => log!("sync_seat busy id={id} seat={seat} role={role}"),
+        Note::PostureRetry => log!("sync_seat reseat id={id} seat={seat} role={role} posture=no_vehicle_task"),
+        Note::Posture { probe, posture } => log!(
+            "sync_seat probe id={id} seat={seat} role={role} probe={probe} posture={}",
+            match posture {
+                Posture::VehicleTask => "vehicle_task",
+                Posture::Exiting => "exiting",
+                Posture::NoVehicleTask => "no_vehicle_task",
+                Posture::Unknown => "unknown",
+            }
+        ),
     }
 }
 
@@ -5842,6 +5938,15 @@ unsafe fn drive_mirror_ped(
                 freeze(pid, false);
                 rt::set_visible(pid, true);
             }
+            if super::game::sync_rc8(super::game::RC8_SEAT_ONCE) {
+                if c.now >= mp.next_seat_check_ms {
+                    // 10 Hz checks so the confirmation barrier and backoff are honoured.
+                    mp.next_seat_check_ms = c.now + 100.0;
+                    plan_seat(pid, vid, mp, slot, is_shared_parent, c.now);
+                }
+                mp.smoother.reset_on_foot();
+                return;
+            }
             if seat_due {
                 let was_seated = mp.seated_veh.is_some();
                 let confirmed = try_seat_mirror(pid, vid, slot.seat, c.now, mp.next_seat_check_ms, act.stand);
@@ -5879,6 +5984,7 @@ unsafe fn drive_mirror_ped(
             rt::set_visible(pid, true);
         }
         mp.next_seat_check_ms = 0.0;
+        mp.seat_plan.reset();
         if mp.seated_veh.take().is_some() {
             place(pid, slot.pos, slot.heading);
             mp.smoother.reset();
