@@ -407,6 +407,22 @@ stays stale; probability with 10 % independent loss is about 1e-7 per entity. No
 reordering on the reliable lane and contention with the other channels on a real WAN; game-side
 materialization (S1/S3).
 
+## Integrated verification (commit `3e16cc3`)
+
+```sh
+CARGO_BUILD_JOBS=3 cargo test --offline --locked --workspace                                  # 841 passed, 0 failed
+MSVC_SYSROOT=<msvc-sysroot> CARGO_BUILD_JOBS=3 bash -c 'source ./env-msvc.sh && cargo clippy --offline --locked --workspace --all-targets'                            # 0 warnings
+MSVC_SYSROOT=<msvc-sysroot> CARGO_BUILD_JOBS=3 bash -c 'source ./env-msvc.sh && cargo clippy --offline --locked --target x86_64-pc-windows-msvc --workspace'        # 0 warnings
+MSVC_SYSROOT=<msvc-sysroot> CARGO_BUILD_JOBS=3 bash -c 'source ./env-msvc.sh && cargo build --offline --locked --release --target x86_64-pc-windows-msvc -p larp-coop-dll'   # ok
+CARGO_BUILD_JOBS=3 cargo build --offline --locked --release -p coop-client -p coop-server     # ok
+# Windows unit tests under Wine, isolated prefix target/wineprefix (first part of test-wine.sh):
+#   cargo test --target x86_64-pc-windows-msvc -p coop-proto -p coop-ipc -p larp-coop-dll     # 543 passed, 0 failed
+```
+
+Not run: the network/packaging part of `test-wine.sh`, `package-all.sh`, the privacy audit of a
+package, and any live game run. Every new game path is off by default; validated items stay
+"pending live" until the single QA recipe above is run.
+
 ## Next
 
 - S2: real-trace run, then an observe-mode game prototype.
