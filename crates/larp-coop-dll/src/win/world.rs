@@ -303,6 +303,8 @@ pub struct WorldCtx<'a> {
     pub sync_s0_on: bool,
     /// Sync v3 S1 cascade guard on the headroom replacement (`LARP_COOP_SYNC_S1_CASCADE_GUARD=1`).
     pub sync_s1_cascade_guard: bool,
+    /// Sync v3 S3: expected occupants (seated or not) protect their vehicle from demotion.
+    pub sync_s3_occupant_guard: bool,
     pub health: HealthGate,
     /// Verified live engine pool occupancy & ceilings (`VEHICLE_SCRIPT_COUNT`, `PENDING_VEH_SET`, etc.).
     pub pools: PhysicalPoolState,
@@ -467,6 +469,7 @@ pub struct WorldPop {
     s0_chain_log_ms: f64,
     s1_halt_log_ms: f64,
     s3_tally: crate::s3_occupants::OccupantTally,
+    s3_life: crate::s3_arbiter::LifeTracker,
 }
 
 /// Collects `c.local_pos` plus live positions of every stand-in / protected ped so nearby
@@ -3180,6 +3183,12 @@ impl WorldPop {
         //    strictly gated by `pending_veh_evictions == 0` + `350 ms` cooldown + `3-4 s` residency dwell,
         //    preferring distant out-of-view/behind parked ambient mirrors (NEVER Mission/Police/occupied/promoted).
         if c.pools.script_veh_headroom() == 0 && !self.scratch_veh_order.is_empty() {
+            // S3 occupant guard: vehicles any materialized mirror ped expects to sit in (non-shared).
+            let expected_occupants: Vec<u32> = if c.sync_s3_occupant_guard {
+                c.remote_pop.map_or_else(Vec::new, |r| expected_mirror_parents(&self.mirror_peds, &self.scratch_ped_map, r))
+            } else {
+                Vec::new()
+            };
             self.scratch_reg_vehs.clear();
             for &(band, _, slot_idx, spatial) in &self.scratch_veh_order {
                 let slot = &slots[slot_idx];
@@ -3191,10 +3200,8 @@ impl WorldPop {
                     None => (false, false, 0.0),
                 };
                 let has_seated_peds = materialized
-                    && self
-                        .mirror_peds
-                        .values()
-                        .any(|mp| mp.seated_veh == Some((false, u32::from(slot.net_id))));
+                    && (self.mirror_peds.values().any(|mp| mp.seated_veh == Some((false, u32::from(slot.net_id))))
+                        || (c.sync_s3_occupant_guard && expected_occupants.contains(&u32::from(slot.net_id))));
                 let speed_xy = slot.vel[0].hypot(slot.vel[1]);
                 let face_pop_blocked = !materialized
                     && !in_flight
@@ -3874,10 +3881,12 @@ impl WorldPop {
         if let Some(remote) = c.remote_pop {
             use crate::s3_occupants::PedFacts;
             self.s3_tally.begin();
+            self.s3_life.begin();
+            let mut alive: Vec<(u16, u16)> = Vec::new();
             for (&nid, mp) in &self.mirror_peds {
-                if !matches!(mp.stage, MirrorPedStage::Here { .. }) {
+                let MirrorPedStage::Here { id: ped_id, .. } = mp.stage else {
                     continue;
-                }
+                };
                 let Some(slot) = self.scratch_ped_map.get(&nid).and_then(|&i| remote.peds.get(i)).filter(|s| s.net_id == nid)
                 else {
                     continue;
@@ -3900,9 +3909,21 @@ impl WorldPop {
                     seated: mp.seated_veh.is_some(),
                 };
                 self.s3_tally.add(nid, facts, c.now);
+                let key = (nid, mp.entity_gen);
+                alive.push(key);
+                let ifacts = crate::s3_arbiter::IntentFacts {
+                    human: facts.human,
+                    dead: facts.dead,
+                    wants_vehicle,
+                    parent_here,
+                    speed_mps: slot.vel[0].hypot(slot.vel[1]),
+                };
+                self.s3_life.observe(key, ifacts, facts.seated, crate::s3_arbiter::last_order(ped_id), c.now);
             }
             self.s3_tally.end();
+            self.s3_life.end(&alive);
             log!("{}", self.s3_tally.line(c.now));
+            log!("{}", self.s3_life.line(c.now));
         }
         if c.now - self.s0_chain_log_ms >= 5_000.0 || self.s0_chain_log_ms == 0.0 {
             self.s0_chain_log_ms = c.now;
@@ -4804,9 +4825,29 @@ unsafe fn prime_ped_pose(
             }
         } else {
             call(Native::TaskStandStill, Args::new().entity(pid).int(-1));
+            crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::StandStill, now);
         }
     }
     None
+}
+
+/// Non-shared parent vehicle ids that materialized mirror peds expect to sit in (from the
+/// owner's slots), whether or not their seat is confirmed yet.
+fn expected_mirror_parents(
+    peds: &HashMap<u16, MirrorPed>,
+    map: &HashMap<u16, usize>,
+    remote: &RemotePopSnapshot,
+) -> Vec<u32> {
+    let mut out: Vec<u32> = peds
+        .iter()
+        .filter(|(_, mp)| matches!(mp.stage, MirrorPedStage::Here { .. }))
+        .filter_map(|(nid, _)| map.get(nid).and_then(|&i| remote.peds.get(i)).filter(|s| s.net_id == *nid))
+        .filter(|s| s.veh_net_id != 0 && s.flags & pop_pflag::PARENT_SHARED_VEH == 0)
+        .map(|s| s.veh_net_id)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 // Check the physical seat, including re-created parents with the same network ID.
@@ -4822,11 +4863,13 @@ unsafe fn try_seat_mirror(pid: Entity, vid: Entity, seat: i8, now: f64, retry_at
         }
         call(Native::TaskStandStill, Args::new().entity(pid).int(-1));
         note_stand_still_unseated();
+        crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::StandStill, now);
         if let Some(raw) = current
             && crate::pool::seat_retry_due(entity_of(raw), now, retry_at)
         {
             call(Native::SetPedIntoVehicle, Args::new().entity(pid).entity(vid).int(i32::from(seat)));
             call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(pid).int(1));
+            crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::Seat, now);
             let ok = call(Native::GetPedInVehicleSeat, args()).and_then(entity_of) == Some(pid);
             note_seat(if ok { SeatOutcome::Placed } else { SeatOutcome::PlaceFailed });
             return ok;
@@ -4905,6 +4948,7 @@ unsafe fn drive_mirror_ped(
             return;
         }
         mp.next_seat_check_ms = 0.0;
+        crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::Locomotion, c.now);
         if mp.seated_veh.take().is_some() {
             place(pid, slot.pos, slot.heading);
             mp.smoother.reset();

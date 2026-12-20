@@ -424,6 +424,12 @@ fn worker_main() {
     if s1_guard_on {
         log!("sync_s1: cascade guard enabled (LARP_COOP_SYNC_S1_CASCADE_GUARD=1, experimental)");
     }
+    let s3_occ_on = env::var_any(env::SYNC_S3_OCCUPANT_GUARD, env::SYNC_S3_OCCUPANT_GUARD_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_sync_s3_occupant_guard_on(s3_occ_on);
+    if s3_occ_on {
+        log!("sync_s3: occupant guard enabled (LARP_COOP_SYNC_S3_OCCUPANT_GUARD=1, experimental)");
+    }
     let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),

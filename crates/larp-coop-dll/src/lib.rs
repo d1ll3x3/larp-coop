@@ -38,6 +38,7 @@ pub mod pool;
 pub mod protagonist;
 pub mod sandbox;
 pub mod s0_census;
+pub mod s3_arbiter;
 pub mod s3_occupants;
 pub mod scenario;
 pub mod shield;
@@ -100,6 +101,10 @@ pub mod env {
     /// ceiling when earlier demotions freed no slot (off by default; RC5 behaviour when off).
     pub const SYNC_S1_CASCADE_GUARD: &str = "LARP_COOP_SYNC_S1_CASCADE_GUARD";
     pub const SYNC_S1_CASCADE_GUARD_ALT: &str = "COOP_SYNC_S1_CASCADE_GUARD";
+    /// `1` makes the headroom rotation treat a vehicle with any expected mirrored occupant (seated
+    /// or still unseated) as occupied, so it is never demoted from under them (off by default).
+    pub const SYNC_S3_OCCUPANT_GUARD: &str = "LARP_COOP_SYNC_S3_OCCUPANT_GUARD";
+    pub const SYNC_S3_OCCUPANT_GUARD_ALT: &str = "COOP_SYNC_S3_OCCUPANT_GUARD";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";

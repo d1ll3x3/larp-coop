@@ -122,6 +122,10 @@ pub fn set_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
+pub fn is_on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 pub fn note_seat(o: SeatOutcome) {
     if ON.load(Ordering::Relaxed) {
         SEAT[o as usize].fetch_add(1, Ordering::Relaxed);

@@ -274,9 +274,34 @@ sync_s3 peds t=.. states=[on_foot=.. seated=.. parent_absent=.. unseated=.. seat
 What the next replay should show if the hypothesis holds: `parent_absent` and `stuck` rising right
 after rotation demotions (`sync_s0 chain` `rotation=`), and the wrong poses seen at those times.
 
-Proposed S3 change (not implemented until that evidence): treat a vehicle with any expected occupant
-(seated or not) as occupied for demotion, and give a parent-absent occupant a defined state (hold it
-hidden, or release it to on-foot with a native task) instead of no task.
+### S3.3 Observation arbiter and lifecycle timing (verified by tests; pending live)
+
+`crates/larp-coop-dll/src/s3_arbiter.rs` (4 tests), same `LARP_COOP_SYNC_S0=1` flag, no new orders:
+
+- Every materialized mirror ped, keyed by (net id, generation), gets a life: appeared, first order
+  of ours (stand still / seat / locomotion, recorded where the existing code issues it), seat wanted,
+  seat confirmed. Line once per second:
+
+```
+sync_s3 life t=.. first_order_ms(med=.. p95=.. n=..) seat_ms(med=.. p95=.. n=..) no_order>2s=.. waiting_seat=.. transitions=.. agree=.. disagree=[intent/order=..]
+```
+
+- `no_order` = alive for 2 s with no order at all (the wrong-pose candidate); `waiting_seat` = an
+  order was given and the seat is still pending (waiting, not a missing order). That separates the two.
+- The arbiter picks one intent per ped (`dead, seat, hold_parent, move, idle, animal`) and compares it
+  with the last order family. `hold_parent` (occupant whose vehicle is absent) has no matching order in
+  the current code, so it always shows as a disagreement: that count is the size of the gap.
+
+### S3.4 Occupant guard (experimental, off by default)
+
+`LARP_COOP_SYNC_S3_OCCUPANT_GUARD=1`: the headroom rotation also treats a vehicle as occupied when any
+materialized mirror ped expects to sit in it (from the owner's slot), seated or not, so it is not
+demoted from under its occupants. It only removes demotion candidates. The pure helper
+`expected_mirror_parents` lives in `win/world.rs` (Windows-only module); the gate's own tests already
+cover that occupied vehicles are never chosen.
+
+Still not implemented (needs the live evidence first): a defined state for parent-absent occupants
+(hold hidden, or release on foot with a native task).
 
 ## Next
 
