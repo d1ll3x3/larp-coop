@@ -112,3 +112,35 @@ after a 600 ms burst both warp 5 times while B' shows the larger single step (18
 snaps where RC5 coasts). Discard criteria not met in the normal links; the burst/high-speed case is a
 known cost. Decision: keep **opt-in**; a real trace and a live run decide. Rollback: unset the flag
 (control path identical, tested).
+
+## 3. Physics and lifecycle
+
+### 3a. Long-vehicle / in-lane overlap before a traffic warp — opt-in oriented footprint
+
+- Model dimensions: the RAGE-family hash of the model-dimension script command (`0x03E8D3D5F549087A`)
+  does not occur anywhere in the title image, while a verified native's hash does occur inside its
+  handler (`GET_ENTITY_POPULATION_TYPE`, 1 occurrence). It is not verified in this build: **not used**.
+  The entity record orientation is not verified either (only the position at `+0x70` is).
+- Conservative alternative with existing data: `pool::traffic_space_free_oriented` — the moving car is
+  a capsule (4.8 m x 2.2 m) along the warp heading; materialized mirrors use their owner heading from
+  this tick's slots (same generation); bodies with unknown heading stay circles (as before); bodies
+  outside 1.6 m of height never block (a bridge is not blocked by traffic below).
+- Scope: closes the in-lane overlap of car-sized bodies (two cars whose centres are 3 m apart along
+  the lane were reported free). Buses/trailers longer than 4.8 m are still under-covered (no verified
+  size data). Spawn placement keeps its existing RC5 guard; boats, jumps and unloaded collision keep
+  their existing rules (no ground forcing added).
+- Flag: `LARP_COOP_SYNC_ORIENTED_CLEARANCE=1` (DLL, off by default). Code: `win/world.rs`
+  `steer_mirror_vehicle` warp branch; headings filled per tick in `step_mirror_vehicles`.
+- Test: `pool::tests::pulido_oriented_clearance_lane_overlap_adjacent_lane_decks_and_unknown_heading`
+  (old check free at 3 m in-lane / oriented check blocked; nose-to-tail gap free; adjacent lane 3.5 m
+  free; deck 6 m above free; crossing car blocked; unknown heading as before; own record ignored).
+- Risk (engine): heading convention assumed equal for slot `rot[2]` and the warp heading (both come
+  from the same owner data); a mismatch would only make the check more or less strict. Rollback: unset
+  the flag.
+
+### 3b. Gradual car loss (S1/S5) — already covered, no new change
+
+The bounded cascade guard (S1, opt-in) has 1-hour tests without admissions and with an oscillating
+counter (`full_pop::tests::cascade_guard_*`); the S5 model reproduces the RC5 signature and the guard's
+effect over 10 simulated minutes. No new evidence (no new live capture) justifies changing the
+rotation itself; coverage within 50 m and time to appear are logged by S5 (`sync_s5`, `cov50`).

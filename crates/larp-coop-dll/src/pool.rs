@@ -1074,6 +1074,72 @@ pub fn traffic_space_free(at: Vec3, own: Option<usize>, occupied: &[(Option<usiz
     })
 }
 
+/// Pulido: conservative car footprint for the oriented clearance check (m): half-length / radius
+/// of a capsule along the heading (4.8 m x 2.2 m overall). No per-model dimensions are used: the
+/// model-dimension script command is not verified in this build.
+pub const CAR_HALF_LEN_M: f32 = 1.3;
+pub const CAR_RADIUS_M: f32 = 1.1;
+/// Radius used for a body whose heading is unknown (matches the old 2.4 m centre gap with a car).
+pub const UNKNOWN_BODY_RADIUS_M: f32 = 1.3;
+/// Height window inside which two bodies can touch (a deck above or below never blocks).
+pub const SAME_LEVEL_DZ_M: f32 = 1.6;
+
+/// One body for the oriented clearance check: position and, when known, heading (radians, title
+/// convention: forward XY = `[-sin(h), cos(h)]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Body {
+    pub id: Option<usize>,
+    pub pos: Vec3,
+    pub heading: Option<f32>,
+}
+
+fn capsule_axis(pos: Vec3, heading: f32) -> ([f32; 2], [f32; 2]) {
+    let f = [-heading.sin(), heading.cos()];
+    (
+        [pos[0] - f[0] * CAR_HALF_LEN_M, pos[1] - f[1] * CAR_HALF_LEN_M],
+        [pos[0] + f[0] * CAR_HALF_LEN_M, pos[1] + f[1] * CAR_HALF_LEN_M],
+    )
+}
+
+fn seg_point_dist2(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let l2 = ab[0] * ab[0] + ab[1] * ab[1];
+    let t = if l2 <= 1e-9 { 0.0 } else { (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / l2).clamp(0.0, 1.0) };
+    let q = [a[0] + ab[0] * t, a[1] + ab[1] * t];
+    (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)
+}
+
+fn seg_seg_dist2(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> f32 {
+    let cross = |o: [f32; 2], p: [f32; 2], q: [f32; 2]| (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+    let (d1, d2, d3, d4) = (cross(c, d, a), cross(c, d, b), cross(a, b, c), cross(a, b, d));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
+        return 0.0;
+    }
+    seg_point_dist2(a, b, c).min(seg_point_dist2(a, b, d)).min(seg_point_dist2(c, d, a)).min(seg_point_dist2(c, d, b))
+}
+
+/// Oriented clearance (opt-in replacement for [`traffic_space_free`]): the moving car is a capsule
+/// along `heading`; bodies with a known heading are capsules too, the rest are circles of
+/// [`UNKNOWN_BODY_RADIUS_M`]. Bodies outside [`SAME_LEVEL_DZ_M`] never block (stacked roads).
+pub fn traffic_space_free_oriented(at: Vec3, heading: f32, own: Option<usize>, others: &[Body]) -> bool {
+    if !at.iter().all(|v| v.is_finite()) || !heading.is_finite() {
+        return false;
+    }
+    let (a0, a1) = capsule_axis(at, heading);
+    !others.iter().any(|b| {
+        if (own.is_some() && b.id == own) || (at[2] - b.pos[2]).abs() >= SAME_LEVEL_DZ_M {
+            return false;
+        }
+        match b.heading.filter(|h| h.is_finite()) {
+            Some(h) => {
+                let (b0, b1) = capsule_axis(b.pos, h);
+                seg_seg_dist2(a0, a1, b0, b1) < (2.0 * CAR_RADIUS_M).powi(2)
+            }
+            None => seg_point_dist2(a0, a1, [b.pos[0], b.pos[1]]) < (CAR_RADIUS_M + UNKNOWN_BODY_RADIUS_M).powi(2),
+        }
+    })
+}
+
 /// Avoid reapplying a network impulse into a nearby body after the engine has
 /// already slowed the car. Only the narrow corridor ahead in the commanded
 /// direction matters. Cars leaving a contact must be free to reverse away.
@@ -2541,5 +2607,32 @@ mod tests {
         assert!(!traffic_push_blocked([0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [8.0, 0.0, 0.0], me, &[other([3.5, 0.0, 0.0])]));
         // Non-finite targets are never "free".
         assert!(!traffic_space_free([f32::NAN, 0.0, 0.0], me, &[]));
+    }
+
+    /// Pulido: the oriented footprint closes the in-lane overlap the position-only check misses,
+    /// keeps adjacent lanes and stacked decks free.
+    #[test]
+    fn pulido_oriented_clearance_lane_overlap_adjacent_lane_decks_and_unknown_heading() {
+        let h_east = -std::f32::consts::FRAC_PI_2; // forward = [1, 0]
+        let car = |x: f32, y: f32, z: f32| Body { id: Some(2), pos: [x, y, z], heading: Some(h_east) };
+        // Same lane, centres 3 m apart along the length: bodies overlap. Old check says free.
+        assert!(traffic_space_free([0.0; 3], Some(1), &[(Some(2), [3.0, 0.0, 0.0])]));
+        assert!(!traffic_space_free_oriented([0.0; 3], h_east, Some(1), &[car(3.0, 0.0, 0.0)]));
+        // Nose to tail with a gap (centres 5.2 m): free.
+        assert!(traffic_space_free_oriented([0.0; 3], h_east, Some(1), &[car(5.2, 0.0, 0.0)]));
+        // Adjacent lane 3.5 m to the side: free (no over-blocking).
+        assert!(traffic_space_free_oriented([0.0; 3], h_east, Some(1), &[car(0.0, 3.5, 0.0)]));
+        // Deck 6 m above: never blocks, even right above.
+        assert!(traffic_space_free_oriented([0.0; 3], h_east, Some(1), &[car(0.0, 0.0, 6.0)]));
+        // Perpendicular car crossing the nose: blocked.
+        let north = Body { id: Some(3), pos: [2.0, 0.5, 0.0], heading: Some(0.0) };
+        assert!(!traffic_space_free_oriented([0.0; 3], h_east, Some(1), &[north]));
+        // Unknown heading falls back to a circle about as large as before.
+        let unknown = |x: f32, y: f32| Body { id: Some(4), pos: [x, y, 0.0], heading: None };
+        assert!(!traffic_space_free_oriented([0.0; 3], h_east, Some(1), &[unknown(2.5, 0.0)]));
+        assert!(traffic_space_free_oriented([0.0; 3], h_east, Some(1), &[unknown(0.0, 3.0)]));
+        // Its own record never blocks; non-finite inputs are never free.
+        assert!(traffic_space_free_oriented([0.0; 3], h_east, Some(2), &[car(1.0, 0.0, 0.0)]));
+        assert!(!traffic_space_free_oriented([f32::NAN, 0.0, 0.0], h_east, Some(1), &[]));
     }
 }

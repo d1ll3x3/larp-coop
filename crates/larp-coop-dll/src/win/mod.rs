@@ -430,6 +430,12 @@ fn worker_main() {
     if s3_occ_on {
         log!("sync_s3: occupant guard enabled (LARP_COOP_SYNC_S3_OCCUPANT_GUARD=1, experimental)");
     }
+    let oriented_on = env::var_any(env::SYNC_ORIENTED_CLEARANCE, env::SYNC_ORIENTED_CLEARANCE_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_sync_oriented_clearance_on(oriented_on);
+    if oriented_on {
+        log!("sync_pulido: oriented traffic clearance enabled (LARP_COOP_SYNC_ORIENTED_CLEARANCE=1, experimental)");
+    }
     let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),

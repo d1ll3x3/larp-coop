@@ -106,6 +106,9 @@ pub mod env {
     /// or still unseated) as occupied, so it is never demoted from under them (off by default).
     pub const SYNC_S3_OCCUPANT_GUARD: &str = "LARP_COOP_SYNC_S3_OCCUPANT_GUARD";
     pub const SYNC_S3_OCCUPANT_GUARD_ALT: &str = "COOP_SYNC_S3_OCCUPANT_GUARD";
+    /// `1` makes the traffic warp clearance check use oriented car footprints (Pulido; off by default).
+    pub const SYNC_ORIENTED_CLEARANCE: &str = "LARP_COOP_SYNC_ORIENTED_CLEARANCE";
+    pub const SYNC_ORIENTED_CLEARANCE_ALT: &str = "COOP_SYNC_ORIENTED_CLEARANCE";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";

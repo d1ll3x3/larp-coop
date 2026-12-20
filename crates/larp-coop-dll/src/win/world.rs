@@ -305,6 +305,8 @@ pub struct WorldCtx<'a> {
     pub sync_s1_cascade_guard: bool,
     /// Sync v3 S3: expected occupants (seated or not) protect their vehicle from demotion.
     pub sync_s3_occupant_guard: bool,
+    /// Pulido: oriented footprints for the traffic warp clearance check.
+    pub sync_oriented_clearance: bool,
     pub health: HealthGate,
     /// Verified live engine pool occupancy & ceilings (`VEHICLE_SCRIPT_COUNT`, `PENDING_VEH_SET`, etc.).
     pub pools: PhysicalPoolState,
@@ -434,6 +436,8 @@ pub struct WorldPop {
     scratch_adopt_vehs: Vec<AdoptEntityEntry>,
     scratch_adopt_peds: Vec<AdoptEntityEntry>,
     traffic_positions: Vec<(Option<usize>, Vec3)>,
+    /// Pulido: record -> owner heading of this tick's mirrors (oriented clearance only).
+    traffic_headings: HashMap<usize, f32>,
     scratch_asking_vehs: Vec<(usize, Entity, u64, Vec3)>,
     /// Anti-cascade headroom replacement controller (`pending_veh_evictions == 0` + `350 ms` cooldown).
     headroom_gate: HeadroomDemoteGate,
@@ -3332,6 +3336,22 @@ impl WorldPop {
 
         // Use the physical pool rather than the last remote position for spawn clearance.
         // Include pending asks, which may have no engine record yet.
+        self.traffic_headings.clear();
+        if c.sync_oriented_clearance {
+            // Owner headings of this tick's materialized mirrors (current snapshot, same generation).
+            let idx: HashMap<u16, usize> =
+                slots.iter().enumerate().filter(|(_, v)| v.active != 0 && v.net_id != 0).map(|(i, v)| (v.net_id, i)).collect();
+            for v in self.mirror_vehs.values() {
+                if let MirrorVehStage::Here { record, .. } = v.stage
+                    && record >= 0x1_0000
+                    && let Some(slot) = idx.get(&v.net_id).map(|&i| &slots[i])
+                    && (v.entity_gen == 0 || slot.entity_gen == 0 || v.entity_gen == slot.entity_gen)
+                    && slot.rot[2].is_finite()
+                {
+                    self.traffic_headings.insert(record, slot.rot[2]);
+                }
+            }
+        }
         self.traffic_positions.clear();
         for v in self.mirror_vehs.values() {
             if let MirrorVehStage::Asking { at, .. } = v.stage {
@@ -3707,7 +3727,9 @@ impl WorldPop {
                                 remove_this = true;
                             } else {
                                 *record = rt::live_vehicle_record(*record, vid).unwrap_or(0);
-                                let (w, h, to, vis) = steer_mirror_vehicle(vid, mv, slot, c.me, c.now, col_req, &mut self.traffic_positions);
+                                let headings = c.sync_oriented_clearance.then_some(&self.traffic_headings);
+                                let (w, h, to, vis) =
+                                    steer_mirror_vehicle(vid, mv, slot, c.me, c.now, col_req, &mut self.traffic_positions, headings);
                                 self.tick_veh_warps = self.tick_veh_warps.saturating_add(w);
                                 self.tick_col_holds = self.tick_col_holds.saturating_add(h);
                                 self.tick_col_timeouts = self.tick_col_timeouts.saturating_add(to);
@@ -4689,6 +4711,7 @@ unsafe fn calm_ambient_mirror(id: Entity, is_human: bool) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn steer_mirror_vehicle(
     vid: Entity,
     mv: &mut MirrorVeh,
@@ -4697,6 +4720,7 @@ unsafe fn steer_mirror_vehicle(
     now: f64,
     col_req: &mut vehicle::CollisionRequestScheduler,
     occupied: &mut Vec<(Option<usize>, Vec3)>,
+    headings: Option<&HashMap<usize, f32>>,
 ) -> (u32, u32, u32, u32) {
     unsafe {
         let Some(here) = coords(vid) else { return (0, 0, 0, 0) };
@@ -4819,7 +4843,17 @@ unsafe fn steer_mirror_vehicle(
             now_ms: now,
         }) {
             PopVehPlan::Warp { pos, heading: h, vel } => {
-                if !crate::pool::traffic_space_free(pos, live_rec, occupied) {
+                let free = match headings {
+                    Some(hm) => {
+                        let bodies: Vec<crate::pool::Body> = occupied
+                            .iter()
+                            .map(|&(id, p)| crate::pool::Body { id, pos: p, heading: id.and_then(|r| hm.get(&r).copied()) })
+                            .collect();
+                        crate::pool::traffic_space_free_oriented(pos, h, live_rec, &bodies)
+                    }
+                    None => crate::pool::traffic_space_free(pos, live_rec, occupied),
+                };
+                if !free {
                     return (0, col_hold, col_to, vis_applied);
                 }
                 warps = 1;
