@@ -40,6 +40,18 @@ _SECRET_INI_RE = re.compile(r"(\bsecret\s*=\s*)(\S+)", re.IGNORECASE)
 _SECRET_FLAG_RE = re.compile(r"(--secret(?:=|\s+))(\S+)")
 
 
+def binary_version(binary: Path | None) -> str | None:
+    """Version printed by `<binary> --version` (`coop-client X.Y.Z`), or None."""
+    if binary is None:
+        return None
+    try:
+        out = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parts = out.strip().split()
+    return parts[1] if len(parts) >= 2 and parts[1][:1].isdigit() else None
+
+
 def read_workspace_version(repo_root: Path = REPO_ROOT) -> str | None:
     """Read `[workspace.package]` version from `Cargo.toml` if present."""
     cargo_toml = repo_root / "Cargo.toml"
@@ -560,7 +572,9 @@ def run_live(
     if not secret:
         raise RuntimeError("session secret required via --secret-file or --config")
 
-    exp_ver = expected_version or read_workspace_version()
+    # The package under test defines the expected version (so an older package keeps working
+    # against a newer tree); the tree's version is only the last fallback.
+    exp_ver = expected_version or binary_version(c_bin) or read_workspace_version()
     dll_hdr = latest_dll_header(resolved_game_dir) if resolved_game_dir else None
     if exp_ver and dll_hdr is not None and exp_ver not in dll_hdr:
         raise RuntimeError(f"live DLL header does not match expected version {exp_ver}")
