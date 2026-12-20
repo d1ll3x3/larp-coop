@@ -157,3 +157,49 @@ Not demonstrated:
 
 The prototype is behind `LARP_COOP_SYNC_HYBRID`; without it the branch behaves as control.
 The package defaults to control. `git revert` of the hybrid commits removes it entirely.
+
+## 6. Handoff verification · 2026-12-20
+
+Local candidate: `~/Descargas/LARP-Hibrido-local`, binaries from `3089c00`.
+The capture SHA-256 is `8df3d19bcb31d126ec9cfeb56b63bcf0c1968bc1b26e5940d95804c19d83a9ab`,
+identical to the Trajectory package. Recorded regression logs report Linux 921 passed,
+7 ignored and Wine 592 passed, 4 ignored, including the Windows join script loopback smoke test.
+These are the earlier build logs, not another full run.
+
+### Mutation checks
+
+Repeated independently on temporary copies of `crates/larp-coop-dll/src/hybrid.rs` with
+`rustc --edition=2024 --test` and the same three-float Vec3 alias. Clean baseline 10/10.
+Each row changes one condition and starts from the clean baseline.
+
+| Deliberate defect | Tests failing out of 10 |
+|---|---:|
+| Never transfer to physics | 4 |
+| Transfer without loaded ground | 1 |
+| Remove minimum physics time and on-track rejoin checks | 1 |
+| Remove displacement cap | 1 |
+| Treat stationary samples as stale | 1 |
+| Ignore actual slot advance | 1 |
+| Ignore replacement of an existing identity | 1 |
+
+All seven mutations were detected. This checks the arbiter in isolation, not native side effects.
+
+### Final package
+
+- Ran `./prueba-hibrido.sh --check` and verified the manifest.
+- Ran `--simular` in the final folder. Terminal output showed FIN for normal, and FALLO with distinct
+  causes for watchdog abort, spatial drift rejection and a dead process. Desktop notifications were
+  suppressed during the test. Actual fullscreen visibility is still unverified.
+- Ran `--ensayo control` and `--ensayo hibrido`. Both ran twice with separate output folders,
+  reached FIN, selected repeat on the first pass and exit on the second.
+- `qa/comparar-hibrido.py` is also in the package. Run `./comparar-hibrido.py` there to launch
+  control and hybrid sequentially, or use `--leer CONTROL_DIR HYBRID_DIR` to compare existing runs.
+  Fixture tests used a copy of the previous Trajectory result, with a synthetic hybrid marker for
+  parser validation only. Dry run, abort, crash, different trace and missing hybrid marker were rejected.
+  Totals include boats. Physics stall logs do not measure all kinematic pauses.
+
+### Pending
+
+Two new live runs with the operator on foot near (-415, 1376), within 15 m, and visual inspection
+of handovers, clipping and contact. Do not start a second game while Arma is active. The game mount
+is read-only in the supervisor sandbox. No live result or deployment decision follows from this report.
