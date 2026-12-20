@@ -2516,4 +2516,30 @@ mod tests {
         assert!(!can_sweep_ambient_ped_for_mode(false, false, false, 7, false, false, false, true));
         assert!(!can_sweep_ambient_ped_for_mode(false, false, false, 5, true, true, false, true));
     }
+
+    /// Sync v3 S7: characterization of the position-only clearance checks used before a traffic
+    /// warp and before pushing velocity (`win/world.rs` `steer_mirror_vehicle`).
+    #[test]
+    fn s7_clearance_checks_multilevel_overlap_parked_and_reverse() {
+        let me = Some(1usize);
+        let other = |p: Vec3| (Some(2usize), p);
+        // Multilevel: a car on a deck 6 m above does not block the lane below, and vice versa.
+        assert!(traffic_space_free([0.0, 0.0, 0.0], me, &[other([0.0, 0.0, 6.0])]));
+        assert!(!traffic_push_blocked([0.0, 0.0, 0.0], [0.0; 3], [10.0, 0.0, 0.0], me, &[other([3.0, 0.0, 6.0])]));
+        // Same level, overlapping centres: blocked; its own record never blocks itself.
+        assert!(!traffic_space_free([0.0, 0.0, 0.0], me, &[other([1.0, 1.0, 0.5])]));
+        assert!(traffic_space_free([0.0, 0.0, 0.0], me, &[(me, [0.0, 0.0, 0.0])]));
+        // Known limit: a long vehicle whose centre is 3 m away along its length is NOT seen
+        // (position-only 2.4 m circle): a warp can still land inside a bus or trailer body.
+        assert!(traffic_space_free([0.0, 0.0, 0.0], me, &[other([3.0, 0.0, 0.0])]));
+        // Parked neighbour ahead in the lane: pushing into it is blocked...
+        assert!(traffic_push_blocked([0.0, 0.0, 0.0], [0.0; 3], [8.0, 0.0, 0.0], me, &[other([3.5, 0.0, 0.0])]));
+        // ...but reversing away from the contact is free, and a car beside the lane does not block.
+        assert!(!traffic_push_blocked([0.0, 0.0, 0.0], [0.0; 3], [-8.0, 0.0, 0.0], me, &[other([3.5, 0.0, 0.0])]));
+        assert!(!traffic_push_blocked([0.0, 0.0, 0.0], [0.0; 3], [8.0, 0.0, 0.0], me, &[other([3.5, 3.0, 0.0])]));
+        // Already at the requested speed: never blocked (no extra impulse is added anyway).
+        assert!(!traffic_push_blocked([0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [8.0, 0.0, 0.0], me, &[other([3.5, 0.0, 0.0])]));
+        // Non-finite targets are never "free".
+        assert!(!traffic_space_free([f32::NAN, 0.0, 0.0], me, &[]));
+    }
 }

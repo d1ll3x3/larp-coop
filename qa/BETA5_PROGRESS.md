@@ -175,3 +175,50 @@ There is no truth in a live session, so it reports lag behind the newest arrival
 
 Pending: a real trace for S6.1; a live run with the flag for S6.2 (the RC6 script must start the guest
 client with the flag — updated at the S11 package refresh).
+
+## S7 — pose writers, contact, damage, rest, water (audit + characterization)
+
+### Writers on a mirrored world vehicle (code: `win/world.rs` `steer_mirror_vehicle`)
+
+One function owns every write to a materialized mirror per tick, in this order; each tick takes
+exactly one branch:
+
+| branch | when | writes |
+|---|---|---|
+| collision hold | road collision not loaded (spawn or runtime) | `FreezeEntityPosition`, collision request; returns before any motion write |
+| parked skip | settled, empty, parked, slot unchanged (rechecked at 500 ms) | nothing (lets suspension sleep) |
+| warp | error above `34 m + 0.9 x speed` sustained 800 ms, target space free | `SetEntityCoordsNoOffset` + heading at the **owner's** z (no blind ground snap), then `SetVehicleOnGroundProperly` only if the owner reports on-wheels and road collision is loaded, then one `SetEntityVelocity` (zero if the lane ahead is blocked) |
+| drive | otherwise | vehicle controls (steer/throttle/brake/handbrake), then rotation (heading-only on slopes, full only when the plan says so), then **either** `SetVehicleForwardSpeed` **or** `SetEntityVelocity`, never both |
+
+Other paths never write to a mirror on the same tick: shared/ridden vehicles are in `hands_off` and
+skipped; dormant ones are frozen and hidden; the evict pump only releases and destroys.
+
+Separation of visual correction and physical impulse: the title offers no visual-only offset for a
+vehicle; every correction here is physical (velocity, rotation, controls) and the only teleport is the
+warp, which is guarded by a clearance check and a sustain timer. Damage: local hits are detected and
+reported to the owner (`pop_entity_impact`), local damage is not reverted globally; owner damage arrives
+through the reliable `VehicleDamage` path (unchanged). Boats: unanchored once; while afloat the
+collision gate does not hold them for ground.
+
+### Risks found
+
+1. Clearance is position-only (`pool::traffic_space_free`: 2.4 m circle, 1.6 m height window). A long
+   vehicle whose centre is 3 m away along its length is reported free, so a warp can land inside a bus
+   or trailer body (test below). A size-aware check needs model dimensions; `GET_MODEL_DIMENSIONS` is
+   not in the verified native table and must be checked in the binary before use (not done: pending).
+2. After a warp on stacked roads, `SetVehicleOnGroundProperly` probes from the new origin: an origin a
+   little under the upper deck could settle on the lower one. The `traffic warp` log line already
+   carries `dz`; no evidence of this in RC5 (the 38 warps had |dz| <= 1.04 m).
+3. Warps themselves (RC5: 38, median gap 60.8 m) come from mirrors falling behind; S5/S6 address the
+   cause rather than the warp rule.
+
+### Test (verified)
+
+`pool::tests::s7_clearance_checks_multilevel_overlap_parked_and_reverse`: a car on a deck 6 m above
+neither blocks space nor pushes; overlapping centres block; its own record never blocks itself; the
+long-vehicle blind spot (risk 1) is pinned; pushing into a parked car ahead is blocked while reversing
+away and passing a car beside the lane are not; no extra impulse at target speed; non-finite targets
+are never free.
+
+Pending live: overlap, multilevel ramp, parked, entry/exit in game (the `traffic warp` lines plus the
+S0/S5 lines are the evidence to collect).
