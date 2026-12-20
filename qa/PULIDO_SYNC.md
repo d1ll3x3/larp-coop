@@ -226,3 +226,17 @@ the guest client only; refuses flags inherited from the shell), Spanish guide `G
 
 Default-on changes in this round: packet-ordered global cache (client, Pulido 1b) and the S4 identity
 re-sends (server). Not validated in game; a second human and one real hour remain pending.
+
+### Final regression (commit `52bde83`)
+
+- `cargo test --offline --locked --workspace`: 879 passed, 0 failed (includes the loopback process suites).
+- `cargo clippy --workspace --all-targets` Linux: 0 warnings; MSVC workspace: 0 warnings.
+- Windows unit tests under Wine (isolated prefix `target/wineprefix`): 562 passed, 0 failed.
+- Not run: game, `test-wine.sh` network/packaging part, real WAN, router.
+
+### Resume point
+
+Next steps need the game or a person: run `GUIA-PRUEBA.md` in the candidate folder (modes in order),
+then compare `control` with each flag using the per-run `flags.txt`, `sync-lines.log`, `s6-observe.log`
+and `report.md`. Remaining offline ideas (not started): owner loss beyond 77 s for new owners, zone
+crossings, late reconnection, memory stability over long runs.
