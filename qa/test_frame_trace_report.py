@@ -43,6 +43,16 @@ class FrameTraceReportTests(unittest.TestCase):
         self.assertAlmostEqual(r["chain"]["since_handover_p50"], 0.54, places=2)
         self.assertEqual(r["stalls_without_driver"], 1)
 
+    def test_reseat_is_not_a_second_posture_probe(self) -> None:
+        rows = ["[ 1.0] sync_seat probe id=1 seat=-1 posture=unknown",
+                "[ 2.0] sync_seat probe id=2 seat=0 posture=no_vehicle_task",
+                "[ 2.1] sync_seat reseat id=2 seat=0 posture=no_vehicle_task"]
+        r = ftr.report(ftr.parse(rows))
+        self.assertEqual(r["seat_posture"], {"no_vehicle_task": 1, "unknown": 1})
+        self.assertEqual(r["passenger_posture"], {"no_vehicle_task": 1})
+        self.assertEqual(r["seat_events"]["reseat"], 1)
+        self.assertEqual(self.r["chain"]["by_trigger"], {"near_remote": 1})
+
     def test_dumps_transitions_summary_and_seats(self) -> None:
         r = self.r
         self.assertEqual(r["dumps"], 1)

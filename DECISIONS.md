@@ -43,6 +43,9 @@ Living engineering ledger for this repository. Read this file before starting an
 
 - **Animation Coverage Ceiling (phase closed, 2026-12-09)**: A stand-in is an AI ped, so it can only show what an AI-commandable task produces. Exact and native: locomotion, crouch, vaults/fences, vehicles, aim/fire, scenarios started by the player, swim motion, jump into water. Out of reach by construction (verified in the binary and in coverage runs): moves built by the single player-control task from the pad (melee on props, head-first dive, player swim controller) and activities a game script stages only for the player (gym anim scenes such as the deadlift). Known open issue: mounting a ladder from the water (the ladder command does not take on the stand-in; the 3D track fallback glides it). Do not reopen these without a new capability (e.g. an engine network layer); new work goes through the coverage report first.
 
+- **Hybrid Traffic Risk Must Ignore Mirrored Neighbours (evidence, pending live A/B)**: RC7's hybrid counts every pool vehicle as an obstacle, so two replayed cars driving close together hand each other to physics anywhere in the city (real run: 217 of 226 handovers more than 40 m from the player; 209 of 212 physics stalls followed a handover). The offline model always used local bodies only. Fix behind `LARP_COOP_SYNC_HYBRID_LOCAL_RISK` (offline: physics time 9 000 s -> 113 s, mid-range visible stops 44 -> 0); promote only after paired live runs.
+- **RC7 Plan Switches (off by default, one per trial)**: `LARP_COOP_SYNC_HYBRID_POSE`, `..._HYBRID_REST`, `..._SEAT_ONCE`; passive per-frame trace on by default (`LARP_COOP_SYNC_FRAME_TRACE=0` off). See `qa/RC7_PROGRESS.md`.
+
 ---
 
 ## Maintenance Rule

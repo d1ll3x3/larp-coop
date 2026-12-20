@@ -97,19 +97,22 @@ def parse(lines: list[str]) -> dict:
 def chain(hyb: list[dict], stalls: list[dict]) -> dict:
     """Stalls that happen while the hybrid arbiter has the body in physics, and when."""
     to_phys = defaultdict(list)
+    reasons = Counter()
     to_kin = defaultdict(list)
     for h in hyb:
         if h["what"] == "to_physics":
-            to_phys[h["id"]].append(h["t"])
+            to_phys[h["id"]].append(h)
         elif h["what"] == "to_kinematic":
             to_kin[h["id"]].append(h["t"])
     in_phys = []
     for s in stalls:
-        p = [t for t in to_phys[s["id"]] if t <= s["t"]]
+        p = [h for h in to_phys[s["id"]] if h["t"] <= s["t"]]
         k = [t for t in to_kin[s["id"]] if t <= s["t"]]
-        if p and (not k or max(k) < max(p)):
-            in_phys.append(s["t"] - max(p))
-    return {"stalls": len(stalls), "in_hybrid_physics": len(in_phys), "since_handover_p10": pct(in_phys, 10), "since_handover_p50": pct(in_phys, 50)}
+        last = max(p, key=lambda h: h["t"], default=None)
+        if last and (not k or max(k) < last["t"]):
+            in_phys.append(s["t"] - last["t"])
+            reasons[last["why"]] += 1
+    return {"by_trigger": dict(reasons), "stalls": len(stalls), "in_hybrid_physics": len(in_phys), "since_handover_p10": pct(in_phys, 10), "since_handover_p50": pct(in_phys, 50)}
 
 
 def report(data: dict) -> dict:
@@ -153,7 +156,11 @@ def report(data: dict) -> dict:
         out[f"audit_{k}_max"] = max((a.get(k, 0) for a in au), default=None)
     seats = data["seats"]
     out["seat_events"] = dict(Counter(s["what"] for s in seats))
-    out["seat_posture"] = dict(Counter(re.search(r"posture=(\S+)", s["rest"]).group(1) for s in seats if "posture=" in s["rest"]))
+    # A reseat repeats the triggering posture in the log. Only probes are observations.
+    probes = [(s["seat"], m[1]) for s in seats if s["what"] == "probe"
+              and (m := re.search(r"\bposture=(\w+)", s["rest"]))]
+    out["seat_posture"] = dict(Counter(value for _, value in probes))
+    out["passenger_posture"] = dict(Counter(value for seat, value in probes if seat >= 0))
     return out
 
 
@@ -170,6 +177,7 @@ def markdown(r: dict, name: str) -> str:
         f"- distance to player at handover ({r['handover_dist_source']}): p50 {fmt(r['handover_dist_p50'])} m; beyond 40 m: {r['handovers_beyond_40m']}; beyond 120 m: {r['handovers_beyond_120m']}",
         f"- trigger: {r['handover_why'] or '-'}",
         f"- physics stalls: {c['stalls']}; while the hybrid had the body in physics: {c['in_hybrid_physics']}; time since handover p10/p50: {fmt(c['since_handover_p10'])}/{fmt(c['since_handover_p50'])} s",
+        f"- stalls by last physics handover trigger: {c['by_trigger']}",
         f"- stall distance to player p50: {fmt(r['stall_me_p50'])} m; under 50 m: {r['stalls_lt50']}; without driver: {r['stalls_without_driver']}",
         "",
         "## Trace dumps",
@@ -188,7 +196,7 @@ def markdown(r: dict, name: str) -> str:
         lines.append(
             f"- to {to}: n={t['n']} excess p95 {fmt(t['excess_p95'])} m, hops >0.5 m {t['hops_gt_0_5m']}, speed change p50/p95 {fmt(t['dv_p50'])}/{fmt(t['dv_p95'])} m/s"
         )
-    lines += ["", "## Seats", "", f"- events: {r['seat_events'] or '-'}", f"- posture: {r['seat_posture'] or '-'}", ""]
+    lines += ["", "## Seats", "", f"- events: {r['seat_events'] or '-'}", f"- posture: {r['seat_posture'] or '-'}", f"- passengers only: {r['passenger_posture'] or '-'}", ""]
     return "\n".join(lines)
 
 
