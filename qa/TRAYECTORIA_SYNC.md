@@ -119,3 +119,26 @@ resumes, so there is no double prediction.
   (stop + teleport) and records the cause for the next run, it does not explain it.
 - Ground contact before/after is measured by the new line only; no penetration was measured
   offline.
+
+## 7. Red before green, regression and candidate
+
+Each fix was reverted in a throw-away worktree and its test run: `fresh_spawn_and_identity_adoption_use_the_current_place`,
+`swept_clearance_blocks_a_path_through_a_car_that_the_destination_check_misses`,
+`progress_watch_flags_a_body_that_does_not_follow`, `bounded_follow_never_teleports`,
+`stall_follow_keeps_the_measured_wheel_clearance_and_never_jumps_levels` and the integration test
+`stalled_actuator_is_followed_instead_of_warped` all FAILED reverted and pass with the fix.
+Lesson recorded: the throw-away worktree must use its own target directory; sharing it once left
+mutated test binaries that the next workspace run reused (5 failures, gone after a rebuild,
+sources verified clean).
+
+| check | result |
+|---|---|
+| `cargo test --workspace` (Linux) | 904 passed, 0 failed |
+| clippy `-D warnings`, Linux and `x86_64-pc-windows-msvc`, workspace, all targets | 0 warnings |
+| `test-wine.sh` (isolated prefix): Windows tests + `load_dll`, Linux <-> Wine IPC/UDP loopback, package smoke | 576 passed, 0 failed; PASS |
+| release builds (Linux stripped as `build-all.sh`, Windows DLL) | OK, no local paths |
+
+Candidate package (outside git): binaries of `fc86194` with the Direct launcher, hashes, the
+previous night candidate as control, the existing capture copied unchanged and verified
+compatible with the current parser, one command that replays that capture with the candidate
+flags (and an optional control run from the same capture), preflight passed.
