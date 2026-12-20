@@ -21,6 +21,7 @@ pub mod beside;
 pub mod bot_cam;
 pub mod combat;
 pub mod crash;
+pub mod frame_trace;
 pub mod full_pop;
 pub mod health;
 pub mod hud;
@@ -136,6 +137,10 @@ pub mod env {
     /// and handed to physics ahead of any interaction (Hybrid prototype; off by default).
     pub const SYNC_HYBRID: &str = "LARP_COOP_SYNC_HYBRID";
     pub const SYNC_HYBRID_ALT: &str = "COOP_SYNC_HYBRID";
+    /// `0` turns off the per-frame diagnostic history of mirrored vehicles (passive, bounded
+    /// dumps around anomalies; on by default).
+    pub const SYNC_FRAME_TRACE: &str = "LARP_COOP_SYNC_FRAME_TRACE";
+    pub const SYNC_FRAME_TRACE_ALT: &str = "COOP_SYNC_FRAME_TRACE";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";

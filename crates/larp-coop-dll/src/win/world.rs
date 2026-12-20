@@ -293,6 +293,22 @@ struct MirrorVeh {
     /// Hybrid: per-entity arbiter state and whether the hybrid path froze this body.
     hyb: crate::hybrid::HybridState,
     hyb_frozen: bool,
+    /// RC7 sync plan: passive per-frame diagnostics.
+    diag: VehDiag,
+}
+
+/// Passive per-vehicle diagnostics (RC7 sync plan, step 1). Never read by any controller.
+#[derive(Default)]
+struct VehDiag {
+    trace: crate::frame_trace::VehTrace,
+    /// Writer of the body on the last steered tick.
+    ctl: crate::frame_trace::Ctl,
+    reason: crate::frame_trace::Reason,
+    /// The hybrid path set `ctl` on this tick.
+    hyb_set: bool,
+    /// Owner generation of the traced life.
+    life_gen: Option<u16>,
+    last_ms: Option<f64>,
 }
 
 impl MirrorVeh {
@@ -3525,6 +3541,7 @@ impl WorldPop {
                             rest_probe_ms: 0.0,
                             hyb: crate::hybrid::HybridState::default(),
                             hyb_frozen: false,
+                            diag: VehDiag::default(),
                         },
                     );
                     self.dense_metrics.record_materialized(slot.net_id, spatial.dist_m, c.now);
@@ -3597,6 +3614,7 @@ impl WorldPop {
                             rest_probe_ms: 0.0,
                             hyb: crate::hybrid::HybridState::default(),
                             hyb_frozen: false,
+                            diag: VehDiag::default(),
                         },
                     );
                     self.dense_metrics.record_spawn_warmth(true);
@@ -3665,6 +3683,7 @@ impl WorldPop {
                             rest_probe_ms: 0.0,
                             hyb: crate::hybrid::HybridState::default(),
                             hyb_frozen: false,
+                            diag: VehDiag::default(),
                         },
                     );
                 }
@@ -3805,7 +3824,7 @@ impl WorldPop {
                                 *record = rt::live_vehicle_record(*record, vid).unwrap_or(0);
                                 let headings = c.sync_oriented_clearance.then_some(&self.traffic_headings);
                                 let (w, h, to, vis) =
-                                    steer_mirror_vehicle(vid, mv, slot, c.me, c.now, col_req, &mut self.traffic_positions, headings);
+                                    steer_mirror_vehicle(vid, mv, slot, c.me, c.local_pos, c.now, col_req, &mut self.traffic_positions, headings);
                                 self.tick_veh_warps = self.tick_veh_warps.saturating_add(w);
                                 self.tick_col_holds = self.tick_col_holds.saturating_add(h);
                                 self.tick_col_timeouts = self.tick_col_timeouts.saturating_add(to);
@@ -4884,12 +4903,37 @@ unsafe fn hybrid_tick(
         let heading = slot.rot[2].rem_euclid(std::f32::consts::TAU);
         let (plan, reset) =
             mv.hyb.step((slot.net_id, slot.entity_gen, 0), slot.pos, slot.vel, heading, f64::from(slot.age_ms), here, risk, trig, now);
+        // Diagnosis only: what drove the decision (the local player alone, or another body).
+        let reason = {
+            use crate::frame_trace::Reason;
+            let me_only = me_pos.map(|p| interaction_risk(here, slot.vel, &[Other { pos: p, vel: me_vel }]));
+            let moving = slot.vel[0].hypot(slot.vel[1]) >= 0.5;
+            if trig.player_inside_or_entering {
+                Reason::PlayerUsing
+            } else if trig.damaged {
+                Reason::Damage
+            } else if risk.ttc <= crate::hybrid::RISK_TTC_ENTER_S {
+                Reason::Contact
+            } else if risk.min_dist <= crate::hybrid::RISK_NEAR_ENTER_M {
+                if me_only.is_some_and(|r| r.min_dist <= crate::hybrid::RISK_NEAR_ENTER_M) { Reason::NearLocal } else { Reason::NearRemote }
+            } else if moving && f64::from(slot.age_ms) > crate::hybrid::KIN_STALE_MS {
+                Reason::Stale
+            } else {
+                Reason::None
+            }
+        };
+        let reason = if matches!(plan, Plan::Hold) && !trig.ground_loaded && reason != crate::frame_trace::Reason::Stale {
+            crate::frame_trace::Reason::NoGround
+        } else {
+            reason
+        };
+        mv.diag.reason = reason;
         if let Some(r) = reset {
             note_hybrid(slot.net_id, match r {
                 crate::hybrid::Reset::Identity => "reset_identity",
                 crate::hybrid::Reset::Jump => "reset_jump",
                 crate::hybrid::Reset::Absence => "reset_absence",
-            }, &risk, here);
+            }, &risk, here, reason, me_pos);
         }
         let freeze_once = |mv: &mut MirrorVeh| {
             if !mv.hyb_frozen {
@@ -4903,6 +4947,8 @@ unsafe fn hybrid_tick(
                 freeze_once(mv);
                 let free = crate::pool::traffic_space_free(pos, live_rec, occupied)
                     && (teleport || crate::pool::traffic_path_free(here, pos, live_rec, occupied));
+                mv.diag.hyb_set = true;
+                mv.diag.ctl = if free { crate::frame_trace::Ctl::Kinematic } else { crate::frame_trace::Ctl::KinHold };
                 if free {
                     place(vid, pos, heading);
                     occupied.push((live_rec, pos));
@@ -4912,12 +4958,16 @@ unsafe fn hybrid_tick(
                 Some((u32::from(teleport && free), 0, 0, 0))
             }
             Plan::Hold => {
+                mv.diag.hyb_set = true;
+                mv.diag.ctl = crate::frame_trace::Ctl::KinHold;
                 freeze_once(mv);
                 occupied.push((live_rec, here));
                 Some((0, 0, 0, 0))
             }
             Plan::EnterPhysics { vel } => {
-                note_hybrid(slot.net_id, "to_physics", &risk, here);
+                mv.diag.hyb_set = true;
+                mv.diag.ctl = crate::frame_trace::Ctl::EnterPhysics;
+                note_hybrid(slot.net_id, "to_physics", &risk, here, reason, me_pos);
                 if mv.hyb_frozen {
                     freeze(vid, false);
                     mv.hyb_frozen = false;
@@ -4934,7 +4984,9 @@ unsafe fn hybrid_tick(
             }
             Plan::Physics => None,
             Plan::LeavePhysics => {
-                note_hybrid(slot.net_id, "to_kinematic", &risk, here);
+                mv.diag.hyb_set = true;
+                mv.diag.ctl = crate::frame_trace::Ctl::LeavePhysics;
+                note_hybrid(slot.net_id, "to_kinematic", &risk, here, reason, me_pos);
                 mv.stall_until = None;
                 mv.khold.reset();
                 mv.progress.reset();
@@ -4947,16 +4999,18 @@ unsafe fn hybrid_tick(
 }
 
 /// Bounded hybrid transition log (first 600 events).
-fn note_hybrid(id: u16, what: &str, risk: &crate::hybrid::Risk, here: Vec3) {
+fn note_hybrid(id: u16, what: &str, risk: &crate::hybrid::Risk, here: Vec3, why: crate::frame_trace::Reason, me_pos: Option<Vec3>) {
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static N: AtomicU32 = AtomicU32::new(0);
     if N.fetch_add(1, Relaxed) < 600 {
         log!(
-            "sync_hybrid {what} id={id} min_dist={:.1}m ttc={} at=({:.0},{:.0})",
+            "sync_hybrid {what} id={id} min_dist={:.1}m ttc={} at=({:.0},{:.0}) why={} me={:.0}m",
             risk.min_dist,
             if risk.ttc.is_finite() { format!("{:.2}s", risk.ttc) } else { "-".to_owned() },
             here[0],
-            here[1]
+            here[1],
+            why.tag(),
+            me_pos.map_or(-1.0, |p| far(here, p))
         );
     }
 }
@@ -5037,19 +5091,158 @@ fn note_ground_correction(dz: f32) {
     }
 }
 
+/// Steers one mirrored vehicle. The passive frame trace records the position already read here and
+/// the writer of the previous tick; it adds no native call on the normal path and never feeds back.
 #[allow(clippy::too_many_arguments)]
 unsafe fn steer_mirror_vehicle(
     vid: Entity,
     mv: &mut MirrorVeh,
     slot: &PopVehSlot,
     me: Entity,
+    me_pos: Option<Vec3>,
+    now: f64,
+    col_req: &mut vehicle::CollisionRequestScheduler,
+    occupied: &mut Vec<(Option<usize>, Vec3)>,
+    headings: Option<&HashMap<usize, f32>>,
+) -> (u32, u32, u32, u32) {
+    // SAFETY: script thread; same natives as before plus the read-only on-screen query on dumps.
+    unsafe {
+        let Some(here) = coords(vid) else { return (0, 0, 0, 0) };
+        let trace_on = super::game::sync_rc8(super::game::RC8_TRACE);
+        if trace_on {
+            trace_vehicle(vid, mv, slot, here, me_pos, now);
+        }
+        mv.diag.hyb_set = false;
+        let r = steer_mirror_vehicle_inner(vid, mv, slot, me, here, now, col_req, occupied, headings);
+        if trace_on && !mv.diag.hyb_set {
+            use crate::frame_trace::Ctl;
+            mv.diag.reason = crate::frame_trace::Reason::None;
+            mv.diag.ctl = if r.0 > 0 {
+                Ctl::Warp
+            } else if mv.stall_until.is_some() {
+                Ctl::StallFollow
+            } else if mv.gate.is_frozen() {
+                Ctl::GateHold
+            } else {
+                Ctl::Physics
+            };
+        }
+        r
+    }
+}
+
+/// Feeds one sample to the vehicle's trace and logs dumps, transitions and periodic summaries.
+unsafe fn trace_vehicle(vid: Entity, mv: &mut MirrorVeh, slot: &PopVehSlot, here: Vec3, me_pos: Option<Vec3>, now: f64) {
+    use crate::frame_trace::{Band, Event, Kind, Sample, TraceStats, row_line};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static STATS: Mutex<Option<(TraceStats, f64)>> = Mutex::new(None);
+    static DUMPS: AtomicU32 = AtomicU32::new(0);
+    static TRANS: AtomicU32 = AtomicU32::new(0);
+    const MAX_DUMPS: u32 = 160;
+    const MAX_TRANS_LINES: u32 = 400;
+    const SUMMARY_MS: f64 = 15_000.0;
+
+    if mv.diag.life_gen != Some(slot.entity_gen) {
+        mv.diag.trace.reset();
+        mv.diag.life_gen = Some(slot.entity_gen);
+        mv.diag.last_ms = None;
+        mv.diag.ctl = crate::frame_trace::Ctl::None;
+    }
+    let dt_s = mv.diag.last_ms.map_or(0.0, |t| (now - t) / 1000.0);
+    mv.diag.last_ms = Some(now);
+    let mut out = Vec::new();
+    mv.diag.trace.push(
+        Sample {
+            t_ms: now,
+            slot: slot.pos,
+            slot_vel: slot.vel,
+            slot_age_ms: slot.age_ms,
+            actual: here,
+            ctl: mv.diag.ctl,
+            reason: mv.diag.reason,
+        },
+        &mut out,
+    );
+    let kind = match mv.veh_kind {
+        VehicleKind::Ground => Kind::Car,
+        VehicleKind::Bike => Kind::Bike,
+        VehicleKind::Boat => Kind::Boat,
+        _ => Kind::Other,
+    };
+    let dist = me_pos.map_or(f32::INFINITY, |p| far(here, p));
+    let band = Band::of(dist);
+    let spawn = mv.diag.trace.in_spawn_phase(now);
+    let Ok(mut guard) = STATS.lock() else { return };
+    let (stats, last_summary) = guard.get_or_insert_with(|| (TraceStats::default(), now));
+    stats.observe(kind, band, spawn, dt_s);
+    for ev in &out {
+        stats.note(ev, kind, band, spawn);
+        match ev {
+            Event::Anomaly { cause, rows } | Event::Post { cause, rows } => {
+                let post = matches!(ev, Event::Post { .. });
+                if !post && DUMPS.fetch_add(1, Relaxed) >= MAX_DUMPS {
+                    continue;
+                }
+                if post && DUMPS.load(Relaxed) > MAX_DUMPS {
+                    continue;
+                }
+                // SAFETY: script thread; read-only query, only when a dump is emitted.
+                let on_screen = !post && unsafe { call(Native::IsEntityOnScreen, Args::new().entity(vid)) }.is_some_and(|r| r[0] as u8 != 0);
+                log!(
+                    "sync_frame {} id={} gen={} kind={} band={} dist={:.0}m phase={} cause={} on_screen={} ctl={} n={}",
+                    if post { "post" } else { "dump" },
+                    slot.net_id,
+                    slot.entity_gen,
+                    kind.tag(),
+                    band.tag(),
+                    dist,
+                    if spawn { "spawn" } else { "steady" },
+                    cause.tag(),
+                    if post { "-" } else if on_screen { "1" } else { "0" },
+                    mv.diag.ctl.tag(),
+                    rows.len()
+                );
+                for r in rows {
+                    log!("{}", row_line(slot.net_id, now, r));
+                }
+            }
+            Event::Transition(t) => {
+                if TRANS.fetch_add(1, Relaxed) < MAX_TRANS_LINES {
+                    log!(
+                        "sync_frame trans id={} kind={} band={} to={} excess={:.2}m dv={:.1}m/s err_before={:.2}m err_after={:.2}m",
+                        slot.net_id,
+                        kind.tag(),
+                        band.tag(),
+                        if t.to == crate::frame_trace::Family::Physics { "phys" } else { "coords" },
+                        t.excess_step_m,
+                        t.dv_mps,
+                        t.err_before_m,
+                        t.err_after_m
+                    );
+                }
+            }
+        }
+    }
+    if now - *last_summary >= SUMMARY_MS {
+        *last_summary = now;
+        log!("sync_frame summary {}", stats.line());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn steer_mirror_vehicle_inner(
+    vid: Entity,
+    mv: &mut MirrorVeh,
+    slot: &PopVehSlot,
+    me: Entity,
+    here: Vec3,
     now: f64,
     col_req: &mut vehicle::CollisionRequestScheduler,
     occupied: &mut Vec<(Option<usize>, Vec3)>,
     headings: Option<&HashMap<usize, f32>>,
 ) -> (u32, u32, u32, u32) {
     unsafe {
-        let Some(here) = coords(vid) else { return (0, 0, 0, 0) };
         let live_rec = match mv.stage {
             MirrorVehStage::Here { record, .. } if record >= 0x1_0000 => Some(record),
             _ => None,

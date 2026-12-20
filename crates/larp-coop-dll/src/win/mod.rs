@@ -481,6 +481,11 @@ fn worker_main() {
         log!("sync_hybrid: kinematic playback with physics handover enabled (LARP_COOP_SYNC_HYBRID=1, experimental)");
     }
     let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
+    let trace_on = !off(env::SYNC_FRAME_TRACE, env::SYNC_FRAME_TRACE_ALT);
+    game::set_sync_rc8(game::RC8_TRACE, trace_on);
+    if trace_on {
+        log!("sync_frame: per-frame vehicle trace enabled (passive; LARP_COOP_SYNC_FRAME_TRACE=0 turns it off)");
+    }
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),
         !off(env::HANDS_OFF_MELEE, env::HANDS_OFF_MELEE_ALT),

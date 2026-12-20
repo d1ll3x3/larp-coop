@@ -125,6 +125,10 @@ static SYNC_STALL_SMOOTH_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_PASSENGERS_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_GROUND_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_HYBRID_ON: AtomicU8 = AtomicU8::new(0);
+/// RC7 sync plan switches (bits): see [`RC8_TRACE`] and the following constants.
+static SYNC_RC8_BITS: AtomicU8 = AtomicU8::new(0);
+/// Passive per-frame trace of mirrored vehicles.
+pub const RC8_TRACE: u8 = 1;
 static SYNC_HOLD_ON: AtomicU8 = AtomicU8::new(0);
 /// How often the read-only local task-tree probe samples (ms).
 const TASK_PROBE_EVERY_MS: f64 = 50.0;
@@ -201,6 +205,19 @@ pub fn set_sync_ground_on(on: bool) {
 
 pub(super) fn sync_ground_on() -> bool {
     SYNC_GROUND_ON.load(Ordering::Relaxed) != 0
+}
+
+/// Sets or clears one RC7 sync plan switch.
+pub fn set_sync_rc8(bit: u8, on: bool) {
+    if on {
+        SYNC_RC8_BITS.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        SYNC_RC8_BITS.fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn sync_rc8(bit: u8) -> bool {
+    SYNC_RC8_BITS.load(Ordering::Relaxed) & bit != 0
 }
 
 pub fn set_sync_hybrid_on(on: bool) {
