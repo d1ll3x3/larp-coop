@@ -230,6 +230,8 @@ struct MirrorPed {
     is_human: bool,
     /// Pulido occupant hold state (`LARP_COOP_SYNC_OCCUPANT_HOLD=1`).
     hold: crate::s3_occupants::HoldState,
+    /// Continuity: when to log this ped's seated task types again (`None` = not pending).
+    pax_probe_at: Option<f64>,
 }
 
 impl MirrorPed {
@@ -283,6 +285,11 @@ struct MirrorVeh {
     ground_probe: Option<f32>,
     /// Height above our ground when the body stalled while resting on its wheels.
     stall_clearance: Option<f32>,
+    /// Continuity: retry backoff and quick physics probe.
+    pacer: crate::pool::StallPacer,
+    /// Continuity: clearance above probed ground at the last physical rest, and when it was measured.
+    rest_clearance: Option<f32>,
+    rest_probe_ms: f64,
 }
 
 impl MirrorVeh {
@@ -3510,6 +3517,9 @@ impl WorldPop {
                             stall_until: None,
                             ground_probe: None,
                             stall_clearance: None,
+                            pacer: crate::pool::StallPacer::default(),
+                            rest_clearance: None,
+                            rest_probe_ms: 0.0,
                         },
                     );
                     self.dense_metrics.record_materialized(slot.net_id, spatial.dist_m, c.now);
@@ -3577,6 +3587,9 @@ impl WorldPop {
                             stall_until: None,
                             ground_probe: None,
                             stall_clearance: None,
+                            pacer: crate::pool::StallPacer::default(),
+                            rest_clearance: None,
+                            rest_probe_ms: 0.0,
                         },
                     );
                     self.dense_metrics.record_spawn_warmth(true);
@@ -3640,6 +3653,9 @@ impl WorldPop {
                             stall_until: None,
                             ground_probe: None,
                             stall_clearance: None,
+                            pacer: crate::pool::StallPacer::default(),
+                            rest_clearance: None,
+                            rest_probe_ms: 0.0,
                         },
                     );
                 }
@@ -4452,6 +4468,7 @@ impl WorldPop {
                             mission_friendly: slot.flags & pop_pflag::MISSION_FRIENDLY != 0,
                             is_human,
                             hold: crate::s3_occupants::HoldState::default(),
+                            pax_probe_at: None,
                         },
                     );
                 } else if let Some(d) = self.pool.acquire_ped(slot.model_hash)
@@ -4511,6 +4528,7 @@ impl WorldPop {
                             mission_friendly: slot.flags & pop_pflag::MISSION_FRIENDLY != 0,
                             is_human,
                             hold: crate::s3_occupants::HoldState::default(),
+                            pax_probe_at: None,
                         },
                     );
                 } else {
@@ -4560,6 +4578,7 @@ impl WorldPop {
                             mission_friendly: slot.flags & pop_pflag::MISSION_FRIENDLY != 0,
                             is_human: !slot_non_human_hint,
                             hold: crate::s3_occupants::HoldState::default(),
+                            pax_probe_at: None,
                         },
                     );
                 }
@@ -4795,6 +4814,47 @@ fn note_birth(id: u16, origin: &str, err0: f32, req_stale: f32, me: Option<f32>)
 }
 
 /// Bounded stall record (body did not follow its velocity for one window).
+/// Bounded record of a seated mirror ped's primary and movement task types (read-only snapshot),
+/// to tell a seat without an in-vehicle task (T pose candidate) from a normal one.
+unsafe fn note_seated_tasks(id: u16, seat: i8, when: &str, pid: Entity) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Relaxed) >= 400 {
+        return;
+    }
+    let types = |snap: &crate::task_tree::TaskTreeSnapshot, layer| {
+        snap.tree(layer).nodes.iter().map(|n| format!("{:#05x}", n.ty)).collect::<Vec<_>>().join(",")
+    };
+    // SAFETY: script thread; strictly read-only walk.
+    match unsafe { rt::task_tree_snapshot(pid) } {
+        Some(snap) => log!(
+            "sync_cont pax id={id} seat={seat} when={when} primary=[{}] movement=[{}]",
+            types(&snap, crate::task_tree::TreeLayer::Primary),
+            types(&snap, crate::task_tree::TreeLayer::Movement)
+        ),
+        None => log!("sync_cont pax id={id} seat={seat} when={when} tasks=unavailable"),
+    }
+}
+
+/// How far below its measured rest height a body would have been placed at the owner's height
+/// (positive = sunk), summarised every 50 samples.
+fn note_sink(depth: f32) {
+    use std::sync::Mutex;
+    static S: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+    if !depth.is_finite() || depth.abs() > crate::pool::STALL_GROUND_LEVEL_M {
+        return;
+    }
+    let Ok(mut v) = S.lock() else { return };
+    v.push(depth);
+    if v.len() >= 50 {
+        let mut a = v.clone();
+        a.sort_by(f32::total_cmp);
+        let sunk = a.iter().filter(|&&d| d > 0.05).count();
+        log!("sync_cont sink n={} p50={:.3}m p95={:.3}m max={:.3}m sunk_gt5cm={}", a.len(), a[a.len() / 2], a[(a.len() * 95) / 100], a[a.len() - 1], sunk);
+        v.clear();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn note_stall(id: u16, moved: f32, want: f32, gap: f32, me: f32, driver: bool, engine_speed: f32, on_ground: bool) {
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -4885,7 +4945,14 @@ unsafe fn steer_mirror_vehicle(
             if super::game::sync_kinematic_hold_on() && !afloat {
                 // Frozen bodies have no physics: follow the owner by coordinates (single writer),
                 // never into another body. The gate keeps requesting collision where it now is.
-                if let Some(p) = mv.khold.step(slot.pos, slot.vel, here, now) {
+                if let Some(mut p) = mv.khold.step(slot.pos, slot.vel, here, now) {
+                    if super::game::sync_ground_on() && verified_wheeled {
+                        let g = super::vehicles::probe_ground_z([p[0], p[1], p[2] + 2.0]);
+                        if let (Some(g), Some(c)) = (g, mv.rest_clearance) {
+                            note_sink((g + c) - p[2]);
+                        }
+                        p[2] = crate::pool::stall_follow_z(p[2], g, mv.rest_clearance);
+                    }
                     let h = slot.rot[2].rem_euclid(std::f32::consts::TAU);
                     let free = match headings {
                         Some(hm) => {
@@ -4917,7 +4984,12 @@ unsafe fn steer_mirror_vehicle(
             if now < until {
                 // The physics actuator was not moving this body: follow by coordinates (single
                 // writer, frozen), never through another body; physics is retried at `until`.
-                if let Some(mut p) = mv.khold.step_bounded(slot.pos, slot.vel, here, now, crate::pool::STALL_FOLLOW_MAX_STEP_M) {
+                let cap = if super::game::sync_stall_smooth_on() {
+                    crate::pool::stall_step_cap(slot.vel[0].hypot(slot.vel[1]), 1.0 / 60.0)
+                } else {
+                    crate::pool::STALL_FOLLOW_MAX_STEP_M
+                };
+                if let Some(mut p) = mv.khold.step_bounded(slot.pos, slot.vel, here, now, cap) {
                     let ground = super::vehicles::probe_ground_z([p[0], p[1], p[2] + 2.0]);
                     p[2] = crate::pool::stall_follow_z(p[2], ground, mv.stall_clearance);
                     let h = slot.rot[2].rem_euclid(std::f32::consts::TAU);
@@ -4935,6 +5007,9 @@ unsafe fn steer_mirror_vehicle(
             mv.smoother.reset();
             mv.progress.reset();
             call(Native::SetEntityVelocity, Args::new().entity(vid).vector(slot.vel));
+            if super::game::sync_stall_smooth_on() {
+                mv.pacer.start_probe(now);
+            }
         }
         mv.khold.reset();
 
@@ -5074,12 +5149,35 @@ unsafe fn steer_mirror_vehicle(
                     return (0, col_hold, col_to, vis_applied);
                 }
                 mv.trail.note(false, false, now);
-                if super::game::sync_trajectory_on() && verified_wheeled && !afloat && mv.progress.step(here, slot.pos, now) {
+                // Continuity: a physics retry is judged by the engine's own speed after 300 ms,
+                // so a body that still does not respond goes back to following before it visibly stops.
+                let probe_stalled = super::game::sync_stall_smooth_on()
+                    && mv.pacer.probe_since.is_some()
+                    && {
+                        let engine = call(Native::GetEntitySpeed, Args::new().entity(vid)).map(float_of).unwrap_or(f32::NAN);
+                        match mv.pacer.probe_result(engine, speed, now) {
+                            Some(true) => true,
+                            Some(false) => {
+                                mv.pacer.physics_ok();
+                                false
+                            }
+                            None => false,
+                        }
+                    };
+                if super::game::sync_ground_on() && on_ground && verified_wheeled && now - mv.rest_probe_ms >= 1_000.0 {
+                    mv.rest_probe_ms = now;
+                    if let Some(g) = super::vehicles::probe_ground_z([here[0], here[1], here[2] + 2.0]) {
+                        let c = here[2] - g;
+                        mv.rest_clearance = (0.0..=crate::pool::STALL_GROUND_LEVEL_M).contains(&c).then_some(c);
+                    }
+                }
+                if super::game::sync_trajectory_on() && verified_wheeled && !afloat && (probe_stalled || mv.progress.step(here, slot.pos, now)) {
                     let (moved, want) = mv.progress.last;
                     let driver = call(Native::GetPedInVehicleSeat, Args::new().entity(vid).int(-1)).and_then(entity_of).is_some();
                     let speed_now = call(Native::GetEntitySpeed, Args::new().entity(vid)).map(float_of).unwrap_or(f32::NAN);
                     note_stall(slot.net_id, moved, want, far(here, slot.pos), coords(me).map_or(-1.0, |p| far(here, p)), driver, speed_now, on_ground);
-                    mv.stall_until = Some(now + crate::pool::PROGRESS_RETRY_MS);
+                    let follow_ms = if super::game::sync_stall_smooth_on() { mv.pacer.retry_after_ms() } else { crate::pool::PROGRESS_RETRY_MS };
+                    mv.stall_until = Some(now + follow_ms);
                     mv.stall_clearance = (on_ground && verified_wheeled)
                         .then(|| super::vehicles::probe_ground_z([here[0], here[1], here[2] + 2.0]).map(|g| here[2] - g))
                         .flatten()
@@ -5162,14 +5260,18 @@ unsafe fn try_seat_mirror(pid: Entity, vid: Entity, seat: i8, now: f64, retry_at
             note_seat(SeatOutcome::AlreadySeated);
             return true;
         }
+        let seat_now = current.is_some_and(|raw| crate::pool::seat_retry_due(entity_of(raw), now, retry_at));
+        let (stand, clear, _) = crate::pool::seat_orders(false, seat_now, stand, super::game::sync_passengers_on());
         if stand {
             call(Native::TaskStandStill, Args::new().entity(pid).int(-1));
             note_stand_still_unseated();
             crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::StandStill, now);
         }
-        if let Some(raw) = current
-            && crate::pool::seat_retry_due(entity_of(raw), now, retry_at)
-        {
+        if seat_now {
+            if clear {
+                // Non-immediate clear: drops the on-foot task without ejecting anyone.
+                call(Native::ClearPedTasks, Args::new().entity(pid));
+            }
             call(Native::SetPedIntoVehicle, Args::new().entity(pid).entity(vid).int(i32::from(seat)));
             call(Native::SetPedCanBeKnockedOffVehicle, Args::new().entity(pid).int(1));
             crate::s3_arbiter::note_order(pid, crate::s3_arbiter::Order::Seat, now);
@@ -5246,9 +5348,22 @@ unsafe fn drive_mirror_ped(
                 rt::set_visible(pid, true);
             }
             if seat_due {
+                let was_seated = mp.seated_veh.is_some();
                 let confirmed = try_seat_mirror(pid, vid, slot.seat, c.now, mp.next_seat_check_ms, act.stand);
                 mp.next_seat_check_ms = c.now + 500.0;
                 mp.seated_veh = confirmed.then_some((is_shared_parent, slot.veh_net_id));
+                if super::game::sync_passengers_on() && confirmed && !was_seated {
+                    note_seated_tasks(mp.net_id, slot.seat, "seat", pid);
+                    mp.pax_probe_at = Some(c.now + 1_500.0);
+                }
+            }
+            if let Some(at) = mp.pax_probe_at
+                && c.now >= at
+            {
+                mp.pax_probe_at = None;
+                if mp.seated_veh.is_some() {
+                    note_seated_tasks(mp.net_id, slot.seat, "after_1500ms", pid);
+                }
             }
             mp.smoother.reset_on_foot();
             return;

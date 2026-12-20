@@ -121,6 +121,9 @@ static SYNC_S3_OCC_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_ORIENTED_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_KINEMATIC_HOLD_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_TRAJECTORY_ON: AtomicU8 = AtomicU8::new(0);
+static SYNC_STALL_SMOOTH_ON: AtomicU8 = AtomicU8::new(0);
+static SYNC_PASSENGERS_ON: AtomicU8 = AtomicU8::new(0);
+static SYNC_GROUND_ON: AtomicU8 = AtomicU8::new(0);
 static SYNC_HOLD_ON: AtomicU8 = AtomicU8::new(0);
 /// How often the read-only local task-tree probe samples (ms).
 const TASK_PROBE_EVERY_MS: f64 = 50.0;
@@ -173,6 +176,30 @@ pub fn set_sync_occupant_hold_on(on: bool) {
 
 fn sync_occupant_hold_on() -> bool {
     SYNC_HOLD_ON.load(Ordering::Relaxed) != 0
+}
+
+pub fn set_sync_stall_smooth_on(on: bool) {
+    SYNC_STALL_SMOOTH_ON.store(u8::from(on), Ordering::Relaxed);
+}
+
+pub(super) fn sync_stall_smooth_on() -> bool {
+    SYNC_STALL_SMOOTH_ON.load(Ordering::Relaxed) != 0
+}
+
+pub fn set_sync_passengers_on(on: bool) {
+    SYNC_PASSENGERS_ON.store(u8::from(on), Ordering::Relaxed);
+}
+
+pub(super) fn sync_passengers_on() -> bool {
+    SYNC_PASSENGERS_ON.load(Ordering::Relaxed) != 0
+}
+
+pub fn set_sync_ground_on(on: bool) {
+    SYNC_GROUND_ON.store(u8::from(on), Ordering::Relaxed);
+}
+
+pub(super) fn sync_ground_on() -> bool {
+    SYNC_GROUND_ON.load(Ordering::Relaxed) != 0
 }
 
 pub fn set_sync_trajectory_on(on: bool) {

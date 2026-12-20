@@ -454,6 +454,24 @@ fn worker_main() {
     if traj_on {
         log!("sync_traj: fresh spawn + progress follow enabled (LARP_COOP_SYNC_TRAJECTORY=1, experimental)");
     }
+    let on_stall_smooth = env::var_any(env::SYNC_STALL_SMOOTH, env::SYNC_STALL_SMOOTH_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_sync_stall_smooth_on(on_stall_smooth);
+    if on_stall_smooth {
+        log!("sync_cont: stall smoothing enabled (LARP_COOP_SYNC_STALL_SMOOTH=1, experimental)");
+    }
+    let on_passengers = env::var_any(env::SYNC_PASSENGERS, env::SYNC_PASSENGERS_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_sync_passengers_on(on_passengers);
+    if on_passengers {
+        log!("sync_cont: passenger seating fix enabled (LARP_COOP_SYNC_PASSENGERS=1, experimental)");
+    }
+    let on_ground = env::var_any(env::SYNC_GROUND, env::SYNC_GROUND_ALT)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    game::set_sync_ground_on(on_ground);
+    if on_ground {
+        log!("sync_cont: ground clearance enabled (LARP_COOP_SYNC_GROUND=1, experimental)");
+    }
     let off = |name, alt| env::var_any(name, alt).is_some_and(|v| v.trim() == "0");
     let hands_off = [
         !off(env::HANDS_OFF_SCENARIO, env::HANDS_OFF_SCENARIO_ALT),

@@ -361,6 +361,7 @@ struct SlotModel {
     dead_beyond_m: f32,
     ask_latency_ms: u64,
     trajectory: bool,
+    smooth: bool,
 }
 
 struct SlotRow {
@@ -400,6 +401,12 @@ struct SlotScore {
     birth_err: Vec<f32>,
     stalls: u32,
     max_step: f32,
+    /// Per band (<50, 50-120, >120 m): longest stretches (s) with the body still while its target moves.
+    still: [Vec<f32>; 3],
+    /// Per band: number of visible stops (body still >= 0.5 s while the target moves).
+    stops: [u32; 3],
+    /// Frames where the body moved faster than its target + 6 m/s (visible rush).
+    rush_frames: u64,
 }
 
 fn run_slots(rows: &[SlotRow], m: SlotModel) -> SlotScore {
@@ -411,6 +418,8 @@ fn run_slots(rows: &[SlotRow], m: SlotModel) -> SlotScore {
         prog: ProgressWatch,
         hold: KinematicHold,
         stall_until: Option<f64>,
+        pacer: larp_coop::pool::StallPacer,
+        still_since: Option<f64>,
         born: bool,
         asked_at: u64,
         asked_pos: Vec3,
@@ -433,6 +442,8 @@ fn run_slots(rows: &[SlotRow], m: SlotModel) -> SlotScore {
                 prog: ProgressWatch::default(),
                 hold: KinematicHold::default(),
                 stall_until: None,
+                pacer: larp_coop::pool::StallPacer::default(),
+                still_since: None,
                 born: false,
                 asked_at: t,
                 asked_pos: r.pos,
@@ -454,7 +465,12 @@ fn run_slots(rows: &[SlotRow], m: SlotModel) -> SlotScore {
             let actuator_ok = r.dist <= m.dead_beyond_m;
             if let Some(until) = b.stall_until {
                 if now < until {
-                    if let Some(p) = b.hold.step_bounded(r.pos, r.vel, b.pos, now, larp_coop::pool::STALL_FOLLOW_MAX_STEP_M) {
+                    let cap = if m.smooth {
+                        larp_coop::pool::stall_step_cap(r.vel[0].hypot(r.vel[1]), dt)
+                    } else {
+                        larp_coop::pool::STALL_FOLLOW_MAX_STEP_M
+                    };
+                    if let Some(p) = b.hold.step_bounded(r.pos, r.vel, b.pos, now, cap) {
                         b.pos = p;
                     }
                 } else {
@@ -462,6 +478,9 @@ fn run_slots(rows: &[SlotRow], m: SlotModel) -> SlotScore {
                     b.sm.reset();
                     b.prog.reset();
                     b.vel = r.vel;
+                    if m.smooth {
+                        b.pacer.start_probe(now);
+                    }
                 }
             }
             if b.stall_until.is_none() {
@@ -486,9 +505,20 @@ fn run_slots(rows: &[SlotRow], m: SlotModel) -> SlotScore {
                         b.prog.reset();
                     }
                     PopVehPlan::Drive { velocity, .. } => {
-                        if m.trajectory && b.prog.step(b.pos, r.pos, now) {
+                        let engine = if actuator_ok { b.vel[0].hypot(b.vel[1]) } else { 0.0 };
+                        let probe_stalled = m.smooth
+                            && match b.pacer.probe_result(engine, r.vel[0].hypot(r.vel[1]), now) {
+                                Some(true) => true,
+                                Some(false) => {
+                                    b.pacer.physics_ok();
+                                    false
+                                }
+                                None => false,
+                            };
+                        if m.trajectory && (probe_stalled || b.prog.step(b.pos, r.pos, now)) {
                             sc.stalls += 1;
-                            b.stall_until = Some(now + PROGRESS_RETRY_MS);
+                            let follow = if m.smooth { b.pacer.retry_after_ms() } else { PROGRESS_RETRY_MS };
+                            b.stall_until = Some(now + follow);
                         } else if actuator_ok {
                             let a = 1.0 - (-dt / 0.25f32).exp();
                             for (bv, cv) in b.vel.iter_mut().zip(velocity).take(2) {
@@ -504,6 +534,21 @@ fn run_slots(rows: &[SlotRow], m: SlotModel) -> SlotScore {
             let step = dist2(before, b.pos);
             if step < 30.0 {
                 sc.max_step = sc.max_step.max(step);
+            }
+            let band = if r.dist < 50.0 { 0 } else if r.dist <= 120.0 { 1 } else { 2 };
+            let target_speed = r.vel[0].hypot(r.vel[1]);
+            let body_speed = step / dt;
+            if target_speed > 3.0 && body_speed < 0.5 {
+                b.still_since.get_or_insert(now);
+            } else if let Some(t0) = b.still_since.take() {
+                let d = ((now - t0) / 1000.0) as f32;
+                sc.still[band].push(d);
+                if d >= 0.5 {
+                    sc.stops[band] += 1;
+                }
+            }
+            if body_speed > target_speed + 6.0 && step < 30.0 {
+                sc.rush_frames += 1;
             }
             let e = dist2(b.pos, r.truth);
             sc.err.push(e);
@@ -521,16 +566,17 @@ fn run_slots(rows: &[SlotRow], m: SlotModel) -> SlotScore {
 fn reproduced_slots_control_vs_trajectory() {
     let Ok(path) = std::env::var("LARP_COOP_NIGHT_SLOTS") else { return };
     let rows = parse_slots(&std::fs::read_to_string(path).expect("read"));
-    println!("| actuator model | variant | warps | warps/veh-min | stalls | err p50 (m) | err p95 (m) | err p95 <50 m (m) | birth err p50 (m) | birth err p95 (m) | max step (m) |");
-    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("| actuator model | variant | warps | warps/veh-min | stalls | err p50 (m) | err p95 (m) | err p95 <50 m (m) | birth err p50 (m) | birth err p95 (m) | max step (m) | still p95/max <50 (s) | 50-120 | >120 | visible stops <50/50-120/>120 | rush frames |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (name, dead) in [("ideal", f32::INFINITY), ("no effect beyond 100 m", 100.0), ("no effect beyond 60 m", 60.0)] {
-        for traj in [false, true] {
-            let mut s = run_slots(&rows, SlotModel { dead_beyond_m: dead, ask_latency_ms: 1_500, trajectory: traj });
+        for (label, traj, smooth) in [("control", false, false), ("trajectory", true, false), ("trajectory + smooth", true, true)] {
+            let mut s = run_slots(&rows, SlotModel { dead_beyond_m: dead, ask_latency_ms: 1_500, trajectory: traj, smooth });
             let pm = f64::from(s.warps) / (s.veh_s / 60.0);
             let r = |v: &mut Vec<f32>, p: f64| Score::pct(v, p);
+            let still = |v: &mut Vec<f32>| format!("{:.1}/{:.1}", Score::pct(v, 0.95), Score::pct(v, 1.0));
+            let (s0, s1, s2) = (still(&mut s.still[0]), still(&mut s.still[1]), still(&mut s.still[2]));
             println!(
-                "| {name} | {} | {} | {pm:.2} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1} |",
-                if traj { "trajectory" } else { "control" },
+                "| {name} | {label} | {} | {pm:.2} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1} | {s0} | {s1} | {s2} | {}/{}/{} | {} |",
                 s.warps,
                 s.stalls,
                 r(&mut s.err, 0.5),
@@ -538,7 +584,11 @@ fn reproduced_slots_control_vs_trajectory() {
                 r(&mut s.err_near, 0.95),
                 r(&mut s.birth_err, 0.5),
                 r(&mut s.birth_err, 0.95),
-                s.max_step
+                s.max_step,
+                s.stops[0],
+                s.stops[1],
+                s.stops[2],
+                s.rush_frames
             );
         }
     }
@@ -554,10 +604,30 @@ fn stalled_actuator_is_followed_instead_of_warped() {
             SlotRow { t: k * 16, id: 1, pos: [150.0, y, 0.0], vel: [0.0, 12.0, 0.0], heading: 0.0, truth: [150.0, y, 0.0], dist: 150.0 }
         })
         .collect();
-    let mut c = run_slots(&rows, SlotModel { dead_beyond_m: 100.0, ask_latency_ms: 0, trajectory: false });
-    let mut t = run_slots(&rows, SlotModel { dead_beyond_m: 100.0, ask_latency_ms: 0, trajectory: true });
+    let mut c = run_slots(&rows, SlotModel { dead_beyond_m: 100.0, ask_latency_ms: 0, trajectory: false, smooth: false });
+    let mut t = run_slots(&rows, SlotModel { dead_beyond_m: 100.0, ask_latency_ms: 0, trajectory: true, smooth: false });
     assert!(c.warps >= 2, "control warps {}", c.warps);
     assert_eq!(t.warps, 0);
     assert!(t.stalls >= 1);
     assert!(Score::pct(&mut t.err, 0.95) * 4.0 < Score::pct(&mut c.err, 0.95));
+}
+
+/// Always-on: with a body that never responds, the retry cycle (1 s visible stop every 4 s) is
+/// replaced by backed-off retries judged after 300 ms, and the catch-up stays near the target speed.
+#[test]
+fn smoothing_removes_the_periodic_visible_stops_of_a_dead_actuator() {
+    let rows: Vec<SlotRow> = (0..2_500u64)
+        .map(|k| {
+            let y = 11.0 * (k * 16) as f32 / 1000.0;
+            SlotRow { t: k * 16, id: 1, pos: [150.0, y, 0.0], vel: [0.0, 11.0, 0.0], heading: 0.0, truth: [150.0, y, 0.0], dist: 150.0 }
+        })
+        .collect();
+    let base = SlotModel { dead_beyond_m: 100.0, ask_latency_ms: 0, trajectory: true, smooth: false };
+    let t = run_slots(&rows, base);
+    let sm = run_slots(&rows, SlotModel { smooth: true, ..base });
+    eprintln!("stops trajectory {:?} smooth {:?}; rush {} vs {}", t.stops, sm.stops, t.rush_frames, sm.rush_frames);
+    assert!(t.stops[2] >= 5, "control-of-this-round shows the 4 s cycle");
+    assert!(sm.stops[2] * 3 <= t.stops[2], "smoothing removes most visible stops");
+    assert!(sm.rush_frames < t.rush_frames);
+    assert_eq!(sm.warps, 0);
 }

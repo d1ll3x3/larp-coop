@@ -322,6 +322,41 @@ pub fn capture_trace_text(frames: &[CapturedFrame]) -> String {
     s
 }
 
+/// Phase events for a visible test HUD (`LARP_COOP_REPLAY_PHASE_FILE`): one JSON line per real
+/// stage transition of this driver, stamped with this process's monotonic clock. No secrets,
+/// addresses or paths are written.
+pub struct PhaseLog {
+    file: Option<std::fs::File>,
+    t0: Instant,
+}
+
+/// One phase line (`extra` is a list of already-encoded `"key":value` pairs).
+pub fn phase_line(phase: &str, mono_ms: u128, extra: &[String]) -> String {
+    let mut s = format!("{{\"phase\":{},\"mono_ms\":{mono_ms}", json_escape(phase));
+    for e in extra {
+        s.push(',');
+        s.push_str(e);
+    }
+    s.push('}');
+    s
+}
+
+impl PhaseLog {
+    pub fn from_env() -> PhaseLog {
+        let file = std::env::var_os("LARP_COOP_REPLAY_PHASE_FILE")
+            .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+        PhaseLog { file, t0: Instant::now() }
+    }
+
+    pub fn emit(&mut self, phase: &str, extra: &[String]) {
+        use std::io::Write as _;
+        if let Some(f) = self.file.as_mut() {
+            let _ = writeln!(f, "{}", phase_line(phase, self.t0.elapsed().as_millis(), extra));
+            let _ = f.flush();
+        }
+    }
+}
+
 /// Header of a saved full capture (every published slot field, nothing derived).
 pub const CAPTURE_FILE_HEADER: &str = "larp-replay-capture v1";
 
@@ -791,6 +826,7 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
     if !h0.attached || !h0.local_valid {
         bail!("host not attached/valid at start");
     }
+    let mut phases = PhaseLog::from_env();
     let baseline_script_veh = h0.script_veh_used;
     let bot_stand_pos = [h0.pos[0] + 4.5, h0.pos[1] + 2.0, h0.pos[2]];
     let mut sanitize_stats = SanitizeStats::default();
@@ -817,6 +853,10 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
         None => None,
     };
     let cap_dur = if loaded.is_some() { Duration::from_secs(3) } else { cap_dur };
+    phases.emit(
+        if loaded.is_some() { "preparing" } else { "capturing" },
+        &[format!("\"secs\":{}", cap_dur.as_secs())],
+    );
     while cap_start.elapsed() < cap_dur {
         if stop.load(Ordering::Relaxed) {
             bail!("interrupted by signal during capture (before sim_owner claim)");
@@ -914,11 +954,13 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
                     json_escape(&reason),
                     frames.len()
                 );
+                phases.emit("rejected", &[format!("\"reason\":{}", json_escape(&reason))]);
                 bail!("validation failed closed before sim_owner claim: {reason}");
             }
         };
 
     // ---- STAGE 2: Claim sim_owner & Deferred Mirror Playback (Zero Spatial Offset) ----
+    phases.emit("claiming", &[]);
     lease.claim_sim_owner();
     let claim_t0 = Instant::now();
     let mut live_play_epoch: u32 = 0;
@@ -942,6 +984,10 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
     }
 
     let play_start = Instant::now();
+    phases.emit(
+        "playback",
+        &[format!("\"span_ms\":{}", frames.last().map_or(0, |f| f.offset_ms.saturating_sub(frames[0].offset_ms)))],
+    );
     let play_dur = Duration::from_secs(args.playback_secs);
     let trace_span_ms = frames.last().map_or(1, |f| f.offset_ms.max(1));
     let (seam_common, seam_far, seam_max_m) = trace_seam(&frames, 40.0);
@@ -1188,9 +1234,17 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
     }
 
     // ---- STAGE 3: Release sim_owner cleanly & observe post-exit ownership + script_veh drain ----
+    phases.emit(
+        "playback_end",
+        &[format!(
+            "\"reason\":{}",
+            json_escape(abort_reason.as_deref().unwrap_or(if trace_end_ms.is_some() { "trace_end" } else { "duration" }))
+        )],
+    );
     lease.release_sim_owner();
     let rel_t0 = Instant::now();
     let drain_window = Duration::from_secs(args.drain_secs.max(3));
+    phases.emit("recovering", &[format!("\"secs\":{}", drain_window.as_secs())]);
     let mut host_regained_owner = false;
     let mut post_exit_script_veh_min: u16 = host.header().script_veh_used;
     let mut post_exit_script_veh_last: u16 = post_exit_script_veh_min;
@@ -1214,6 +1268,10 @@ pub fn run_full_pop_replay(peer_path: &Path, args: &ReplayArgs, stop: &AtomicBoo
     let conv = tracker.summarize();
     let drained = conv.peak_script_veh_mirror.saturating_sub(post_exit_script_veh_last);
     let status = if abort_reason.is_none() { "PASS" } else { "ABORTED_BY_WATCHDOG" };
+    phases.emit(
+        "done",
+        &[format!("\"status\":{}", json_escape(status)), format!("\"host_regained_owner\":{host_regained_owner}")],
+    );
     println!(
         "{{\"status\":\"{status}\",\"sim_owner_claimed\":true,\"abort_reason\":{},\"captured_frames\":{},\"cap_max_peds\":{cap_max_peds},\"cap_max_vehs\":{cap_max_vehs},\"cap_wire_max_peds\":{cap_wire_max_peds},\"cap_wire_max_vehs\":{cap_wire_max_vehs},\"host_mirror_saw_non_owner\":{host_mirror_saw_non_owner},\"host_mirror_max_remote_peds\":{host_mirror_max_remote_peds},\"host_mirror_max_remote_vehs\":{host_mirror_max_remote_vehs},\"matched_peds_exact_model_pos\":{matched_peds_spatial},\"matched_vehs_exact_model_pos\":{matched_vehs_spatial},\"max_matched_ped_err_mm\":{max_matched_ped_err_mm},\"max_matched_veh_err_mm\":{max_matched_veh_err_mm},\"host_max_mat_peds\":{},\"host_max_mat_vehs\":{},\"first_veh_s\":{},\"veh_95pct_s\":{},\"veh_100pct_s\":{},\"first_ped_s\":{},\"ped_95pct_s\":{},\"ped_100pct_s\":{},\"peak_unique_veh_ids\":{},\"peak_unique_ped_ids\":{},\"dup_veh_ids_max\":{},\"dup_ped_ids_max\":{},\"peak_moving_vehs\":{},\"peak_parked_vehs\":{},\"peak_police_vehs\":{},\"peak_police_peds\":{},\"sample_veh_ids\":{sample_veh_ids:?},\"sample_ped_ids\":{sample_ped_ids:?},\"baseline_script_veh_used\":{baseline_script_veh},\"peak_script_veh_mirror\":{},\"post_exit_script_veh_min\":{post_exit_script_veh_min},\"post_exit_script_veh_last\":{post_exit_script_veh_last},\"post_exit_script_veh_drained\":{drained},\"host_regained_owner\":{host_regained_owner},\"trace_span_ms\":{trace_span_ms},\"capture_from_file\":{from_file},\"loop_trace\":{},\"loop_passes\":{},\"trace_end_ms\":{},\"seam_common_ids\":{seam_common},\"seam_jumps_gt40m\":{seam_far},\"seam_max_m\":{seam_max_m:.1},\"dropped_invalid_peds\":{},\"dropped_dup_peds\":{},\"dropped_overlap_peds\":{},\"stripped_combat_flags\":{},\"dropped_shared_veh_occupants\":{},\"dropped_invalid_vehs\":{},\"dropped_dup_vehs\":{},\"dropped_overlap_vehs\":{}}}",
         abort_reason.as_ref().map_or("null".to_owned(), |r| json_escape(r)),
@@ -1364,6 +1422,14 @@ mod tests {
         let text = capture_trace_text(&frames);
         assert!(text.contains("\"me\":[1.000,2.000,3.000],\"v\":["), "{text}");
         assert!(coop_proto::sync_eval::parse_trace(&text).is_ok());
+    }
+
+    #[test]
+    fn phase_lines_are_single_line_json_without_paths() {
+        let l = phase_line("rejected", 1234, &[format!("\"reason\":{}", json_escape("CellChanged \"x\"\nnext"))]);
+        assert_eq!(l, "{\"phase\":\"rejected\",\"mono_ms\":1234,\"reason\":\"CellChanged \\\"x\\\"\\nnext\"}");
+        assert!(!l.contains('\n'));
+        assert_eq!(phase_line("playback", 5, &["\"span_ms\":59970".into()]), "{\"phase\":\"playback\",\"mono_ms\":5,\"span_ms\":59970}");
     }
 
     #[test]

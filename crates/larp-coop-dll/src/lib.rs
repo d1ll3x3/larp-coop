@@ -122,6 +122,15 @@ pub mod env {
     /// coordinates (swept path checked) and retried on physics every 3 s (Trajectory; off by default).
     pub const SYNC_TRAJECTORY: &str = "LARP_COOP_SYNC_TRAJECTORY";
     pub const SYNC_TRAJECTORY_ALT: &str = "COOP_SYNC_TRAJECTORY";
+    /// `1`: retry backoff, 300 ms physics probe and bounded catch-up for bodies that do not follow their velocity (Continuity; off by default).
+    pub const SYNC_STALL_SMOOTH: &str = "LARP_COOP_SYNC_STALL_SMOOTH";
+    pub const SYNC_STALL_SMOOTH_ALT: &str = "COOP_SYNC_STALL_SMOOTH";
+    /// `1`: seat placement never carries an on-foot stand-still into the seat; seated task types are logged (Continuity; off by default).
+    pub const SYNC_PASSENGERS: &str = "LARP_COOP_SYNC_PASSENGERS";
+    pub const SYNC_PASSENGERS_ALT: &str = "COOP_SYNC_PASSENGERS";
+    /// `1`: coordinate placements keep the wheel clearance measured at the body's last physical rest when ground can be probed; sink depth is logged (Continuity; off by default).
+    pub const SYNC_GROUND: &str = "LARP_COOP_SYNC_GROUND";
+    pub const SYNC_GROUND_ALT: &str = "COOP_SYNC_GROUND";
     /// `0` restores the old scenario exit (no hold while the stand-in runs the same native activity).
     pub const HANDS_OFF_SCENARIO: &str = "LARP_COOP_HANDS_OFF_SCENARIO";
     pub const HANDS_OFF_SCENARIO_ALT: &str = "COOP_HANDS_OFF_SCENARIO";

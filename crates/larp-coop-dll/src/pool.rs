@@ -1435,6 +1435,75 @@ pub fn stall_follow_z(owner_z: f32, ground_z: Option<f32>, clearance: Option<f32
     }
 }
 
+/// Continuity (`LARP_COOP_SYNC_STALL_SMOOTH`): retry backoff, quick probe and bounded catch-up for
+/// bodies that do not follow their velocity.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StallPacer {
+    /// Consecutive retries that stalled again.
+    pub failed_retries: u8,
+    /// When the last physics retry started (`None` = not probing).
+    pub probe_since: Option<f64>,
+}
+
+/// Time (ms) after a physics retry at which the engine-reported speed is checked.
+pub const STALL_PROBE_MS: f64 = 300.0;
+/// Longest follow period (ms) between two physics retries after repeated failures.
+pub const STALL_RETRY_MAX_MS: f64 = 24_000.0;
+/// Extra speed (m/s) a followed body may use to close its gap, over the target's own speed.
+pub const STALL_CATCHUP_MPS: f32 = 6.0;
+
+impl StallPacer {
+    /// Follow period before the next physics retry: 3 s, doubling per failed retry, capped.
+    pub fn retry_after_ms(&self) -> f64 {
+        (PROGRESS_RETRY_MS * f64::from(1u32 << self.failed_retries.min(4))).min(STALL_RETRY_MAX_MS)
+    }
+
+    /// Physics retry starts now.
+    pub fn start_probe(&mut self, now: f64) {
+        self.probe_since = Some(now);
+    }
+
+    /// `Some(true)` when the probe window just ended and the engine is not moving the body
+    /// (`engine_speed` < 25 % of a target speed above 2 m/s), `Some(false)` when it ended fine,
+    /// `None` while still probing or not probing.
+    pub fn probe_result(&mut self, engine_speed: f32, target_speed: f32, now: f64) -> Option<bool> {
+        let t0 = self.probe_since?;
+        if now - t0 < STALL_PROBE_MS {
+            return None;
+        }
+        self.probe_since = None;
+        let stalled = target_speed > 2.0 && engine_speed.is_finite() && engine_speed < PROGRESS_MIN_SHARE * target_speed;
+        if stalled {
+            self.failed_retries = self.failed_retries.saturating_add(1);
+        }
+        Some(stalled)
+    }
+
+    /// The body followed its velocity for a full progress window: physics works again.
+    pub fn physics_ok(&mut self) {
+        self.failed_retries = 0;
+    }
+}
+
+/// Per-tick step cap (m) for a followed body: the target's speed plus [`STALL_CATCHUP_MPS`].
+pub fn stall_step_cap(target_speed: f32, dt_s: f32) -> f32 {
+    ((target_speed.max(0.0) + STALL_CATCHUP_MPS) * dt_s.clamp(0.001, 0.1)).clamp(0.02, STALL_FOLLOW_MAX_STEP_M)
+}
+
+/// Seating orders for one seat check (`LARP_COOP_SYNC_PASSENGERS` = `fix`): `(stand, clear, seat)`.
+/// Without the fix a stand-still is issued and, in the same tick, the ped is put into the seat, so
+/// an on-foot task can survive inside the vehicle. With it the stand-still is only for waiting and
+/// a seat placement first clears the on-foot tasks (never the immediate variant, which ejects).
+pub fn seat_orders(already_seated: bool, seat_now: bool, stand_wanted: bool, fix: bool) -> (bool, bool, bool) {
+    if already_seated {
+        return (false, false, false);
+    }
+    if !fix {
+        return (stand_wanted, false, seat_now);
+    }
+    (stand_wanted && !seat_now, seat_now, seat_now)
+}
+
 /// Largest per-tick move (m) of a stalled body followed by coordinates (about 36 m/s at 60 fps).
 pub const STALL_FOLLOW_MAX_STEP_M: f32 = 0.6;
 
@@ -2044,6 +2113,44 @@ mod tests {
         assert_eq!(stall_follow_z(10.3, Some(16.0), Some(0.42)), 10.3);
         assert_eq!(stall_follow_z(10.3, None, Some(0.42)), 10.3);
         assert_eq!(stall_follow_z(10.3, Some(9.9), None), 10.3);
+    }
+
+    #[test]
+    fn stall_pacer_backs_off_failed_retries_and_probes_fast() {
+        let mut p = StallPacer::default();
+        assert_eq!(p.retry_after_ms(), 3_000.0);
+        p.start_probe(0.0);
+        assert_eq!(p.probe_result(0.0, 11.0, 100.0), None, "still probing");
+        assert_eq!(p.probe_result(0.0, 11.0, 300.0), Some(true), "engine not moving: back to follow at 300 ms");
+        assert_eq!(p.retry_after_ms(), 6_000.0);
+        for _ in 0..6 {
+            p.start_probe(0.0);
+            let _ = p.probe_result(0.0, 11.0, 400.0);
+        }
+        assert_eq!(p.retry_after_ms(), STALL_RETRY_MAX_MS);
+        p.start_probe(0.0);
+        assert_eq!(p.probe_result(10.5, 11.0, 400.0), Some(false));
+        p.physics_ok();
+        assert_eq!(p.retry_after_ms(), 3_000.0);
+        // A slow target is never judged by the probe.
+        p.start_probe(0.0);
+        assert_eq!(p.probe_result(0.0, 1.0, 400.0), Some(false));
+    }
+
+    #[test]
+    fn stall_catch_up_stays_near_the_target_speed() {
+        // 11 m/s target at 60 fps: 17 m/s cap = 0.283 m per tick, not 0.6 m (36 m/s).
+        assert!((stall_step_cap(11.0, 1.0 / 60.0) - 17.0 / 60.0).abs() < 1e-3);
+        assert_eq!(stall_step_cap(100.0, 1.0 / 60.0), STALL_FOLLOW_MAX_STEP_M);
+        assert!(stall_step_cap(0.0, 1.0 / 60.0) > 0.0);
+    }
+
+    #[test]
+    fn seat_placement_never_carries_a_stand_still_into_the_seat() {
+        assert_eq!(seat_orders(false, true, true, false), (true, false, true), "old: stand + seat in one tick");
+        assert_eq!(seat_orders(false, true, true, true), (false, true, true), "fix: clear then seat");
+        assert_eq!(seat_orders(false, false, true, true), (true, false, false), "waiting: stand still");
+        assert_eq!(seat_orders(true, true, true, true), (false, false, false), "seated: no orders");
     }
 
     #[test]
