@@ -252,3 +252,40 @@ manipulation; no retired approach is retried (DECISIONS.md dead ends). The arbit
 until a live run shows which disagreements matter.
 
 Pending live: first-task, no-order, seat-confirmed, restart and fall-order rates in a real session.
+
+## S9 — reassignment, ordering, duplicates, wire limits
+
+### Shared vehicles (server registry, `coop-server/tests/s9_vehicle_ownership.rs`, 6 tests, verified)
+
+| scenario | result |
+|---|---|
+| old owner disconnects with a passenger inside (another player is closer but outside) | ownership goes to the passenger |
+| absent pilot: owner on foot, passenger asks from its seat | granted; a repeated request is a no-op |
+| driving owner vs a late request / a conflicting driver-seat claim | owner keeps it; no ping-pong on migration |
+| **known limit**: a reordered request from a player now on foot, vehicle undriven | granted (ownership moves to someone no longer inside); the driver wins back as soon as someone drives |
+| everyone leaves | despawned; re-registering the same tag yields one new id, no duplicate |
+| despawn by a non-owner / duplicated despawn | refused / no-op |
+
+### Duplicated damage and explosions (existing DLL tests, re-run)
+
+`veh_damage::tests::single_owner_mechanical_health_blocks_boat10_cascade_and_duplicate_explode` and
+`guest_damage_never_ignites_or_explodes_owner_and_blocks_petrol_or_handoff_bounce` pass (all
+`veh_damage` tests pass): the owner alone applies mechanical health, an explosion is applied once, a
+guest's damage report never ignites or explodes the owner's copy.
+
+### World population (global directory)
+
+Covered in S4 (`global_s4_inproc.rs`): late despawn of an old life after the new one, owner reassignment
+with and without loss, a 1.5 s blackout beyond the quick repeats (spaced refresh for the new owner),
+1,200 simultaneous handovers, and a late old identity page repaired by the refresh.
+
+### Wire limits (evaluated, not changed)
+
+| limit | effect | what a change would need |
+|---|---|---|
+| `PopVehBatch` has no sender time (`seq` is a server-wide counter) | world vehicles interpolate on arrival time (S6) | a per-batch sender timestamp: wire 31, both sides upgraded, older peers refused |
+| live-birth pages carry no order | a reordered old identity page can regress a cache until the next refresh (S4) | a per-entity identity revision |
+| control requests carry no occupancy proof or sequence | the known limit above | a request sequence per player, or the server checking occupancy freshness |
+
+Each would bump the wire version (30 -> 31) and needs a compatibility rejection test; none is done in
+this phase (plan: keep wire/IPC and compatibility).
