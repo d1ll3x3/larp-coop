@@ -8,6 +8,7 @@
 </p>
 
 <p align="center">
+  <img alt="Status: Development Paused" src="https://img.shields.io/badge/status-development%20paused-e53935?style=flat-square&amp;labelColor=102739">
   <a href="https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.8"><img alt="Beta 4 RC8" src="https://img.shields.io/badge/beta-4%20RC8-ff694d?style=flat-square&amp;labelColor=102739"></a>
   <img alt="2–4 players" src="https://img.shields.io/badge/players-2%E2%80%934-11deca?style=flat-square&amp;labelColor=102739">
   <img alt="Game build 1.0.2.1" src="https://img.shields.io/badge/build-1.0.2.1-11deca?style=flat-square&amp;labelColor=102739">
@@ -17,9 +18,15 @@
 <p align="center">
   <a href="README.es.md"><strong>Español</strong></a> ·
   <a href="#first-session">Quick start</a> ·
-  <a href="https://github.com/d1ll3x3/larp-coop/releases">Releases</a> ·
-  <a href="https://github.com/d1ll3x3/larp-coop/issues/new/choose">Report a bug</a>
+  <a href="https://github.com/d1ll3x3/larp-coop/releases">Releases</a>
 </p>
+
+> [!WARNING]
+> **Development paused / project on hold**
+>
+> Active development of **larp-coop** has been paused. Between engine limitations, synchronization edge cases, and constant technical roadblocks, getting every part of the co-op experience genuinely clean, polished, and reliable has proven far too complex to sustain.
+>
+> We are stopping work on the project here. The source code, documentation, and existing **Beta 4 RC8** builds remain available as-is for anyone who wants to try them, learn from them, or fork the repository, with no further updates or bug fixes planned.
 
 ## Play the beta
 
@@ -57,9 +64,9 @@ Pick a driver, ride shotgun or bring a second car. Nearby players share traffic,
 <details>
 <summary><strong>Updates and troubleshooting</strong></summary>
 
-Use **Check Updates** with the game closed. Update the server and all players together. If you connect but cannot see each other, confirm that the launcher points to the larp installation you actually run and that its DLL is current.
+Development is paused and no further updates or bug fixes are planned. Keep the server and all players on the same existing release (**Beta 4 RC8**). If you connect but cannot see each other, confirm that the launcher points to the larp installation you actually run and that its DLL is current.
 
-For a reproducible problem, [open an issue](https://github.com/d1ll3x3/larp-coop/issues/new/choose). Include both platforms, the player roles and what happened immediately before the failure. Review exported logs before posting. Remove secrets, addresses and personal paths.
+The issue tracker is no longer actively monitored. Existing source code and logs remain available for community reference or forks.
 
 </details>
 

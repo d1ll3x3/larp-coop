@@ -8,11 +8,25 @@
 </p>
 
 <p align="center">
+  <img alt="Estado: Desarrollo pausado" src="https://img.shields.io/badge/estado-desarrollo%20pausado-e53935?style=flat-square&amp;labelColor=102739">
+  <a href="https://github.com/d1ll3x3/larp-coop/releases/tag/v2.0.0-beta.4.8"><img alt="Beta 4 RC8" src="https://img.shields.io/badge/beta-4%20RC8-ff694d?style=flat-square&amp;labelColor=102739"></a>
+  <img alt="2–4 jugadores" src="https://img.shields.io/badge/jugadores-2%E2%80%934-11deca?style=flat-square&amp;labelColor=102739">
+  <img alt="Build 1.0.2.1" src="https://img.shields.io/badge/build-1.0.2.1-11deca?style=flat-square&amp;labelColor=102739">
+  <a href="LICENSE"><img alt="GPL-3.0 o posterior" src="https://img.shields.io/badge/licencia-GPL--3.0%2B-11deca?style=flat-square&amp;labelColor=102739"></a>
+</p>
+
+<p align="center">
   <a href="README.md"><strong>English</strong></a> ·
   <a href="#primera-partida">Guía rápida</a> ·
-  <a href="https://github.com/d1ll3x3/larp-coop/releases">Versiones</a> ·
-  <a href="https://github.com/d1ll3x3/larp-coop/issues/new/choose">Informar de un fallo</a>
+  <a href="https://github.com/d1ll3x3/larp-coop/releases">Versiones</a>
 </p>
+
+> [!WARNING]
+> **Desarrollo pausado / proyecto detenido**
+>
+> El desarrollo activo de **larp-coop** está pausado. Debido a todas las trabas técnicas acumuladas y a lo complicado que resulta dejar todo realmente pulido, limpio y estable por encima de las limitaciones del motor, hemos decidido parar el proyecto aquí.
+>
+> El código fuente, la documentación y las compilaciones publicadas de **Beta 4 RC8** siguen disponibles tal cual para quien quiera probarlas, consultarlas o crear su propio fork, sin previsión de nuevas actualizaciones ni correcciones.
 
 ## Juega a la beta
 
@@ -50,9 +64,9 @@ De 2 a 4 jugadores. Podéis viajar en el mismo vehículo o conducir por separado
 <details>
 <summary><strong>Actualizaciones y diagnóstico</strong></summary>
 
-Con el juego cerrado, pulsa **Check Updates**. Actualizad el servidor y todos los clientes juntos. Si conectáis pero no os veis, comprobad que el launcher apunta a la instalación de larp que estáis usando y que la DLL está actualizada.
+El desarrollo está pausado y no hay previstas nuevas actualizaciones ni correcciones. Mantened el servidor y todos los clientes en la misma versión publicada (**Beta 4 RC8**). Si conectáis pero no os veis, comprobad que el launcher apunta a la instalación de larp que estáis usando y que la DLL está actualizada.
 
-Si podéis reproducir el problema, [abrid una incidencia](https://github.com/d1ll3x3/larp-coop/issues/new/choose). Indicad las plataformas, los roles y qué hicisteis justo antes del fallo. Revisad los registros antes de adjuntarlos y eliminad claves, direcciones y rutas personales.
+El registro de incidencias ya no se atiende de forma activa. El código fuente y la documentación quedan disponibles como referencia o para forks de la comunidad.
 
 </details>
 
